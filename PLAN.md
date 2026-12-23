@@ -36,6 +36,36 @@ Out of scope for v0.1 (documented, not hidden):
   read/write interop (goose in Rust covers the native format; bloodduck starts as an
   in-memory engine over CSV/Parquet), scalar/IN subqueries, recursive CTEs.
 
+## v0.2 — beyond goose (explicitly more than the Rust v0.1 ledger)
+
+Ordered by parity value; none of this is in goose's v0.1:
+
+1. Subqueries: uncorrelated scalar subqueries, IN/NOT IN (subquery), EXISTS/NOT EXISTS,
+   correlated EXISTS/IN lowered to Semi/Anti joins.
+2. DML completeness: UPDATE, DELETE, TRUNCATE, ALTER TABLE ADD/DROP/RENAME COLUMN; CREATE VIEW.
+3. Joins: USING (...), NATURAL JOIN; join reordering not required.
+4. Window functions: ROW_NUMBER, RANK, DENSE_RANK, NTILE, LAG/LEAD, FIRST_VALUE/LAST_VALUE,
+   SUM/AVG/COUNT/MIN/MAX OVER (PARTITION BY ... ORDER BY ... ROWS/RANGE ...), QUALIFY.
+5. GROUPING SETS / ROLLUP / CUBE, GROUPING().
+6. Type system v2: LIST, STRUCT, MAP, UNION, ENUM, INTERVAL arithmetic, HUGEINT (i128),
+   DECIMAL arithmetic that stays decimal.
+7. Function library v2: date/time (year, month, day, hour, minute, second, dayofweek,
+   dayofyear, week, quarter, date_part/extract, date_trunc, strftime, strptime, epoch,
+   make_date/make_timestamp, date_diff, date_add/date_sub, current_date/current_timestamp),
+   regexp_matches/regexp_replace, string_agg, list, count_if, bool_and/or, arg_min/arg_max,
+   stddev/variance family, median/quantile, generate_series/range table functions.
+8. Storage v2: Parquet writer (`COPY ... TO 'x.parquet'`), CSV writer (`COPY ... TO 'x.csv'`),
+   extra Parquet encodings (DELTA_BINARY_PACKED, BYTE_STREAM_SPLIT, LZ4), DECIMAL/INT96/FIXED_LEN,
+   nested (LIST/STRUCT) reading, row-group stats pruning + column pruning on scans.
+9. `.duckdb` file-format interop: read DuckDB database files (goose only sniffed them).
+10. Performance: vectorized (batch/selection-vector) expression evaluation, typed column kernels,
+    hash join, hash aggregate, streaming Parquet row groups, memory reuse — measured with
+    `tests/bench.py` against duckdb 1.4.0 for wall time and peak RSS (goal: faster and leaner).
+11. CLI dot commands (`.tables`, `.schema`, `.mode csv`, `.read file`, `.timer`).
+
+Sequencing: correctness features (1-4) land with parity cases each; types/function/storage
+extensions only help once planner/exec know them; performance work after the parity gate passes.
+
 ## Testing contract
 
 - Every package: `blood test <pkg>` green, `blood check <pkg>` green.
@@ -47,3 +77,5 @@ Out of scope for v0.1 (documented, not hidden):
 ## Status log
 
 - 2026-12-23: skeleton + types package (11 tests green) + frozen AST/plan/API contracts.
+- 2026-12-23: v0.1 packages built by lanes (parser 54, functions 35, storage 13, planner 33, exec 25 tests);
+  114-case duckdb parity harness + bench script. v0.2 ledger opened (beyond goose).
