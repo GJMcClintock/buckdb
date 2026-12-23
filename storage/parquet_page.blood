@@ -1,0 +1,417 @@
+/// Parquet column value decoding: RLE/bit-packed hybrid, PLAIN, dictionary, def levels.
+namespace bd.storage
+
+priv fn page_err(msg: str) -> bd.types.DbError {
+    bd.types.DbError.new(.InvalidInput, "parquet: $msg")
+}
+
+priv fn page_unsupported(msg: str) -> bd.types.DbError {
+    bd.types.DbError.new(.NotImplemented, "parquet: $msg")
+}
+
+priv fn owned_copy(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push_bytes(b)
+    out
+}
+
+/// Per-column dictionary from a dictionary page (only one kind is populated).
+priv struct PDict {
+    bools: Vec<bool>
+    ints: Vec<i64>
+    uints: Vec<u64>
+    floats: Vec<f64>
+    texts: Vec<str>
+    kind: u64
+}
+
+priv fn new_dict() -> PDict {
+    PDict {
+        bools: Vec.new()
+        ints: Vec.new()
+        uints: Vec.new()
+        floats: Vec.new()
+        texts: Vec.new()
+        kind: 0
+    }
+}
+
+/// Decode `count` u32 values from an RLE/Bit-Packed Hybrid stream (no prefix bytes).
+priv fn decode_rle(src: [u8], bit_width: u64, count: u64) -> Vec<u32> fails { bd.types.DbError } {
+    let out: Vec<u32> = Vec.new()
+    if bit_width == 0 || bit_width > 32 {
+        fail page_err("unsupported RLE bit width $bit_width")
+    }
+    if bit_width == 0 {
+        for _ in 0..count { out.push(0) }
+        return out
+    }
+    let mask: u64 = (1u64 << bit_width) - 1
+    let byte_w: u64 = (bit_width + 7) / 8
+    let pos: u64 = 0
+    let done: u64 = 0
+    while done < count {
+        let (hdr, p2) = read_uleb128(src, pos)?
+        pos = p2
+        if (hdr & 1) == 0 {
+            let run: u64 = hdr >> 1
+            if pos + byte_w > src.len() {
+                fail page_err("truncated RLE run value")
+            }
+            let val: u64 = read_le_val(src, pos, byte_w)
+            pos += byte_w
+            let take: u64 = if run < count - done { run } else { count - done }
+            for _ in 0..take { out.push((val & mask).to_u32()) }
+            done += take
+        } else {
+            let groups: u64 = hdr >> 1
+            let nbits: u64 = groups * bit_width
+            if pos + nbits > src.len() {
+                fail page_err("truncated bit-packed run")
+            }
+            let n: u64 = groups * 8
+            let take: u64 = if n < count - done { n } else { count - done }
+            for i in 0..take {
+                let bit_at: u64 = i * bit_width
+                let byte_at: u64 = pos + bit_at / 8
+                let sh: u64 = bit_at % 8
+                let need: u64 = (sh + bit_width + 7) / 8
+                let v: u64 = 0
+                for k in 0..need {
+                    if byte_at + k < src.len() {
+                        v = v | (src[byte_at + k].to_u64() << (k * 8))
+                    }
+                }
+                out.push(((v >> sh) & mask).to_u32())
+            }
+            pos += nbits
+            done += take
+        }
+    }
+    out
+}
+
+/// Read 1..4 little-endian bytes for an RLE repeated value.
+priv fn read_le_val(src: [u8], pos: u64, byte_w: u64) -> u64 {
+    if byte_w == 1 {
+        src[pos].to_u64()
+    } else if byte_w == 2 {
+        std.bytes.load_u16_le(src, pos).to_u64()
+    } else if byte_w == 3 {
+        std.bytes.load_u24_le(src, pos).to_u64()
+    } else {
+        std.bytes.load_u32_le(src, pos).to_u64()
+    }
+}
+
+/// Decompress one page payload, verifying the exact expected length.
+priv fn decompress_page(codec: parquet.CompressionCodec, src: [u8], expected: u64) -> Vec<u8> fails { bd.types.DbError } {
+    match codec {
+        .Uncompressed => {
+            if src.len() != expected {
+                fail page_err("page length mismatch")
+            }
+            owned_copy(src)
+        }
+        .Snappy => {
+            let out = snappy_decompress(src)?
+            if out.len() != expected {
+                fail page_err("snappy length mismatch")
+            }
+            out
+        }
+        .Zstd => {
+            let r: Result<Vec<u8>, str> = try {
+                .Ok(std.compress.zstd.decompress(src, expected)?)
+            } catch { e => .Err(std.text.show(e)) }
+            match r {
+                .Ok(v) => {
+                    if v.len() != expected {
+                        fail page_err("zstd length mismatch")
+                    }
+                    v
+                }
+                .Err(msg) => fail page_err("zstd: $msg")
+            }
+        }
+        .Gzip => {
+            let r: Result<Vec<u8>, str> = try {
+                .Ok(std.compress.gzip.decompress(src, expected)?)
+            } catch { e => .Err(std.text.show(e)) }
+            match r {
+                .Ok(v) => {
+                    if v.len() != expected {
+                        fail page_err("gzip length mismatch")
+                    }
+                    v
+                }
+                .Err(msg) => fail page_err("gzip: $msg")
+            }
+        }
+        other => fail page_unsupported("compression codec ${std.text.show(other)} not supported")
+    }
+}
+
+/// Decode `count` non-null values from a PLAIN value stream.
+priv fn decode_plain(raw: [u8], pt: parquet.PhysicalType, unsigned: bool, count: u64) -> Vec<bd.types.Value> fails { bd.types.DbError } {
+    let out: Vec<bd.types.Value> = Vec.new()
+    match pt {
+        .Boolean => {
+            if (count + 7) / 8 > raw.len() {
+                fail page_err("truncated boolean page")
+            }
+            for i in 0..count {
+                let bit: u64 = (raw[i / 8].to_u64() >> (i % 8)) & 1
+                out.push(bd.types.Value.Bool(bit == 1))
+            }
+        }
+        .Int32 => {
+            if count * 4 > raw.len() {
+                fail page_err("truncated int32 page")
+            }
+            for i in 0..count {
+                if unsigned {
+                    out.push(bd.types.Value.UInt(std.bytes.load_u32_le(raw, i * 4).to_u64()))
+                } else {
+                    out.push(bd.types.Value.Int(std.bytes.load_i32_le(raw, i * 4).to_i64()))
+                }
+            }
+        }
+        .Int64 => {
+            if count * 8 > raw.len() {
+                fail page_err("truncated int64 page")
+            }
+            for i in 0..count {
+                if unsigned {
+                    out.push(bd.types.Value.UInt(std.bytes.load_u64_le(raw, i * 8)))
+                } else {
+                    out.push(bd.types.Value.Int(std.bytes.load_i64_le(raw, i * 8)))
+                }
+            }
+        }
+        .Float => {
+            if count * 4 > raw.len() {
+                fail page_err("truncated float page")
+            }
+            for i in 0..count {
+                let f: f32 = std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4))
+                out.push(bd.types.Value.Double(f.to_f64()))
+            }
+        }
+        .Double => {
+            if count * 8 > raw.len() {
+                fail page_err("truncated double page")
+            }
+            for i in 0..count {
+                out.push(bd.types.Value.Double(std.f64.from_bits(std.bytes.load_u64_le(raw, i * 8))))
+            }
+        }
+        .ByteArray => {
+            let pos: u64 = 0
+            for _ in 0..count {
+                if pos + 4 > raw.len() {
+                    fail page_err("truncated byte array page")
+                }
+                let slen: u64 = std.bytes.load_u32_le(raw, pos).to_u64()
+                pos += 4
+                if pos + slen > raw.len() {
+                    fail page_err("truncated byte array value")
+                }
+                out.push(bd.types.Value.Text(field_text(raw[pos..pos + slen])?))
+                pos += slen
+            }
+        }
+        other => fail page_unsupported("physical type ${other.label()} not supported")
+    }
+    out
+}
+
+/// Decode a dictionary page body (PLAIN values) into the column dictionary.
+priv fn load_dict_page(hdr: PageHdr, body: [u8], codec: parquet.CompressionCodec, pt: parquet.PhysicalType, unsigned: bool) -> PDict fails { bd.types.DbError } {
+    let dh: PageDictH = match hdr.dict {
+        .Some(d) => d,
+        .None => fail page_err("dictionary page missing header"),
+    }
+    if dh.enc != 0 && dh.enc != 2 {
+        fail page_unsupported("dictionary page encoding ${std.text.show(dh.enc)} not supported")
+    }
+    let raw: Vec<u8> = if codec == parquet.CompressionCodec.Uncompressed {
+        owned_copy(body)
+    } else {
+        decompress_page(codec, body, hdr.uncomp)?
+    }
+    let vals = decode_plain(raw.view_of(), pt, unsigned, dh.nv)?
+    let d = new_dict()
+    for i in 0..vals.len() {
+        match vals[i].clone() {
+            .Bool(b) => { d.bools.push(b); d.kind = 1 }
+            .Int(x) => { d.ints.push(x); d.kind = 2 }
+            .UInt(x) => { d.uints.push(x); d.kind = 3 }
+            .Double(x) => { d.floats.push(x); d.kind = 4 }
+            .Text(s) => { d.texts.push(move s); d.kind = 5 }
+            _ => fail page_err("unexpected dictionary value"),
+        }
+    }
+    d
+}
+
+/// Decode `count` non-null values in a data page value stream (after def levels).
+priv fn decode_values(raw_vals: [u8], enc: i64, pt: parquet.PhysicalType, unsigned: bool, count: u64, dict: PDict) -> Vec<bd.types.Value> fails { bd.types.DbError } {
+    if enc == 0 {
+        return decode_plain(raw_vals, pt, unsigned, count)?
+    }
+    if raw_vals.is_empty() {
+        fail page_err("empty value stream")
+    }
+    if enc == 3 {
+        // RLE booleans: 4-byte LE stream length, then the hybrid stream (bit width 1).
+        if pt != parquet.PhysicalType.Boolean {
+            fail page_unsupported("RLE encoding only supported for BOOLEAN")
+        }
+        if raw_vals.len() < 4 {
+            fail page_err("truncated RLE boolean stream")
+        }
+        let dl: u64 = std.bytes.load_u32_le(raw_vals, 0).to_u64()
+        if 4 + dl > raw_vals.len() {
+            fail page_err("RLE boolean length out of range")
+        }
+        let bits = decode_rle(raw_vals[4..4 + dl], 1, count)?
+        let out: Vec<bd.types.Value> = Vec.new()
+        for i in 0..count {
+            out.push(bd.types.Value.Bool(bits[i] == 1))
+        }
+        return out
+    }
+    if enc == 2 || enc == 8 {
+        // PLAIN_DICTIONARY / RLE_DICTIONARY: bit-width byte, then RLE codes.
+        let bw: u64 = raw_vals[0].to_u64()
+        let codes = decode_rle(raw_vals[1..raw_vals.len()], bw, count)?
+        let out: Vec<bd.types.Value> = Vec.new()
+        for i in 0..count {
+            let code: u64 = codes[i].to_u64()
+            match dict.kind {
+                1 => {
+                    if code >= dict.bools.len() { fail page_err("dictionary code out of range") }
+                    out.push(bd.types.Value.Bool(dict.bools[code]))
+                }
+                2 => {
+                    if code >= dict.ints.len() { fail page_err("dictionary code out of range") }
+                    out.push(bd.types.Value.Int(dict.ints[code]))
+                }
+                3 => {
+                    if code >= dict.uints.len() { fail page_err("dictionary code out of range") }
+                    out.push(bd.types.Value.UInt(dict.uints[code]))
+                }
+                4 => {
+                    if code >= dict.floats.len() { fail page_err("dictionary code out of range") }
+                    out.push(bd.types.Value.Double(dict.floats[code]))
+                }
+                5 => {
+                    if code >= dict.texts.len() { fail page_err("dictionary code out of range") }
+                    out.push(bd.types.Value.Text(dict.texts[code].clone()))
+                }
+                _ => fail page_err("dictionary used before dictionary page"),
+            }
+        }
+        return out
+    }
+    fail page_unsupported("page encoding $enc not supported")
+}
+
+/// Decode one data page (V1 or V2), appending values (with nulls) to `vals`.
+/// Returns the page's value count.
+priv fn decode_data_page(
+    hdr: PageHdr,
+    body: [u8],
+    codec: parquet.CompressionCodec,
+    pt: parquet.PhysicalType,
+    unsigned: bool,
+    max_def: u64,
+    dict: PDict,
+    mut vals: Vec<bd.types.Value>,
+) -> u64 fails { bd.types.DbError } {
+    if hdr.ptype == 3 {
+        let h2: PageV2 = match hdr.v2 {
+            .Some(x) => x,
+            .None => fail page_err("v2 data page missing header"),
+        }
+        if h2.rep_len > 0 {
+            fail page_unsupported("repeated columns are not supported")
+        }
+        let defs: Vec<u32> = if max_def > 0 {
+            if h2.def_len == 0 || h2.def_len > body.len() {
+                fail page_err("v2 def levels out of range")
+            }
+            decode_rle(body[0..h2.def_len], max_def, h2.nv)?
+        } else {
+            Vec.new()
+        }
+        let vcomp: [u8] = body[h2.def_len..body.len()]
+        let raw: Vec<u8> = if h2.is_compressed && codec != parquet.CompressionCodec.Uncompressed {
+            decompress_page(codec, vcomp, hdr.uncomp - h2.def_len)?
+        } else {
+            owned_copy(vcomp)
+        }
+        let nn: u64 = if max_def > 0 { h2.nv - h2.num_nulls } else { h2.nv }
+        let dv = decode_values(raw.view_of(), h2.enc, pt, unsigned, nn, dict)?
+        let k: u64 = 0
+        for i in 0..h2.nv {
+            if max_def > 0 && defs[i] == 0 {
+                vals.push(bd.types.Value.Null)
+            } else {
+                vals.push(dv[k].clone())
+                k += 1
+            }
+        }
+        return h2.nv
+    }
+    if hdr.ptype == 0 {
+        let h1: PageV1 = match hdr.v1 {
+            .Some(x) => x,
+            .None => fail page_err("data page missing header"),
+        }
+        let raw: Vec<u8> = if codec == parquet.CompressionCodec.Uncompressed {
+            owned_copy(body)
+        } else {
+            decompress_page(codec, body, hdr.uncomp)?
+        }
+        let r: [u8] = raw.view_of()
+        let defs: Vec<u32> = Vec.new()
+        let voff: u64 = 0
+        if max_def > 0 {
+            if h1.def_enc != 3 {
+                fail page_unsupported("definition level encoding ${std.text.show(h1.def_enc)} not supported")
+            }
+            if raw.len() < 4 {
+                fail page_err("v1 page too short for def levels")
+            }
+            let dl: u64 = std.bytes.load_u32_le(raw.view_of(), 0).to_u64()
+            if 4 + dl > raw.len() {
+                fail page_err("v1 def levels out of range")
+            }
+            defs = decode_rle(r[4..4 + dl], max_def, h1.nv)?
+            voff = 4 + dl
+        }
+        let nn: u64 = if max_def > 0 {
+            let n: u64 = 0
+            for i in 0..h1.nv {
+                if defs[i] == 1 { n += 1 }
+            }
+            n
+        } else {
+            h1.nv
+        }
+        let dv = decode_values(r[voff..r.len()], h1.enc, pt, unsigned, nn, dict)?
+        let k: u64 = 0
+        for i in 0..h1.nv {
+            if max_def > 0 && defs[i] == 0 {
+                vals.push(bd.types.Value.Null)
+            } else {
+                vals.push(dv[k].clone())
+                k += 1
+            }
+        }
+        return h1.nv
+    }
+    fail page_err("unexpected page type ${hdr.ptype}")
+}

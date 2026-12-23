@@ -1,0 +1,216 @@
+/// Parquet table reader: metadata -> bd.types schema, column decode -> table rows.
+namespace bd.storage
+
+/// Byte span of a column chunk within the file (dictionary page first when present).
+priv fn chunk_span(cm: parquet.ColumnMetaData, file_len: u64) -> (u64, u64) fails { bd.types.DbError } {
+    let no_data: bool = cm.num_values == 0 && cm.data_page_offset == 0
+    let start_i: i64 = match cm.dictionary_page_offset {
+        .None => cm.data_page_offset,
+        .Some(0) => {
+            if no_data && cm.total_compressed_size == 0 { return (0, 0) }
+            cm.data_page_offset
+        }
+        .Some(d_off) => {
+            if d_off < 0 {
+                fail page_err("negative dictionary page offset")
+            }
+            if no_data || d_off < cm.data_page_offset { d_off } else { cm.data_page_offset }
+        }
+    }
+    if start_i < 4 || cm.total_compressed_size < 0 {
+        fail page_err("invalid column chunk offset")
+    }
+    let start: u64 = start_i.to_u64()
+    let clen: u64 = cm.total_compressed_size.to_u64()
+    if start > file_len || clen > file_len - start {
+        fail page_err("column chunk out of file bounds")
+    }
+    (start, clen)
+}
+
+/// Parquet converted-type codes we care about.
+priv const CT_UTF8: i64 = 0
+priv const CT_DECIMAL: i64 = 5
+priv const CT_DATE: i64 = 6
+priv const CT_TS_MILLIS: i64 = 9
+priv const CT_TS_MICROS: i64 = 10
+priv const CT_UINT_8: i64 = 11
+priv const CT_UINT_16: i64 = 12
+priv const CT_UINT_32: i64 = 13
+priv const CT_UINT_64: i64 = 14
+priv const CT_INT_8: i64 = 16
+priv const CT_INT_16: i64 = 17
+priv const CT_INT_32: i64 = 18
+priv const CT_INT_64: i64 = 19
+
+/// Logical bd.types type for one leaf column (from its schema element).
+priv fn leaf_ty(leaf: parquet.LeafColumn, se: parquet.SchemaElement) -> bd.types.LogicalType fails { bd.types.DbError } {
+    let ct: i64 = match se.converted_type {
+        .Some(c) => c.to_i64(),
+        .None => -1,
+    }
+    if ct == CT_DECIMAL {
+        fail bd.types.DbError.new(.NotImplemented, "parquet: DECIMAL columns are not supported")
+    }
+    match leaf.phys_type {
+        .Boolean => bd.types.LogicalType.Boolean
+        .Int32 => {
+            if ct == CT_DATE { bd.types.LogicalType.Date }
+            else if ct == CT_UINT_8 || ct == CT_UINT_16 || ct == CT_UINT_32 || leaf.is_unsigned {
+                bd.types.LogicalType.UInteger
+            }
+            else { bd.types.LogicalType.Integer }
+        }
+        .Int64 => {
+            if ct == CT_TS_MILLIS || ct == CT_TS_MICROS { bd.types.LogicalType.Timestamp }
+            else if ct == CT_UINT_64 || leaf.is_unsigned { bd.types.LogicalType.UBigInt }
+            else { bd.types.LogicalType.BigInt }
+        }
+        .Float => bd.types.LogicalType.Float
+        .Double => bd.types.LogicalType.Double
+        .ByteArray => bd.types.LogicalType.Varchar
+        .Int96 => fail bd.types.DbError.new(.NotImplemented, "parquet: INT96 (legacy timestamp) columns are not supported"),
+        .FixedLenByteArray => fail bd.types.DbError.new(.NotImplemented, "parquet: FIXED_LEN_BYTE_ARRAY columns are not supported"),
+    }
+}
+
+priv fn schema_of_meta(meta: parquet.FileMetaData) -> bd.types.Schema fails { bd.types.DbError } {
+    let fields: Vec<bd.types.Field> = Vec.new()
+    for i in 0..meta.leaves.len() {
+        let leaf = meta.leaves[i]
+        let se = meta.schema[i + 1]
+        fields.push(bd.types.Field.new(leaf.name.clone(), leaf_ty(leaf, se)?))
+    }
+    bd.types.Schema { fields: move fields }
+}
+
+priv fn parquet_meta_of(file: [u8], path: str) -> parquet.FileMetaData fails { bd.types.DbError } {
+    let r: Result<parquet.FileMetaData, str> = try {
+        .Ok(parquet.read_metadata_slice(file)?)
+    } catch { e => .Err(std.text.show(e)) }
+    match r {
+        .Ok(meta) => meta,
+        .Err(msg) => fail bd.types.DbError.new(.InvalidInput, "'$path' is not a valid Parquet file: $msg"),
+    }
+}
+
+priv fn parquet_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { bd.types.DbError } {
+    let raw: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch { std.sys.IoError { .. } => Vec.new() }
+    if raw.is_empty() {
+        fail bd.types.DbError.new(.Io, "Cannot read file '$path'")
+    }
+    raw
+}
+
+/// Decode one leaf column across all row groups into values (with nulls interleaved).
+priv fn decode_column(file: [u8], meta: parquet.FileMetaData, ci: u64) -> Vec<bd.types.Value> fails { bd.types.DbError } {
+    let leaf = meta.leaves[ci]
+    let se = meta.schema[ci + 1]
+    let ty = leaf_ty(leaf, se)?
+    let ct: i64 = match se.converted_type {
+        .Some(c) => c.to_i64(),
+        .None => -1,
+    }
+    let pt = leaf.phys_type
+    let unsigned = leaf.is_unsigned
+    let max_def: u64 = if leaf.repetition == parquet.RepetitionType.Optional { 1 } else { 0 }
+    let vals: Vec<bd.types.Value> = Vec.new()
+    for rg in 0..meta.row_groups.len() {
+        let chunk = meta.row_groups[rg].columns[ci]
+        let cm: parquet.ColumnMetaData = match chunk.meta_data {
+            .Some(m) => m,
+            .None => fail page_err("column chunk missing metadata"),
+        }
+        let (start, clen) = chunk_span(cm, file.len())?
+        if clen == 0 { continue }
+        let ch: [u8] = file[start..start + clen]
+        decode_chunk(ch, cm.codec, cm.num_values.to_u64(), pt, unsigned, max_def, mut vals)?
+    }
+    // TIMESTAMP_MILLIS is stored in micros.
+    if ty is .Timestamp && ct == CT_TS_MILLIS {
+        for i in 0..vals.len() {
+            match vals[i] {
+                .Int(m) => vals[i] = bd.types.Value.Int(m * 1000),
+                _ => {}
+            }
+        }
+    }
+    vals
+}
+
+/// Walk every page of one column chunk, appending to `vals`; returns values decoded.
+priv fn decode_chunk(
+    ch: [u8],
+    codec: parquet.CompressionCodec,
+    nvals: u64,
+    pt: parquet.PhysicalType,
+    unsigned: bool,
+    max_def: u64,
+    mut vals: Vec<bd.types.Value>,
+) -> u64 fails { bd.types.DbError } {
+    let dict = new_dict()
+    let pos: u64 = 0
+    let got: u64 = 0
+    while got < nvals {
+        let (hdr, body_at) = parse_page_header(ch, pos)?
+        if body_at + hdr.comp > ch.len() {
+            fail page_err("page body past chunk end")
+        }
+        let body: [u8] = ch[body_at..body_at + hdr.comp]
+        if hdr.ptype == 2 {
+            dict = load_dict_page(hdr, body, codec, pt, unsigned)?
+        } else if hdr.ptype == 0 || hdr.ptype == 3 {
+            got += decode_data_page(hdr, body, codec, pt, unsigned, max_def, dict, mut vals)?
+        }
+        pos = body_at + hdr.comp
+    }
+    got
+}
+
+/// (schema, per-column values) for a Parquet file.
+priv fn parquet_table_impl(path: str) -> (bd.types.Schema, Vec<Vec<bd.types.Value>>) needs { std.sys.Fs } fails { bd.types.DbError } {
+    let raw: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch { std.sys.IoError { .. } => Vec.new() }
+    if raw.is_empty() {
+        fail bd.types.DbError.new(.Io, "Cannot read file '$path'")
+    }
+    let file: [u8] = raw.view_of()
+    let meta = parquet_meta_of(file, path)?
+    let schema = schema_of_meta(meta)?
+    let ncols: u64 = meta.leaves.len()
+    let cols: Vec<Vec<bd.types.Value>> = Vec.new()
+    for ci in 0..ncols {
+        let cv = decode_column(file, meta, ci)?
+        if cv.len() != meta.num_rows.to_u64() {
+            fail page_err("column '${meta.leaves[ci].name}' decoded ${cv.len()} values, expected ${meta.num_rows}")
+        }
+        cols.push(move cv)
+    }
+    (schema, move cols)
+}
+
+priv fn parquet_table(path: str) -> bd.types.Table needs { std.sys.Fs } fails { bd.types.DbError } {
+    let (schema, cols) = parquet_table_impl(path)?
+    let table = bd.types.Table.new(path.clone(), schema)
+    let ncols: u64 = cols.len()
+    if ncols > 0 {
+        let nrows: u64 = cols[0].len()
+        for r in 0..nrows {
+            let row: Vec<bd.types.Value> = Vec.new()
+            for c in 0..ncols {
+                row.push(cols[c][r].clone())
+            }
+            table.push_row(row)?
+        }
+    }
+    table
+}
+
+priv fn parquet_schema_impl(path: str) -> bd.types.Schema needs { std.sys.Fs } fails { bd.types.DbError } {
+    let raw = parquet_file(path)?
+    let meta = parquet_meta_of(raw.view_of(), path)?
+    schema_of_meta(meta)?
+}

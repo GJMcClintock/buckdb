@@ -1,0 +1,354 @@
+/// Minimal Thrift TCompactProtocol reader, only what Parquet page headers need.
+namespace bd.storage
+
+// Compact protocol wire types.
+priv const CT_STOP: u64 = 0
+priv const CT_BOOL_TRUE: u64 = 1
+priv const CT_BOOL_FALSE: u64 = 2
+priv const CT_BYTE: u64 = 3
+priv const CT_I16: u64 = 4
+priv const CT_I32: u64 = 5
+priv const CT_I64: u64 = 6
+priv const CT_DOUBLE: u64 = 7
+priv const CT_BINARY: u64 = 8
+priv const CT_LIST: u64 = 9
+priv const CT_SET: u64 = 10
+priv const CT_MAP: u64 = 11
+priv const CT_STRUCT: u64 = 12
+
+priv fn thrift_err(msg: str) -> bd.types.DbError {
+    bd.types.DbError.new(.InvalidInput, "parquet page header: $msg")
+}
+
+/// Cursor: only the read position; data is passed to every call (borrowed).
+priv struct TCur {
+    p: u64
+}
+
+priv struct TFh {
+    wt: u64
+    id: i64
+}
+
+priv fn t_zz64(v: u64) -> i64 {
+    let n: i64 = (v >> 1).to_i64()
+    n ^ -((v & 1).to_i64())
+}
+
+priv fn t_varint(data: [u8], mut c: TCur) -> u64 fails { bd.types.DbError } {
+    let out: u64 = 0
+    let sh: u64 = 0
+    loop {
+        if c.p >= data.len() {
+            fail thrift_err("truncated varint")
+        }
+        let b: u8 = data[c.p]
+        c.p += 1
+        out = out | ((b & 0x7f).to_u64() << sh)
+        if (b & 0x80) == 0 { return out }
+        sh += 7
+        if sh > 56 {
+            fail thrift_err("varint too long")
+        }
+    }
+}
+
+priv fn t_i64(data: [u8], mut c: TCur) -> i64 fails { bd.types.DbError } {
+    t_zz64(t_varint(data, mut c)?)
+}
+
+priv fn t_field(data: [u8], mut c: TCur, mut last: i64) -> TFh fails { bd.types.DbError } {
+    if c.p >= data.len() {
+        fail thrift_err("truncated field header")
+    }
+    let b: u8 = data[c.p]
+    c.p += 1
+    if b == 0 {
+        return TFh { wt: CT_STOP, id: 0 }
+    }
+    let wt: u64 = (b & 0x0f).to_u64()
+    let delta: i64 = ((b >> 4) & 0x0f).to_i64()
+    let id: i64 = if delta == 0 {
+        t_zz64(t_varint(data, mut c)?)
+    } else {
+        last + delta
+    }
+    last = id
+    TFh { wt: wt, id: id }
+}
+
+/// Skip one list/set element of element type `et` (bool elements are one byte here).
+priv fn t_skip_elem(data: [u8], mut c: TCur, et: u64, depth: u64) fails { bd.types.DbError } {
+    if et == CT_BOOL_TRUE || et == CT_BOOL_FALSE || et == CT_BYTE {
+        c.p += 1
+        if c.p > data.len() {
+            fail thrift_err("truncated element")
+        }
+        return
+    }
+    t_skip_value(data, mut c, et, depth)?
+}
+
+/// Skip one field value of wire type `wt` (bools ride in the field header).
+priv fn t_skip_value(data: [u8], mut c: TCur, wt: u64, depth: u64) fails { bd.types.DbError } {
+    if depth > 32 {
+        fail thrift_err("skip depth limit")
+    }
+    if wt == CT_BOOL_TRUE || wt == CT_BOOL_FALSE { return }
+    if wt == CT_BYTE || wt == CT_I16 || wt == CT_I32 || wt == CT_I64 {
+        let _ = t_varint(data, mut c)?
+        return
+    }
+    if wt == CT_DOUBLE {
+        c.p += 8
+        if c.p > data.len() {
+            fail thrift_err("truncated double")
+        }
+        return
+    }
+    if wt == 13 {
+        // UUID: 16 fixed bytes.
+        c.p += 16
+        if c.p > data.len() {
+            fail thrift_err("truncated uuid")
+        }
+        return
+    }
+    if wt == CT_BINARY {
+        let n: u64 = t_varint(data, mut c)?
+        c.p += n
+        if c.p > data.len() {
+            fail thrift_err("truncated binary")
+        }
+        return
+    }
+    if wt == CT_LIST || wt == CT_SET {
+        if c.p >= data.len() {
+            fail thrift_err("truncated list header")
+        }
+        let b: u8 = data[c.p]
+        c.p += 1
+        let size: u64 = (b >> 4).to_u64()
+        let et: u64 = (b & 0x0f).to_u64()
+        if size == 15 {
+            size = t_varint(data, mut c)?
+        }
+        for _ in 0..size {
+            t_skip_elem(data, mut c, et, depth + 1)?
+        }
+        return
+    }
+    if wt == CT_MAP {
+        let size: u64 = t_varint(data, mut c)?
+        if size == 0 { return }
+        if c.p >= data.len() {
+            fail thrift_err("truncated map kv types")
+        }
+        let b: u8 = data[c.p]
+        c.p += 1
+        let kt: u64 = (b >> 4).to_u64()
+        let vt: u64 = (b & 0x0f).to_u64()
+        for _ in 0..size {
+            t_skip_elem(data, mut c, kt, depth + 1)?
+            t_skip_elem(data, mut c, vt, depth + 1)?
+        }
+        return
+    }
+    if wt == CT_STRUCT {
+        t_skip_struct(data, mut c, depth + 1)?
+        return
+    }
+    fail thrift_err("unsupported wire type $wt")
+}
+
+priv fn t_skip_struct(data: [u8], mut c: TCur, depth: u64) fails { bd.types.DbError } {
+    let last: i64 = 0
+    loop {
+        let fh = t_field(data, mut c, mut last)?
+        if fh.wt == CT_STOP { return }
+        t_skip_value(data, mut c, fh.wt, depth)?
+    }
+}
+
+// ---------------------------------------------------------------------
+// Page headers.
+
+priv struct PageV1 {
+    nv: u64
+    enc: i64
+    def_enc: i64
+}
+
+priv struct PageV2 {
+    nv: u64
+    num_nulls: u64
+    nrows: u64
+    enc: i64
+    def_len: u64
+    rep_len: u64
+    is_compressed: bool
+}
+
+priv struct PageDictH {
+    nv: u64
+    enc: i64
+}
+
+priv struct PageHdr {
+    /// Raw parquet PageType code: 0 = DataPage, 2 = DictionaryPage, 3 = DataPageV2.
+    ptype: i64
+    uncomp: u64
+    comp: u64
+    v1: Option<PageV1>
+    v2: Option<PageV2>
+    dict: Option<PageDictH>
+}
+
+priv fn parse_page_v1(data: [u8], mut c: TCur) -> PageV1 fails { bd.types.DbError } {
+    let nv: u64 = 0
+    let enc: i64 = 0
+    let def_enc: i64 = 3
+    let got_nv = false
+    let last: i64 = 0
+    loop {
+        let fh = t_field(data, mut c, mut last)?
+        if fh.wt == CT_STOP { break }
+        if fh.wt == CT_I32 && fh.id == 1 {
+            nv = t_i64(data, mut c)?.to_u64()
+            got_nv = true
+        } else if fh.wt == CT_I32 && fh.id == 2 {
+            enc = t_i64(data, mut c)?
+        } else if fh.wt == CT_I32 && fh.id == 3 {
+            def_enc = t_i64(data, mut c)?
+        } else if fh.wt == CT_I32 && fh.id == 4 {
+            let _ = t_i64(data, mut c)?
+        } else {
+            t_skip_value(data, mut c, fh.wt, 2)?
+        }
+    }
+    if !got_nv || nv == 0 {
+        fail thrift_err("data page missing num_values")
+    }
+    PageV1 { nv: nv, enc: enc, def_enc: def_enc }
+}
+
+priv fn parse_page_v2(data: [u8], mut c: TCur) -> PageV2 fails { bd.types.DbError } {
+    let nv: u64 = 0
+    let num_nulls: u64 = 0
+    let nrows: u64 = 0
+    let enc: i64 = 0
+    let def_len: u64 = 0
+    let rep_len: u64 = 0
+    let is_compressed = true
+    let got_nv = false
+    let last: i64 = 0
+    loop {
+        let fh = t_field(data, mut c, mut last)?
+        if fh.wt == CT_STOP { break }
+        if fh.wt == CT_I32 && fh.id == 1 {
+            nv = t_i64(data, mut c)?.to_u64()
+            got_nv = true
+        } else if fh.wt == CT_I32 && fh.id == 2 {
+            num_nulls = t_i64(data, mut c)?.to_u64()
+        } else if fh.wt == CT_I32 && fh.id == 3 {
+            nrows = t_i64(data, mut c)?.to_u64()
+        } else if fh.wt == CT_I32 && fh.id == 4 {
+            enc = t_i64(data, mut c)?
+        } else if fh.wt == CT_I32 && fh.id == 5 {
+            def_len = t_i64(data, mut c)?.to_u64()
+        } else if fh.wt == CT_I32 && fh.id == 6 {
+            rep_len = t_i64(data, mut c)?.to_u64()
+        } else if fh.id == 7 && (fh.wt == CT_BOOL_TRUE || fh.wt == CT_BOOL_FALSE) {
+            is_compressed = fh.wt == CT_BOOL_TRUE
+        } else {
+            t_skip_value(data, mut c, fh.wt, 2)?
+        }
+    }
+    if !got_nv || nv == 0 {
+        fail thrift_err("v2 data page missing num_values")
+    }
+    PageV2 {
+        nv: nv
+        num_nulls: num_nulls
+        nrows: nrows
+        enc: enc
+        def_len: def_len
+        rep_len: rep_len
+        is_compressed: is_compressed
+    }
+}
+
+priv fn parse_page_dict(data: [u8], mut c: TCur) -> PageDictH fails { bd.types.DbError } {
+    let nv: u64 = 0
+    let enc: i64 = 0
+    let got_nv = false
+    let last: i64 = 0
+    loop {
+        let fh = t_field(data, mut c, mut last)?
+        if fh.wt == CT_STOP { break }
+        if fh.wt == CT_I32 && fh.id == 1 {
+            nv = t_i64(data, mut c)?.to_u64()
+            got_nv = true
+        } else if fh.wt == CT_I32 && fh.id == 2 {
+            enc = t_i64(data, mut c)?
+        } else {
+            t_skip_value(data, mut c, fh.wt, 2)?
+        }
+    }
+    if !got_nv {
+        fail thrift_err("dictionary page missing num_values")
+    }
+    PageDictH { nv: nv, enc: enc }
+}
+
+/// Parse a page header starting at `offset`, returning (header, body_start).
+priv fn parse_page_header(data: [u8], offset: u64) -> (PageHdr, u64) fails { bd.types.DbError } {
+    if offset >= data.len() {
+        fail thrift_err("page header past chunk end")
+    }
+    let c = TCur { p: offset }
+    let ptype: i64 = 0
+    let uncomp: u64 = 0
+    let comp: u64 = 0
+    let got_sizes = false
+    let v1: Option<PageV1> = .None
+    let v2: Option<PageV2> = .None
+    let dict: Option<PageDictH> = .None
+    let last: i64 = 0
+    loop {
+        let fh = t_field(data, mut c, mut last)?
+        if fh.wt == CT_STOP { break }
+        if fh.wt == CT_I32 && fh.id == 1 {
+            ptype = t_i64(data, mut c)?
+        } else if fh.wt == CT_I32 && fh.id == 2 {
+            uncomp = t_i64(data, mut c)?.to_u64()
+        } else if fh.wt == CT_I32 && fh.id == 3 {
+            comp = t_i64(data, mut c)?.to_u64()
+            got_sizes = true
+        } else if fh.wt == CT_I32 && fh.id == 4 {
+            let _ = t_i64(data, mut c)?
+        } else if fh.wt == CT_STRUCT && fh.id == 5 {
+            v1 = .Some(parse_page_v1(data, mut c)?)
+        } else if fh.wt == CT_STRUCT && fh.id == 8 {
+            v2 = .Some(parse_page_v2(data, mut c)?)
+        } else if fh.wt == CT_STRUCT && fh.id == 7 {
+            dict = .Some(parse_page_dict(data, mut c)?)
+        } else {
+            t_skip_value(data, mut c, fh.wt, 1)?
+        }
+    }
+    if !got_sizes || comp == 0 || uncomp == 0 {
+        fail thrift_err("page header missing sizes")
+    }
+    if comp > data.len() - c.p {
+        fail thrift_err("page body past chunk end")
+    }
+    (PageHdr {
+        ptype: ptype
+        uncomp: uncomp
+        comp: comp
+        v1: move v1
+        v2: move v2
+        dict: move dict
+    }, c.p)
+}
