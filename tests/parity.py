@@ -7,8 +7,7 @@ Exit 0 only if all cases pass.
 
 Known divergence to watch when bloodduck lands (verified against duckdb 1.4.0):
 - DuckDB's default ORDER BY puts NULL LAST for both ASC and DESC (check
-  order_nulls_default_* cases); INTERFACES.md's planner contract (`nulls_first = !desc`)
-  matches PostgreSQL, not DuckDB.
+  order_nulls_default_* cases); INTERFACES.md now matches this.
 - `1 / 0` is DOUBLE inf in DuckDB; only `//` and `%` by zero yield NULL.
 - DuckDB LIKE has no backslash escapes; the bloodduck like_match contract does.
 
@@ -33,8 +32,8 @@ sys.path.insert(0, HERE)
 from cases import CASES  # noqa: E402
 
 DUCKDB_PY = "/home/garrett/workspace/goose/.venv-gt/bin/python"
-BLOODDUCK_BIN = os.environ.get("BLOODDUCK_BIN",
-                               "/home/garrett/workspace/bloodduck/bloodduck-bin")
+BLOODDUCK_BIN = os.environ.get(
+    "BLOODDUCK_BIN", os.path.join(os.path.dirname(HERE), "bloodduck-bin"))
 TOL = 1e-9
 
 
