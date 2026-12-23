@@ -32,16 +32,17 @@ priv fn chunk_span(cm: parquet.ColumnMetaData, file_len: u64) -> (u64, u64) fail
 priv const CT_UTF8: i64 = 0
 priv const CT_DECIMAL: i64 = 5
 priv const CT_DATE: i64 = 6
+priv const CT_TIME_MICROS: i64 = 8
 priv const CT_TS_MILLIS: i64 = 9
 priv const CT_TS_MICROS: i64 = 10
 priv const CT_UINT_8: i64 = 11
 priv const CT_UINT_16: i64 = 12
 priv const CT_UINT_32: i64 = 13
 priv const CT_UINT_64: i64 = 14
-priv const CT_INT_8: i64 = 16
-priv const CT_INT_16: i64 = 17
-priv const CT_INT_32: i64 = 18
-priv const CT_INT_64: i64 = 19
+priv const CT_INT_8: i64 = 15
+priv const CT_INT_16: i64 = 16
+priv const CT_INT_32: i64 = 17
+priv const CT_INT_64: i64 = 18
 
 /// Logical bd.types type for one leaf column (from its schema element).
 priv fn leaf_ty(leaf: parquet.LeafColumn, se: parquet.SchemaElement) -> bd.types.LogicalType fails { bd.types.DbError } {
@@ -49,28 +50,50 @@ priv fn leaf_ty(leaf: parquet.LeafColumn, se: parquet.SchemaElement) -> bd.types
         .Some(c) => c.to_i64(),
         .None => -1,
     }
-    if ct == CT_DECIMAL {
-        fail bd.types.DbError.new(.NotImplemented, "parquet: DECIMAL columns are not supported")
+    let dec_phys: bool = leaf.phys_type == parquet.PhysicalType.Int32 || leaf.phys_type == parquet.PhysicalType.Int64 || leaf.phys_type == parquet.PhysicalType.FixedLenByteArray
+    let has_ps: bool = se.precision is .Some(_) && se.scale is .Some(_)
+    if ct == CT_DECIMAL || (dec_phys && has_ps) {
+        let w: i64 = match se.precision {
+            .Some(p) => p.to_i64(),
+            .None => fail page_err("DECIMAL column missing precision"),
+        }
+        let s: i64 = match se.scale {
+            .Some(x) => x.to_i64(),
+            .None => 0,
+        }
+        if w <= 0 || w > 38 || s < 0 || s > w {
+            fail page_err("invalid DECIMAL precision/scale $w/$s")
+        }
+        return bd.types.LogicalType.Decimal { width: w.to_u8(), scale: s.to_u8() }
     }
     match leaf.phys_type {
         .Boolean => bd.types.LogicalType.Boolean
         .Int32 => {
             if ct == CT_DATE { bd.types.LogicalType.Date }
-            else if ct == CT_UINT_8 || ct == CT_UINT_16 || ct == CT_UINT_32 || leaf.is_unsigned {
-                bd.types.LogicalType.UInteger
-            }
+            else if ct == CT_INT_8 { bd.types.LogicalType.TinyInt }
+            else if ct == CT_INT_16 { bd.types.LogicalType.SmallInt }
+            else if ct == CT_UINT_8 { bd.types.LogicalType.UTinyInt }
+            else if ct == CT_UINT_16 { bd.types.LogicalType.USmallInt }
+            else if ct == CT_UINT_32 || leaf.is_unsigned { bd.types.LogicalType.UInteger }
             else { bd.types.LogicalType.Integer }
         }
         .Int64 => {
-            if ct == CT_TS_MILLIS || ct == CT_TS_MICROS { bd.types.LogicalType.Timestamp }
+            if ct == CT_TIME_MICROS { bd.types.LogicalType.Time }
+            else if ct == CT_TS_MILLIS || ct == CT_TS_MICROS { bd.types.LogicalType.Timestamp }
             else if ct == CT_UINT_64 || leaf.is_unsigned { bd.types.LogicalType.UBigInt }
             else { bd.types.LogicalType.BigInt }
         }
         .Float => bd.types.LogicalType.Float
         .Double => bd.types.LogicalType.Double
         .ByteArray => bd.types.LogicalType.Varchar
-        .Int96 => fail bd.types.DbError.new(.NotImplemented, "parquet: INT96 (legacy timestamp) columns are not supported"),
-        .FixedLenByteArray => fail bd.types.DbError.new(.NotImplemented, "parquet: FIXED_LEN_BYTE_ARRAY columns are not supported"),
+        .Int96 => bd.types.LogicalType.Timestamp
+        .FixedLenByteArray => {
+            if leaf.type_length == 16 {
+                bd.types.LogicalType.Uuid
+            } else {
+                fail bd.types.DbError.new(.NotImplemented, "parquet: FIXED_LEN_BYTE_ARRAY(${leaf.type_length}) columns are not supported")
+            }
+        }
     }
 }
 
@@ -115,6 +138,7 @@ priv fn decode_column(file: [u8], meta: parquet.FileMetaData, ci: u64) -> Vec<bd
     }
     let pt = leaf.phys_type
     let unsigned = leaf.is_unsigned
+    let flba_len: u64 = if pt == parquet.PhysicalType.FixedLenByteArray && leaf.type_length > 0 { leaf.type_length.to_u64() } else { 0 }
     let max_def: u64 = if leaf.repetition == parquet.RepetitionType.Optional { 1 } else { 0 }
     let vals: Vec<bd.types.Value> = Vec.new()
     for rg in 0..meta.row_groups.len() {
@@ -126,7 +150,7 @@ priv fn decode_column(file: [u8], meta: parquet.FileMetaData, ci: u64) -> Vec<bd
         let (start, clen) = chunk_span(cm, file.len())?
         if clen == 0 { continue }
         let ch: [u8] = file[start..start + clen]
-        decode_chunk(ch, cm.codec, cm.num_values.to_u64(), pt, unsigned, max_def, mut vals)?
+        decode_chunk(ch, cm.codec, cm.num_values.to_u64(), pt, unsigned, max_def, flba_len, mut vals)?
     }
     // TIMESTAMP_MILLIS is stored in micros.
     if ty is .Timestamp && ct == CT_TS_MILLIS {
@@ -137,7 +161,91 @@ priv fn decode_column(file: [u8], meta: parquet.FileMetaData, ci: u64) -> Vec<bd
             }
         }
     }
+    // DECIMAL payloads are scaled integers, possibly held in fixed-length big-endian bytes.
+    match ty {
+        .Decimal { scale, .. } => {
+            for i in 0..vals.len() {
+                match vals[i].clone() {
+                    .Int(x) => vals[i] = bd.types.Value.Decimal { value: x, scale: scale },
+                    .UInt(x) => vals[i] = bd.types.Value.Decimal { value: x.to_i64(), scale: scale },
+                    .Blob(b) => {
+                        if b.is_empty() {
+                            fail page_err("empty decimal value")
+                        }
+                        if b.len() > 8 {
+                            fail page_unsupported("decimal values wider than 64 bits are not supported")
+                        }
+                        let bv: [u8] = b.view_of()
+                        vals[i] = bd.types.Value.Decimal { value: be_signed_i64(bv, b.len()), scale: scale }
+                    }
+                    .Null => {}
+                    _ => fail page_err("unexpected decimal payload"),
+                }
+            }
+        }
+        .Uuid => {
+            for i in 0..vals.len() {
+                match vals[i].clone() {
+                    .Blob(b) => {
+                        if b.len() != 16 {
+                            fail page_err("UUID value must be 16 bytes")
+                        }
+                        let bv: [u8] = b.view_of()
+                        vals[i] = bd.types.Value.Text(format_uuid(bv))
+                    }
+                    .Text(_) => {}
+                    .Null => {}
+                    _ => fail page_err("unexpected UUID payload"),
+                }
+            }
+        }
+        _ => {}
+    }
     vals
+}
+
+/// Big-endian two's-complement bytes (1..8) to a signed i64.
+priv fn be_signed_i64(b: [u8], len: u64) -> i64 {
+    let u: u64 = if (b[0] & 0x80) != 0 { std.u64.MAX } else { 0 }
+    let i: u64 = 0
+    while i < len {
+        u = (u << 8) | b[i].to_u64()
+        i += 1
+    }
+    u.to_i64()
+}
+
+priv fn hex_nib(n: u8) -> str {
+    match n {
+        0 => "0",
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        5 => "5",
+        6 => "6",
+        7 => "7",
+        8 => "8",
+        9 => "9",
+        10 => "a",
+        11 => "b",
+        12 => "c",
+        13 => "d",
+        14 => "e",
+        _ => "f",
+    }
+}
+
+/// Canonical lowercase 8-4-4-4-12 UUID text.
+priv fn format_uuid(b: [u8]) -> str {
+    let out = ""
+    for i in 0..16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { out.push("-") }
+        let x = b[i]
+        out.push(hex_nib(x >> 4))
+        out.push(hex_nib(x & 15))
+    }
+    out
 }
 
 /// Walk every page of one column chunk, appending to `vals`; returns values decoded.
@@ -148,6 +256,7 @@ priv fn decode_chunk(
     pt: parquet.PhysicalType,
     unsigned: bool,
     max_def: u64,
+    flba_len: u64,
     mut vals: Vec<bd.types.Value>,
 ) -> u64 fails { bd.types.DbError } {
     let dict = new_dict()
@@ -160,9 +269,9 @@ priv fn decode_chunk(
         }
         let body: [u8] = ch[body_at..body_at + hdr.comp]
         if hdr.ptype == 2 {
-            dict = load_dict_page(hdr, body, codec, pt, unsigned)?
+            dict = load_dict_page(hdr, body, codec, pt, unsigned, flba_len)?
         } else if hdr.ptype == 0 || hdr.ptype == 3 {
-            got += decode_data_page(hdr, body, codec, pt, unsigned, max_def, dict, mut vals)?
+            got += decode_data_page(hdr, body, codec, pt, unsigned, max_def, dict, flba_len, mut vals)?
         }
         pos = body_at + hdr.comp
     }
