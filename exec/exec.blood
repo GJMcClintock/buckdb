@@ -1,9 +1,1130 @@
 /// Executor over bound plans and the in-memory catalog.
 namespace bd.exec
 
+// ---------------------------------------------------------------------------
+// Small values helpers
+
+priv fn value_truth(v: bd.types.Value) -> Option<bool> {
+    if v is .Null { return .None }
+    match v {
+        .Bool(b) => .Some(b),
+        .Int(x) => .Some(x != 0),
+        .UInt(x) => .Some(x != 0),
+        _ => .None
+    }
+}
+
+priv fn value_text(v: bd.types.Value) -> str {
+    if v is .Text(s) { return s.clone() }
+    v.format(.Varchar)
+}
+
+priv fn is_float_val(v: bd.types.Value) -> bool {
+    match v {
+        .Double(_) => true
+        _ => false
+    }
+}
+
+priv fn is_decimal_val(v: bd.types.Value) -> bool {
+    match v {
+        .Decimal { .. } => true
+        _ => false
+    }
+}
+
+priv fn dec_value(v: bd.types.Value) -> i64 {
+    match v {
+        .Decimal { value, .. } => value
+        _ => 0
+    }
+}
+
+priv fn dec_scale(v: bd.types.Value) -> u8 {
+    match v {
+        .Decimal { scale, .. } => scale
+        _ => 0
+    }
+}
+
+priv fn overflow_err(what: str) -> bd.types.DbError {
+    bd.types.DbError.new(.OutOfRange, "Overflow in $what of INT64")
+}
+
+priv fn iadd(a: i64, b: i64) -> i64 fails { bd.types.DbError } {
+    if b > 0 && a > std.i64.MAX - b { fail overflow_err("addition") }
+    if b < 0 && a < std.i64.MIN - b { fail overflow_err("addition") }
+    a + b
+}
+
+priv fn isub(a: i64, b: i64) -> i64 fails { bd.types.DbError } {
+    if b < 0 && a > std.i64.MAX + b { fail overflow_err("subtraction") }
+    if b > 0 && a < std.i64.MIN + b { fail overflow_err("subtraction") }
+    a - b
+}
+
+priv fn abs_u64(x: i64) -> u64 {
+    if x < 0 {
+        (-(x + 1)).to_u64() + 1
+    } else {
+        x.to_u64()
+    }
+}
+
+priv fn imul(a: i64, b: i64) -> i64 fails { bd.types.DbError } {
+    if a == 0 || b == 0 { return 0 }
+    let neg = (a < 0) != (b < 0)
+    let ma = abs_u64(a)
+    let mb = abs_u64(b)
+    let limit: u64 = if neg { 9_223_372_036_854_775_808 } else { 9_223_372_036_854_775_807 }
+    if ma > limit / mb { fail overflow_err("multiplication") }
+    let prod = ma * mb
+    if neg {
+        if prod == 9_223_372_036_854_775_808 {
+            return std.i64.MIN
+        }
+        -prod.to_i64()
+    } else {
+        prod.to_i64()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Canonical key encoding (type-tagged, length-prefixed for text/blob).
+
+priv fn append_key(mut out: str, v: bd.types.Value) {
+    match v {
+        .Null => out.push("N;"),
+        .Bool(b) => if b { out.push("B1;") } else { out.push("B0;") },
+        .Int(x) => {
+            out.push("I")
+            out.push(std.text.show(x))
+            out.push(";")
+        }
+        .UInt(x) => {
+            out.push("U")
+            out.push(std.text.show(x))
+            out.push(";")
+        }
+        .Double(x) => {
+            out.push("D")
+            if x == 0.0 {
+                out.push("0")
+            } else {
+                out.push(std.text.show(x))
+            }
+            out.push(";")
+        }
+        .Decimal { value, scale } => {
+            out.push("M")
+            out.push(std.text.show(value))
+            out.push("/")
+            out.push(std.text.show(scale))
+            out.push(";")
+        }
+        .Text(s) => {
+            out.push("T")
+            out.push(std.text.show(s.len()))
+            out.push(":")
+            out.push(s)
+            out.push(";")
+        }
+        .Blob(b) => {
+            let bytes: Vec<u8> = b.clone()
+            out.push("L")
+            out.push(std.text.show(bytes.len()))
+            out.push(":")
+            out.push(bd.types.format_blob(bytes))
+            out.push(";")
+        }
+    }
+}
+
+priv fn make_row_key(cols: [bd.types.Column], row: u64) -> str {
+    let k = ""
+    for j in 0..cols.len() {
+        append_key(mut k, cols[j].get(row))
+    }
+    k
+}
+
+// ---------------------------------------------------------------------------
+// Temporal parsing for casts (ISO date / time / timestamp).
+
+priv fn parse_i64_opt(s: str) -> Option<i64> {
+    let r: Option<i64> = try std.num.parse_i64(s)
+    r
+}
+
+priv fn parse_date_days(t: str) -> Option<i64> {
+    let parts = t.split("-")
+    if parts.len() != 3 { return .None }
+    let y = match parse_i64_opt(parts[0]) { .Some(x) => x, .None => return .None }
+    let m = match parse_i64_opt(parts[1]) { .Some(x) => x, .None => return .None }
+    let d = match parse_i64_opt(parts[2]) { .Some(x) => x, .None => return .None }
+    if m < 1 || m > 12 || d < 1 || d > 31 { return .None }
+    .Some(bd.types.days_from_civil(y, m.to_u64(), d.to_u64()))
+}
+
+priv fn parse_time_micros(t: str) -> Option<i64> {
+    let parts = t.split(":")
+    if parts.len() != 3 { return .None }
+    let h = match parse_i64_opt(parts[0]) { .Some(x) => x, .None => return .None }
+    let m = match parse_i64_opt(parts[1]) { .Some(x) => x, .None => return .None }
+    let sec_parts = parts[2].split(".")
+    if sec_parts.len() > 2 { return .None }
+    let s = match parse_i64_opt(sec_parts[0]) { .Some(x) => x, .None => return .None }
+    if h < 0 || h > 23 || m < 0 || m > 59 || s < 0 || s > 59 { return .None }
+    let frac: i64 = 0
+    if sec_parts.len() == 2 {
+        let fs = sec_parts[1]
+        let digits: u64 = if fs.len() > 6 { 6 } else { fs.len() }
+        if digits == 0 { return .None }
+        for i in 0..digits {
+            let c = fs.byte(i)
+            if c < '0' || c > '9' { return .None }
+            frac = frac * 10 + (c - '0').to_i64()
+        }
+        for _ in 0..(6 - digits) { frac *= 10 }
+    }
+    .Some(((h * 3600 + m * 60 + s) * 1_000_000) + frac)
+}
+
+priv fn parse_timestamp_micros(t: str) -> Option<i64> {
+    let day_us: i64 = 86_400_000_000
+    match try t.find(" ") {
+        .Ok(idx) => {
+            let dp: view str = t[0..idx]
+            let tp: view str = t[idx + 1..]
+            match parse_date_days(dp) {
+                .Some(days) => match parse_time_micros(tp) {
+                    .Some(us) => .Some(days * day_us + us),
+                    .None => .None
+                },
+                .None => .None
+            }
+        }
+        .Err(_) => match parse_date_days(t) {
+            .Some(days) => .Some(days * day_us),
+            .None => .None
+        }
+    }
+}
+
+priv fn parse_temporal_text(s: str, ty: bd.types.LogicalType) -> Option<i64> {
+    let t = s.trim()
+    if ty is .Date { return parse_date_days(t) }
+    if ty is .Time { return parse_time_micros(t) }
+    parse_timestamp_micros(t)
+}
+
+priv fn cast_value(v: bd.types.Value, ty: bd.types.LogicalType) -> bd.types.Value fails { bd.types.DbError } {
+    if v is .Null { return .Null }
+    if ty is .Date || ty is .Time || ty is .Timestamp {
+        if v is .Text(s) {
+            match parse_temporal_text(s, ty) {
+                .Some(x) => return .Int(x),
+                .None => fail bd.types.DbError.new(.Conversion, "Could not convert string '${s.trim()}' to ${ty.name()}")
+            }
+        }
+    }
+    if ty is .Boolean {
+        return v.into_column_value(ty)?
+    }
+    if ty.is_decimal() {
+        if v is .Double(x) {
+            let scale = ty.decimal_scale()
+            let p = bd.types.pow10_f64(scale)
+            let scaled = std.f64.round(x * p)
+            return .Decimal { value: scaled.to_i64(), scale: scale }
+        }
+        return v.into_column_value(ty)?
+    }
+    if ty.uses_int_storage() && !ty.is_decimal() {
+        match v {
+            .Double(x) => return .Int(std.f64.round(x).to_i64()),
+            .Decimal { value, scale } => {
+                if scale == 0 { return .Int(value) }
+                let p = bd.types.pow10_i64(scale)
+                let q = value / p
+                let r = value % p
+                let ar = if r < 0 { -r } else { r }
+                let out = if ar * 2 >= p {
+                    if value < 0 { q - 1 } else { q + 1 }
+                } else {
+                    q
+                }
+                return .Int(out)
+            }
+            _ => {}
+        }
+    }
+    v.into_column_value(ty)?
+}
+
+// ---------------------------------------------------------------------------
+// Expression evaluation
+
+priv fn eval_arith(op: bd.parser.BinaryOp, a: bd.types.Value, b: bd.types.Value, res_ty: bd.types.LogicalType) -> bd.types.Value fails { bd.types.DbError } {
+    if a is .Null || b is .Null { return .Null }
+    match op {
+        .Div => {
+            let x = a.as_f64() ?? 0.0
+            let y = b.as_f64() ?? 0.0
+            return .Double(x / y)
+        }
+        .IntDiv => {
+            if !is_float_val(a) && !is_float_val(b) && !is_decimal_val(a) && !is_decimal_val(b) {
+                let x = a.as_i64() ?? 0
+                let y = b.as_i64() ?? 0
+                if y == 0 { return .Null }
+                if x == std.i64.MIN && y == -1 { fail overflow_err("division") }
+                return .Int(x / y)
+            }
+            let x = a.as_f64() ?? 0.0
+            let y = b.as_f64() ?? 0.0
+            if y == 0.0 { return .Null }
+            return .Double(x / y)
+        }
+        .Mod => {
+            if !is_float_val(a) && !is_float_val(b) && !is_decimal_val(a) && !is_decimal_val(b) {
+                let x = a.as_i64() ?? 0
+                let y = b.as_i64() ?? 0
+                if y == 0 { return .Null }
+                if x == std.i64.MIN && y == -1 { fail overflow_err("division") }
+                return .Int(x % y)
+            }
+            let x = a.as_f64() ?? 0.0
+            let y = b.as_f64() ?? 0.0
+            if y == 0.0 { return .Null }
+            return .Double(x % y)
+        }
+        .Add | .Sub | .Mul => {
+            if is_decimal_val(a) && is_decimal_val(b) {
+                let va = dec_value(a)
+                let vb = dec_value(b)
+                let sa = dec_scale(a)
+                let sb = dec_scale(b)
+                if op is .Add || op is .Sub {
+                    let sc = if sa > sb { sa } else { sb }
+                    let ra = bd.types.rescale_decimal(va, sa, sc)
+                    let rb = bd.types.rescale_decimal(vb, sb, sc)
+                    let r = if op is .Add { iadd(ra, rb)? } else { isub(ra, rb)? }
+                    return .Decimal { value: r, scale: sc }
+                }
+                let r = imul(va, vb)?
+                let sc = sa + sb
+                return .Decimal { value: r, scale: sc }
+            }
+            if res_ty.is_float() || is_float_val(a) || is_float_val(b) || is_decimal_val(a) || is_decimal_val(b) || res_ty.is_decimal() {
+                let x = a.as_f64() ?? 0.0
+                let y = b.as_f64() ?? 0.0
+                let r = if op is .Add { x + y } else if op is .Sub { x - y } else { x * y }
+                return .Double(r)
+            }
+            let x = a.as_i64() ?? 0
+            let y = b.as_i64() ?? 0
+            let r = if op is .Add { iadd(x, y)? } else if op is .Sub { isub(x, y)? } else { imul(x, y)? }
+            return .Int(r)
+        }
+        _ => {
+            fail bd.types.DbError.new(.Internal, "unsupported arithmetic operator")
+        }
+    }
+}
+
+priv fn eval(e: bd.plan.Expr, cols: [bd.types.Column], row: u64) -> bd.types.Value fails { bd.types.DbError } {
+    let res_ty = e.ty
+    match e.kind {
+        .Column(i) => {
+            if i < cols.len() {
+                return cols[i].get(row)
+            }
+            return .Null
+        }
+        .Literal(v) => v.clone(),
+        .Unary { op, arg } => {
+            let v = eval(arg.view(), cols, row)?
+            match op {
+                .Not => match value_truth(v) {
+                    .Some(b) => .Bool(!b),
+                    .None => .Null
+                },
+                .Neg => match v {
+                    .Null => .Null,
+                    .Int(x) => {
+                        if x == std.i64.MIN { fail overflow_err("negation") }
+                        .Int(-x)
+                    }
+                    .UInt(x) => {
+                        if x > 9_223_372_036_854_775_807 { fail overflow_err("negation") }
+                        .Int(-x.to_i64())
+                    }
+                    .Double(x) => .Double(-x),
+                    .Decimal { value, scale } => {
+                        if value == std.i64.MIN { fail overflow_err("negation") }
+                        .Decimal { value: -value, scale: scale }
+                    }
+                    _ => fail bd.types.DbError.new(.Binder, "No function matches the given name and argument types '-(BOOLEAN)'")
+                }
+            }
+        }
+        .Binary { op, left, right } => {
+            match op {
+                .And => {
+                    let a = eval(left.view(), cols, row)?
+                    let b = eval(right.view(), cols, row)?
+                    match (value_truth(a), value_truth(b)) {
+                        (.Some(false), _) => .Bool(false),
+                        (_, .Some(false)) => .Bool(false),
+                        (.Some(true), .Some(true)) => .Bool(true),
+                        _ => .Null
+                    }
+                }
+                .Or => {
+                    let a = eval(left.view(), cols, row)?
+                    let b = eval(right.view(), cols, row)?
+                    match (value_truth(a), value_truth(b)) {
+                        (.Some(true), _) => .Bool(true),
+                        (_, .Some(true)) => .Bool(true),
+                        (.Some(false), .Some(false)) => .Bool(false),
+                        _ => .Null
+                    }
+                }
+                .Concat => {
+                    let a = eval(left.view(), cols, row)?
+                    let b = eval(right.view(), cols, row)?
+                    if a is .Null || b is .Null { return .Null }
+                    let out = value_text(a)
+                    out.push(value_text(b))
+                    .Text(out)
+                }
+                .Eq => {
+                    let a = eval(left.view(), cols, row)?
+                    let b = eval(right.view(), cols, row)?
+                    match a.sql_eq(b) {
+                        .Some(x) => .Bool(x),
+                        .None => .Null
+                    }
+                }
+                .NotEq => {
+                    let a = eval(left.view(), cols, row)?
+                    let b = eval(right.view(), cols, row)?
+                    match a.sql_ne(b) {
+                        .Some(x) => .Bool(x),
+                        .None => .Null
+                    }
+                }
+                .Less | .LessEq | .Greater | .GreaterEq => {
+                    let a = eval(left.view(), cols, row)?
+                    let b = eval(right.view(), cols, row)?
+                    match a.compare(b) {
+                        .Some(o) => {
+                            let r = match op {
+                                .Less => o is .Less,
+                                .LessEq => o is .Less || o is .Equal,
+                                .Greater => o is .Greater,
+                                _ => o is .Greater || o is .Equal
+                            }
+                            .Bool(r)
+                        }
+                        .None => .Null
+                    }
+                }
+                _ => {
+                    let a = eval(left.view(), cols, row)?
+                    let b = eval(right.view(), cols, row)?
+                    return eval_arith(op, a, b, res_ty)?
+                }
+            }
+        }
+        .Func { name, args } => {
+            let vals: Vec<bd.types.Value> = Vec.new()
+            for i in 0..args.len() {
+                vals.push(eval(args[i], cols, row)?)
+            }
+            bd.functions.eval_scalar(name, vals)?
+        }
+        .Cast { arg, ty, try_ } => {
+            let v = eval(arg.view(), cols, row)?
+            if v is .Null { return .Null }
+            match try cast_value(v, ty) {
+                .Ok(cv) => cv,
+                .Err(e) => {
+                    if try_ {
+                        .Null
+                    } else {
+                        fail e
+                    }
+                }
+            }
+        }
+        .Case { whens, else_ } => {
+            for i in 0..whens.len() {
+                let cond = eval(whens[i].0, cols, row)?
+                match value_truth(cond) {
+                    .Some(true) => return eval(whens[i].1, cols, row)?,
+                    _ => {}
+                }
+            }
+            match else_ {
+                .Some(ee) => eval(ee.view(), cols, row)?,
+                .None => .Null
+            }
+        }
+        .IsNull { arg, negated } => {
+            let v = eval(arg.view(), cols, row)?
+            let isn = v is .Null
+            let r = if negated { !isn } else { isn }
+            .Bool(r)
+        }
+        .InList { arg, list, negated } => {
+            let v = eval(arg.view(), cols, row)?
+            if v is .Null { return .Null }
+            let matched = false
+            let saw_null = false
+            for i in 0..list.len() {
+                let item = eval(list[i], cols, row)?
+                match v.sql_eq(item) {
+                    .Some(true) => {
+                        matched = true
+                        break
+                    }
+                    .None => saw_null = true,
+                    .Some(false) => {}
+                }
+            }
+            if matched { return .Bool(!negated) }
+            if saw_null { return .Null }
+            .Bool(negated)
+        }
+        .Like { arg, pattern, negated, ilike } => {
+            let av = eval(arg.view(), cols, row)?
+            let pv = eval(pattern.view(), cols, row)?
+            if av is .Null || pv is .Null { return .Null }
+            let m = bd.functions.like_match(value_text(av), value_text(pv), ilike)
+            .Bool(if negated { !m } else { m })
+        }
+    }
+}
+
+priv fn eval_join_cond(oe: bd.plan.Expr, lcols: [bd.types.Column], lrow: u64, rcols: [bd.types.Column], rrow: u64) -> bd.types.Value fails { bd.types.DbError } {
+    let tmp: Vec<bd.types.Column> = Vec.new()
+    for k in 0..lcols.len() {
+        let c = bd.types.Column.new(lcols[k].ty())
+        c.push_value(lcols[k].get(lrow))?
+        tmp.push(move c)
+    }
+    for k in 0..rcols.len() {
+        let c = bd.types.Column.new(rcols[k].ty())
+        c.push_value(rcols[k].get(rrow))?
+        tmp.push(move c)
+    }
+    eval(oe, tmp.view_of(), 0)?
+}
+
+// ---------------------------------------------------------------------------
+// Column helpers
+
+priv fn new_cols(schema: bd.types.Schema) -> Vec<bd.types.Column> {
+    let out: Vec<bd.types.Column> = Vec.new()
+    for f in schema.fields {
+        out.push(bd.types.Column.new(f.ty))
+    }
+    out
+}
+
+priv fn copy_cols_to(mut out: Vec<bd.types.Column>, out_start: u64, src: [bd.types.Column], row: u64) fails { bd.types.DbError } {
+    for k in 0..src.len() {
+        let v = src[k].get(row)
+        out[out_start + k].push_value(v)?
+    }
+}
+
+priv fn pad_cols(mut out: Vec<bd.types.Column>, start: u64, count: u64) {
+    for k in 0..count {
+        out[start + k].push_null()
+    }
+}
+
+priv fn make_batch(move cols: Vec<bd.types.Column>) -> bd.types.Batch {
+    let b = bd.types.Batch.new()
+    for c in move cols {
+        b.push_column(move c)
+    }
+    b
+}
+
+// ---------------------------------------------------------------------------
+// Ordering
+
+priv struct ExecSortKey {
+    val: bd.types.Value
+    desc: bool
+    nulls_first: bool
+}
+
+priv struct ExecSortEntry {
+    row: u64
+    keys: Vec<ExecSortKey>
+}
+
+priv fn cmp_sort_key(x: ExecSortKey, y: ExecSortKey) -> Ordering {
+    let xn = x.val is .Null
+    let yn = y.val is .Null
+    if xn || yn {
+        if xn && yn { return .Equal }
+        if xn {
+            if x.nulls_first { return .Less } else { return .Greater }
+        }
+        if y.nulls_first { return .Greater } else { return .Less }
+    }
+    match x.val.compare(y.val) {
+        .Some(o) => {
+            if x.desc {
+                match o {
+                    .Less => .Greater,
+                    .Greater => .Less,
+                    .Equal => .Equal
+                }
+            } else {
+                o
+            }
+        }
+        .None => .Equal
+    }
+}
+
+priv fn cmp_sort_entry(a: ExecSortEntry, b: ExecSortEntry) -> Ordering {
+    for i in 0..a.keys.len() {
+        let o = cmp_sort_key(a.keys[i].clone(), b.keys[i].clone())
+        if !(o is .Equal) { return o }
+    }
+    .Equal
+}
+
+// ---------------------------------------------------------------------------
+// Node execution helpers
+
+priv fn run_filter(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd.plan.Rel>, predicate: bd.plan.Expr) -> (Vec<bd.types.Column>, u64) needs { std.sys.Fs } fails { bd.types.DbError } {
+    let (icols, inrows) = run_rel(cat, input.view())?
+    let icols_ref: [bd.types.Column] = icols.view_of()
+    let out = new_cols(schema)
+    let count: u64 = 0
+    for r in 0..inrows {
+        let pv = eval(predicate, icols_ref, r)?
+        match value_truth(pv) {
+            .Some(true) => {
+                copy_cols_to(mut out, 0, icols_ref, r)?
+                count += 1
+            }
+            _ => {}
+        }
+    }
+    (out, count)
+}
+
+priv fn run_project(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd.plan.Rel>, exprs: Vec<bd.plan.Expr>) -> (Vec<bd.types.Column>, u64) needs { std.sys.Fs } fails { bd.types.DbError } {
+    let (icols, inrows) = run_rel(cat, input.view())?
+    let icols_ref: [bd.types.Column] = icols.view_of()
+    let out = new_cols(schema)
+    for r in 0..inrows {
+        for j in 0..exprs.len() {
+            let v = eval(exprs[j], icols_ref, r)?
+            out[j].push_value(v)?
+        }
+    }
+    (out, inrows)
+}
+
+priv fn agg_arg_ty(ac: bd.plan.AggCall) -> bd.types.LogicalType {
+    match ac.arg {
+        .Some(ae) => ae.ty,
+        .None => .BigInt
+    }
+}
+
+priv fn new_agg_states(aggs: Vec<bd.plan.AggCall>) -> (Vec<bd.functions.AggState>, Vec<Set<str>>) {
+    let states: Vec<bd.functions.AggState> = Vec.new()
+    let seen: Vec<Set<str>> = Vec.new()
+    for a in 0..aggs.len() {
+        let ac = aggs[a]
+        states.push(bd.functions.AggState.new(ac.kind, agg_arg_ty(ac)))
+        seen.push(Set.new())
+    }
+    (states, seen)
+}
+
+priv fn run_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd.plan.Rel>, groups: Vec<bd.plan.Expr>, aggs: Vec<bd.plan.AggCall>) -> (Vec<bd.types.Column>, u64) needs { std.sys.Fs } fails { bd.types.DbError } {
+    let (icols, inrows) = run_rel(cat, input.view())?
+    let icols_ref: [bd.types.Column] = icols.view_of()
+    let gcount = groups.len()
+    let acount = aggs.len()
+    let out = new_cols(schema)
+    let gmap: Map<str, u64> = Map.new()
+    let group_vals: Vec<Vec<bd.types.Value>> = Vec.new()
+    let states: Vec<Vec<bd.functions.AggState>> = Vec.new()
+    let seen: Vec<Vec<Set<str>>> = Vec.new()
+    if gcount == 0 {
+        let (rs, rv) = new_agg_states(aggs)
+        states.push(move rs)
+        seen.push(move rv)
+        group_vals.push(Vec.new())
+    }
+    for r in 0..inrows {
+        let g: u64 = 0
+        if gcount > 0 {
+            let gvals: Vec<bd.types.Value> = Vec.new()
+            let key = ""
+            for k in 0..gcount {
+                let gv = eval(groups[k], icols_ref, r)?
+                append_key(mut key, gv.clone())
+                gvals.push(gv)
+            }
+            match gmap.lookup(key) {
+                .Some(idx) => g = idx,
+                .None => {
+                    g = group_vals.len()
+                    let (rs, rv) = new_agg_states(aggs)
+                    states.push(move rs)
+                    seen.push(move rv)
+                    group_vals.push(move gvals)
+                    gmap.insert(move key, g)
+                }
+            }
+        }
+        for a in 0..acount {
+            let ac = aggs[a]
+            let pass = true
+            match ac.filter {
+                .Some(fe) => {
+                    let fv = eval(fe, icols_ref, r)?
+                    match value_truth(fv) {
+                        .Some(true) => {}
+                        _ => pass = false
+                    }
+                }
+                .None => {}
+            }
+            if !pass { continue }
+            let argv: bd.types.Value = match ac.arg {
+                .Some(ae) => eval(ae, icols_ref, r)?,
+                .None => .Null
+            }
+            if ac.distinct {
+                let dk = ""
+                append_key(mut dk, argv.clone())
+                if seen[g][a].insert(move dk) {
+                    states[g][a].step(argv)
+                }
+            } else {
+                states[g][a].step(argv)
+            }
+        }
+    }
+    let groups_out = group_vals.len()
+    for g in 0..groups_out {
+        for k in 0..gcount {
+            let v = group_vals[g][k].clone()
+            out[k].push_value(v)?
+        }
+        for a in 0..acount {
+            let v = states[g][a].finish()
+            out[gcount + a].push_value(v)?
+        }
+    }
+    (out, groups_out)
+}
+
+priv fn run_join(cat: bd.types.Catalog, schema: bd.types.Schema, left: Box<bd.plan.Rel>, right: Box<bd.plan.Rel>, kind: bd.plan.JoinKind, on: Option<bd.plan.Expr>) -> (Vec<bd.types.Column>, u64) needs { std.sys.Fs } fails { bd.types.DbError } {
+    let (lcols, ln) = run_rel(cat, left.view())?
+    let (rcols, rn) = run_rel(cat, right.view())?
+    let lref: [bd.types.Column] = lcols.view_of()
+    let rref: [bd.types.Column] = rcols.view_of()
+    let lw = lref.len()
+    let rw = rref.len()
+    let out = new_cols(schema)
+    let is_semi = kind is .Semi
+    let is_anti = kind is .Anti
+    if is_semi || is_anti {
+        let count: u64 = 0
+        for i in 0..ln {
+            let matched = false
+            for j in 0..rn {
+                let ok = match on {
+                    .Some(oe) => match value_truth(eval_join_cond(oe, lref, i, rref, j)?) {
+                        .Some(true) => true,
+                        _ => false
+                    },
+                    .None => true
+                }
+                if ok {
+                    matched = true
+                    break
+                }
+            }
+            let emit = if is_semi { matched } else { !matched }
+            if emit {
+                copy_cols_to(mut out, 0, lref, i)?
+                count += 1
+            }
+        }
+        return (out, count)
+    }
+    let right_matched: Vec<bool> = Vec.new()
+    for _ in 0..rn { right_matched.push(false) }
+    let count: u64 = 0
+    for i in 0..ln {
+        let left_matched = false
+        for j in 0..rn {
+            let ok = if kind is .Cross {
+                true
+            } else {
+                match on {
+                    .Some(oe) => match value_truth(eval_join_cond(oe, lref, i, rref, j)?) {
+                        .Some(true) => true,
+                        _ => false
+                    },
+                    .None => true
+                }
+            }
+            if ok {
+                left_matched = true
+                right_matched[j] = true
+                copy_cols_to(mut out, 0, lref, i)?
+                copy_cols_to(mut out, lw, rref, j)?
+                count += 1
+            }
+        }
+        if !left_matched {
+            if kind is .Left || kind is .Full {
+                copy_cols_to(mut out, 0, lref, i)?
+                pad_cols(mut out, lw, rw)
+                count += 1
+            }
+        }
+    }
+    if kind is .Right || kind is .Full {
+        for j in 0..rn {
+            if !right_matched[j] {
+                pad_cols(mut out, 0, lw)
+                copy_cols_to(mut out, lw, rref, j)?
+                count += 1
+            }
+        }
+    }
+    (out, count)
+}
+
+priv fn run_order(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd.plan.Rel>, keys: Vec<bd.plan.OrderKey>) -> (Vec<bd.types.Column>, u64) needs { std.sys.Fs } fails { bd.types.DbError } {
+    let (icols, inrows) = run_rel(cat, input.view())?
+    let icols_ref: [bd.types.Column] = icols.view_of()
+    let kcount = keys.len()
+    let kv: Vec<Vec<bd.types.Value>> = Vec.new()
+    for k in 0..kcount {
+        let col: Vec<bd.types.Value> = Vec.new()
+        for r in 0..inrows {
+            let v = eval(keys[k].expr, icols_ref, r)?
+            col.push(v)
+        }
+        kv.push(move col)
+    }
+    let entries: Vec<ExecSortEntry> = Vec.new()
+    for r in 0..inrows {
+        let sk: Vec<ExecSortKey> = Vec.new()
+        for k in 0..kcount {
+            sk.push(ExecSortKey {
+                val: kv[k][r].clone()
+                desc: keys[k].desc
+                nulls_first: keys[k].nulls_first
+            })
+        }
+        entries.push(ExecSortEntry { row: r, keys: sk })
+    }
+    entries.sort_by { a, b => cmp_sort_entry(a, b) }
+    let out = new_cols(schema)
+    for i in 0..entries.len() {
+        copy_cols_to(mut out, 0, icols_ref, entries[i].row)?
+    }
+    (out, entries.len())
+}
+
+priv fn run_limit(cat: bd.types.Catalog, input: Box<bd.plan.Rel>, limit: Option<bd.plan.Expr>, offset: Option<bd.plan.Expr>) -> (Vec<bd.types.Column>, u64) needs { std.sys.Fs } fails { bd.types.DbError } {
+    let (icols, inrows) = run_rel(cat, input.view())?
+    let empty: Vec<bd.types.Column> = Vec.new()
+    let empty_ref: [bd.types.Column] = empty.view_of()
+    let lim: Option<u64> = .None
+    match limit {
+        .Some(le) => {
+            let v = eval(le, empty_ref, 0)?
+            if !(v is .Null) {
+                match v.as_i64() {
+                    .Some(x) => {
+                        if x < 0 { fail bd.types.DbError.new(.Binder, "LIMIT/OFFSET cannot be negative") }
+                        lim = .Some(x.to_u64())
+                    }
+                    .None => fail bd.types.DbError.new(.Binder, "LIMIT/OFFSET must be an integer")
+                }
+            }
+        }
+        .None => {}
+    }
+    let off: u64 = 0
+    match offset {
+        .Some(oe) => {
+            let v = eval(oe, empty_ref, 0)?
+            if !(v is .Null) {
+                match v.as_i64() {
+                    .Some(x) => {
+                        if x < 0 { fail bd.types.DbError.new(.Binder, "LIMIT/OFFSET cannot be negative") }
+                        off = x.to_u64()
+                    }
+                    .None => fail bd.types.DbError.new(.Binder, "LIMIT/OFFSET must be an integer")
+                }
+            }
+        }
+        .None => {}
+    }
+    let start: u64 = if off > inrows { inrows } else { off }
+    let end: u64 = match lim {
+        .Some(l) => {
+            if l > inrows - start { inrows } else { start + l }
+        }
+        .None => inrows
+    }
+    let out: Vec<bd.types.Column> = Vec.new()
+    for j in 0..icols.len() {
+        out.push(icols[j].slice(start, end))
+    }
+    (out, end - start)
+}
+
+priv fn run_distinct(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd.plan.Rel>) -> (Vec<bd.types.Column>, u64) needs { std.sys.Fs } fails { bd.types.DbError } {
+    let (icols, inrows) = run_rel(cat, input.view())?
+    let icols_ref: [bd.types.Column] = icols.view_of()
+    let seen: Set<str> = Set.new()
+    let out = new_cols(schema)
+    let count: u64 = 0
+    for r in 0..inrows {
+        let k = make_row_key(icols_ref, r)
+        if seen.insert(move k) {
+            copy_cols_to(mut out, 0, icols_ref, r)?
+            count += 1
+        }
+    }
+    (out, count)
+}
+
+priv fn run_setop(cat: bd.types.Catalog, schema: bd.types.Schema, left: Box<bd.plan.Rel>, right: Box<bd.plan.Rel>, kind: bd.plan.SetOpKind) -> (Vec<bd.types.Column>, u64) needs { std.sys.Fs } fails { bd.types.DbError } {
+    let (lcols, ln) = run_rel(cat, left.view())?
+    let (rcols, rn) = run_rel(cat, right.view())?
+    let lref: [bd.types.Column] = lcols.view_of()
+    let rref: [bd.types.Column] = rcols.view_of()
+    let out = new_cols(schema)
+    let count: u64 = 0
+    if kind is .UnionAll {
+        for i in 0..ln {
+            copy_cols_to(mut out, 0, lref, i)?
+            count += 1
+        }
+        for j in 0..rn {
+            copy_cols_to(mut out, 0, rref, j)?
+            count += 1
+        }
+        return (out, count)
+    }
+    if kind is .Union {
+        let seen: Set<str> = Set.new()
+        for i in 0..ln {
+            let k = make_row_key(lref, i)
+            if seen.insert(move k) {
+                copy_cols_to(mut out, 0, lref, i)?
+                count += 1
+            }
+        }
+        for j in 0..rn {
+            let k = make_row_key(rref, j)
+            if seen.insert(move k) {
+                copy_cols_to(mut out, 0, rref, j)?
+                count += 1
+            }
+        }
+        return (out, count)
+    }
+    let rset: Set<str> = Set.new()
+    for j in 0..rn {
+        let rk = make_row_key(rref, j)
+        rset.insert(move rk)
+    }
+    let seen: Set<str> = Set.new()
+    for i in 0..ln {
+        let k = make_row_key(lref, i)
+        let inr = rset.contains(k)
+        let take = if kind is .Intersect { inr } else { !inr }
+        if take {
+            if seen.insert(move k) {
+                copy_cols_to(mut out, 0, lref, i)?
+                count += 1
+            }
+        }
+    }
+    (out, count)
+}
+
+// ---------------------------------------------------------------------------
+// Relation execution: returns output columns and explicit row count (needed
+// for zero-column relations such as FROM-less SELECT count(*)).
+
+priv fn run_rel(cat: bd.types.Catalog, rel: bd.plan.Rel) -> (Vec<bd.types.Column>, u64) needs { std.sys.Fs } fails { bd.types.DbError } {
+    let schema = rel.schema.clone()
+    match rel.node {
+        .Scan { table } => {
+            let nm = table.clone()
+            let idx = match cat.find(nm) {
+                .Some(i) => i,
+                .None => fail bd.types.DbError.new(.Catalog, "Table with name $nm does not exist!")
+            }
+            let out: Vec<bd.types.Column> = Vec.new()
+            for j in 0..cat.tables[idx].batch.columns.len() {
+                out.push(cat.tables[idx].batch.columns[j].clone())
+            }
+            let n = cat.tables[idx].batch.len()
+            (out, n)
+        }
+        .ScanFile { path, format } => {
+            let nm = path.clone()
+            let tbl = match format {
+                .Csv => bd.storage.read_csv(nm)?,
+                .Parquet => bd.storage.read_parquet(nm)?
+            }
+            let out: Vec<bd.types.Column> = Vec.new()
+            for j in 0..tbl.batch.columns.len() {
+                out.push(tbl.batch.columns[j].clone())
+            }
+            let n = tbl.batch.len()
+            (out, n)
+        }
+        .Values { rows } => {
+            let ncols = schema.len()
+            let out = new_cols(schema)
+            let empty: Vec<bd.types.Column> = Vec.new()
+            let empty_ref: [bd.types.Column] = empty.view_of()
+            for r in 0..rows.len() {
+                let row = rows[r]
+                for j in 0..ncols {
+                    let v: bd.types.Value = if j < row.len() {
+                        eval(row[j], empty_ref, 0)?
+                    } else {
+                        .Null
+                    }
+                    out[j].push_value(v)?
+                }
+            }
+            (out, rows.len())
+        }
+        .Filter { input, predicate } => run_filter(cat, schema, input, predicate)?,
+        .Project { input, exprs } => run_project(cat, schema, input, exprs)?,
+        .Aggregate { input, groups, aggs } => run_aggregate(cat, schema, input, groups, aggs)?,
+        .Join { left, right, kind, on } => run_join(cat, schema, left, right, kind, on)?,
+        .Order { input, keys } => run_order(cat, schema, input, keys)?,
+        .Limit { input, limit, offset } => run_limit(cat, input, limit, offset)?,
+        .Distinct { input } => run_distinct(cat, schema, input)?,
+        .SetOp { left, right, kind } => run_setop(cat, schema, left, right, kind)?,
+        .Empty => {
+            let out = new_cols(schema)
+            (out, 0)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Statements
+
 /// Execute one bound statement against `catalog`.
 pub fn execute(mut catalog: bd.types.Catalog, stmt: bd.plan.Statement) -> bd.types.Outcome needs { std.sys.Fs } fails { bd.types.DbError } {
-    let _ = catalog
-    let _ = stmt
-    fail bd.types.DbError.new(.NotImplemented, "executor not implemented")
+    match stmt {
+        .Query(rel) => {
+            let (cols, _n) = run_rel(catalog, rel)?
+            let b = make_batch(cols)
+            let sc = rel.schema.clone()
+            .Rows(bd.types.ResultSet { schema: sc, batch: b })
+        }
+        .CreateTable { name, schema, if_not_exists } => {
+            let nm = name.clone()
+            let exists = catalog.find(nm) is .Some(_)
+            if exists {
+                if if_not_exists {
+                    return .Done
+                }
+                fail bd.types.DbError.new(.Catalog, "Table with name $nm already exists!")
+            }
+            let sc = schema.clone()
+            let t = bd.types.Table.new(move nm, move sc)
+            catalog.add_table(move t)
+            .Done
+        }
+        .CreateTableAs { name, query, if_not_exists, or_replace } => {
+            let nm = name.clone()
+            let exists = catalog.find(nm) is .Some(_)
+            if exists && !or_replace {
+                if if_not_exists {
+                    return .Done
+                }
+                fail bd.types.DbError.new(.Catalog, "Table with name $nm already exists!")
+            }
+            let sc = query.schema.clone()
+            let (cols, n) = run_rel(catalog, query)?
+            if exists {
+                let _ = catalog.remove_table(nm)
+            }
+            let t = bd.types.Table.new(move nm, move sc)
+            for r in 0..n {
+                let row: Vec<bd.types.Value> = Vec.new()
+                for j in 0..cols.len() {
+                    row.push(cols[j].get(r))
+                }
+                t.push_row(row)?
+            }
+            catalog.add_table(move t)
+            .Done
+        }
+        .DropTable { name, if_exists } => {
+            let nm = name.clone()
+            let exists = catalog.find(nm) is .Some(_)
+            if !exists {
+                if if_exists { return .Done }
+                fail bd.types.DbError.new(.Catalog, "Table with name $nm does not exist!")
+            }
+            let _ = catalog.remove_table(nm)
+            .Done
+        }
+        .Insert { table, source } => {
+            let nm = table.clone()
+            let idx = match catalog.find(nm) {
+                .Some(i) => i,
+                .None => fail bd.types.DbError.new(.Catalog, "Table with name $nm does not exist!")
+            }
+            let tsc = catalog.tables[idx].schema.clone()
+            let tw = tsc.len()
+            let (scols, sn) = run_rel(catalog, source)?
+            if scols.len() != tw {
+                fail bd.types.DbError.new(.Binder, "table \"$nm\" has $tw columns but ${scols.len()} values were supplied")
+            }
+            let tmp = new_cols(tsc)
+            for r in 0..sn {
+                for j in 0..tw {
+                    let v = scols[j].get(r)
+                    tmp[j].push_value(v)?
+                }
+            }
+            for r in 0..sn {
+                let row: Vec<bd.types.Value> = Vec.new()
+                for j in 0..tw {
+                    row.push(tmp[j].get(r))
+                }
+                catalog.tables[idx].push_row(row)?
+            }
+            .Done
+        }
+    }
 }
