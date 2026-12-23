@@ -160,7 +160,7 @@ CASES = [
     # --- joins ---
     {"name": "join_inner", "setup": ORDERS_CUST, "query": "SELECT o.id, c.name FROM orders o JOIN customers c ON o.cid = c.id ORDER BY o.id", "order_sensitive": True},
     {"name": "join_left_null_padding", "setup": ORDERS_CUST, "query": "SELECT o.id, c.name FROM orders o LEFT JOIN customers c ON o.cid = c.id ORDER BY o.id", "order_sensitive": True},
-    {"name": "join_right_unmatched", "setup": ORDERS_CUST, "query": "SELECT o.id, c.name FROM orders o RIGHT JOIN customers c ON o.cid = c.id ORDER BY c.name", "order_sensitive": True},
+    {"name": "join_right_unmatched", "setup": ORDERS_CUST, "query": "SELECT o.id, c.name FROM orders o RIGHT JOIN customers c ON o.cid = c.id ORDER BY c.name, o.id", "order_sensitive": True},
     {"name": "join_full_outer", "setup": ORDERS_CUST, "query": "SELECT o.id, c.name FROM orders o FULL JOIN customers c ON o.cid = c.id ORDER BY o.id, c.name", "order_sensitive": True},
     {"name": "join_cross", "setup": ORDERS_CUST, "query": "SELECT o.id, c.name FROM orders o CROSS JOIN customers c ORDER BY o.id, c.name", "order_sensitive": True},
     {"name": "join_comma_with_where", "setup": ORDERS_CUST, "query": "SELECT o.id, c.name FROM orders o, customers c WHERE c.id = o.cid OR o.cid IS NULL ORDER BY o.id, c.name", "order_sensitive": True},

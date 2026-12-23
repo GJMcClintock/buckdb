@@ -419,13 +419,123 @@ pub fn resolve_type(name: str) -> bd.types.LogicalType fails { bd.types.DbError 
     }
 }
 
+priv struct DecLit {
+    value: i64
+    width: u8
+    scale: u8
+}
+
+// DuckDB types plain decimal-point literals as DECIMAL(width, scale) from their
+// shortest decimal text; exponent/inf/nan text and >18-digit values stay DOUBLE.
+priv fn parse_decimal_literal(v: f64) -> Option<DecLit> {
+    let text = std.text.show(v)
+    let neg = text.len() > 0 && text.byte(0) == '-'
+    let acc: i64 = 0
+    let digits: u64 = 0
+    let scale: u64 = 0
+    let seen_dot = false
+    let ok = true
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if i == 0 && c == '-' { continue }
+        if c == '.' {
+            if seen_dot { ok = false; break }
+            seen_dot = true
+            continue
+        }
+        if c < '0' || c > '9' { ok = false; break }
+        digits += 1
+        if seen_dot { scale += 1 }
+        if digits > 18 || scale > 18 { ok = false; break }
+        acc = acc * 10 + (c - '0').to_i64()
+    }
+    if !ok || !seen_dot || digits == 0 { return .None }
+    let signed = if neg { -acc } else { acc }
+    .Some(DecLit { value: signed, width: digits.to_u8(), scale: scale.to_u8() })
+}
+
 pub fn literal_expr(l: bd.parser.Literal) -> bd.plan.Expr {
     match l {
         .Null => bd.plan.Expr { kind: .Literal(bd.types.Value.Null), ty: .Null }
         .Bool(b) => bd.plan.Expr { kind: .Literal(bd.types.Value.Bool(b)), ty: .Boolean }
         .Int(v) => bd.plan.Expr { kind: .Literal(bd.types.Value.Int(v)), ty: .Integer }
-        .Float(v) => bd.plan.Expr { kind: .Literal(bd.types.Value.Double(v)), ty: .Double }
+        .Float(v) => match parse_decimal_literal(v) {
+            .Some(d) => bd.plan.Expr {
+                kind: .Literal(bd.types.Value.Decimal { value: d.value, scale: d.scale })
+                ty: .Decimal { width: d.width, scale: d.scale }
+            },
+            .None => bd.plan.Expr { kind: .Literal(bd.types.Value.Double(v)), ty: .Double }
+        }
         .Text(s) => bd.plan.Expr { kind: .Literal(bd.types.Value.Text(s.clone())), ty: .Varchar }
+    }
+}
+
+priv fn decimal_parts(ty: bd.types.LogicalType) -> Option<(u64, u64)> {
+    match ty {
+        .Decimal { width, scale } => .Some((width.to_u64(), scale.to_u64())),
+        .TinyInt | .UTinyInt => .Some((3, 0)),
+        .SmallInt | .USmallInt => .Some((5, 0)),
+        .Integer | .UInteger => .Some((10, 0)),
+        .BigInt => .Some((19, 0)),
+        .UBigInt => .Some((20, 0)),
+        .HugeInt => .Some((38, 0)),
+        _ => .None
+    }
+}
+
+// DuckDB decimal arithmetic widths; fall back to DOUBLE past the i64 storage cap.
+priv fn decimal_arith_type(op: bd.parser.BinaryOp, a: bd.types.LogicalType, b: bd.types.LogicalType) -> bd.types.LogicalType {
+    if a.is_float() || b.is_float() { return .Double }
+    if !a.is_decimal() && !b.is_decimal() { return bd.types.LogicalType.unify(a, b) }
+    match (decimal_parts(a), decimal_parts(b)) {
+        (.Some(pa), .Some(pb)) => {
+            let wa = pa.0
+            let sa = pa.1
+            let wb = pb.0
+            let sb = pb.1
+            let sc = if sa > sb { sa } else { sb }
+            let ida = if wa > sa { wa - sa } else { 0 }
+            let idb = if wb > sb { wb - sb } else { 0 }
+            let idm = if ida > idb { ida } else { idb }
+            let w: u64 = if op is .Mul {
+                wa + wb
+            } else if op is .Mod {
+                idm + sc
+            } else {
+                idm + sc + 1
+            }
+            let res_s: u64 = if op is .Mul { sa + sb } else { sc }
+            if w > 18 || res_s > 18 {
+                .Double
+            } else {
+                .Decimal { width: w.to_u8(), scale: res_s.to_u8() }
+            }
+        }
+        _ => bd.types.LogicalType.unify(a, b)
+    }
+}
+
+pub fn unify_types(a: bd.types.LogicalType, b: bd.types.LogicalType) -> bd.types.LogicalType {
+    if a.is_float() || b.is_float() { return .Double }
+    if !a.is_decimal() && !b.is_decimal() { return bd.types.LogicalType.unify(a, b) }
+    match (decimal_parts(a), decimal_parts(b)) {
+        (.Some(pa), .Some(pb)) => {
+            let wa = pa.0
+            let sa = pa.1
+            let wb = pb.0
+            let sb = pb.1
+            let sc = if sa > sb { sa } else { sb }
+            let ida = if wa > sa { wa - sa } else { 0 }
+            let idb = if wb > sb { wb - sb } else { 0 }
+            let idm = if ida > idb { ida } else { idb }
+            let w = idm + sc
+            if w > 18 || sc > 18 {
+                .Double
+            } else {
+                .Decimal { width: w.to_u8(), scale: sc.to_u8() }
+            }
+        }
+        _ => bd.types.LogicalType.unify(a, b)
     }
 }
 
@@ -435,6 +545,19 @@ pub fn to_cast(e: bd.plan.Expr, ty: bd.types.LogicalType) -> bd.plan.Expr {
         kind: .Cast { arg: Box.new(e.clone()), ty: ty, try_: false }
         ty: ty
     }
+}
+
+priv fn mul_operand_type(t: bd.types.LogicalType, rt: bd.types.LogicalType) -> bd.types.LogicalType {
+    if t.is_decimal() { return t }
+    if rt.is_decimal() {
+        match decimal_parts(t) {
+            .Some(parts) => {
+                return .Decimal { width: parts.0.to_u8(), scale: 0 }
+            }
+            .None => {}
+        }
+    }
+    rt
 }
 
 pub fn make_binary(op: bd.parser.BinaryOp, l: bd.plan.Expr, r: bd.plan.Expr) -> bd.plan.Expr {
@@ -451,7 +574,7 @@ pub fn make_binary(op: bd.parser.BinaryOp, l: bd.plan.Expr, r: bd.plan.Expr) -> 
             }
         }
         .Eq | .NotEq | .Less | .LessEq | .Greater | .GreaterEq => {
-            let ut = bd.types.LogicalType.unify(l.ty, r.ty)
+            let ut = unify_types(l.ty, r.ty)
             let lc = to_cast(l, ut)
             let rc = to_cast(r, ut)
             bd.plan.Expr {
@@ -476,7 +599,7 @@ pub fn make_binary(op: bd.parser.BinaryOp, l: bd.plan.Expr, r: bd.plan.Expr) -> 
             }
         }
         .IntDiv => {
-            let rt: bd.types.LogicalType = if l.ty.is_float() || r.ty.is_float() { .Double } else { bd.types.LogicalType.unify(l.ty, r.ty) }
+            let rt: bd.types.LogicalType = if l.ty.is_float() || r.ty.is_float() || l.ty.is_decimal() || r.ty.is_decimal() { .Double } else { bd.types.LogicalType.unify(l.ty, r.ty) }
             let lc = to_cast(l, rt)
             let rc = to_cast(r, rt)
             bd.plan.Expr {
@@ -484,11 +607,22 @@ pub fn make_binary(op: bd.parser.BinaryOp, l: bd.plan.Expr, r: bd.plan.Expr) -> 
                 ty: rt
             }
         }
-        _ => {
-            // Add, Sub, Mul, Mod: numeric unification
-            let rt = bd.types.LogicalType.unify(l.ty, r.ty)
+        .Add | .Sub | .Mod => {
+            let rt = decimal_arith_type(op, l.ty, r.ty)
             let lc = to_cast(l, rt)
             let rc = to_cast(r, rt)
+            bd.plan.Expr {
+                kind: .Binary { op: op, left: Box.new(lc), right: Box.new(rc) }
+                ty: rt
+            }
+        }
+        .Mul => {
+            let rt = decimal_arith_type(op, l.ty, r.ty)
+            // Mul keeps each operand's own decimal scale; the result scale is their sum.
+            let lt = mul_operand_type(l.ty, rt)
+            let rty = mul_operand_type(r.ty, rt)
+            let lc = to_cast(l, lt)
+            let rc = to_cast(r, rty)
             bd.plan.Expr {
                 kind: .Binary { op: op, left: Box.new(lc), right: Box.new(rc) }
                 ty: rt
@@ -703,7 +837,7 @@ pub fn bind_expr_in(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog, 
                     }
                     conds.push(move cond)
                     let tb = bind_expr_in(pair.1, scope, catalog, clause, agg_mode, groups, mut aggs, .None)?
-                    rty = bd.types.LogicalType.unify(rty, tb.ty)
+                    rty = unify_types(rty, tb.ty)
                     raws.push(move tb)
                 }
                 i += 1
@@ -711,7 +845,7 @@ pub fn bind_expr_in(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog, 
             let else_raw: Option<bd.plan.Expr> = .None
             if else_ is .Some(el) {
                 let eb = bind_expr_in(el.view(), scope, catalog, clause, agg_mode, groups, mut aggs, .None)?
-                rty = bd.types.LogicalType.unify(rty, eb.ty)
+                rty = unify_types(rty, eb.ty)
                 else_raw = .Some(eb)
             }
             let cwhens: Vec<(bd.plan.Expr, bd.plan.Expr)> = []
@@ -744,7 +878,7 @@ pub fn bind_expr_in(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog, 
             let ut = ab.ty
             for x in list {
                 let xb = bind_expr_in(x, scope, catalog, clause, agg_mode, groups, mut aggs, .None)?
-                ut = bd.types.LogicalType.unify(ut, xb.ty)
+                ut = unify_types(ut, xb.ty)
                 raws.push(move xb)
             }
             let ac = to_cast(ab, ut)
