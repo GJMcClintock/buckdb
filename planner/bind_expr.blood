@@ -486,7 +486,7 @@ priv fn decimal_parts(ty: bd.types.LogicalType) -> Option<(u64, u64)> {
 // DuckDB decimal arithmetic widths; fall back to DOUBLE past the i64 storage cap.
 priv fn decimal_arith_type(op: bd.parser.BinaryOp, a: bd.types.LogicalType, b: bd.types.LogicalType) -> bd.types.LogicalType {
     if a.is_float() || b.is_float() { return .Double }
-    if !a.is_decimal() && !b.is_decimal() { return bd.types.LogicalType.unify(a, b) }
+    if !a.is_decimal() && !b.is_decimal() { return unify_types(a, b) }
     match (decimal_parts(a), decimal_parts(b)) {
         (.Some(pa), .Some(pb)) => {
             let wa = pa.0
@@ -511,12 +511,24 @@ priv fn decimal_arith_type(op: bd.parser.BinaryOp, a: bd.types.LogicalType, b: b
                 .Decimal { width: w.to_u8(), scale: res_s.to_u8() }
             }
         }
-        _ => bd.types.LogicalType.unify(a, b)
+        _ => unify_types(a, b)
     }
 }
 
 pub fn unify_types(a: bd.types.LogicalType, b: bd.types.LogicalType) -> bd.types.LogicalType {
+    if a is .Date && b is .Timestamp { return .Timestamp }
+    if a is .Timestamp && b is .Date { return .Timestamp }
     if a.is_float() || b.is_float() { return .Double }
+    if a.is_integer() && b.is_integer() && a.is_unsigned() != b.is_unsigned() {
+        // DuckDB: mixed signed/unsigned promotes to BIGINT, or HUGEINT past 64 bits.
+        let signed = if a.is_unsigned() { b } else { a }
+        let uns = if a.is_unsigned() { a } else { b }
+        if uns.rank() >= signed.rank() {
+            if signed.rank() >= 4 { return .HugeInt }
+            return .BigInt
+        }
+        return signed
+    }
     if !a.is_decimal() && !b.is_decimal() { return bd.types.LogicalType.unify(a, b) }
     match (decimal_parts(a), decimal_parts(b)) {
         (.Some(pa), .Some(pb)) => {
@@ -537,6 +549,25 @@ pub fn unify_types(a: bd.types.LogicalType, b: bd.types.LogicalType) -> bd.types
         }
         _ => bd.types.LogicalType.unify(a, b)
     }
+}
+
+priv fn is_datetime_ty(t: bd.types.LogicalType) -> bool {
+    t is .Date || t is .Time || t is .Timestamp
+}
+
+/// Comparison/CASE/VALUES coercion: temporal and numeric sides absorb Varchar.
+pub fn coerce_unify(a: bd.types.LogicalType, b: bd.types.LogicalType) -> bd.types.LogicalType {
+    if a is .Null { return b }
+    if b is .Null { return a }
+    if a is .Varchar && is_datetime_ty(b) { return b }
+    if b is .Varchar && is_datetime_ty(a) { return a }
+    if a is .Varchar && b.is_numeric() { return b }
+    if b is .Varchar && a.is_numeric() { return a }
+    unify_types(a, b)
+}
+
+priv fn date_int_compatible(t: bd.types.LogicalType) -> bool {
+    t is .TinyInt || t is .SmallInt || t is .Integer || t is .UTinyInt || t is .USmallInt
 }
 
 pub fn to_cast(e: bd.plan.Expr, ty: bd.types.LogicalType) -> bd.plan.Expr {
@@ -574,7 +605,7 @@ pub fn make_binary(op: bd.parser.BinaryOp, l: bd.plan.Expr, r: bd.plan.Expr) -> 
             }
         }
         .Eq | .NotEq | .Less | .LessEq | .Greater | .GreaterEq => {
-            let ut = unify_types(l.ty, r.ty)
+            let ut = coerce_unify(l.ty, r.ty)
             let lc = to_cast(l, ut)
             let rc = to_cast(r, ut)
             bd.plan.Expr {
@@ -599,7 +630,7 @@ pub fn make_binary(op: bd.parser.BinaryOp, l: bd.plan.Expr, r: bd.plan.Expr) -> 
             }
         }
         .IntDiv => {
-            let rt: bd.types.LogicalType = if l.ty.is_float() || r.ty.is_float() || l.ty.is_decimal() || r.ty.is_decimal() { .Double } else { bd.types.LogicalType.unify(l.ty, r.ty) }
+            let rt: bd.types.LogicalType = if l.ty.is_float() || r.ty.is_float() || l.ty.is_decimal() || r.ty.is_decimal() { .Double } else { unify_types(l.ty, r.ty) }
             let lc = to_cast(l, rt)
             let rc = to_cast(r, rt)
             bd.plan.Expr {
@@ -608,6 +639,24 @@ pub fn make_binary(op: bd.parser.BinaryOp, l: bd.plan.Expr, r: bd.plan.Expr) -> 
             }
         }
         .Add | .Sub | .Mod => {
+            if op is .Sub && l.ty is .Date && r.ty is .Date {
+                return bd.plan.Expr {
+                    kind: .Binary { op: op, left: Box.new(l.clone()), right: Box.new(r.clone()) }
+                    ty: .BigInt
+                }
+            }
+            if (op is .Add || op is .Sub) && l.ty is .Date && date_int_compatible(r.ty) {
+                return bd.plan.Expr {
+                    kind: .Binary { op: op, left: Box.new(l.clone()), right: Box.new(r.clone()) }
+                    ty: .Date
+                }
+            }
+            if op is .Add && r.ty is .Date && date_int_compatible(l.ty) {
+                return bd.plan.Expr {
+                    kind: .Binary { op: op, left: Box.new(l.clone()), right: Box.new(r.clone()) }
+                    ty: .Date
+                }
+            }
             let rt = decimal_arith_type(op, l.ty, r.ty)
             let lc = to_cast(l, rt)
             let rc = to_cast(r, rt)
@@ -756,6 +805,12 @@ pub fn bind_expr_in(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog, 
         .Binary { op, left, right } => {
             let l = bind_expr_in(left.view(), scope, catalog, clause, agg_mode, groups, mut aggs, .None)?
             let r = bind_expr_in(right.view(), scope, catalog, clause, agg_mode, groups, mut aggs, .None)?
+            if op is .Sub && ((l.ty is .Timestamp && (r.ty is .Timestamp || r.ty is .Date)) || (l.ty is .Date && r.ty is .Timestamp)) {
+                fail bd.types.DbError.new(.NotImplemented, "INTERVAL arithmetic (timestamp subtraction) is not implemented")
+            }
+            if (op is .Eq || op is .NotEq || op is .Less || op is .LessEq || op is .Greater || op is .GreaterEq) && ((l.ty is .Time && r.ty is .Timestamp) || (l.ty is .Timestamp && r.ty is .Time)) {
+                fail bd.types.DbError.new(.Binder, "Cannot compare values of type ${l.ty.name()} and type ${r.ty.name()} - an explicit cast is required")
+            }
             make_binary(op, l, r)
         }
         .Func { name, args, distinct, star, filter } => {
@@ -803,7 +858,21 @@ pub fn bind_expr_in(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog, 
                 arg_types.push(ba.ty)
                 bound_args.push(move ba)
             }
-            let rt = bd.functions.scalar_return_type(nm, arg_types)?
+            let rt0 = bd.functions.scalar_return_type(nm, arg_types)?
+            let rt = rt0
+            if nm == "coalesce" || nm == "ifnull" || nm == "greatest" || nm == "least" || nm == "if" {
+                let start: u64 = if nm == "if" { 1 } else { 0 }
+                let ut = bd.types.LogicalType.Null
+                for i in start..bound_args.len() {
+                    ut = coerce_unify(ut, bound_args[i].ty)
+                }
+                if ut != .Null && ut != rt {
+                    for i in start..bound_args.len() {
+                        bound_args[i] = to_cast(bound_args[i].clone(), ut)
+                    }
+                    rt = ut
+                }
+            }
             bd.plan.Expr {
                 kind: .Func { name: nm, args: move bound_args }
                 ty: rt
@@ -837,7 +906,7 @@ pub fn bind_expr_in(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog, 
                     }
                     conds.push(move cond)
                     let tb = bind_expr_in(pair.1, scope, catalog, clause, agg_mode, groups, mut aggs, .None)?
-                    rty = unify_types(rty, tb.ty)
+                    rty = coerce_unify(rty, tb.ty)
                     raws.push(move tb)
                 }
                 i += 1
@@ -845,7 +914,7 @@ pub fn bind_expr_in(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog, 
             let else_raw: Option<bd.plan.Expr> = .None
             if else_ is .Some(el) {
                 let eb = bind_expr_in(el.view(), scope, catalog, clause, agg_mode, groups, mut aggs, .None)?
-                rty = unify_types(rty, eb.ty)
+                rty = coerce_unify(rty, eb.ty)
                 else_raw = .Some(eb)
             }
             let cwhens: Vec<(bd.plan.Expr, bd.plan.Expr)> = []
@@ -878,7 +947,7 @@ pub fn bind_expr_in(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog, 
             let ut = ab.ty
             for x in list {
                 let xb = bind_expr_in(x, scope, catalog, clause, agg_mode, groups, mut aggs, .None)?
-                ut = unify_types(ut, xb.ty)
+                ut = coerce_unify(ut, xb.ty)
                 raws.push(move xb)
             }
             let ac = to_cast(ab, ut)

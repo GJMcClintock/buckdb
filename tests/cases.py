@@ -189,4 +189,20 @@ CASES = [
     {"name": "where_in_on_table", "setup": T_NULLS, "query": "SELECT a FROM t WHERE a IN (1, 3, NULL) ORDER BY a", "order_sensitive": True},
     {"name": "where_not_in_null_trap", "setup": T_NULLS, "query": "SELECT a FROM t WHERE a NOT IN (1, 2) ORDER BY a", "order_sensitive": True},
     {"name": "select_star_order", "setup": T_NULLS, "query": "SELECT * FROM t ORDER BY a, b", "order_sensitive": True},
+
+    # --- temporal / numeric coercion ---
+    {"name": "date_timestamp_compare", "query": "SELECT DATE '2020-01-01' = TIMESTAMP '2020-01-01 00:00:00', DATE '2020-01-01' < TIMESTAMP '2020-01-02 00:00:00', TIMESTAMP '2020-01-01 00:00:00' = DATE '2020-01-01', DATE '2020-01-01' IN (TIMESTAMP '2020-01-01 00:00:00')"},
+    {"name": "date_string_compare", "query": "SELECT DATE '2020-01-01' = '2020-01-01', '2020-01-02' > DATE '2020-01-01', TIMESTAMP '2020-01-01 00:00:00' = '2020-01-01', TIME '12:00:00' = '12:00:00'"},
+    {"name": "date_arithmetic", "query": "SELECT DATE '2020-01-01' + 3, 3 + DATE '2020-01-01', DATE '2020-01-03' - 2, DATE '2020-01-03' - DATE '2020-01-01', DATE '2020-01-01' - DATE '2020-01-02'"},
+    {"name": "temporal_casts", "query": "SELECT CAST(DATE '2020-01-01' AS TIMESTAMP), CAST(TIMESTAMP '2020-01-01 12:30:45' AS DATE), CAST(TIMESTAMP '2020-01-01 12:30:45' AS TIME), CAST(DATE '2020-01-01' AS VARCHAR), CAST(TIMESTAMP '2020-01-01 12:30:45' AS VARCHAR), CAST(TIME '12:34:56.12' AS VARCHAR)"},
+    {"name": "text_to_temporal_casts", "query": "SELECT CAST('2020-01-01 10:20:30' AS DATE), CAST('2020-01-01' AS TIMESTAMP), CAST('2020-01-01T10:20:30' AS TIMESTAMP), CAST('10:20:30' AS TIME), CAST('2020-01-01 10:20:30.123456' AS TIMESTAMP) = TIMESTAMP '2020-01-01 10:20:30.123456'"},
+    {"name": "try_cast_invalid_temporal", "query": "SELECT TRY_CAST('2020-02-30' AS DATE), TRY_CAST('2021-02-29' AS DATE), TRY_CAST('2020-13-01' AS DATE), TRY_CAST('nope' AS TIMESTAMP), TRY_CAST('2020-02-29' AS DATE)"},
+    {"name": "case_coalesce_date_timestamp", "query": "SELECT CASE WHEN true THEN DATE '2020-01-01' ELSE TIMESTAMP '2020-01-02 00:00:00' END, COALESCE(DATE '2020-01-01', TIMESTAMP '2020-01-02 00:00:00'), CASE WHEN false THEN DATE '2020-01-01' ELSE '2020-01-02' END"},
+    {"name": "values_date_timestamp", "query": "VALUES (DATE '2020-01-01'), (TIMESTAMP '2020-01-02 00:00:00')"},
+    {"name": "numeric_string_compare", "query": "SELECT 1 = '1', 1 = '1.0', 1 = CAST('1.5' AS INTEGER), 1.5 = '1.5', 1 IN ('1', '2'), 2 IN ('1', '2'), 1 BETWEEN '0' AND '2', '1' BETWEEN 0 AND 2"},
+    {"name": "integer_width_compare", "query": "SELECT CAST(-1 AS INTEGER) < CAST(1 AS UINTEGER), CAST(-1 AS INTEGER) < CAST(1 AS UBIGINT), CAST(-1 AS BIGINT) < CAST(1 AS UBIGINT), CAST(-1 AS SMALLINT) < CAST(1 AS UTINYINT), CAST(1 AS INTEGER) = CAST(1 AS BIGINT)"},
+    {"name": "integer_width_arithmetic", "query": "SELECT CAST(1 AS SMALLINT) + CAST(1 AS UTINYINT), CAST(-1 AS BIGINT) + CAST(1 AS UINTEGER), CAST(1 AS TINYINT) + CAST(1 AS INTEGER)"},
+    {"name": "join_date_timestamp_coerce", "setup": ["CREATE TABLE d(dt DATE, v INTEGER)", "INSERT INTO d VALUES (DATE '2020-01-01', 1), (DATE '2020-01-02', 2)", "CREATE TABLE ts(ts TIMESTAMP, w INTEGER)", "INSERT INTO ts VALUES (TIMESTAMP '2020-01-01 00:00:00', 10), (TIMESTAMP '2020-01-03 00:00:00', 30)"], "query": "SELECT d.v, ts.w FROM d JOIN ts ON d.dt = ts.ts ORDER BY d.v", "order_sensitive": True},
+    {"name": "where_date_timestamp_column", "setup": ["CREATE TABLE dw(dt DATE, tag VARCHAR)", "INSERT INTO dw VALUES (DATE '2020-01-01', 'a'), (DATE '2020-06-15', 'b'), (DATE '2021-01-01', 'c')"], "query": "SELECT tag FROM dw WHERE dt >= TIMESTAMP '2020-01-01 00:00:00' AND dt < DATE '2021-01-01' ORDER BY tag", "order_sensitive": True},
+    {"name": "where_date_varchar_column", "setup": ["CREATE TABLE dv(d DATE, s VARCHAR)", "INSERT INTO dv VALUES (DATE '2020-01-01', '2020-01-01'), (DATE '2020-01-02', '2020-01-03')"], "query": "SELECT d FROM dv WHERE d = s", "order_sensitive": True},
 ]
