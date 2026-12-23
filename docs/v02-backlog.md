@@ -4,7 +4,7 @@ Working queue for the parent. Update as items land.
 
 ## Queued fixes (v0.1 surface)
 
-- [ ] `functions/aggregate.blood` — `first(x)` must return the first row's value including
+- [x] `functions/aggregate.blood` — `first(x)` must return the first row's value including
   NULL (duckdb 1.4.0: `SELECT first(x)` over `(NULL),(NULL),(7),(NULL)` = NULL). Currently
   `AggState.step` skips NULL before the `First` arm. Also fix the wrong line in INTERFACES.md.
 - [ ] `exec/exec.blood` — wire `bd.functions.eval_scalar_typed(name, args, arg_types)` in the
