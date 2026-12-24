@@ -26,6 +26,7 @@ Usage:
   python3 tests/parity_v02.py --strict         # no known-2.0.1-delta allowance
 """
 import argparse
+import importlib
 import json
 import os
 import shutil
@@ -35,7 +36,7 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from cases_v02 import CASES_V02  # noqa: E402
+from cases_v02 import CASES_V02 as _BASE_CASES  # noqa: E402
 import parity  # noqa: E402
 from parity import (  # noqa: E402
     BLOODDUCK_BIN,
@@ -51,6 +52,19 @@ from parity import (  # noqa: E402
 )
 
 TMP_TOKEN = "{TMP}"
+
+# Wave golden cases: cases_w3 ... cases_w9 are appended after cases_v02 when
+# present, so each wave lane adds its own file without editing cases_v02.py.
+CASES_V02 = list(_BASE_CASES)
+for _wave in range(3, 10):
+    _modname = f"cases_w{_wave}"
+    try:
+        _mod = importlib.import_module(_modname)
+    except ModuleNotFoundError as _exc:
+        if _exc.name != _modname:
+            raise
+        continue
+    CASES_V02.extend(getattr(_mod, "CASES", []))
 
 
 # ---------------------------------------------------------------- case helpers
