@@ -139,3 +139,22 @@ extensions only help once planner/exec know them; performance work after the par
   vs MAX_PAGE_BYTES incl. Snappy length, footer row-group/chunk counts vs MAX_RG_ROWS and row
   total consistency); Vec/Column preallocations capped by ALLOC_HEAD/file length and grow.
   Robustness adds 6 fixture mutation sets + targeted huge page num_values mutations (133→177).
+- 2026-12-24: R4 temporal boundary formatting/validation (F1-F3). `format_timestamp` /
+  `civil_days_from_timestamp` floor-divide with truncating `/` + `%` adjustment (no
+  `micros - day_us + 1` or `days * day_us` overflow); `exec` duplicates removed and now calls
+  `bd.types.format_time` / `format_timestamp`; `format_date` zero-pads years < 1000 (probe:
+  DuckDB `0001-01-01`, `0999-12-31`, `10000-01-01`; i32 date min/max safe); `format_time`
+  accepts 24:00:00 endpoint. `TIME` range 0..=86_400_000_000 micros validated at
+  `into_column_value` + parquet scan (`Column.validate_temporal` in both scan paths), rejecting
+  negative/out-of-day (INT32 min, INT32 max, converted-only) with clean Conversion Error;
+  `TIMESTAMP` range `[-9223372022400000000, 9223372036854775806]` validated at the same boundary
+  returning `Conversion Error: Date out of range in timestamp conversion` for
+  ts_ms_neg_boundary (probe matches DuckDB 1.4.0; DuckDB rejects boundary with that text).
+  `parse_time_micros` accepts `24:00:00` and rejects `24:00:01`. New fixtures:
+  `ts_ms_min0001.parquet`, `ts_us_min0001.parquet`, `date_low_year.parquet` (added to
+  mutation smoke), `ts_ms_neg_boundary.parquet`, `convonly_tsms_neg_boundary.parquet`,
+  `time_ms_min.parquet`, `time_ms_max.parquet`, `convonly_time64ms_neg_boundary.parquet`
+  (targeted error checks). Types 43→45, exec 78→79; robustness 188→219; gates: check ok,
+  410 pass + 11 refusals, parity 128/128, v02 138/140 (known order-flaky), bench unchanged
+  (q6 0.09s/9.9MB, q6_group_by 0.12s/15.1MB). Storage note: direct `read_parquet` API still
+  returns raw out-of-range TIME/TIMESTAMP ints; SQL scans and column pushes validate.

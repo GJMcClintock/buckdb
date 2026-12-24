@@ -124,7 +124,8 @@ PARQUET_FIXTURES = ["plain.parquet", "decimal.parquet", "dict.parquet",
                     "typed.parquet", "gz.parquet", "ts.parquet",
                     "time32_ms.parquet", "time64_us.parquet", "time64_ns.parquet",
                     "v2_delta.parquet", "all_null.parquet", "zero_rows.parquet",
-                    "ts_ms_overflow.parquet"]
+                    "ts_ms_overflow.parquet", "ts_ms_min0001.parquet",
+                    "ts_us_min0001.parquet", "date_low_year.parquet"]
 CSV_FIXTURES = ["out.csv", "bom.csv", "crlf.csv"]
 MUTATIONS = ["trunc_quarter", "trunc_64b", "flip_mid", "flip_head", "append_junk",
              "random_junk", "empty"]
@@ -393,6 +394,39 @@ def targeted_v2_checks(checks, tmpdir):
     return len(muts)
 
 
+def targeted_temporal_checks(checks):
+    """Boundary TIME/TIMESTAMP/DATE formatting and clean range rejection."""
+    n = 0
+    def add(name, kind, sql, expect=None):
+        c = {"name": name, "kind": kind, "sql": sql}
+        if expect is not None:
+            c["expect"] = expect
+        checks.append(c)
+    for fname, expect in (
+        ("ts_ms_min0001.parquet", [["0001-01-01 00:00:00"]]),
+        ("ts_us_min0001.parquet", [["0001-01-01 00:00:00"]]),
+        ("date_low_year.parquet", [["0001-01-01"], ["0999-12-31"]]),
+    ):
+        add(f"targeted_low_year_{fname}", "value",
+            f"SELECT * FROM read_parquet('{os.path.join(FIXTURES, fname)}')", expect)
+        n += 1
+    add("targeted_low_year_literals_csv", "value",
+        "SELECT DATE '0001-01-01', DATE '0999-12-31', "
+        "TIMESTAMP '0001-01-01 00:00:00', TIMESTAMP '0999-12-31 23:59:59.999'",
+        [["0001-01-01", "0999-12-31", "0001-01-01 00:00:00",
+          "0999-12-31 23:59:59.999"]])
+    n += 1
+    add("targeted_time_2400", "value", "SELECT TIME '24:00:00'", [["24:00:00"]])
+    n += 1
+    for fname in ("ts_ms_neg_boundary.parquet", "convonly_tsms_neg_boundary.parquet",
+                  "time_ms_min.parquet", "time_ms_max.parquet",
+                  "convonly_time64ms_neg_boundary.parquet"):
+        add(f"targeted_temporal_error_{fname}", "error",
+            f"SELECT * FROM read_parquet('{os.path.join(FIXTURES, fname)}')")
+        n += 1
+    return n
+
+
 def targeted_arith_checks(checks, tmpdir):
     """Crafted integer-overflow values: clean DbError, no trap."""
     ts_path = os.path.join(FIXTURES, "ts_ms_overflow.parquet")
@@ -452,6 +486,7 @@ def expand_file_checks(checks, tmpdir):
             n_smoke += 1
     n_smoke += targeted_v2_checks(checks, tmpdir)
     n_smoke += targeted_arith_checks(checks, tmpdir)
+    n_smoke += targeted_temporal_checks(checks)
     for i, sql in enumerate(MALFORMED_SQL):
         checks.append({"name": f"smoke_sql_{i:02d}", "kind": "clean", "sql": sql})
     return n_finding, n_smoke

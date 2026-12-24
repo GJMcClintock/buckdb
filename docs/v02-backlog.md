@@ -259,3 +259,24 @@ are still fully decoded, just faster); TIME(NANOS) and logicalType-only non-TIME
   preallocations from header/footer counts are capped (`ALLOC_HEAD`/file length) and grow.
   Robustness adds the 6 new fixtures to mutation smoke (42 mutations) and targeted huge
   `num_values` V2 header mutations (`nv+1`, `1e12`), 133→177 checks.
+- **R4 temporal boundary formatting/validation (F1-F3)**: `format_timestamp` /
+  `civil_days_from_timestamp` now floor-divide via truncating `/` + `%` remainder adjustment
+  (no `micros - day_us + 1` or `days * day_us` overflow at i64 microsecond bounds); duplicated
+  format helpers in `exec/exec.blood` removed in favor of `bd.types.format_*`. `format_date`
+  zero-pads years < 1000 (`0001-01-01`, `0999-12-31`; >= 1000 unchanged; i32 date bounds safe);
+  `format_time` renders the 24:00:00 endpoint. `TIME` is validated to
+  0..=86_400_000_000 micros at `into_column_value` and parquet scans
+  (`Column.validate_temporal`, both scan paths), rejecting negative/out-of-day values cleanly;
+  `TIMESTAMP` validates DuckDB's finite range `[-9223372022400000000, 9223372036854775806]`
+  with Conversion Error `Date out of range in timestamp conversion` (matches DuckDB probe on
+  `ts_ms_neg_boundary`); `parse_time_micros` accepts `24:00:00` and rejects `24:00:01`.
+  DuckDB probes: `0001-01-01`/`0999-12-31` zero-padded, ts_ms/ts_us min0001 render year 1,
+  TIME negative/out-of-day errors (DuckDB internal errors; we return clean Conversion Error),
+  TIME '24:00:00' accepted/displayed. New fixtures: `ts_ms_min0001.parquet`,
+  `ts_us_min0001.parquet`, `date_low_year.parquet` (clean, added to mutation smoke),
+  `ts_ms_neg_boundary.parquet`, `convonly_tsms_neg_boundary.parquet`, `time_ms_min.parquet`,
+  `time_ms_max.parquet`, `convonly_time64ms_neg_boundary.parquet` (targeted clean-error checks).
+  Tests: types 43→45, exec 78→79 (124 combined); robustness 188→219. Gates: check ok; full
+  `blood test` 410 pass + 11 expected bux native-link refusals; parity 128/128; parity_v02
+  138/140 (known order-flaky string_agg/rollup); bench q6 0.09s/9.9MB, q6_group_by
+  0.12s/15.1MB unchanged.
