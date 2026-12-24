@@ -125,7 +125,8 @@ PARQUET_FIXTURES = ["plain.parquet", "decimal.parquet", "dict.parquet",
                     "time32_ms.parquet", "time64_us.parquet", "time64_ns.parquet",
                     "v2_delta.parquet", "all_null.parquet", "zero_rows.parquet",
                     "ts_ms_overflow.parquet", "ts_ms_min0001.parquet",
-                    "ts_us_min0001.parquet", "date_low_year.parquet"]
+                    "ts_us_min0001.parquet", "date_low_year.parquet",
+                    "date_bounds.parquet"]
 CSV_FIXTURES = ["out.csv", "bom.csv", "crlf.csv"]
 MUTATIONS = ["trunc_quarter", "trunc_64b", "flip_mid", "flip_head", "append_junk",
              "random_junk", "empty"]
@@ -423,6 +424,41 @@ def targeted_temporal_checks(checks):
                   "convonly_time64ms_neg_boundary.parquet"):
         add(f"targeted_temporal_error_{fname}", "error",
             f"SELECT * FROM read_parquet('{os.path.join(FIXTURES, fname)}')")
+        n += 1
+    add("targeted_cast_ts_time_negative", "value",
+        "SELECT CAST(make_timestamp(-9223372036854775000) AS TIME), "
+        "CAST(make_timestamp(-1) AS TIME), CAST(make_timestamp(-86400000001) AS TIME), "
+        "CAST(make_timestamp(-9223372036854775808) AS TIME), "
+        "CAST(make_timestamp(-9223372022400000000) AS TIME)",
+        [["19:59:05.225", "23:59:59.999999", "23:59:59.999999",
+          "19:59:05.224192", "00:00:00"]])
+    n += 1
+    add("targeted_cast_ts_date_negative", "value",
+        "SELECT CAST(make_timestamp(-1) AS DATE), "
+        "CAST(make_timestamp(-86400000001) AS DATE), "
+        "CAST(make_timestamp(-9223372022400000000) AS DATE)",
+        [["1969-12-31", "1969-12-30", "-290308-12-22"]])
+    n += 1
+    add("targeted_time_trailing_dot", "value",
+        "SELECT CAST('00:00:00.' AS TIME)", [["00:00:00"]])
+    n += 1
+    for name, sql in (
+        ("date_upper_bound_parse", "SELECT CAST('5881580-07-11' AS DATE)"),
+        ("date_bound_to_timestamp", "SELECT CAST(CAST('5881580-07-11' AS DATE) AS TIMESTAMP)"),
+        ("make_date_lower_bound_to_timestamp",
+         "SELECT CAST(make_date(-5877641, 6, 23) AS TIMESTAMP)"),
+        ("date_to_timestamp_upper_bound",
+         "SELECT CAST(DATE '294247-01-11' AS TIMESTAMP)"),
+        ("time_negative_sign", "SELECT CAST('-00:00:01' AS TIME)"),
+        ("time_plus_sign", "SELECT CAST('+01:00:00' AS TIME)"),
+        ("timestamp_extreme_year_literal",
+         "SELECT TIMESTAMP '300000-01-01 00:00:00'"),
+        ("timestamp_extreme_year_cast",
+         "SELECT CAST('300000-01-01 00:00:00' AS TIMESTAMP)"),
+        ("date_bounds_parquet_cast_timestamp",
+         f"SELECT CAST(d AS TIMESTAMP) FROM read_parquet('{os.path.join(FIXTURES, 'date_bounds.parquet')}')"),
+    ):
+        add(f"targeted_temporal_{name}", "error", sql)
         n += 1
     return n
 

@@ -280,3 +280,15 @@ are still fully decoded, just faster); TIME(NANOS) and logicalType-only non-TIME
   `blood test` 410 pass + 11 expected bux native-link refusals; parity 128/128; parity_v02
   138/140 (known order-flaky string_agg/rollup); bench q6 0.09s/9.9MB, q6_group_by
   0.12s/15.1MB unchanged.
+- **R4 follow-up temporal cast traps**: `cast_value_from` DATE→TIMESTAMP guards date days
+  ±106_751_991 before multiply (clean Conversion Error for out-of-timestamp dates; DuckDB
+  probes reject `CAST('5881580-07-11' AS DATE)` at date parse and date range is i32 days
+  excluding min/max, enforced in `parse_date_days`); TIMESTAMP→TIME uses overflow-safe floor
+  remainder (matches DuckDB `-1`→23:59:59.999999, `-9223372036854775000`→19:59:05.225, i64
+  min→19:59:05.224192); `parse_timestamp_micros` bounds checked (year 300000 clean Conversion
+  Error; `294247-01-10 04:00:54.775806` max accepted, `.775807` rejected); `parse_time_micros`
+  rejects `+`/`-` signs and accepts trailing dot. Fixture `date_bounds.parquet` (date32 INT32
+  min/max) added to mutation smoke with targeted cast-to-timestamp error. Tests: exec 79→80
+  (125 combined with types 45), robustness 219→238; gates: check ok, 411 pass + 11 refusals,
+  parity 128/128, v02 138/140 (known order-flaky), bench q6 0.09s/9.9MB, q6_group_by
+  0.13s/15.0MB unchanged.

@@ -158,3 +158,18 @@ extensions only help once planner/exec know them; performance work after the par
   410 pass + 11 refusals, parity 128/128, v02 138/140 (known order-flaky), bench unchanged
   (q6 0.09s/9.9MB, q6_group_by 0.12s/15.1MB). Storage note: direct `read_parquet` API still
   returns raw out-of-range TIME/TIMESTAMP ints; SQL scans and column pushes validate.
+- 2026-12-24: R4 follow-up temporal cast overflow traps. `cast_value_from` DATE→TIMESTAMP checks
+  days within ±106_751_991 before multiply and returns clean `Conversion Error: Date out of range
+  in timestamp conversion` (probe: DuckDB rejects CAST('5881580-07-11' AS DATE) at DATE parse,
+  DATE range is i32 days excluding min/max; `parse_date_days` now enforces it). TIMESTAMP→TIME
+  uses floor remainder `x % day_us` + negative adjustment matching DuckDB probes (`-1` / `-1
+  day - 1 us` → `23:59:59.999999`, `-9223372036854775000` → `19:59:05.225`, i64 min →
+  `19:59:05.224192`, finite min → `00:00:00`); TIMESTAMP→DATE unchanged floor-divide. Checked
+  `parse_timestamp_micros` days product/add range (year 300000 literal/cast clean Conversion
+  Error instead of trap; `294247-01-10 04:00:54.775806` accepted, `.775807` rejected).
+  `parse_time_micros` rejects `-`/`+` signs (DuckDB rejects `-00:00:01`, `+01:00:00`) and
+  accepts trailing dot `00:00:00.`. New fixture `date_bounds.parquet` (date32 INT32 min/max,
+  445 bytes) added to mutation smoke + targeted cast-to-timestamp error case; tests exec
+  79→80 (125 with types 45), robustness 219→238; gates: check ok, 411 pass + 11 refusals,
+  parity 128/128, v02 138/140 (known order-flaky), bench q6 0.09s/9.9MB, q6_group_by
+  0.13s/15.0MB unchanged.
