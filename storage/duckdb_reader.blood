@@ -1,0 +1,1035 @@
+/// DuckDB .duckdb table reader: table metadata, row groups, Uncompressed/Constant segments.
+/// Decodes into bd.types.Table; any other compression/type fails with DbError.NotImplemented.
+namespace bd.storage
+
+@derive(Copy, Eq)
+priv enum Phys {
+    PBool
+    PI8
+    PI16
+    PI32
+    PI64
+    PU8
+    PU16
+    PU32
+    PU64
+    PF32
+    PF64
+    PI128
+    PVarchar
+    PBase
+}
+
+priv fn dck_phys_of(col: DckColumn) -> Phys {
+    match col.tid {
+        10 => Phys.PBool
+        11 => Phys.PI8
+        12 => Phys.PI16
+        13 => Phys.PI32
+        14 => Phys.PI64
+        28 => Phys.PU8
+        29 => Phys.PU16
+        30 => Phys.PU32
+        31 => Phys.PU64
+        22 => Phys.PF32
+        23 => Phys.PF64
+        21 => if col.width <= 4 { Phys.PI16 } else if col.width <= 9 { Phys.PI32 } else if col.width <= 18 { Phys.PI64 } else { Phys.PI128 }
+        15 => Phys.PI32
+        16 => Phys.PI64
+        19 => Phys.PI64
+        24 => Phys.PVarchar
+        25 => Phys.PVarchar
+        26 => Phys.PVarchar
+        49 => Phys.PI128
+        50 => Phys.PI128
+        54 => Phys.PI128
+        _ => Phys.PBase
+    }
+}
+
+priv fn dck_map_type(col: DckColumn) -> bd.types.LogicalType fails { bd.types.DbError } {
+    match col.tid {
+        10 => bd.types.LogicalType.Boolean,
+        11 => bd.types.LogicalType.TinyInt,
+        12 => bd.types.LogicalType.SmallInt,
+        13 => bd.types.LogicalType.Integer,
+        14 => bd.types.LogicalType.BigInt,
+        28 => bd.types.LogicalType.UTinyInt,
+        29 => bd.types.LogicalType.USmallInt,
+        30 => bd.types.LogicalType.UInteger,
+        31 => bd.types.LogicalType.UBigInt,
+        22 => bd.types.LogicalType.Float,
+        23 => bd.types.LogicalType.Double,
+        21 => {
+            if col.width == 0 || col.width > 38 {
+                fail dck_err("DECIMAL width ${col.width} is out of range")
+            }
+            if col.scale > col.width {
+                fail dck_err("DECIMAL scale ${col.scale} exceeds width ${col.width}")
+            }
+            bd.types.LogicalType.Decimal { width: col.width.to_u8(), scale: col.scale.to_u8() }
+        }
+        24 => bd.types.LogicalType.Varchar,
+        25 => bd.types.LogicalType.Varchar,
+        26 => bd.types.LogicalType.Blob,
+        15 => bd.types.LogicalType.Date,
+        16 => bd.types.LogicalType.Time,
+        19 => bd.types.LogicalType.Timestamp,
+        27 => bd.types.LogicalType.Interval,
+        54 => bd.types.LogicalType.Uuid,
+        _ => fail dck_unimpl("logical type ${dck_type_name(col.tid)} is not supported")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compression names.
+
+priv fn dck_comp_name(id: u64) -> str {
+    match id {
+        0 => "AUTO"
+        1 => "UNCOMPRESSED"
+        2 => "CONSTANT"
+        3 => "RLE"
+        4 => "DICTIONARY"
+        5 => "PFOR_DELTA"
+        6 => "BITPACKING"
+        7 => "FSST"
+        8 => "CHIMP"
+        9 => "PATAS"
+        10 => "ALP"
+        11 => "ALPRD"
+        12 => "ZSTD"
+        13 => "ROARING"
+        14 => "EMPTY_VALIDITY"
+        15 => "DICT_FSST"
+        _ => "COMPRESSION_$id"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Table statistics (skipped after parsing) and distinct/HLL/sampling state.
+
+priv fn dck_skip_hll(buf: [u8], mut c: DckCur) fails { bd.types.DbError } {
+    loop {
+        let f: u64 = dck_u16(buf, mut c)?
+        if f == DCK_TERMINATOR {
+            return
+        }
+        if f == 100 {
+            let _ = dck_var(buf, mut c)?
+        } else if f == 101 {
+            dck_skip_bytes(buf, mut c)?
+        } else {
+            fail dck_err("HyperLogLog: unexpected field $f")
+        }
+    }
+}
+
+priv fn dck_skip_distinct(buf: [u8], mut c: DckCur) fails { bd.types.DbError } {
+    loop {
+        let f: u64 = dck_u16(buf, mut c)?
+        if f == DCK_TERMINATOR {
+            return
+        }
+        if f == 100 || f == 101 {
+            let _ = dck_var(buf, mut c)?
+        } else if f == 102 {
+            let present: u64 = dck_u8(buf, mut c)?
+            if present != 0 {
+                dck_skip_hll(buf, mut c)?
+            }
+        } else {
+            fail dck_err("DistinctStatistics: unexpected field $f")
+        }
+    }
+}
+
+priv fn dck_skip_base_reservoir(buf: [u8], mut c: DckCur) fails { bd.types.DbError } {
+    loop {
+        let f: u64 = dck_u16(buf, mut c)?
+        if f == DCK_TERMINATOR {
+            return
+        }
+        if f == 100 {
+            let _ = dck_var(buf, mut c)?
+        } else if f == 101 {
+            dck_need(buf, c, 8)?
+            c.p += 8
+        } else if f == 102 || f == 103 {
+            let _ = dck_var(buf, mut c)?
+        } else {
+            fail dck_err("BaseReservoirSampling: unexpected field $f")
+        }
+    }
+}
+
+priv fn dck_skip_blocking_sample(buf: [u8], mut c: DckCur) fails { bd.types.DbError } {
+    let sample_type: u64 = 0
+    loop {
+        let f: u64 = dck_u16(buf, mut c)?
+        if f == DCK_TERMINATOR {
+            return
+        }
+        if f == 100 {
+            let present: u64 = dck_u8(buf, mut c)?
+            if present != 0 {
+                dck_skip_base_reservoir(buf, mut c)?
+            }
+        } else if f == 101 {
+            sample_type = dck_var(buf, mut c)?
+        } else if f == 102 {
+            let _ = dck_u8(buf, mut c)?
+        } else if f == 200 {
+            if sample_type == 1 {
+                let _ = dck_var(buf, mut c)?
+            } else {
+                dck_need(buf, c, 8)?
+                c.p += 8
+            }
+        } else if f == 201 {
+            let present: u64 = dck_u8(buf, mut c)?
+            if present != 0 {
+                fail dck_unimpl("ReservoirChunk sampling state is not supported")
+            }
+        } else {
+            fail dck_err("BlockingSample: unexpected field $f")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BaseStatistics / type stats.
+
+@derive(Copy)
+priv enum StatVal {
+    SBool(bool)
+    SInt(i64)
+    SUInt(u64)
+    SDouble(f64)
+}
+
+@derive(Copy)
+priv struct DckBaseStats {
+    has_null: bool
+    has_no_null: bool
+    min: Option<StatVal>
+}
+
+priv fn dck_opt_none() -> Option<StatVal> {
+    .None
+}
+
+priv fn dck_read_stat_value(buf: [u8], mut c: DckCur, phys: Phys) -> Option<StatVal> fails { bd.types.DbError } {
+    if phys is Phys.PBool {
+        return .Some(StatVal.SBool(dck_u8(buf, mut c)? != 0))
+    }
+    if phys is Phys.PI8 || phys is Phys.PI16 || phys is Phys.PI32 || phys is Phys.PI64 {
+        return .Some(StatVal.SInt(dck_svar(buf, mut c)?))
+    }
+    if phys is Phys.PU8 || phys is Phys.PU16 || phys is Phys.PU32 || phys is Phys.PU64 {
+        return .Some(StatVal.SUInt(dck_var(buf, mut c)?))
+    }
+    if phys is Phys.PF32 {
+        dck_need(buf, c, 4)?
+        let bits: u32 = std.bytes.load_u32_le(buf, c.p)
+        c.p += 4
+        let v: f32 = std.f32.from_bits(bits)
+        return .Some(StatVal.SDouble(v.to_f64()))
+    }
+    if phys is Phys.PF64 {
+        dck_need(buf, c, 8)?
+        let bits: u64 = std.bytes.load_u64_le(buf, c.p)
+        c.p += 8
+        return .Some(StatVal.SDouble(std.f64.from_bits(bits)))
+    }
+    if phys is Phys.PI128 {
+        let _ = dck_svar(buf, mut c)?
+        let _ = dck_var(buf, mut c)?
+        return .None
+    }
+    fail dck_err("invalid physical type in numeric statistics")
+}
+
+/// One NumericStatsValue object: field 100 has_value, optional field 101 value.
+priv fn dck_parse_stats_value(buf: [u8], mut c: DckCur, phys: Phys) -> Option<StatVal> fails { bd.types.DbError } {
+    let has_value = false
+    let val: Option<StatVal> = dck_opt_none()
+    loop {
+        let f: u64 = dck_u16(buf, mut c)?
+        if f == DCK_TERMINATOR {
+            if has_value {
+                return val
+            }
+            return .None
+        }
+        if f == 100 {
+            has_value = dck_u8(buf, mut c)? != 0
+        } else if f == 101 {
+            val = dck_read_stat_value(buf, mut c, phys)?
+        } else {
+            fail dck_err("NumericStatsValue: unexpected field $f")
+        }
+    }
+}
+
+/// type_stats object; returns the minimum value when it has one.
+priv fn dck_parse_type_stats(buf: [u8], mut c: DckCur, phys: Phys) -> Option<StatVal> fails { bd.types.DbError } {
+    if phys is Phys.PBase {
+        loop {
+            let f: u64 = dck_u16(buf, mut c)?
+            if f == DCK_TERMINATOR {
+                return .None
+            }
+            fail dck_err("base type_stats: unexpected field $f")
+        }
+    }
+    if phys is Phys.PVarchar {
+        loop {
+            let f: u64 = dck_u16(buf, mut c)?
+            if f == DCK_TERMINATOR {
+                return .None
+            }
+            if f == 200 || f == 201 {
+                dck_skip_bytes(buf, mut c)?
+            } else if f == 202 || f == 203 {
+                let _ = dck_u8(buf, mut c)?
+            } else if f == 204 {
+                let _ = dck_var(buf, mut c)?
+            } else {
+                fail dck_err("string type_stats: unexpected field $f")
+            }
+        }
+    }
+    let mn: Option<StatVal> = dck_opt_none()
+    loop {
+        let f: u64 = dck_u16(buf, mut c)?
+        if f == DCK_TERMINATOR {
+            return mn
+        }
+        if f == 200 {
+            mn = dck_parse_stats_value(buf, mut c, phys)?
+        } else if f == 201 {
+            let _ = dck_parse_stats_value(buf, mut c, phys)?
+        } else {
+            fail dck_err("numeric type_stats: unexpected field $f")
+        }
+    }
+}
+
+priv fn dck_parse_base_stats(buf: [u8], mut c: DckCur, phys: Phys) -> DckBaseStats fails { bd.types.DbError } {
+    let has_null = false
+    let has_no_null = false
+    let mn: Option<StatVal> = dck_opt_none()
+    loop {
+        let f: u64 = dck_u16(buf, mut c)?
+        if f == DCK_TERMINATOR {
+            return DckBaseStats { has_null: has_null, has_no_null: has_no_null, min: mn }
+        }
+        if f == 100 {
+            has_null = dck_u8(buf, mut c)? != 0
+        } else if f == 101 {
+            has_no_null = dck_u8(buf, mut c)? != 0
+        } else if f == 102 {
+            let _ = dck_var(buf, mut c)?
+        } else if f == 103 {
+            mn = dck_parse_type_stats(buf, mut c, phys)?
+        } else {
+            fail dck_err("BaseStatistics: unexpected field $f")
+        }
+    }
+}
+
+/// TableStatistics: field 100 column stats list, optional field 101 table_sample.
+priv fn dck_skip_table_stats(buf: [u8], mut c: DckCur, cols: Vec<DckColumn>) fails { bd.types.DbError } {
+    let f: u64 = dck_u16(buf, mut c)?
+    if f != 100 {
+        fail dck_err("TableStatistics: expected field 100, got $f")
+    }
+    let n: u64 = dck_var(buf, mut c)?
+    if n != cols.len() {
+        fail dck_err("table statistics column count $n != catalog column count ${cols.len()}")
+    }
+    for i in 0..n {
+        let present: u64 = dck_u8(buf, mut c)?
+        if present == 0 {
+            fail dck_err("null column statistics are not supported")
+        }
+        let phys: Phys = dck_phys_of(cols[i])
+        loop {
+            let cf: u64 = dck_u16(buf, mut c)?
+            if cf == DCK_TERMINATOR {
+                break
+            }
+            if cf == 100 {
+                let _ = dck_parse_base_stats(buf, mut c, phys)?
+            } else if cf == 101 {
+                let dpresent: u64 = dck_u8(buf, mut c)?
+                if dpresent != 0 {
+                    dck_skip_distinct(buf, mut c)?
+                }
+            } else {
+                fail dck_err("ColumnStatistics: unexpected field $cf")
+            }
+        }
+    }
+    loop {
+        let tf: u64 = dck_u16(buf, mut c)?
+        if tf == DCK_TERMINATOR {
+            return
+        }
+        if tf == 101 {
+            let present: u64 = dck_u8(buf, mut c)?
+            if present != 0 {
+                dck_skip_blocking_sample(buf, mut c)?
+            }
+        } else {
+            fail dck_err("TableStatistics: unexpected field $tf")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Row groups, PersistentColumnData, DataPointer.
+
+@derive(Copy)
+priv struct DckDataPtr {
+    row_start: u64
+    tuple_count: u64
+    block_id: i64
+    offset: u64
+    comp: u64
+    stats: DckBaseStats
+}
+
+priv struct DckPcd {
+    main: Vec<DckDataPtr>
+    validity: Vec<DckDataPtr>
+    has_validity: bool
+}
+
+priv struct DckRowGroup {
+    row_start: u64
+    tuple_count: u64
+    data_ptrs: Vec<DckMetaPtr>
+}
+
+priv fn dck_skip_string_segment_state(buf: [u8], mut c: DckCur) fails { bd.types.DbError } {
+    loop {
+        let f: u64 = dck_u16(buf, mut c)?
+        if f == DCK_TERMINATOR {
+            return
+        }
+        if f == 1 {
+            let n: u64 = dck_var(buf, mut c)?
+            for _ in 0..n {
+                let _ = dck_svar(buf, mut c)?
+            }
+        } else {
+            fail dck_unimpl("string segment_state field $f is not supported")
+        }
+    }
+}
+
+priv fn dck_parse_data_ptr(buf: [u8], mut c: DckCur, phys: Phys) -> DckDataPtr fails { bd.types.DbError } {
+    let row_start: u64 = 0
+    let tuple_count: u64 = 0
+    let block_id: i64 = -1
+    let offset: u64 = 0
+    let comp: u64 = 0
+    let got_comp = false
+    let stats: DckBaseStats = DckBaseStats { has_null: false, has_no_null: false, min: dck_opt_none() }
+    loop {
+        let f: u64 = dck_u16(buf, mut c)?
+        if f == DCK_TERMINATOR {
+            if !got_comp {
+                fail dck_err("DataPointer missing compression_type")
+            }
+            return DckDataPtr {
+                row_start: row_start,
+                tuple_count: tuple_count,
+                block_id: block_id,
+                offset: offset,
+                comp: comp,
+                stats: stats
+            }
+        }
+        if f == 100 {
+            row_start = dck_var(buf, mut c)?
+        } else if f == 101 {
+            tuple_count = dck_var(buf, mut c)?
+        } else if f == 102 {
+            let (bid, off) = dck_parse_block_ptr(buf, mut c)?
+            block_id = bid
+            offset = off
+        } else if f == 103 {
+            comp = dck_var(buf, mut c)?
+            got_comp = true
+        } else if f == 104 {
+            stats = dck_parse_base_stats(buf, mut c, phys)?
+        } else if f == 105 {
+            let present: u64 = dck_u8(buf, mut c)?
+            if present != 0 {
+                if comp == 1 && phys is Phys.PVarchar {
+                    dck_skip_string_segment_state(buf, mut c)?
+                } else {
+                    fail dck_unimpl("DataPointer segment_state is not supported")
+                }
+            }
+        } else {
+            fail dck_err("DataPointer: unexpected field $f")
+        }
+    }
+}
+
+/// The validity child of a PersistentColumnData (BIT physical type).
+priv fn dck_parse_validity_child(buf: [u8], mut c: DckCur) -> Vec<DckDataPtr> fails { bd.types.DbError } {
+    let out: Vec<DckDataPtr> = Vec.new()
+    loop {
+        let f: u64 = dck_u16(buf, mut c)?
+        if f == DCK_TERMINATOR {
+            return out
+        }
+        if f == 100 {
+            let n: u64 = dck_var(buf, mut c)?
+            for _ in 0..n {
+                let dp = dck_parse_data_ptr(buf, mut c, Phys.PBase)?
+                out.push(move dp)
+            }
+        } else if f == 101 {
+            fail dck_unimpl("nested validity children are not supported")
+        } else if f == 102 {
+            fail dck_unimpl("nested column children (LIST/ARRAY/STRUCT) are not supported")
+        } else {
+            fail dck_err("PersistentColumnData: unexpected field $f")
+        }
+    }
+}
+
+priv fn dck_parse_pcd(buf: [u8], mut c: DckCur, phys: Phys) -> DckPcd fails { bd.types.DbError } {
+    let main: Vec<DckDataPtr> = Vec.new()
+    let validity: Vec<DckDataPtr> = Vec.new()
+    let has_validity = false
+    loop {
+        let f: u64 = dck_u16(buf, mut c)?
+        if f == DCK_TERMINATOR {
+            return DckPcd { main: main, validity: validity, has_validity: has_validity }
+        }
+        if f == 100 {
+            let n: u64 = dck_var(buf, mut c)?
+            for _ in 0..n {
+                let dp = dck_parse_data_ptr(buf, mut c, phys)?
+                main.push(move dp)
+            }
+        } else if f == 101 {
+            validity = dck_parse_validity_child(buf, mut c)?
+            has_validity = true
+        } else if f == 102 {
+            fail dck_unimpl("nested column children (LIST/ARRAY/STRUCT) are not supported")
+        } else {
+            fail dck_err("PersistentColumnData: unexpected field $f")
+        }
+    }
+}
+
+priv fn dck_parse_row_group(buf: [u8], mut c: DckCur) -> DckRowGroup fails { bd.types.DbError } {
+    let row_start: u64 = 0
+    let tuple_count: u64 = 0
+    let data_ptrs: Vec<DckMetaPtr> = Vec.new()
+    loop {
+        let f: u64 = dck_u16(buf, mut c)?
+        if f == DCK_TERMINATOR {
+            return DckRowGroup { row_start: row_start, tuple_count: tuple_count, data_ptrs: data_ptrs }
+        }
+        if f == 100 {
+            row_start = dck_var(buf, mut c)?
+        } else if f == 101 {
+            tuple_count = dck_var(buf, mut c)?
+        } else if f == 102 {
+            let n: u64 = dck_var(buf, mut c)?
+            for _ in 0..n {
+                let mp = dck_parse_mbp(buf, mut c)?
+                data_ptrs.push(move mp)
+            }
+        } else if f == 103 {
+            let n: u64 = dck_var(buf, mut c)?
+            if n != 0 {
+                fail dck_unimpl("row group delete pointers (deletes/MVCC) are not supported")
+            }
+        } else if f == 104 {
+            let _ = dck_u8(buf, mut c)?
+        } else if f == 105 {
+            let n: u64 = dck_var(buf, mut c)?
+            for _ in 0..n {
+                let _ = dck_var(buf, mut c)?
+            }
+        } else {
+            fail dck_err("RowGroup: unexpected field $f")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Segment decoding: Uncompressed, Constant, validity bitsets.
+
+priv fn dck_string_value(bytes: [u8], ty: bd.types.LogicalType) -> bd.types.Value fails { bd.types.DbError } {
+    if ty is bd.types.LogicalType.Blob {
+        let out: Vec<u8> = Vec.new()
+        out.push_bytes(bytes)
+        return bd.types.Value.Blob(out)
+    }
+    if !std.bytes.is_valid_utf8(bytes) {
+        fail dck_err("invalid UTF-8 in VARCHAR value")
+    }
+    bd.types.Value.Text(std.text.from_utf8_lossy(bytes))
+}
+
+priv fn dck_fixed_width(ty: bd.types.LogicalType) -> u64 fails { bd.types.DbError } {
+    match ty {
+        .Boolean | .TinyInt | .UTinyInt => 1,
+        .SmallInt | .USmallInt => 2,
+        .Integer | .UInteger | .Date | .Float => 4,
+        .BigInt | .UBigInt | .Time | .Timestamp | .Double => 8,
+        .Decimal { width, .. } => {
+            if width <= 4 {
+                2
+            } else if width <= 9 {
+                4
+            } else if width <= 18 {
+                8
+            } else {
+                fail dck_unimpl("DECIMAL width $width is not supported")
+            }
+        }
+        _ => fail dck_unimpl("type ${ty.name()} is not supported")
+    }
+}
+
+priv fn dck_decode_fixed_uncompressed(data: [u8], db: DckDb, dp: DckDataPtr, ty: bd.types.LogicalType) -> Vec<bd.types.Value> fails { bd.types.DbError } {
+    let count: u64 = dp.tuple_count
+    let (start, end) = dck_block_span(data.len(), db.alloc, dp.block_id)?
+    let plen: u64 = end - start
+    if dp.offset > plen {
+        fail dck_err("data pointer offset out of block bounds")
+    }
+    let base: u64 = dp.offset
+    let width: u64 = dck_fixed_width(ty)?
+    if count > (plen - base) / width {
+        fail dck_err("uncompressed segment out of block bounds")
+    }
+    let out: Vec<bd.types.Value> = Vec.new()
+    for i in 0..count {
+        let at: u64 = start + base + i * width
+        match ty {
+            .Boolean => out.push(bd.types.Value.Bool(data[at] != 0)),
+            .TinyInt => {
+                let b: i64 = data[at].to_i64()
+                out.push(bd.types.Value.Int(if b >= 128 { b - 256 } else { b }))
+            }
+            .SmallInt => out.push(bd.types.Value.Int(std.bytes.load_i16_le(data, at).to_i64())),
+            .Integer => out.push(bd.types.Value.Int(std.bytes.load_i32_le(data, at).to_i64())),
+            .BigInt => out.push(bd.types.Value.Int(std.bytes.load_i64_le(data, at))),
+            .UTinyInt => out.push(bd.types.Value.UInt(data[at].to_u64())),
+            .USmallInt => out.push(bd.types.Value.UInt(std.bytes.load_u16_le(data, at).to_u64())),
+            .UInteger => out.push(bd.types.Value.UInt(std.bytes.load_u32_le(data, at).to_u64())),
+            .UBigInt => out.push(bd.types.Value.UInt(std.bytes.load_u64_le(data, at))),
+            .Float => {
+                let v: f32 = std.f32.from_bits(std.bytes.load_u32_le(data, at))
+                out.push(bd.types.Value.Double(v.to_f64()))
+            }
+            .Double => out.push(bd.types.Value.Double(std.f64.from_bits(std.bytes.load_u64_le(data, at)))),
+            .Decimal { scale, .. } => {
+                let v: i64 = if width == 2 {
+                    std.bytes.load_i16_le(data, at).to_i64()
+                } else if width == 4 {
+                    std.bytes.load_i32_le(data, at).to_i64()
+                } else {
+                    std.bytes.load_i64_le(data, at)
+                }
+                out.push(bd.types.Value.Decimal { value: v, scale: scale })
+            }
+            .Date => out.push(bd.types.Value.Int(std.bytes.load_i32_le(data, at).to_i64())),
+            .Time => out.push(bd.types.Value.Int(std.bytes.load_i64_le(data, at))),
+            .Timestamp => out.push(bd.types.Value.Int(std.bytes.load_i64_le(data, at))),
+            _ => fail dck_unimpl("type ${ty.name()} is not supported")
+        }
+    }
+    out
+}
+
+/// Read a variable-length overflow string starting at (block_id, offset): u32 length + bytes,
+/// continuing across chained blocks (8-byte next-block id trailer at each block payload end).
+priv fn dck_read_overflow_string(data: [u8], db: DckDb, block_id: i64, offset: u64) -> Vec<u8> fails { bd.types.DbError } {
+    let (s0, e0) = dck_block_span(data.len(), db.alloc, block_id)?
+    let blen0: u64 = e0 - s0
+    if blen0 < 8 || offset > blen0 || blen0 - offset < 4 {
+        fail dck_err("overflow string length out of block bounds")
+    }
+    let sl: u64 = std.bytes.load_u32_le(data, s0 + offset).to_u64()
+    if sl > data.len() {
+        fail dck_err("overflow string length exceeds file size")
+    }
+    let out: Vec<u8> = Vec.new()
+    let left: u64 = sl
+    let cur_block: i64 = block_id
+    let cur_pos: u64 = offset + 4
+    let hops: u64 = 0
+    let max_hops: u64 = data.len() / db.alloc + 1
+    loop {
+        if hops > max_hops {
+            fail dck_err("overflow string block chain cycle")
+        }
+        hops += 1
+        let (s, e) = dck_block_span(data.len(), db.alloc, cur_block)?
+        let blen: u64 = e - s
+        if blen < 8 || cur_pos > blen - 8 {
+            fail dck_err("overflow string offset out of block payload")
+        }
+        let avail: u64 = (blen - 8) - cur_pos
+        let take: u64 = if left < avail { left } else { avail }
+        if take > 0 {
+            let chunk: [u8] = data[s + cur_pos..s + cur_pos + take]
+            out.push_bytes(chunk)
+        }
+        left -= take
+        if left == 0 {
+            return out
+        }
+        let nxt: i64 = std.bytes.load_i64_le(data, s + blen - 8)
+        if nxt < 0 {
+            fail dck_err("invalid overflow string next block id $nxt")
+        }
+        cur_block = nxt
+        cur_pos = 0
+    }
+    out
+}
+
+priv fn dck_decode_varchar(data: [u8], db: DckDb, dp: DckDataPtr, ty: bd.types.LogicalType) -> Vec<bd.types.Value> fails { bd.types.DbError } {
+    let count: u64 = dp.tuple_count
+    let (start, end) = dck_block_span(data.len(), db.alloc, dp.block_id)?
+    let plen: u64 = end - start
+    if dp.offset > plen || plen - dp.offset < 8 {
+        fail dck_err("varchar header out of block bounds")
+    }
+    let base: u64 = dp.offset
+    let dict_size: u64 = std.bytes.load_u32_le(data, start + base).to_u64()
+    let dict_end: u64 = std.bytes.load_u32_le(data, start + base + 4).to_u64()
+    if dict_end > plen - base {
+        fail dck_err("varchar dictionary end out of block bounds")
+    }
+    if dict_size > dict_end {
+        fail dck_err("varchar dictionary size exceeds dict_end")
+    }
+    if count > (plen - base - 8) / 4 {
+        fail dck_err("varchar offsets out of block bounds")
+    }
+    let dict_abs: u64 = base + dict_end
+    let out: Vec<bd.types.Value> = Vec.new()
+    let prev_abs: u64 = 0
+    for i in 0..count {
+        let o: i64 = std.bytes.load_i32_le(data, start + base + 8 + i * 4).to_i64()
+        let abs_o: u64 = if o < 0 { (-o).to_u64() } else { o.to_u64() }
+        if abs_o < prev_abs {
+            fail dck_err("varchar offset sequence went backwards")
+        }
+        let slen: u64 = abs_o - prev_abs
+        prev_abs = abs_o
+        if o >= 0 {
+            if abs_o > dict_end {
+                fail dck_err("varchar dictionary offset out of range")
+            }
+            let s: u64 = base + dict_end - abs_o
+            if s > plen || slen > plen - s {
+                fail dck_err("varchar string out of block bounds")
+            }
+            let bytes: [u8] = data[start + s..start + s + slen]
+            out.push(dck_string_value(bytes, ty)?)
+        } else {
+            if abs_o > dict_abs {
+                fail dck_err("varchar overflow marker out of range")
+            }
+            let m: u64 = dict_abs - abs_o
+            if m > plen || plen - m < 12 {
+                fail dck_err("varchar overflow marker out of block bounds")
+            }
+            let bid: i64 = std.bytes.load_i64_le(data, start + m)
+            let so: i64 = std.bytes.load_i32_le(data, start + m + 8).to_i64()
+            if so < 0 {
+                fail dck_err("negative overflow string offset")
+            }
+            let so_u: u64 = so.to_u64()
+            let sbytes: Vec<u8> = dck_read_overflow_string(data, db, bid, so_u)?
+            let sbuf: [u8] = sbytes.view_of()
+            out.push(dck_string_value(sbuf, ty)?)
+        }
+    }
+    out
+}
+
+priv fn dck_stat_i64(v: StatVal) -> i64 fails { bd.types.DbError } {
+    match v {
+        StatVal.SInt(x) => x,
+        _ => fail dck_err("constant statistic type mismatch (expected signed integer)")
+    }
+}
+
+priv fn dck_stat_u64(v: StatVal) -> u64 fails { bd.types.DbError } {
+    match v {
+        StatVal.SUInt(x) => x,
+        _ => fail dck_err("constant statistic type mismatch (expected unsigned integer)")
+    }
+}
+
+priv fn dck_stat_f64(v: StatVal) -> f64 fails { bd.types.DbError } {
+    match v {
+        StatVal.SDouble(x) => x,
+        _ => fail dck_err("constant statistic type mismatch (expected float)")
+    }
+}
+
+priv fn dck_stat_bool(v: StatVal) -> bool fails { bd.types.DbError } {
+    match v {
+        StatVal.SBool(x) => x,
+        _ => fail dck_err("constant statistic type mismatch (expected boolean)")
+    }
+}
+
+priv fn dck_decode_constant(count: u64, ty: bd.types.LogicalType, stats: DckBaseStats) -> Vec<bd.types.Value> fails { bd.types.DbError } {
+    let out: Vec<bd.types.Value> = Vec.new()
+    if ty is .Decimal { width, .. } {
+        if width > 18 {
+            fail dck_unimpl("DECIMAL width $width is not supported")
+        }
+    }
+    if ty is .Varchar || ty is .Blob {
+        fail dck_unimpl("CONSTANT ${ty.name()} segments are not supported")
+    }
+    if ty is .Uuid || ty is .Interval || ty is .HugeInt || ty is .Null {
+        fail dck_unimpl("type ${ty.name()} is not supported")
+    }
+    let mv: StatVal = match stats.min {
+        .Some(v) => v,
+        .None => fail dck_err("CONSTANT segment has no minimum statistic")
+    }
+    if ty is bd.types.LogicalType.Boolean {
+        let b: bool = dck_stat_bool(mv)?
+        for _ in 0..count { out.push(bd.types.Value.Bool(b)) }
+        return out
+    }
+    if ty is bd.types.LogicalType.TinyInt || ty is bd.types.LogicalType.SmallInt || ty is bd.types.LogicalType.Integer || ty is bd.types.LogicalType.BigInt || ty is bd.types.LogicalType.Date || ty is bd.types.LogicalType.Time || ty is bd.types.LogicalType.Timestamp {
+        let x: i64 = dck_stat_i64(mv)?
+        for _ in 0..count { out.push(bd.types.Value.Int(x)) }
+        return out
+    }
+    if ty is bd.types.LogicalType.UTinyInt || ty is bd.types.LogicalType.USmallInt || ty is bd.types.LogicalType.UInteger || ty is bd.types.LogicalType.UBigInt {
+        let x: u64 = dck_stat_u64(mv)?
+        for _ in 0..count { out.push(bd.types.Value.UInt(x)) }
+        return out
+    }
+    if ty is bd.types.LogicalType.Float || ty is bd.types.LogicalType.Double {
+        let x: f64 = dck_stat_f64(mv)?
+        for _ in 0..count { out.push(bd.types.Value.Double(x)) }
+        return out
+    }
+    if ty is .Decimal { .. } {
+        let scale: u8 = ty.decimal_scale()
+        let x: i64 = dck_stat_i64(mv)?
+        for _ in 0..count { out.push(bd.types.Value.Decimal { value: x, scale: scale }) }
+        return out
+    }
+    fail dck_unimpl("CONSTANT ${ty.name()} segments are not supported")
+}
+
+priv fn dck_decode_validity(data: [u8], db: DckDb, ptrs: Vec<DckDataPtr>, count: u64) -> Vec<bool> fails { bd.types.DbError } {
+    let bits: Vec<bool> = Vec.new()
+    for i in 0..ptrs.len() {
+        let dp: DckDataPtr = ptrs[i]
+        let n: u64 = dp.tuple_count
+        if dp.comp == 2 || dp.comp == 14 {
+            if !dp.stats.has_null {
+                for _ in 0..n { bits.push(true) }
+            } else if !dp.stats.has_no_null {
+                for _ in 0..n { bits.push(false) }
+            } else {
+                fail dck_err("constant validity with mixed null state")
+            }
+        } else if dp.comp == 1 {
+            let (start, end) = dck_block_span(data.len(), db.alloc, dp.block_id)?
+            let plen: u64 = end - start
+            if dp.offset > plen {
+                fail dck_err("validity offset out of block bounds")
+            }
+            let base: u64 = dp.offset
+            let words: u64 = n / 64 + if n % 64 == 0 { 0 } else { 1 }
+            if words > (plen - base) / 8 {
+                fail dck_err("validity bitset out of block bounds")
+            }
+            for w in 0..words {
+                let word: u64 = std.bytes.load_u64_le(data, start + base + w * 8)
+                let lo: u64 = w * 64
+                let rem: u64 = count_minus(n, lo)
+                let limit: u64 = if rem > 64 { 64 } else { rem }
+                for b in 0..limit {
+                    bits.push(((word >> b) & 1) == 1)
+                }
+            }
+        } else {
+            fail dck_unimpl("validity compression ${dck_comp_name(dp.comp)} is not supported")
+        }
+    }
+    if bits.len() == 0 {
+        let all: Vec<bool> = Vec.new()
+        for _ in 0..count { all.push(true) }
+        return all
+    }
+    if bits.len() < count {
+        fail dck_err("validity bitset shorter than row group (${bits.len()} < $count)")
+    }
+    bits
+}
+
+priv fn count_minus(n: u64, lo: u64) -> u64 {
+    if n > lo { n - lo } else { 0 }
+}
+
+priv fn dck_decode_main(data: [u8], db: DckDb, pcd: DckPcd, ty: bd.types.LogicalType, rg_rows: u64) -> Vec<bd.types.Value> fails { bd.types.DbError } {
+    let vals: Vec<bd.types.Value> = Vec.new()
+    if pcd.main.len() == 0 {
+        for _ in 0..rg_rows { vals.push(bd.types.Value.Null) }
+        return vals
+    }
+    for i in 0..pcd.main.len() {
+        let dp: DckDataPtr = pcd.main[i]
+        if dp.comp == 2 {
+            let seg = dck_decode_constant(dp.tuple_count, ty, dp.stats)?
+            for j in 0..seg.len() { vals.push(seg[j].clone()) }
+        } else if dp.comp == 1 {
+            if ty is bd.types.LogicalType.Varchar || ty is bd.types.LogicalType.Blob {
+                let seg = dck_decode_varchar(data, db, dp, ty)?
+                for j in 0..seg.len() { vals.push(seg[j].clone()) }
+            } else {
+                let seg = dck_decode_fixed_uncompressed(data, db, dp, ty)?
+                for j in 0..seg.len() { vals.push(seg[j].clone()) }
+            }
+        } else {
+            fail dck_unimpl("compression ${dck_comp_name(dp.comp)} (id ${dp.comp}) is not supported")
+        }
+    }
+    if vals.len() != rg_rows {
+        fail dck_err("column decoded ${vals.len()} values, expected $rg_rows")
+    }
+    vals
+}
+
+priv fn dck_decode_column(data: [u8], db: DckDb, pcd: DckPcd, ty: bd.types.LogicalType, rg_rows: u64) -> Vec<bd.types.Value> fails { bd.types.DbError } {
+    let main = dck_decode_main(data, db, pcd, ty, rg_rows)?
+    if !pcd.has_validity {
+        return main
+    }
+    let valid = dck_decode_validity(data, db, pcd.validity, rg_rows)?
+    let out: Vec<bd.types.Value> = Vec.new()
+    for i in 0..rg_rows {
+        if valid[i] {
+            out.push(main[i].clone())
+        } else {
+            out.push(bd.types.Value.Null)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Public API.
+
+priv fn dck_read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { bd.types.DbError } {
+    let raw: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch { std.sys.IoError { .. } => Vec.new() }
+    if raw.is_empty() {
+        fail bd.types.DbError.new(.Io, "Cannot read file '$path'")
+    }
+    raw
+}
+
+priv fn dck_tables_of(path: str) -> Vec<DckTable> needs { std.sys.Fs } fails { bd.types.DbError } {
+    let raw: Vec<u8> = dck_read_file(path)?
+    let data: [u8] = raw.view_of()
+    let db: DckDb = dck_open(data)?
+    dck_parse_catalog(data, db)?
+}
+
+priv fn dck_find_table(tables: Vec<DckTable>, name: str) -> u64 fails { bd.types.DbError } {
+    for i in 0..tables.len() {
+        if tables[i].name == name {
+            return i
+        }
+    }
+    fail bd.types.DbError.new(.Catalog, "Table with name $name does not exist")
+}
+
+/// Table names in catalog order (the order DuckDB wrote them during checkpoint).
+pub fn duckdb_list_tables(path: str) -> Vec<str> needs { std.sys.Fs } fails { bd.types.DbError } {
+    let tables: Vec<DckTable> = dck_tables_of(path)?
+    let names: Vec<str> = Vec.new()
+    for i in 0..tables.len() {
+        names.push(tables[i].name.clone())
+    }
+    names
+}
+
+pub fn duckdb_table_schema(path: str, table: str) -> bd.types.Schema needs { std.sys.Fs } fails { bd.types.DbError } {
+    let tables: Vec<DckTable> = dck_tables_of(path)?
+    let idx: u64 = dck_find_table(tables, table)?
+    let fields: Vec<bd.types.Field> = Vec.new()
+    for i in 0..tables[idx].columns.len() {
+        let ty: bd.types.LogicalType = dck_map_type(tables[idx].columns[i])?
+        fields.push(bd.types.Field.new(tables[idx].columns[i].name.clone(), ty))
+    }
+    bd.types.Schema { fields: fields }
+}
+
+pub fn read_duckdb(path: str, table: str) -> bd.types.Table needs { std.sys.Fs } fails { bd.types.DbError } {
+    let raw: Vec<u8> = dck_read_file(path)?
+    let data: [u8] = raw.view_of()
+    let db: DckDb = dck_open(data)?
+    let tables: Vec<DckTable> = dck_parse_catalog(data, db)?
+    let idx: u64 = dck_find_table(tables, table)?
+    let ncols: u64 = tables[idx].columns.len()
+    let fields: Vec<bd.types.Field> = Vec.new()
+    for i in 0..ncols {
+        let ty: bd.types.LogicalType = dck_map_type(tables[idx].columns[i])?
+        fields.push(bd.types.Field.new(tables[idx].columns[i].name.clone(), ty))
+    }
+    let out = bd.types.Table.new(table.clone(), bd.types.Schema { fields: fields })
+    let stream: Vec<u8> = dck_meta_stream(data, db, tables[idx].row_groups_ptr)?
+    let tbuf: [u8] = stream.view_of()
+    let tc = DckCur { p: 0 }
+    dck_skip_table_stats(tbuf, mut tc, tables[idx].columns)?
+    let rg_count: u64 = dck_u64(tbuf, mut tc)?
+    for _ in 0..rg_count {
+        let rg = dck_parse_row_group(tbuf, mut tc)?
+        if rg.data_ptrs.len() != ncols {
+            fail dck_err("row group has ${rg.data_ptrs.len()} column pointers, expected $ncols")
+        }
+        let colvals: Vec<Vec<bd.types.Value>> = Vec.new()
+        for c in 0..ncols {
+            let phys: Phys = dck_phys_of(tables[idx].columns[c])
+            let ty: bd.types.LogicalType = dck_map_type(tables[idx].columns[c])?
+            let pstream: Vec<u8> = dck_meta_stream(data, db, rg.data_ptrs[c])?
+            let pbuf: [u8] = pstream.view_of()
+            let pc = DckCur { p: 0 }
+            let pcd: DckPcd = dck_parse_pcd(pbuf, mut pc, phys)?
+            let vals: Vec<bd.types.Value> = dck_decode_column(data, db, pcd, ty, rg.tuple_count)?
+            colvals.push(move vals)
+        }
+        for r in 0..rg.tuple_count {
+            let row: Vec<bd.types.Value> = Vec.new()
+            for c in 0..ncols {
+                row.push(colvals[c][r].clone())
+            }
+            out.push_row(row)?
+        }
+        let _ = rg.row_start
+    }
+    out
+}

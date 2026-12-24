@@ -1,0 +1,618 @@
+/// DuckDB .duckdb file-format primitives: file header, metadata slot chain, catalog stream.
+/// Mirrors docs/duckdb-interop.md and tests/duckdb_proto/reader.py (storage v64/67/68, compat 1).
+namespace bd.storage
+
+priv const DCK_BLOCK_START: u64 = 12288
+priv const DCK_BLOCK_HEADER: u64 = 8
+priv const DCK_FILE_HEADER_SIZE: u64 = 4096
+priv const DCK_TERMINATOR: u64 = 65535
+priv const DCK_U64_MAX: u64 = 18446744073709551615
+priv const DCK_BLOCK_MASK: u64 = 72057594037927935
+priv const DCK_DEFAULT_BLOCK_ALLOC: u64 = 262144
+priv const DCK_DEFAULT_VECTOR_SIZE: u64 = 2048
+
+priv fn dck_err(msg: str) -> bd.types.DbError {
+    bd.types.DbError.new(.Conversion, "duckdb: $msg")
+}
+
+priv fn dck_unimpl(msg: str) -> bd.types.DbError {
+    bd.types.DbError.new(.NotImplemented, "duckdb: $msg")
+}
+
+/// LogicalTypeId names for error messages.
+priv fn dck_type_name(tid: u64) -> str {
+    match tid {
+        10 => "BOOLEAN"
+        11 => "TINYINT"
+        12 => "SMALLINT"
+        13 => "INTEGER"
+        14 => "BIGINT"
+        15 => "DATE"
+        16 => "TIME"
+        17 => "TIMESTAMP_SEC"
+        18 => "TIMESTAMP_MS"
+        19 => "TIMESTAMP"
+        20 => "TIMESTAMP_NS"
+        21 => "DECIMAL"
+        22 => "FLOAT"
+        23 => "DOUBLE"
+        24 => "CHAR"
+        25 => "VARCHAR"
+        26 => "BLOB"
+        27 => "INTERVAL"
+        28 => "UTINYINT"
+        29 => "USMALLINT"
+        30 => "UINTEGER"
+        31 => "UBIGINT"
+        32 => "TIMESTAMP_TZ"
+        34 => "TIME_TZ"
+        35 => "TIME_NS"
+        36 => "BIT"
+        39 => "BIGNUM"
+        49 => "UHUGEINT"
+        50 => "HUGEINT"
+        54 => "UUID"
+        100 => "STRUCT"
+        101 => "LIST"
+        102 => "MAP"
+        103 => "TABLE"
+        104 => "ENUM"
+        107 => "UNION"
+        108 => "ARRAY"
+        109 => "VARIANT"
+        _ => "TYPE_$tid"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bounds-checked LEB128 / raw field reader over a materialized metadata stream.
+
+priv struct DckCur {
+    p: u64
+}
+
+priv fn dck_need(buf: [u8], c: DckCur, n: u64) fails { bd.types.DbError } {
+    if c.p > buf.len() || n > buf.len() - c.p {
+        fail dck_err("truncated metadata (need $n bytes at ${c.p})")
+    }
+}
+
+priv fn dck_u8(buf: [u8], mut c: DckCur) -> u64 fails { bd.types.DbError } {
+    if c.p >= buf.len() {
+        fail dck_err("truncated metadata")
+    }
+    let b: u8 = buf[c.p]
+    c.p += 1
+    b.to_u64()
+}
+
+priv fn dck_u16(buf: [u8], mut c: DckCur) -> u64 fails { bd.types.DbError } {
+    dck_need(buf, c, 2)?
+    let v: u64 = std.bytes.load_u16_le(buf, c.p).to_u64()
+    c.p += 2
+    v
+}
+
+priv fn dck_u32(buf: [u8], mut c: DckCur) -> u64 fails { bd.types.DbError } {
+    dck_need(buf, c, 4)?
+    let v: u64 = std.bytes.load_u32_le(buf, c.p).to_u64()
+    c.p += 4
+    v
+}
+
+priv fn dck_u64(buf: [u8], mut c: DckCur) -> u64 fails { bd.types.DbError } {
+    dck_need(buf, c, 8)?
+    let v: u64 = std.bytes.load_u64_le(buf, c.p)
+    c.p += 8
+    v
+}
+
+priv fn dck_skip(buf: [u8], mut c: DckCur, n: u64) fails { bd.types.DbError } {
+    dck_need(buf, c, n)?
+    c.p += n
+}
+
+priv fn dck_var(buf: [u8], mut c: DckCur) -> u64 fails { bd.types.DbError } {
+    let out: u64 = 0
+    let sh: u64 = 0
+    loop {
+        if sh >= 64 {
+            fail dck_err("varint too long")
+        }
+        let b: u64 = dck_u8(buf, mut c)?
+        out = out | ((b & 127) << sh)
+        if (b & 128) == 0 {
+            return out
+        }
+        sh += 7
+    }
+}
+
+priv fn dck_svar(buf: [u8], mut c: DckCur) -> i64 fails { bd.types.DbError } {
+    let out: u64 = 0
+    let sh: u64 = 0
+    loop {
+        if sh >= 64 {
+            fail dck_err("signed varint too long")
+        }
+        let b: u64 = dck_u8(buf, mut c)?
+        out = out | ((b & 127) << sh)
+        sh += 7
+        if (b & 128) == 0 {
+            if (b & 64) != 0 {
+                if sh < 64 {
+                    out = out | (std.u64.MAX << sh)
+                }
+            }
+            return out.to_i64()
+        }
+    }
+}
+
+priv fn dck_str(buf: [u8], mut c: DckCur) -> str fails { bd.types.DbError } {
+    let n: u64 = dck_var(buf, mut c)?
+    dck_need(buf, c, n)?
+    let start: u64 = c.p
+    c.p += n
+    let chunk: [u8] = buf[start..start + n]
+    if !std.bytes.is_valid_utf8(chunk) {
+        fail dck_err("invalid UTF-8 string in metadata")
+    }
+    std.text.from_utf8_lossy(chunk)
+}
+
+priv fn dck_skip_bytes(buf: [u8], mut c: DckCur) fails { bd.types.DbError } {
+    let n: u64 = dck_var(buf, mut c)?
+    dck_skip(buf, mut c, n)?
+}
+
+// ---------------------------------------------------------------------------
+// MetaBlockPointer and BlockPointer wire objects.
+
+@derive(Copy)
+priv struct DckMetaPtr {
+    block_pointer: u64
+    offset: u64
+}
+
+priv fn dck_parse_mbp(buf: [u8], mut c: DckCur) -> DckMetaPtr fails { bd.types.DbError } {
+    let bp: u64 = 0
+    let off: u64 = 0
+    loop {
+        let f: u64 = dck_u16(buf, mut c)?
+        if f == DCK_TERMINATOR {
+            return DckMetaPtr { block_pointer: bp, offset: off }
+        }
+        if f == 100 {
+            bp = dck_var(buf, mut c)?
+        } else if f == 101 {
+            off = dck_var(buf, mut c)?
+        } else {
+            fail dck_err("MetaBlockPointer: unexpected field $f")
+        }
+    }
+}
+
+/// (block_id, offset) of a BlockPointer object (block_id signed, -1 = invalid).
+priv fn dck_parse_block_ptr(buf: [u8], mut c: DckCur) -> (i64, u64) fails { bd.types.DbError } {
+    let bid: i64 = -1
+    let off: u64 = 0
+    loop {
+        let f: u64 = dck_u16(buf, mut c)?
+        if f == DCK_TERMINATOR {
+            return (bid, off)
+        }
+        if f == 100 {
+            bid = dck_svar(buf, mut c)?
+        } else if f == 101 {
+            off = dck_var(buf, mut c)?
+        } else {
+            fail dck_err("BlockPointer: unexpected field $f")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Blocks and metadata slot chains.
+
+/// (payload_start, payload_end) in file bytes for a block; payload starts after the 8-byte checksum.
+priv fn dck_block_span(data_len: u64, alloc: u64, block_id: i64) -> (u64, u64) fails { bd.types.DbError } {
+    if block_id < 0 {
+        fail dck_err("invalid block id $block_id")
+    }
+    if alloc <= DCK_BLOCK_HEADER {
+        fail dck_err("invalid block_alloc_size $alloc")
+    }
+    if data_len < DCK_BLOCK_START {
+        fail dck_err("file too small")
+    }
+    let bid: u64 = block_id.to_u64()
+    let max_blocks: u64 = (data_len - DCK_BLOCK_START) / alloc
+    if bid >= max_blocks {
+        fail dck_err("block $bid out of file range")
+    }
+    let base: u64 = DCK_BLOCK_START + bid * alloc
+    let start: u64 = base + DCK_BLOCK_HEADER
+    let end0: u64 = base + alloc
+    let end: u64 = if end0 > data_len { data_len } else { end0 }
+    (start, end)
+}
+
+@derive(Copy)
+priv struct DckDb {
+    version: u64
+    alloc: u64
+    mslot: u64
+    vector_size: u64
+    meta_block: u64
+}
+
+priv fn dck_open(data: [u8]) -> DckDb fails { bd.types.DbError } {
+    if data.len() < DCK_BLOCK_START {
+        fail dck_err("file too small to be a DuckDB database")
+    }
+    if data[8] != 68 || data[9] != 85 || data[10] != 67 || data[11] != 75 {
+        fail dck_err("not a DuckDB database file (missing DUCK magic)")
+    }
+    let version: u64 = std.bytes.load_u64_le(data, 12)
+    let flags0: u64 = std.bytes.load_u64_le(data, 20)
+    if (flags0 & 1) != 0 {
+        fail dck_unimpl("encrypted DuckDB databases are not supported")
+    }
+    // Two DatabaseHeader copies at 0x1000 and 0x2000; each starts with an 8-byte checksum.
+    let h1: u64 = DCK_FILE_HEADER_SIZE + DCK_BLOCK_HEADER
+    let h2: u64 = DCK_FILE_HEADER_SIZE * 2 + DCK_BLOCK_HEADER
+    let it1: u64 = std.bytes.load_u64_le(data, h1)
+    let it2: u64 = std.bytes.load_u64_le(data, h2)
+    let base: u64 = if it2 > it1 { h2 } else { h1 }
+    let meta_block: u64 = std.bytes.load_u64_le(data, base + 8)
+    let alloc0: u64 = std.bytes.load_u64_le(data, base + 32)
+    let vec0: u64 = std.bytes.load_u64_le(data, base + 40)
+    let alloc: u64 = if alloc0 == 0 { DCK_DEFAULT_BLOCK_ALLOC } else { alloc0 }
+    let vector_size: u64 = if vec0 == 0 { DCK_DEFAULT_VECTOR_SIZE } else { vec0 }
+    if alloc <= DCK_BLOCK_HEADER {
+        fail dck_err("invalid block_alloc_size $alloc")
+    }
+    let mslot: u64 = (((alloc - DCK_BLOCK_HEADER) / 64) / 8) * 8
+    if mslot < 16 {
+        fail dck_err("invalid metadata block size $mslot")
+    }
+    DckDb {
+        version: version
+        alloc: alloc
+        mslot: mslot
+        vector_size: vector_size
+        meta_block: meta_block
+    }
+}
+
+/// Read the whole logical metadata stream addressed by a MetaBlockPointer.
+priv fn dck_meta_stream(data: [u8], db: DckDb, mp: DckMetaPtr) -> Vec<u8> fails { bd.types.DbError } {
+    let out: Vec<u8> = Vec.new()
+    let bp: u64 = mp.block_pointer
+    let block: u64 = bp & DCK_BLOCK_MASK
+    let slot: u64 = (bp >> 56) & 255
+    if slot >= 64 {
+        fail dck_err("invalid metadata slot $slot")
+    }
+    let off: u64 = if mp.offset < DCK_BLOCK_HEADER { DCK_BLOCK_HEADER } else { mp.offset }
+    if off > db.mslot {
+        fail dck_err("metadata offset ${mp.offset} out of slot")
+    }
+    let hops: u64 = 0
+    let max_hops: u64 = data.len() / db.mslot + 1
+    loop {
+        if hops > max_hops {
+            fail dck_err("metadata slot chain cycle")
+        }
+        hops += 1
+        let (bstart, bend) = dck_block_span(data.len(), db.alloc, block.to_i64())?
+        if slot >= 64 {
+            fail dck_err("invalid metadata slot $slot")
+        }
+        let slot_base: u64 = bstart + slot * db.mslot
+        if slot_base > bend || db.mslot > bend - slot_base {
+            fail dck_err("metadata slot out of block bounds")
+        }
+        if off > db.mslot {
+            fail dck_err("metadata offset out of slot")
+        }
+        if off < db.mslot {
+            let s0: u64 = slot_base + off
+            let s1: u64 = slot_base + db.mslot
+            let chunk: [u8] = data[s0..s1]
+            out.push_bytes(chunk)
+        }
+        let nxt: u64 = std.bytes.load_u64_le(data, slot_base)
+        if nxt == DCK_U64_MAX {
+            return out
+        }
+        block = nxt & DCK_BLOCK_MASK
+        slot = (nxt >> 56) & 255
+        off = DCK_BLOCK_HEADER
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Catalog entries (schema + CreateTableInfo).
+
+priv struct DckColumn {
+    name: str
+    tid: u64
+    width: u64
+    scale: u64
+}
+
+priv struct DckCreateTable {
+    schema_name: str
+    table_name: str
+    columns: Vec<DckColumn>
+}
+
+priv struct DckTable {
+    schema_name: str
+    name: str
+    columns: Vec<DckColumn>
+    row_groups_ptr: DckMetaPtr
+}
+
+/// ExtraTypeInfo object -> (decimal width, decimal scale); alias ignored.
+priv fn dck_extra_type_info(buf: [u8], mut c: DckCur) -> (u64, u64) fails { bd.types.DbError } {
+    let info_type: u64 = 0
+    let width: u64 = 0
+    let scale: u64 = 0
+    loop {
+        let f: u64 = dck_u16(buf, mut c)?
+        if f == DCK_TERMINATOR {
+            if info_type != 0 && info_type != 1 && info_type != 2 {
+                fail dck_unimpl("ExtraTypeInfo type $info_type is not supported")
+            }
+            return (width, scale)
+        }
+        if f == 100 {
+            info_type = dck_var(buf, mut c)?
+        } else if f == 101 {
+            let _ = dck_str(buf, mut c)?
+        } else if f == 103 {
+            fail dck_unimpl("ExtraTypeInfo extension_info is not supported")
+        } else if f == 200 {
+            width = dck_var(buf, mut c)?
+        } else if f == 201 {
+            scale = dck_var(buf, mut c)?
+        } else {
+            fail dck_err("ExtraTypeInfo: unexpected field $f")
+        }
+    }
+}
+
+/// LogicalType object -> (LogicalTypeId, decimal width, decimal scale).
+priv fn dck_logical_type(buf: [u8], mut c: DckCur) -> (u64, u64, u64) fails { bd.types.DbError } {
+    let tid: u64 = 0
+    let width: u64 = 0
+    let scale: u64 = 0
+    loop {
+        let f: u64 = dck_u16(buf, mut c)?
+        if f == DCK_TERMINATOR {
+            return (tid, width, scale)
+        }
+        if f == 100 {
+            tid = dck_var(buf, mut c)?
+            if tid >= 100 {
+                fail dck_unimpl("logical type ${dck_type_name(tid)} is not supported")
+            }
+        } else if f == 101 {
+            let present: u64 = dck_u8(buf, mut c)?
+            if present != 0 {
+                let (w, s) = dck_extra_type_info(buf, mut c)?
+                width = w
+                scale = s
+            }
+        } else {
+            fail dck_err("LogicalType: unexpected field $f")
+        }
+    }
+}
+
+priv fn dck_column_def(buf: [u8], mut c: DckCur) -> DckColumn fails { bd.types.DbError } {
+    let name = ""
+    let tid: u64 = 0
+    let width: u64 = 0
+    let scale: u64 = 0
+    loop {
+        let f: u64 = dck_u16(buf, mut c)?
+        if f == DCK_TERMINATOR {
+            return DckColumn { name: name, tid: tid, width: width, scale: scale }
+        }
+        if f == 100 {
+            name = dck_str(buf, mut c)?
+        } else if f == 101 {
+            let (t, w, s) = dck_logical_type(buf, mut c)?
+            tid = t
+            width = w
+            scale = s
+        } else if f == 102 {
+            fail dck_unimpl("generated column expressions are not supported")
+        } else if f == 103 {
+            let _ = dck_var(buf, mut c)?
+        } else if f == 104 {
+            let _ = dck_var(buf, mut c)?
+        } else if f == 105 {
+            fail dck_unimpl("column comments are not supported")
+        } else if f == 106 {
+            fail dck_unimpl("column tags are not supported")
+        } else {
+            fail dck_err("ColumnDefinition: unexpected field $f")
+        }
+    }
+}
+
+priv fn dck_column_list(buf: [u8], mut c: DckCur) -> Vec<DckColumn> fails { bd.types.DbError } {
+    let cols: Vec<DckColumn> = Vec.new()
+    loop {
+        let f: u64 = dck_u16(buf, mut c)?
+        if f == DCK_TERMINATOR {
+            return cols
+        }
+        if f == 100 {
+            let n: u64 = dck_var(buf, mut c)?
+            for _ in 0..n {
+                let col = dck_column_def(buf, mut c)?
+                cols.push(move col)
+            }
+        } else {
+            fail dck_err("ColumnList: unexpected field $f")
+        }
+    }
+}
+
+priv fn dck_table_info(buf: [u8], mut c: DckCur) -> DckCreateTable fails { bd.types.DbError } {
+    let schema_name = ""
+    let table_name = ""
+    let columns: Vec<DckColumn> = Vec.new()
+    loop {
+        let f: u64 = dck_u16(buf, mut c)?
+        if f == DCK_TERMINATOR {
+            return DckCreateTable { schema_name: schema_name, table_name: table_name, columns: columns }
+        }
+        if f == 100 {
+            let _ = dck_var(buf, mut c)?
+        } else if f == 101 {
+            let _ = dck_str(buf, mut c)?
+        } else if f == 102 {
+            schema_name = dck_str(buf, mut c)?
+        } else if f == 103 || f == 104 {
+            let _ = dck_u8(buf, mut c)?
+        } else if f == 105 {
+            let _ = dck_var(buf, mut c)?
+        } else if f == 106 {
+            let _ = dck_str(buf, mut c)?
+        } else if f == 107 {
+            fail dck_unimpl("table comments are not supported")
+        } else if f == 108 {
+            fail dck_unimpl("table tags are not supported")
+        } else if f == 109 {
+            fail dck_unimpl("table dependencies are not supported")
+        } else if f == 200 {
+            table_name = dck_str(buf, mut c)?
+        } else if f == 201 {
+            columns = dck_column_list(buf, mut c)?
+        } else if f == 202 {
+            fail dck_unimpl("table constraints are not supported")
+        } else if f == 203 {
+            fail dck_unimpl("CREATE TABLE ... AS query metadata is not supported")
+        } else {
+            fail dck_err("CreateTableInfo: unexpected field $f")
+        }
+    }
+}
+
+priv fn dck_skip_schema_info(buf: [u8], mut c: DckCur) fails { bd.types.DbError } {
+    loop {
+        let f: u64 = dck_u16(buf, mut c)?
+        if f == DCK_TERMINATOR {
+            return
+        }
+        if f == 100 {
+            let _ = dck_var(buf, mut c)?
+        } else if f == 101 || f == 102 || f == 106 {
+            let _ = dck_str(buf, mut c)?
+        } else if f == 103 || f == 104 {
+            let _ = dck_u8(buf, mut c)?
+        } else if f == 105 {
+            let _ = dck_var(buf, mut c)?
+        } else if f == 107 {
+            fail dck_unimpl("schema comments are not supported")
+        } else if f == 108 {
+            fail dck_unimpl("schema tags are not supported")
+        } else if f == 109 {
+            fail dck_unimpl("schema dependencies are not supported")
+        } else {
+            fail dck_err("CreateSchemaInfo: unexpected field $f")
+        }
+    }
+}
+
+priv fn dck_parse_entry(buf: [u8], mut c: DckCur, mut tables: Vec<DckTable>) fails { bd.types.DbError } {
+    let f: u64 = dck_u16(buf, mut c)?
+    if f != 99 {
+        fail dck_err("catalog entry: expected field 99, got $f")
+    }
+    let etype: u64 = dck_var(buf, mut c)?
+    let f2: u64 = dck_u16(buf, mut c)?
+    if f2 != 100 {
+        fail dck_err("catalog entry: expected field 100, got $f2")
+    }
+    let present: u64 = dck_u8(buf, mut c)?
+    if present == 0 {
+        fail dck_err("null catalog entry is not supported")
+    }
+    if etype == 2 {
+        dck_skip_schema_info(buf, mut c)?
+        let term: u64 = dck_u16(buf, mut c)?
+        if term != DCK_TERMINATOR {
+            fail dck_err("catalog entry: expected terminator, got $term")
+        }
+        return
+    }
+    if etype != 1 {
+        fail dck_unimpl("catalog entry type $etype is not supported")
+    }
+    let info = dck_table_info(buf, mut c)?
+    let ptr: DckMetaPtr = DckMetaPtr { block_pointer: 0, offset: 0 }
+    let got_ptr = false
+    loop {
+        let ef: u64 = dck_u16(buf, mut c)?
+        if ef == DCK_TERMINATOR {
+            break
+        }
+        if ef == 101 {
+            ptr = dck_parse_mbp(buf, mut c)?
+            got_ptr = true
+        } else if ef == 102 {
+            let _ = dck_var(buf, mut c)?
+        } else if ef == 103 {
+            let n: u64 = dck_var(buf, mut c)?
+            for _ in 0..n {
+                let _ = dck_parse_block_ptr(buf, mut c)?
+            }
+        } else if ef == 104 {
+            let n: u64 = dck_var(buf, mut c)?
+            if n != 0 {
+                fail dck_unimpl("index_storage_infos are not supported")
+            }
+        } else {
+            fail dck_err("table catalog entry: unexpected field $ef")
+        }
+    }
+    if !got_ptr {
+        fail dck_err("table '${info.table_name}' has no table_pointer")
+    }
+    tables.push(DckTable {
+        schema_name: info.schema_name
+        name: info.table_name
+        columns: info.columns
+        row_groups_ptr: ptr
+    })
+}
+
+/// Parse the catalog root stream into table entries (catalog order, including non-main schemas).
+priv fn dck_parse_catalog(data: [u8], db: DckDb) -> Vec<DckTable> fails { bd.types.DbError } {
+    let root: Vec<u8> = dck_meta_stream(data, db, DckMetaPtr { block_pointer: db.meta_block, offset: 0 })?
+    let buf: [u8] = root.view_of()
+    let c = DckCur { p: 0 }
+    let f: u64 = dck_u16(buf, mut c)?
+    if f != 100 {
+        fail dck_err("catalog root: expected field 100, got $f")
+    }
+    let n: u64 = dck_var(buf, mut c)?
+    let tables: Vec<DckTable> = Vec.new()
+    for _ in 0..n {
+        dck_parse_entry(buf, mut c, mut tables)?
+    }
+    let term: u64 = dck_u16(buf, mut c)?
+    if term != DCK_TERMINATOR {
+        fail dck_err("catalog root: expected terminator, got $term")
+    }
+    tables
+}
