@@ -246,6 +246,17 @@ priv fn parquet_meta_fd(fd: std.os.Fd, file_len: u64, path: str) -> (parquet.Fil
     } catch { e => .Err(std.text.show(e)) }
     match r {
         .Ok(meta) => {
+            let total_rows: u64 = 0
+            for i in 0..meta.row_groups.len() {
+                let nr: u64 = meta.row_groups[i].num_rows.to_u64()
+                if nr > parquet.MAX_RG_ROWS {
+                    fail bd.types.DbError.new(.InvalidInput, "'$path' is not a valid Parquet file: row group row count out of range")
+                }
+                total_rows += nr
+            }
+            if total_rows != meta.num_rows.to_u64() {
+                fail bd.types.DbError.new(.InvalidInput, "'$path' is not a valid Parquet file: row count mismatch")
+            }
             let tr: Result<Vec<u8>, str> = try {
                 .Ok(scan_time_units(footer.view_of())?)
             } catch { e => .Err(e.format()) }
@@ -277,8 +288,14 @@ priv fn decode_column_range(fd: std.os.Fd, file_len: u64, meta: parquet.FileMeta
     let flba_len: u64 = if pt == parquet.PhysicalType.FixedLenByteArray && leaf.type_length > 0 { leaf.type_length.to_u64() } else { 0 }
     let max_def: u64 = if leaf.repetition == parquet.RepetitionType.Optional { 1 } else { 0 }
     let cap: u64 = 0
+    let cap_lim: u64 = alloc_cap(file_len)
     for rg in rg_from..rg_to {
-        cap += meta.row_groups[rg].num_rows.to_u64()
+        let nr: u64 = meta.row_groups[rg].num_rows.to_u64()
+        if nr > parquet.MAX_RG_ROWS { fail page_err("row group row count out of range") }
+        if cap < cap_lim {
+            let room: u64 = cap_lim - cap
+            cap += if nr < room { nr } else { room }
+        }
     }
     let col = bd.types.Column.with_capacity(ty.clone(), cap)
     for rg in rg_from..rg_to {
@@ -287,10 +304,13 @@ priv fn decode_column_range(fd: std.os.Fd, file_len: u64, meta: parquet.FileMeta
             .Some(m) => m,
             .None => fail page_err("column chunk missing metadata"),
         }
+        let nvals: u64 = cm.num_values.to_u64()
+        if nvals > parquet.MAX_RG_ROWS { fail page_err("column chunk num_values out of range") }
+        if nvals != meta.row_groups[rg].num_rows.to_u64() { fail page_err("column chunk num_values mismatch") }
         let (start, clen) = chunk_span(cm, file_len)?
         if clen == 0 { continue }
         let ch = read_at_checked(fd, start, clen, path)?
-        decode_chunk(ch.view_of(), cm.codec, cm.num_values.to_u64(), pt, unsigned, max_def, flba_len, dec_bytes, uuid_col, mut col)?
+        decode_chunk(ch.view_of(), cm.codec, nvals, pt, unsigned, max_def, flba_len, dec_bytes, uuid_col, mut col)?
     }
     // TIMESTAMP_MILLIS is stored in micros; TIME(MILLIS) too.
     if ty is .Timestamp && ct == CT_TS_MILLIS {
@@ -371,13 +391,36 @@ priv fn decode_chunk(
     let got: u64 = 0
     while got < nvals {
         let (hdr, body_at) = parse_page_header(ch, pos)?
+        if hdr.comp > parquet.MAX_PAGE_BYTES || hdr.uncomp > parquet.MAX_PAGE_BYTES {
+            fail page_err("page size out of range")
+        }
         if body_at + hdr.comp > ch.len() {
             fail page_err("page body past chunk end")
         }
         let body: [u8] = ch[body_at..body_at + hdr.comp]
         if hdr.ptype == 2 {
+            let dh = match hdr.dict {
+                .Some(d) => d,
+                .None => fail page_err("dictionary page missing header"),
+            }
+            if dh.nv > parquet.MAX_PAGE_VALUES || dh.nv > nvals {
+                fail page_err("dictionary page num_values out of range")
+            }
             dict = load_dict_page(hdr, body, codec, pt, unsigned, flba_len)?
         } else if hdr.ptype == 0 || hdr.ptype == 3 {
+            let pv: u64 = if hdr.ptype == 3 {
+                match hdr.v2 {
+                    .Some(x) => x.nv,
+                    .None => fail page_err("v2 data page missing header"),
+                }
+            } else {
+                match hdr.v1 {
+                    .Some(x) => x.nv,
+                    .None => fail page_err("data page missing header"),
+                }
+            }
+            if pv > parquet.MAX_PAGE_VALUES { fail page_err("page num_values out of range") }
+            if pv > nvals - got { fail page_err("page num_values exceeds remaining chunk values") }
             let pn = decode_data_page(hdr, body, codec, pt, unsigned, max_def, dict, flba_len, dec_bytes, uuid_col, mut col)?
             if pn > std.u64.MAX - got { fail page_err("page value count overflow") }
             got += pn
@@ -433,7 +476,7 @@ priv fn parquet_cols(path: str, want: [bool]) -> (bd.types.Schema, Vec<bd.types.
     let ncols: u64 = meta.leaves.len()
     let nrows: u64 = meta.num_rows.to_u64()
     let projected = want.len() == ncols
-    let cols: Vec<bd.types.Column> = Vec.with_capacity(ncols)
+    let cols: Vec<bd.types.Column> = Vec.with_capacity(if ncols < 64 { ncols } else { 64 })
     for ci in 0..ncols {
         if projected && !want[ci] {
             cols.push(bd.types.Column.new(schema.fields[ci].ty.clone()))
@@ -494,7 +537,7 @@ pub fn ParquetSource.read_group(p: ParquetSource, rg: u64, want: [bool]) -> (Vec
     let ncols: u64 = p.meta.leaves.len()
     let nrows: u64 = p.meta.row_groups[rg].num_rows.to_u64()
     let projected = want.len() == ncols
-    let cols: Vec<bd.types.Column> = Vec.with_capacity(ncols)
+    let cols: Vec<bd.types.Column> = Vec.with_capacity(if ncols < 64 { ncols } else { 64 })
     for ci in 0..ncols {
         if projected && !want[ci] {
             cols.push(bd.types.Column.new(p.schema.fields[ci].ty.clone()))

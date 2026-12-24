@@ -121,7 +121,9 @@ MALFORMED_SQL = [
 
 # Fixture files to mutate, deterministically, for the file-format smoke.
 PARQUET_FIXTURES = ["plain.parquet", "decimal.parquet", "dict.parquet",
-                    "typed.parquet", "gz.parquet", "ts.parquet"]
+                    "typed.parquet", "gz.parquet", "ts.parquet",
+                    "time32_ms.parquet", "time64_us.parquet", "time64_ns.parquet",
+                    "v2_delta.parquet", "all_null.parquet", "zero_rows.parquet"]
 CSV_FIXTURES = ["out.csv", "bom.csv", "crlf.csv"]
 MUTATIONS = ["trunc_quarter", "trunc_64b", "flip_mid", "flip_head", "append_junk",
              "random_junk", "empty"]
@@ -300,8 +302,67 @@ def _encode_zz_same_len(value, length):
     return bytes(out)
 
 
+def _enc_varint(v):
+    out = bytearray()
+    while True:
+        b = v & 0x7F
+        v >>= 7
+        out.append(b | 0x80 if v else b)
+        if not v:
+            return bytes(out)
+
+
+def _zz_enc(v):
+    return (v << 1) if v >= 0 else ((-v << 1) - 1)
+
+
+def _ffield(fid, last, wt, payload=b""):
+    d = fid - last
+    if 0 <= d <= 15:
+        return bytes([(d << 4) | wt]) + payload
+    return bytes([wt]) + _enc_varint(_zz_enc(fid)) + payload
+
+
+def _rebuild_v2_header(base, patch):
+    """Rewrite the v2 page header at offset 4 with patched fields, same length."""
+    end, h = _ct_struct(base, 4)
+    ptype = patch.get("ptype", h[1][2])
+    uncomp = patch.get("uncomp", h[2][2])
+    comp = patch.get("comp", h[3][2])
+    v2 = {fid: h[8][fid][2] for fid in range(1, 7) if fid in h[8]}
+    for key, fid in (("nv", 1), ("nulls", 2), ("nrows", 3), ("enc", 4),
+                     ("def_len", 5), ("rep_len", 6)):
+        if key in patch:
+            v2[fid] = patch[key]
+    vfields = b""
+    last = 0
+    for fid in sorted(v2):
+        vfields += _ffield(fid, last, 5, _enc_varint(_zz_enc(v2[fid])))
+        last = fid
+    if 7 in h[8]:
+        vfields += _ffield(7, last, 1 if h[8][7] else 2)
+    vfields += b"\x00"
+    top = b""
+    last = 0
+    for fid, val in ((1, ptype), (2, uncomp), (3, comp)):
+        top += _ffield(fid, last, 5, _enc_varint(_zz_enc(val)))
+        last = fid
+    top += _ffield(8, last, 12, vfields) + b"\x00"
+    length = end - 4
+    if len(top) > length:
+        raise ValueError(f"v2 header grew to {len(top)} > {length}")
+    pad = length - len(top)
+    if pad == 0:
+        return base[:4] + top + base[end:]
+    for plen in range(pad, -1, -1):
+        f = bytes([8]) + _enc_varint(_zz_enc(40)) + _enc_varint(plen) + b"A" * plen
+        if len(f) == pad:
+            return base[:4] + top[:-1] + f + b"\x00" + base[end:]
+    raise ValueError("cannot pad rebuilt v2 header")
+
+
 def targeted_v2_checks(checks, tmpdir):
-    """Mutate the v2 page header to underflow-check paths: clean DbError, no trap."""
+    """Mutate the v2 page header to exercise bounds checks: clean DbError, no trap."""
     with open(os.path.join(FIXTURES, "v2.parquet"), "rb") as f:
         base = f.read()
     _, hdr = _ct_struct(base, 4)
@@ -317,6 +378,9 @@ def targeted_v2_checks(checks, tmpdir):
     b = bytearray(base)
     b[nulls_start:nulls_start + nulls_len] = _encode_zz_same_len(nv + 1, nulls_len)
     muts.append(("num_nulls_gt_num_values", bytes(b)))
+    for tag, val in (("num_values_gt_chunk", nv + 1),
+                     ("num_values_1e12", 1_000_000_000_000)):
+        muts.append((tag, _rebuild_v2_header(base, {"nv": val})))
     for tag, data in muts:
         path = os.path.join(tmpdir, f"v2.parquet.{tag}")
         with open(path, "wb") as f:

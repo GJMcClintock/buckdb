@@ -212,9 +212,11 @@ are still fully decoded, just faster); TIME(NANOS) and logicalType-only non-TIME
 ## 2026-12-24 — reviewer-gate fixes (R1-R3)
 
 - **R1 TIME leaf typing**: `leaf_ty` maps INT32 columns with `logicalType TIME(MILLIS)` (PyArrow
-  `pa.time32('ms')`/`('s')`, converted_type NONE) and `converted_type` TIME_MILLIS/TIME_MICROS to
-  `.Time`; INT64 logicalType TIME millis/micros still map to `.Time`; the existing millis→micros
-  conversion applies on decode. Probed DuckDB 1.4.0 + PyArrow 27.0.0: time32(s/ms) and time64(us)
+  `pa.time32('ms')`; Arrow coerces `pa.time32('s')` to milliseconds on write, so there is no
+  separate seconds arrow type reaching Parquet; converted_type NONE) and `converted_type`
+  TIME_MILLIS/TIME_MICROS to `.Time`; INT64 logicalType TIME millis/micros still map to `.Time`;
+  the existing millis→micros conversion applies on decode. Probed DuckDB 1.4.0 + PyArrow 27.0.0:
+  time32(ms) and time64(us)
   all give TIME values (`00:00:00`, `12:34:56.789`); DuckDB also converts time64(ns) to TIME, while
   our reader keeps the clean `NotImplemented` error for TIME(NANOS).
 - **R2 DISTINCT + hidden ORDER BY**: `Node.Distinct` now carries `keys: Vec<u64>` (empty = all
@@ -250,3 +252,10 @@ are still fully decoded, just faster); TIME(NANOS) and logicalType-only non-TIME
   - Robustness 130→133. Gates: check ok; 406 package tests pass + 11 expected bux native-link
     refusals; bux VM 11; parity 128/128; parity_v02 139/140 (known flake `fn_agg_string_agg`);
     bench q6 0.08s/10MB, q6_group_by 0.12s/15MB unchanged.
+- **R3 follow-up huge page/chunk counts**: page header `num_values` is validated against remaining
+  chunk values and `parquet.MAX_PAGE_VALUES`, dictionary page counts against chunk total, page
+  sizes against `MAX_PAGE_BYTES` (incl. Snappy declared length), and footer row-group/chunk
+  counts against `MAX_RG_ROWS` with row-count consistency; all `Vec.with_capacity`/column
+  preallocations from header/footer counts are capped (`ALLOC_HEAD`/file length) and grow.
+  Robustness adds the 6 new fixtures to mutation smoke (42 mutations) and targeted huge
+  `num_values` V2 header mutations (`nv+1`, `1e12`), 133→177 checks.

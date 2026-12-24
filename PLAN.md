@@ -115,7 +115,8 @@ extensions only help once planner/exec know them; performance work after the par
 - 2026-12-24: reviewer-gate fixes (R1-R3). `leaf_ty` now maps INT32 logicalType TIME(MILLIS) /
   converted TIME_MILLIS/TIME_MICROS (and INT64 logicalType TIME millis/micros) to TIME with the
   existing millis->micros conversion; TIME(NANOS) stays clean NotImplemented. DuckDB 1.4.0 probes:
-  PyArrow time32(s/ms) and time64(us) return TIME 00:00:00 / 12:34:56.789; PyArrow time64(ns) also
+  PyArrow time32(ms) and time64(us) return TIME 00:00:00 / 12:34:56.789 (Arrow coerces
+  time32('s') to ms on write); PyArrow time64(ns) also
   returns TIME in DuckDB, we keep NotImplemented. `Node.Distinct` gained visible key columns
   (`keys`); `order_tail` dedupes the projected visible columns keeping the first row's hidden ORDER
   BY values before sorting, matching DuckDB (`SELECT DISTINCT s ... ORDER BY a` probes incl.
@@ -133,3 +134,8 @@ extensions only help once planner/exec know them; performance work after the par
   targeted mutations patch the checked-in `v2.parquet` header). Gates: check ok, 406 pass + 11
   refusals, bux VM 11, parity 128/128,
   v02 139/140, robustness 133/133; bench q6 0.08-0.09s/10MB, q6_group_by 0.12s/15MB.
+- 2026-12-24: R3 follow-up: untrusted Parquet page/chunk value counts bounded before allocation
+  (page nv vs remaining chunk values and MAX_PAGE_VALUES, dictionary nv vs chunk nv, page sizes
+  vs MAX_PAGE_BYTES incl. Snappy length, footer row-group/chunk counts vs MAX_RG_ROWS and row
+  total consistency); Vec/Column preallocations capped by ALLOC_HEAD/file length and grow.
+  Robustness adds 6 fixture mutation sets + targeted huge page num_values mutations (133→177).
