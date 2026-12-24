@@ -1,0 +1,459 @@
+/// Tests for the bux backend: session, SQL execution, explain, summarize, Ask, box output.
+namespace bux.backend
+
+priv fn chat_reply(content: str) -> str {
+    let out = "{\"message\":{\"content\":\""
+    out.push(json_escape(content))
+    out.push("\"}}")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers.
+
+test "sanitize_table_name and sanitize_ident" {
+    assert sanitize_table_name("/tmp/My Data-1.csv") == "My_Data_1"
+    assert sanitize_table_name("123.csv") == "t_123"
+    assert sanitize_table_name("data.csv") == "data"
+    assert sanitize_ident("main.flights") == "main_flights"
+    assert sanitize_ident("9lives") == "t_9lives"
+    assert sanitize_ident("") == "data"
+    assert sanitize_table_name("a/b/c.parquet") == "c"
+}
+
+test "statement splitting, keywords, JSON helpers" {
+    let parts = split_statements("select ';' as a; -- note;\nselect 2 as b; /* ; */ select 3")
+    assert parts.len() == 3
+    assert first_keyword("  -- hi\n (SELECT 1)") == "select"
+    assert first_keyword("/* a /* b */ c */ WITH x AS (SELECT 1) SELECT * FROM x") == "with"
+    assert first_keyword("") == ""
+    assert is_read_only_sql("SELECT 1")
+    assert is_read_only_sql("with q as (select 1 as x) select * from q")
+    assert is_read_only_sql("(SELECT 1)")
+    assert is_read_only_sql("/* c */ SUMMARIZE SELECT 1")
+    assert is_read_only_sql("EXPLAIN SELECT 1")
+    assert !is_read_only_sql("INSERT INTO t VALUES (1)")
+    assert !is_read_only_sql("  delete from t")
+    assert !is_read_only_sql("CREATE TABLE t(a INT)")
+    assert !is_read_only_sql("select 1; drop table t")
+    assert json_escape("a\"b\\c\nd\te") == "a\\\"b\\\\c\\nd\\te"
+    assert extract_json_object("```json\n{\"a\":1}\n```") is .Some("{\"a\":1}")
+    assert extract_json_object("no json") is .None
+    assert extract_json_object("x {\"a\":{\"b\":2}} y") is .Some("{\"a\":{\"b\":2}}")
+}
+
+test "format_box snapshot" {
+    let cols: Vec<ColumnInfo> = [
+        ColumnInfo { name: "name", ty: "VARCHAR", numeric: false },
+        ColumnInfo { name: "n", ty: "BIGINT", numeric: true },
+    ]
+    let rows: Vec<Vec<str>> = [
+        ["x", "1"],
+        ["NULL", "22"],
+    ]
+    let out = format_box(cols, rows)
+    let want = "┌──────┬────┐\n│ name │ n  │\n├──────┼────┤\n│ x    │  1 │\n│ NULL │ 22 │\n└──────┴────┘\n"
+    assert out == want
+    assert format_box(Vec.new(), Vec.new()) == ""
+}
+
+// ---------------------------------------------------------------------------
+// Session file opening and catalog.
+
+test "open_path CSV, catalog, and run formatting" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/bux-backend-test-open"
+        std.sys.Fs.make_dir_all(dir)?
+        let path = "${dir}/birds.csv"
+        std.sys.write_text(path, "name,small,score,ok,ratio\nAda,3,1.5,true,0.25\nBob,,2.5,false,\n")?
+        let s = Session.new()
+        let o = s.open_path(path)
+        assert o.ok
+        assert o.message == "Opened birds (2 rows)"
+        let cat = s.catalog()
+        assert cat.len() == 1
+        assert cat[0].name == "birds" && cat[0].kind == "table"
+        assert cat[0].columns.len() == 5
+        assert cat[0].columns[0].name == "name" && cat[0].columns[0].ty == "VARCHAR" && !cat[0].columns[0].numeric
+        assert cat[0].columns[1].ty == "BIGINT" && cat[0].columns[1].numeric
+        assert cat[0].columns[2].ty == "DOUBLE" && cat[0].columns[2].numeric
+        assert cat[0].columns[3].ty == "BOOLEAN" && !cat[0].columns[3].numeric
+        let res = s.run("SELECT name, small, score, ok, ratio FROM birds ORDER BY name")
+        assert res.len() == 1
+        assert res[0].ok
+        assert res[0].columns.len() == 5
+        assert res[0].columns[0].name == "name"
+        assert res[0].columns[2].ty == "DOUBLE"
+        assert res[0].row_count == 2
+        assert res[0].rows.len() == 2
+        assert res[0].rows[0][0] == "Ada" && res[0].rows[0][1] == "3" && res[0].rows[0][2] == "1.5"
+        assert res[0].rows[0][3] == "true" && res[0].rows[0][4] == "0.25"
+        assert res[0].rows[1][0] == "Bob" && res[0].rows[1][1] == "NULL" && res[0].rows[1][2] == "2.5"
+        assert res[0].rows[1][3] == "false" && res[0].rows[1][4] == "NULL"
+        let again = s.open_path(path)
+        assert again.ok && again.message == "Opened birds_2 (2 rows)"
+        assert s.catalog().len() == 2
+        let missing = s.open_path("${dir}/nope.csv")
+        assert !missing.ok && missing.message.contains("File not found")
+        let jpath = "${dir}/d.json"
+        std.sys.write_text(jpath, "{}")?
+        let jr = s.open_path(jpath)
+        assert !jr.ok && jr.message == "JSON files are not supported yet"
+        let npath = "${dir}/d.ndjson"
+        std.sys.write_text(npath, "{}\n")?
+        assert !s.open_path(npath).ok
+        let xpath = "${dir}/d.xml"
+        std.sys.write_text(xpath, "<a/>")?
+        let xr = s.open_path(xpath)
+        assert !xr.ok && xr.message.contains("Unsupported file type")
+    }
+}
+
+test "open_path reads parquet and duckdb files" {
+    provide { std.sys.Host } {
+        let s = Session.new()
+        let o = s.open_path("tests/fixtures/plain.parquet")
+        assert o.ok
+        assert o.message.starts_with("Opened plain (")
+        assert s.catalog().len() == 1
+        let r = s.run("SELECT count(*) AS n FROM plain")
+        assert r[0].ok
+        let d = Session.new()
+        let dk = d.open_path("storage/duckdb_fixtures/segments_140.duckdb")
+        assert dk.ok
+        assert dk.message.starts_with("Opened ")
+        assert d.catalog().len() >= 1
+        let c = Session.new()
+        let cz = c.open_path("storage/duckdb_fixtures/compressed_140.duckdb")
+        assert !cz.ok && cz.message.contains("No readable tables")
+    }
+}
+
+test "open_sample opens the bundled CSV once" {
+    provide { std.sys.Host } {
+        let s = Session.new()
+        let o = s.open_sample()
+        assert o.ok
+        assert o.message.starts_with("Opened sample (")
+        let cat = s.catalog()
+        assert cat.len() == 1 && cat[0].name == "sample"
+        assert cat[0].columns.len() == 7
+        assert cat[0].columns[0].name == "species" && cat[0].columns[0].ty == "VARCHAR" && !cat[0].columns[0].numeric
+        assert cat[0].columns[2].name == "bill_length_mm" && cat[0].columns[2].ty == "DOUBLE" && cat[0].columns[2].numeric
+        let r = s.run("SELECT count(*) AS n FROM sample")
+        assert r[0].ok && r[0].rows[0][0] == "39"
+        let r2 = s.run("SELECT count(*) AS n FROM sample WHERE bill_length_mm IS NULL")
+        assert r2[0].ok && r2[0].rows[0][0] == "1"
+        let again = s.open_sample()
+        assert again.ok && again.message == "sample already open"
+        assert s.catalog().len() == 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Running SQL.
+
+test "run handles multiple statements, formatting, and stops on error" {
+    provide { std.sys.Host } {
+        let s = Session.new()
+        let r = s.run("SELECT 1 AS a; SELECT 2 AS b")
+        assert r.len() == 2 && r[0].ok && r[1].ok
+        assert r[0].rows[0][0] == "1" && r[1].rows[0][0] == "2"
+        assert r[0].columns[0].name == "a"
+        let r2 = s.run("SELECT 1 AS a; SELECT * FROM nope; SELECT 3 AS c")
+        assert r2.len() == 2
+        assert r2[0].ok && r2[0].rows[0][0] == "1"
+        assert !r2[1].ok && r2[1].error.starts_with("Error:") && r2[1].error.contains("Catalog Error")
+        let r3 = s.run("SELEC 1")
+        assert r3.len() == 1 && !r3[0].ok && r3[0].error.contains("Parser Error")
+        let r4 = s.run("SELECT CAST(NULL AS INTEGER) AS z")
+        assert r4[0].ok && r4[0].rows[0][0] == "NULL"
+        let r5 = s.run("SELECT 42 AS i, 'hi' AS s, NULL AS n, CAST(1.25 AS DECIMAL(5,2)) AS dec, 1.5 AS f, true AS b")
+        assert r5[0].ok
+        assert r5[0].rows[0] == ["42", "hi", "NULL", "1.25", "1.5", "true"]
+        assert r5[0].columns[3].numeric && r5[0].columns[4].numeric && !r5[0].columns[5].numeric
+    }
+}
+
+test "DDL and DML run and update the catalog" {
+    provide { std.sys.Host } {
+        let s = Session.new()
+        let r = s.run("CREATE TABLE t(a INTEGER, b VARCHAR); INSERT INTO t VALUES (1, 'x'); INSERT INTO t VALUES (2, 'y'); UPDATE t SET b = 'z' WHERE a = 2 RETURNING a, b; SELECT a, b FROM t ORDER BY a")
+        assert r.len() == 5
+        assert r[0].ok && r[0].columns.len() == 0 && r[0].rows.len() == 0
+        assert r[1].ok && r[2].ok
+        assert r[3].ok && r[3].columns.len() == 2
+        assert r[3].rows.len() == 1 && r[3].rows[0] == ["2", "z"]
+        assert r[4].ok && r[4].rows.len() == 2
+        assert r[4].rows[0] == ["1", "x"] && r[4].rows[1] == ["2", "z"]
+        let cat = s.catalog()
+        assert cat.len() == 1 && cat[0].name == "t"
+        assert cat[0].columns.len() == 2 && cat[0].columns[0].name == "a" && cat[0].columns[1].ty == "VARCHAR"
+        let d = s.run("DELETE FROM t WHERE a = 1 RETURNING a; SELECT count(*) AS n FROM t")
+        assert d.len() == 2
+        assert d[0].ok && d[0].rows[0][0] == "1"
+        assert d[1].ok && d[1].rows[0][0] == "1"
+        let v = s.run("CREATE VIEW v AS SELECT a FROM t")
+        assert v[0].ok
+        let cat2 = s.catalog()
+        assert cat2.len() == 2 && cat2[1].name == "v" && cat2[1].kind == "view"
+    }
+}
+
+test "run_read_only rejects writes and accepts read-only statements" {
+    provide { std.sys.Host } {
+        let s = Session.new()
+        let cr = s.run("CREATE TABLE t(a INTEGER); INSERT INTO t VALUES (1)")
+        assert cr[0].ok && cr[1].ok
+        for bad in ["INSERT INTO t VALUES (2)", "UPDATE t SET a = 2", "DELETE FROM t", "CREATE TABLE u(a INT)", "DROP TABLE t"] {
+            let res = s.run_read_only(bad)
+            assert res.len() == 1
+            assert !res[0].ok && res[0].error == "bux only runs read-only statements here."
+        }
+        let ok1 = s.run_read_only("SELECT count(*) AS n FROM t")
+        assert ok1.len() == 1 && ok1[0].ok && ok1[0].rows[0][0] == "1"
+        let ok2 = s.run_read_only("WITH q AS (SELECT 2 AS x) SELECT x FROM q")
+        assert ok2[0].ok && ok2[0].rows[0][0] == "2"
+        let ok3 = s.run_read_only("-- lead comment\nSELECT ';' AS a; SELECT 3 AS b")
+        assert ok3.len() == 2 && ok3[0].ok && ok3[1].ok && ok3[1].rows[0][0] == "3"
+        let ex = s.run_read_only("EXPLAIN SELECT 1")
+        assert ex.len() == 1 && ex[0].error != "bux only runs read-only statements here."
+        let su = s.run_read_only("SUMMARIZE SELECT 1")
+        assert su.len() == 1 && su[0].error != "bux only runs read-only statements here."
+        let mixed = s.run_read_only("SELECT 1; INSERT INTO t VALUES (9)")
+        assert mixed.len() == 1 && mixed[0].error == "bux only runs read-only statements here."
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Summarize and explain.
+
+test "summarize computes per-column stats" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/bux-backend-test-sum"
+        std.sys.Fs.make_dir_all(dir)?
+        let path = "${dir}/birds.csv"
+        std.sys.write_text(path, "name,small,score\nAda,3,1.5\nBob,,2.5\n")?
+        let s = Session.new()
+        assert s.open_path(path).ok
+        let r = s.summarize("SELECT name, small, score FROM birds")
+        assert r.ok
+        assert r.columns.len() == 8 && r.row_count == 8 && r.rows.len() == 3
+        assert r.rows[0][0] == "name" && r.rows[0][1] == "VARCHAR"
+        assert r.rows[0][2] == "2" && r.rows[0][3] == "0" && r.rows[0][4] == "2"
+        assert r.rows[0][5] == "Ada" && r.rows[0][6] == "Bob" && r.rows[0][7] == "-"
+        assert r.rows[1][1] == "BIGINT"
+        assert r.rows[1][2] == "2" && r.rows[1][3] == "1" && r.rows[1][4] == "2"
+        assert r.rows[1][5] == "3" && r.rows[1][6] == "3"
+        assert r.rows[1][7] == "3.0"
+        assert r.rows[2][1] == "DOUBLE" && r.rows[2][5] == "1.5" && r.rows[2][6] == "2.5" && r.rows[2][7] == "2.0"
+        let bad = s.summarize("DELETE FROM birds")
+        assert !bad.ok && bad.error.contains("only summarizes")
+        let err = s.summarize("SELECT * FROM nope")
+        assert !err.ok && err.error.starts_with("Error:")
+    }
+}
+
+test "explain renders plan tree and statement kinds" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/bux-backend-test-plan"
+        std.sys.Fs.make_dir_all(dir)?
+        let path = "${dir}/birds.csv"
+        std.sys.write_text(path, "name,small,score\nAda,3,1.5\nBob,1,2.5\n")?
+        let s = Session.new()
+        assert s.open_path(path).ok
+        let p = s.explain("SELECT name, small FROM birds WHERE small > 1 ORDER BY small LIMIT 5")
+        assert p.contains("Query")
+        assert p.contains("Limit limit=5 offset=-")
+        assert p.contains("Order")
+        assert p.contains("Project")
+        assert p.contains("Filter")
+        assert p.contains("Scan birds")
+        let p2 = s.explain("SELECT b.name FROM birds b JOIN birds c ON b.small = c.small")
+        assert p2.contains("Join Inner")
+        let p3 = s.explain("SELECT name, count(*) AS c FROM birds GROUP BY name")
+        assert p3.contains("Aggregate") && p3.contains("groups [col[0]]") && p3.contains("aggs [c]")
+        assert s.explain("CREATE TABLE x(a INTEGER)") == "CreateTable"
+        assert s.explain("DROP TABLE x") == "DropTable"
+        assert s.explain("INSERT INTO birds VALUES ('a', 1, 1.0)") == "Insert"
+        let bad = s.explain("SELECT * FROM nope")
+        assert bad.starts_with("Error:")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ask (offline stubs).
+
+test "ask_status parses models and picks a preferred model" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/api/tags", 200, "{\"models\":[{\"name\":\"nomic-embed-text\"},{\"name\":\"llama3:8b\"},{\"name\":\"qwen2.5:7b\"}]}")
+        let s = Session.new()
+        let st = s.ask_status()
+        assert st.available
+        assert st.models.len() == 3
+        assert st.models[0] == "nomic-embed-text"
+        assert st.model == "llama3:8b"
+        assert st.endpoint == "http://127.0.0.1:11434"
+        s.model = "phi3:mini"
+        let st2 = s.ask_status()
+        assert st2.model == "phi3:mini"
+    }
+    provide { http.Client.Stub(.empty()) } {
+        let s = Session.new()
+        let st = s.ask_status()
+        assert !st.available && st.models.len() == 0
+    }
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/api/tags", 500, "oops")
+        let s = Session.new()
+        assert !s.ask_status().available
+    }
+}
+
+test "ask_set persists settings and load reads them" {
+    let home = "/tmp/bux-backend-test-settings"
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", home.clone())])?
+    provide { std.sys.SystemFs, std.sys.Env.Fixed(move env) } {
+        std.sys.Fs.make_dir_all(home)?
+        let s = Session.new()
+        s.ask_set("http://127.0.0.1:9999/", "qwen2.5:7b")
+        assert s.endpoint == "http://127.0.0.1:9999"
+        assert s.model == "qwen2.5:7b"
+        let s2 = Session.new()
+        s2.load()
+        assert s2.endpoint == "http://127.0.0.1:9999"
+        assert s2.model == "qwen2.5:7b"
+        s2.ask_set("http://127.0.0.1:8888", "")
+        assert s2.endpoint == "http://127.0.0.1:8888"
+        assert s2.model == "qwen2.5:7b"
+        let s3 = Session.new()
+        s3.load()
+        assert s3.endpoint == "http://127.0.0.1:8888" && s3.model == "qwen2.5:7b"
+    }
+}
+
+test "ask runs read-only queries and lists proposals" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let home = "/tmp/bux-backend-test-ask-home-a"
+        std.sys.Fs.make_dir_all(home)?
+        let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", home.clone())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let content = "{\"queries\":[\"SELECT name FROM birds ORDER BY name\"],\"proposals\":[\"DELETE FROM birds\"],\"explanation\":\"Lists birds.\"}"
+            http.ClientStubCtrl.on_post("/api/chat", 200, chat_reply(content))
+            let s = Session.new()
+            let prep = s.run("CREATE TABLE birds(name VARCHAR, n INTEGER); INSERT INTO birds VALUES ('Ada', 1); INSERT INTO birds VALUES ('Bob', 2)")
+            assert prep[0].ok && prep[1].ok && prep[2].ok
+            s.endpoint = "http://stub"
+            s.model = "test-model"
+            let hist: Vec<(str, str)> = []
+            let ans = s.ask("List birds", hist)
+            assert ans.ok
+            assert ans.error == ""
+            assert ans.answer == "Lists birds."
+            assert ans.steps.len() == 1
+            assert ans.steps[0].ok && ans.steps[0].rows.len() == 2
+            assert ans.steps[0].rows[0][0] == "Ada" && ans.steps[0].rows[1][0] == "Bob"
+            assert ans.proposals.len() == 1 && ans.proposals[0] == "DELETE FROM birds"
+            let chk = s.run("SELECT count(*) AS n FROM birds")
+            assert chk[0].rows[0][0] == "2"
+            assert http.ClientStubCtrl.request_count() == 1
+        }
+    }
+}
+
+test "ask moves write SQL in queries to proposals" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let home = "/tmp/bux-backend-test-ask-home-b"
+        std.sys.Fs.make_dir_all(home)?
+        let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", home.clone())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let content = "{\"queries\":[\"DELETE FROM birds\",\"SELECT count(*) AS n FROM birds\"],\"proposals\":[],\"explanation\":\"\"}"
+            http.ClientStubCtrl.on_post("/api/chat", 200, chat_reply(content))
+            let s = Session.new()
+            let prep = s.run("CREATE TABLE birds(name VARCHAR, n INTEGER); INSERT INTO birds VALUES ('Ada', 1); INSERT INTO birds VALUES ('Bob', 2)")
+            assert prep[0].ok && prep[1].ok && prep[2].ok
+            s.endpoint = "http://stub"
+            s.model = "test-model"
+            let hist: Vec<(str, str)> = []
+            let ans = s.ask("delete birds?", hist)
+            assert ans.ok
+            assert ans.steps.len() == 1 && ans.steps[0].ok && ans.steps[0].rows[0][0] == "2"
+            assert ans.proposals.len() == 1 && ans.proposals[0] == "DELETE FROM birds"
+            assert ans.answer == "Ran 1 queries."
+            let chk = s.run("SELECT count(*) AS n FROM birds")
+            assert chk[0].rows[0][0] == "2"
+        }
+    }
+}
+
+test "ask retries a failing query once and reports failures" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let home = "/tmp/bux-backend-test-ask-home-c"
+        std.sys.Fs.make_dir_all(home)?
+        let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", home.clone())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let content = "{\"queries\":[\"SELECT * FROM nope\"],\"proposals\":[],\"explanation\":\"Trying.\"}"
+            http.ClientStubCtrl.on_post("/api/chat", 200, chat_reply(content))
+            let s = Session.new()
+            let prep = s.run("CREATE TABLE birds(name VARCHAR, n INTEGER)")
+            assert prep[0].ok
+            s.endpoint = "http://stub"
+            s.model = "test-model"
+            let hist: Vec<(str, str)> = []
+            let ans = s.ask("bad", hist)
+            assert ans.ok
+            assert ans.answer == "Trying."
+            assert ans.steps.len() == 1 && !ans.steps[0].ok
+            assert http.ClientStubCtrl.request_count() == 2
+        }
+    }
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let home = "/tmp/bux-backend-test-ask-home-d"
+        std.sys.Fs.make_dir_all(home)?
+        let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", home.clone())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let s = Session.new()
+            s.endpoint = "http://stub"
+            s.model = "test-model"
+            let hist: Vec<(str, str)> = []
+            let ans = s.ask("hi", hist)
+            assert !ans.ok
+            assert ans.error == "Ask needs a local model. Install Ollama (ollama.com) and pull a model, or set the endpoint in Settings."
+            assert ans.steps.len() == 0
+        }
+    }
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let home = "/tmp/bux-backend-test-ask-home-e"
+        std.sys.Fs.make_dir_all(home)?
+        let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", home.clone())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            http.ClientStubCtrl.on_post("/api/chat", 500, "boom")
+            let s = Session.new()
+            s.endpoint = "http://stub"
+            s.model = "test-model"
+            let hist: Vec<(str, str)> = []
+            let ans = s.ask("hi", hist)
+            assert !ans.ok && ans.error == "Ask endpoint error: HTTP 500"
+        }
+    }
+}
+
+test "ask auto-selects a model from /api/tags and trims the endpoint" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let home = "/tmp/bux-backend-test-ask-home-f"
+        std.sys.Fs.make_dir_all(home)?
+        let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", home.clone())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            http.ClientStubCtrl.on_get("/api/tags", 200, "{\"models\":[{\"name\":\"nomic-embed-text\"},{\"name\":\"qwen2.5:7b\"}]}")
+            http.ClientStubCtrl.on_post("/api/chat", 200, chat_reply("{\"queries\":[],\"proposals\":[],\"explanation\":\"Hello there.\"}"))
+            let s = Session.new()
+            s.endpoint = "http://stub/"
+            let hist: Vec<(str, str)> = []
+            let ans = s.ask("hi", hist)
+            assert ans.ok && ans.answer == "Hello there."
+            assert s.model == "qwen2.5:7b"
+            assert s.endpoint == "http://stub"
+            assert ans.steps.len() == 0
+        }
+    }
+}
