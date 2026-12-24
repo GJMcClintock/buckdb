@@ -2,7 +2,7 @@
 
 Reviewer verdict: **REJECT** (10 blocking). Gates at review: check ok; 378/378 package tests + bux VM 11; parity 128/128; parity_v02 139/140; robustness 130/130.
 
-Status after the first fix round: **D1–D10 fixed** (`318cf89`, with decimal follow-ups `7532037` and `e8751e1`); second-round items P1/P2/E1/E2 tracked below.
+Status: **D1–D10 fixed** (`318cf89`, with decimal follow-ups `7532037` and `e8751e1`); second-round items **P1/P2/E1/E2 fixed** (`3cbecca`) and verified in the third-round review (APPROVE pending this doc update).
 
 | # | Area | Finding | Status |
 | --- | --- | --- | --- |
@@ -23,9 +23,9 @@ D1 judgment: the i64-backed DECIMAL representation is accepted (result typing/ca
 
 | # | Area | Finding | Status |
 | --- | --- | --- | --- |
-| P1 | planner/bind_expr | COALESCE/IFNULL/GREATEST/LEAST/IF with an ENUM and VARCHAR argument typed VARCHAR but skipped the enum→VARCHAR cast whenever the unified type already equalled the declared return type, so enum args stayed internal INT ordinals (`ok` printed as `1`). Always cast every value arg to the unified type. | fixed (working tree; planner tests + DuckDB probes for COALESCE/IFNULL/LEAST/GREATEST/IF, CASE, IN, list literals; enum+enum stays ENUM) |
-| P2 | parser/parse, planner/bind_expr | Decimal literals were parsed through f64, losing precision (`123456789012345678.9` became DOUBLE, `1.234567890123456789` became DECIMAL(17,16)). Parser now keeps raw text in `Literal.Decimal`; planner types DECIMAL(width,scale) from raw digits (width > 38 or exponent → DOUBLE; unscaled values wider than i64 stay DECIMAL-typed and fail at exec instead of truncating). | fixed (working tree; parser/planner tests + DuckDB probes) |
-| E1 | types/types, exec | Nested/composite ENUM values and casts: enum ordinals in lists/structs/maps must format as labels, and non-ENUM (integer/unsigned/composite) sources must be rejected rather than reinterpreted as ordinals. | fixing (types/exec lane, working tree) |
-| E2 | types/types, exec | Explicit nested/composite → VARCHAR casts must render with the source element/field types (dates, times, decimals, intervals, HUGEINT, enum labels) instead of falling back to default scalar formatting. | fixing (types/exec lane, working tree) |
+| P1 | planner/bind_expr | COALESCE/IFNULL/GREATEST/LEAST/IF with an ENUM and VARCHAR argument typed VARCHAR but skipped the enum→VARCHAR cast whenever the unified type already equalled the declared return type, so enum args stayed internal INT ordinals (`ok` printed as `1`). Always cast every value arg to the unified type. | fixed (`3cbecca`; planner tests + DuckDB probes for COALESCE/IFNULL/LEAST/GREATEST/IF, CASE, IN, list literals; enum+enum stays ENUM) |
+| P2 | parser/parse, planner/bind_expr | Decimal literals were parsed through f64, losing precision (`123456789012345678.9` became DOUBLE, `1.234567890123456789` became DECIMAL(17,16)). Parser now keeps raw text in `Literal.Decimal`; planner types DECIMAL(width,scale) from raw digits (width > 38 or exponent → DOUBLE; unscaled values wider than i64 stay DECIMAL-typed and fail at exec instead of truncating). | fixed (`3cbecca`; parser/planner tests + DuckDB probes) |
+| E1 | types/types, exec | Nested/composite ENUM values and casts: enum ordinals in lists/structs/maps must format as labels, and non-ENUM (integer/unsigned/composite) sources must be rejected rather than reinterpreted as ordinals. | fixed (`3cbecca`; types/exec tests + DuckDB probes) |
+| E2 | types/types, exec | Explicit nested/composite → VARCHAR casts must render with the source element/field types (dates, times, decimals, intervals, HUGEINT, enum labels) instead of falling back to default scalar formatting. | fixed (`3cbecca`; types/exec tests + DuckDB probes) |
 
 Nits (non-blocking): COPY returns Done not Count; DELIMITER / COPY (cols) / FORMAT json unsupported; float exponents `1e20` vs `1e+20`; parquet UNCOMPRESSED/PLAIN vs SNAPPY, unsigned→BIGINT, no HUGEINT, metadata key; generate_series DATE/TIMESTAMP overloads + scalar list generate_series + boundary overflow row; list slice `[1:2]`, struct subscript, string indexing, FROM unnest(list), map key implicit cast, DROP TYPE; INTERVAL * /, TIME ± INTERVAL.
