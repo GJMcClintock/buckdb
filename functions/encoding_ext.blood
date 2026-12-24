@@ -1,0 +1,844 @@
+/// Wave W2 encoding / hash / blob / UUID helpers (DuckDB 2.0.1 semantics).
+namespace bd.functions
+
+const ENC_HASH_NULL: u64 = 13_787_848_793_156_543_929
+const ENC_B64_ERR: str = "Failure in decode: could not convert blob to UTF8 string, the blob contained invalid UTF8 characters.  Use try(decode(BLOB)) to return NULL and continue instead of returning an error. Specify decode(BLOB, 'replace') to replace invalid characters with '?'. Specify decode(BLOB, 'ignore') to remove invalid characters when encountered."
+
+pub fn eval_encoding_ext(nm: str, args: Vec<bd.types.Value>, arg_types: Vec<bd.types.LogicalType>) -> bd.types.Value fails { bd.types.DbError } {
+    match nm {
+        "encode" => .Blob(std.bytes.of_str(text_arg(args, 0))),
+        "decode" => {
+            let b: Vec<u8> = match vget(args, 0) {
+                .Blob(x) => x.clone(),
+                .Text(s) => std.bytes.of_str(s),
+                _ => std.bytes.of_str(text_of(vget(args, 0)))
+            }
+            let mode = if args.len() == 2 { text_arg(args, 1) } else { "strict" }
+            enc_decode_blob(b, mode)?
+        }
+        "base64" | "to_base64" => .Text(bd.crypto.base64_encode(enc_bytes(vget(args, 0)).view_of())),
+        "from_base64" => enc_from_base64(text_arg(args, 0))?,
+        "hex" | "to_hex" => enc_hex_value(args, arg_types)?,
+        "bin" | "to_binary" => enc_bin_value(args, arg_types)?,
+        "unhex" | "from_hex" => enc_from_hex(text_arg(args, 0))?,
+        "unbin" | "from_binary" => enc_from_binary(text_arg(args, 0))?,
+        "md5" => .Text(bd.crypto.md5_hex(enc_bytes(vget(args, 0)).view_of())),
+        "sha1" => .Text(bd.crypto.sha1_hex(enc_bytes(vget(args, 0)).view_of())),
+        "sha256" => .Text(bd.crypto.sha256_hex(enc_bytes(vget(args, 0)).view_of())),
+        "md5_number" => {
+            let raw: Vec<u8> = enc_bytes(vget(args, 0))
+            let p: (u64, u64) = bd.crypto.md5_u128(raw.view_of())
+            .UHugeInt(bd.types.U128.from_halves(p.1, p.0))
+        }
+        "md5_number_lower" => .UInt(bd.crypto.md5_number_lower(enc_bytes(vget(args, 0)).view_of())),
+        "md5_number_upper" => .UInt(bd.crypto.md5_number_upper(enc_bytes(vget(args, 0)).view_of())),
+        "hash" => {
+            let n = args.len()
+            let ty0 = arg_types.get_cloned(0) ?? bd.types.LogicalType.Null
+            let acc: u64 = enc_hash_value(vget(args, 0), ty0)
+            let i: u64 = 1
+            while i < n {
+                let ti = arg_types.get_cloned(i) ?? bd.types.LogicalType.Null
+                acc = enc_combine_hash(acc, enc_hash_value(vget(args, i), ti))
+                i += 1
+            }
+            .UInt(acc)
+        }
+        "parse_formatted_bytes" => .UInt(enc_parse_formatted_bytes(text_arg(args, 0))?),
+        _ => fail bd.types.DbError.new(.Catalog, "Scalar Function with name \"$nm\" does not exist!")
+    }
+}
+
+priv fn enc_bytes(v: bd.types.Value) -> Vec<u8> {
+    match v {
+        .Blob(b) => b.clone(),
+        .Text(s) => std.bytes.of_str(s),
+        _ => std.bytes.of_str(v.format(.Varchar))
+    }
+}
+
+// Full UTF-8 character at byte offset `at`, safe to slice at any offset.
+priv fn enc_char_at(s: str, at: u64) -> str {
+    if at >= s.len { return "" }
+    let at0 = std.text.floor_char_boundary(s, at)
+    if at0 >= s.len { return "" }
+    let d = std.text.decode_char(s, at0)
+    s[at0..at0 + d.len].clone()
+}
+
+priv fn enc_from_hex(s: str) -> bd.types.Value fails { bd.types.DbError } {
+    let out: Vec<u8> = try {
+        bd.crypto.hex_decode(s)?
+    } catch {
+        std.Malformed { at } => {
+            let ch: str = enc_char_at(s, at)
+            fail bd.types.DbError.new(.InvalidInput, "Invalid input for hex digit: $ch")
+        }
+    }
+    .Blob(out)
+}
+
+priv fn enc_b64_digit(c: u8) -> i64 {
+    if c >= 'A' && c <= 'Z' { return (c - 'A').to_i64() }
+    if c >= 'a' && c <= 'z' { return (c - 'a').to_i64() + 26i64 }
+    if c >= '0' && c <= '9' { return (c - '0').to_i64() + 52i64 }
+    if c == '+' { return 62i64 }
+    if c == '/' { return 63i64 }
+    -1i64
+}
+
+priv fn enc_from_base64(s: str) -> bd.types.Value fails { bd.types.DbError } {
+    let n: u64 = s.len
+    if n % 4 != 0 {
+        fail bd.types.DbError.new(.Conversion, "Could not decode string \"$s\" as base64: length must be a multiple of 4")
+    }
+    let out: Vec<u8> = Vec.with_capacity((n / 4) * 3)
+    let i: u64 = 0
+    while i < n {
+        let v0: i64 = 0
+        let v1: i64 = 0
+        let v2: i64 = 0
+        let v3: i64 = 0
+        let got: u64 = 0
+        let k: u64 = 0
+        while k < 4 {
+            let pos = i + k
+            let c = s.byte(pos)
+            if c == '=' {
+                if pos < n - 2 {
+                    fail bd.types.DbError.new(.Conversion, "Could not decode string \"$s\" as base64: invalid byte value '61' at position $pos")
+                }
+                let j = pos
+                while j < n {
+                    if s.byte(j) != '=' {
+                        fail bd.types.DbError.new(.Conversion, "Could not decode string \"$s\" as base64: invalid byte value '61' at position $pos")
+                    }
+                    j += 1
+                }
+                break
+            }
+            let v = enc_b64_digit(c)
+            if v < 0 {
+                fail bd.types.DbError.new(.Conversion, "Could not decode string \"$s\" as base64: invalid byte value '${c.to_u64()}' at position $pos")
+            }
+            if got == 0 { v0 = v } else if got == 1 { v1 = v } else if got == 2 { v2 = v } else { v3 = v }
+            got += 1
+            k += 1
+        }
+        if got < 2 {
+            fail bd.types.DbError.new(.Conversion, "Could not decode string \"$s\" as base64: invalid byte value '61' at position $i")
+        }
+        out.push((((v0 << 2i64) | (v1 >> 4i64)) & 0xffi64).to_u8())
+        if got >= 3 { out.push((((v1 << 4i64) | (v2 >> 2i64)) & 0xffi64).to_u8()) }
+        if got == 4 { out.push((((v2 << 6i64) | v3) & 0xffi64).to_u8()) }
+        i += 4
+    }
+    .Blob(out)
+}
+
+priv fn enc_from_binary(s: str) -> bd.types.Value fails { bd.types.DbError } {
+    let n: u64 = s.len
+    let i: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        if c != '0' && c != '1' {
+            let ch: str = enc_char_at(s, i)
+            fail bd.types.DbError.new(.InvalidInput, "Invalid input for binary digit: $ch")
+        }
+        i += 1
+    }
+    if n == 0 { return .Blob(Vec.new<u8>()) }
+    let pad: u64 = (8 - (n % 8)) % 8
+    let total: u64 = pad + n
+    let out: Vec<u8> = Vec.with_capacity<u8>(total / 8)
+    let p: u64 = 0
+    while p < total {
+        let b: u8 = 0u8
+        let k: u64 = 0
+        while k < 8 {
+            let q = p + k
+            let bit: u8 = if q < pad {
+                0u8
+            } else if s.byte(q - pad) == '1' {
+                1u8
+            } else {
+                0u8
+            }
+            b = (b << 1u8) | bit
+            k += 1
+        }
+        out.push(b)
+        p += 8
+    }
+    .Blob(out)
+}
+
+priv fn enc_utf8_seq_len(b0: u8) -> u64 {
+    if b0 < 0x80u8 { return 1 }
+    if b0 >= 0xC0u8 && b0 <= 0xDFu8 { return 2 }
+    if b0 >= 0xE0u8 && b0 <= 0xEFu8 { return 3 }
+    if b0 >= 0xF0u8 && b0 <= 0xF7u8 { return 4 }
+    1
+}
+
+priv fn enc_utf8_valid_at(b: [u8], i: u64, l: u64) -> bool {
+    let n: u64 = b.len
+    if i + l > n { return false }
+    let c0: u8 = b[i]
+    if l == 1 { return c0 < 0x80u8 }
+    if l == 2 {
+        let c1: u8 = b[i + 1]
+        return c0 >= 0xC2u8 && c0 <= 0xDFu8 && (c1 & 0xC0u8) == 0x80u8
+    }
+    if l == 3 {
+        let c1: u8 = b[i + 1]
+        let c2: u8 = b[i + 2]
+        if (c1 & 0xC0u8) != 0x80u8 || (c2 & 0xC0u8) != 0x80u8 { return false }
+        if c0 == 0xE0u8 { return c1 >= 0xA0u8 }
+        if c0 == 0xEDu8 { return c1 <= 0x9Fu8 }
+        return true
+    }
+    let c1: u8 = b[i + 1]
+    let c2: u8 = b[i + 2]
+    let c3: u8 = b[i + 3]
+    if (c1 & 0xC0u8) != 0x80u8 || (c2 & 0xC0u8) != 0x80u8 || (c3 & 0xC0u8) != 0x80u8 { return false }
+    if c0 == 0xF0u8 { return c1 >= 0x90u8 }
+    if c0 == 0xF4u8 { return c1 <= 0x8Fu8 }
+    c0 >= 0xF1u8 && c0 <= 0xF3u8
+}
+
+priv fn enc_decode_blob(b: Vec<u8>, mode: str) -> bd.types.Value fails { bd.types.DbError } {
+    let lm = lower_ascii(mode)
+    let strict = lm == "strict"
+    let replace = lm == "replace"
+    let ignore = lm == "ignore"
+    if !strict && !replace && !ignore {
+        fail bd.types.DbError.new(.Conversion, "decode error behavior specifier \"$mode\" not recognized")
+    }
+    let n: u64 = b.len()
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0
+    while i < n {
+        let l: u64 = enc_utf8_seq_len(b[i])
+        if enc_utf8_valid_at(b.view_of(), i, l) {
+            let k: u64 = 0
+            while k < l {
+                out.push(b[i + k])
+                k += 1
+            }
+            i += l
+        } else if strict {
+            fail bd.types.DbError.new(.Conversion, ENC_B64_ERR.clone())
+        } else if ignore {
+            i += 1
+        } else {
+            let take: u64 = std.num.min(l, n - i)
+            let k: u64 = 0
+            while k < take {
+                out.push(0x3Fu8)
+                k += 1
+            }
+            i += take
+        }
+    }
+    .Text(std.text.from_utf8(out) ?? "")
+}
+
+// ---------------------------------------------------------------------------
+// Integer / binary / hex formatting.
+
+@overflow(wrap)
+priv fn enc_combine_hash(a: u64, b: u64) -> u64 {
+    let x: u64 = a
+    x ^= x >> 32
+    x *= 0xd6e8feb86659fd93u64
+    x ^ b
+}
+
+priv fn enc_hex_digit(n: u64) -> str {
+    let d = "0123456789ABCDEF"
+    let i = n & 15u64
+    let out = ""
+    out.push(d[i..i + 1])
+    out
+}
+
+priv fn enc_hex_u64_width(x: u64, digits: u64) -> str {
+    let out = ""
+    let k: u64 = digits
+    while k > 0 {
+        k -= 1
+        out.push(enc_hex_digit((x >> (k * 4)) & 0xFu64))
+    }
+    out
+}
+
+priv fn enc_hex_u64_min(x: u64) -> str {
+    if x == 0 { return "0" }
+    let digits: u64 = (64 - std.u64.leading_zeros(x) + 3) / 4
+    enc_hex_u64_width(x, digits)
+}
+
+priv fn enc_bits_u64_width(x: u64, bits: u64) -> str {
+    let out = ""
+    let k: u64 = bits
+    while k > 0 {
+        k -= 1
+        if ((x >> k) & 1u64) != 0 { out.push("1") } else { out.push("0") }
+    }
+    out
+}
+
+priv fn enc_bits_u64_min(x: u64) -> str {
+    if x == 0 { return "0" }
+    let bits: u64 = 64 - std.u64.leading_zeros(x)
+    enc_bits_u64_width(x, bits)
+}
+
+priv fn enc_bits_bytes(b: [u8]) -> str {
+    let out = ""
+    for v in b {
+        out.push(enc_bits_u64_width(v.to_u64(), 8))
+    }
+    out
+}
+
+priv fn enc_int_width(ty: bd.types.LogicalType, signed: bool) -> u64 {
+    match ty {
+        .TinyInt | .UTinyInt => 8,
+        .SmallInt | .USmallInt => 16,
+        .Integer | .UInteger => 32,
+        .BigInt | .UBigInt => 64,
+        .HugeInt | .UHugeInt => 128,
+        _ => if signed { 64 } else { 64 }
+    }
+}
+
+priv fn enc_bn_mag_bytes(b: bd.types.Bignum) -> Vec<u8> {
+    let limbs: Vec<u64> = b.limbs.clone()
+    let rev: Vec<u8> = Vec.new()
+    loop {
+        let rem: u64 = 0
+        let i = limbs.len()
+        while i > 0 {
+            i -= 1
+            let cur = rem * 1_000_000_000u64 + limbs[i]
+            limbs[i] = cur / 256u64
+            rem = cur % 256u64
+        }
+        rev.push(rem.to_u8())
+        let nz = false
+        let j: u64 = 0
+        while j < limbs.len() {
+            if limbs[j] != 0 { nz = true }
+            j += 1
+        }
+        if !nz { break }
+    }
+    let out: Vec<u8> = Vec.with_capacity(rev.len())
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        out.push(rev[i])
+    }
+    out
+}
+
+priv fn enc_bignum_blob(b: bd.types.Bignum) -> Vec<u8> {
+    let neg: bool = b.negative && b.limbs.len() > 0
+    let mag: Vec<u8> = enc_bn_mag_bytes(b)
+    let n: u64 = mag.len()
+    let hdr: u32 = 0x0080_0000u32 | n.to_u32()
+    let header: u32 = if neg { ~hdr } else { hdr }
+    let blob: Vec<u8> = Vec.with_capacity(3 + n)
+    blob.push(((header >> 16) & 0xffu32).to_u8())
+    blob.push(((header >> 8) & 0xffu32).to_u8())
+    blob.push((header & 0xffu32).to_u8())
+    let i: u64 = 0
+    while i < mag.len() {
+        let x: u8 = mag[i]
+        blob.push(if neg { (~x) & 0xffu8 } else { x })
+        i += 1
+    }
+    blob
+}
+
+priv fn enc_bignum_hash(b: bd.types.Bignum) -> u64 {
+    let blob: Vec<u8> = enc_bignum_blob(b)
+    bd.crypto.hash_bytes(blob.view_of())
+}
+
+priv fn enc_bignum_hex(b: bd.types.Bignum) -> str {
+    let neg: bool = b.negative && b.limbs.len() > 0
+    let mag: Vec<u8> = enc_bn_mag_bytes(b)
+    let out = ""
+    for x in mag { out.push(enc_hex_u64_width(x.to_u64(), 2)) }
+    let i: u64 = 0
+    while i + 1 < out.len() && out.byte(i) == '0' { i += 1 }
+    let trimmed: str = out[i..out.len()].clone()
+    if neg {
+        let r = "-"
+        r.push(trimmed)
+        r
+    } else {
+        trimmed
+    }
+}
+
+priv fn enc_bignum_bin(b: bd.types.Bignum) -> str {
+    let neg: bool = b.negative && b.limbs.len() > 0
+    let mag: Vec<u8> = enc_bn_mag_bytes(b)
+    let out = ""
+    for x in mag { out.push(enc_bits_u64_width(x.to_u64(), 8)) }
+    let i: u64 = 0
+    while i + 1 < out.len() && out.byte(i) == '0' { i += 1 }
+    let trimmed: str = out[i..out.len()].clone()
+    if neg {
+        let r = "-"
+        r.push(trimmed)
+        r
+    } else {
+        trimmed
+    }
+}
+
+// Exact double -> integer conversion, ties to even, as DuckDB's DOUBLE -> BIGNUM cast.
+priv fn enc_double_to_bignum(x: f64, ty: bd.types.LogicalType) -> bd.types.Bignum fails { bd.types.DbError } {
+    if std.f64.is_nan(x) || std.f64.is_infinite(x) {
+        let val = if std.f64.is_nan(x) { "nan" } else if x < 0.0 { "-inf" } else { "inf" }
+        fail bd.types.DbError.new(.Conversion, "Type ${ty.name()} with value $val can't be cast to the destination type BIGNUM")
+    }
+    if x == 0.0 { return bd.types.Bignum.zero() }
+    let neg: bool = x < 0.0
+    let ax: f64 = std.f64.abs(x)
+    let bits: u64 = std.f64.to_bits(ax)
+    let exp: i64 = ((bits >> 52u64) & 0x7ffu64).to_i64()
+    if exp == 0 { return bd.types.Bignum.zero() }
+    let frac: u64 = bits & 0x000f_ffff_ffff_ffffu64
+    let mant: u64 = (1u64 << 52u64) | frac
+    let shift: i64 = exp - 1023i64 - 52i64
+    let ip: u64 = if shift >= 0 {
+        mant
+    } else {
+        let sh: i64 = -shift
+        if sh >= 64i64 {
+            0u64
+        } else {
+            let shu: u64 = sh.to_u64()
+            let base: u64 = mant >> shu
+            let rem: u64 = mant & ((1u64 << shu) - 1u64)
+            let half: u64 = 1u64 << (shu - 1u64)
+            let bump: u64 = if rem > half || (rem == half && (base & 1u64) == 1u64) { 1u64 } else { 0u64 }
+            base + bump
+        }
+    }
+    let cur0 = bd.types.Bignum.from_u64(ip)
+    let out = if shift > 0 {
+        let cur = cur0
+        let k: i64 = 0
+        while k < shift {
+            cur = bd.types.Bignum.add(cur.clone(), cur)
+            k += 1
+        }
+        cur
+    } else {
+        cur0
+    }
+    if neg && !bd.types.Bignum.is_zero(out.clone()) { bd.types.Bignum.neg(out) } else { out }
+}
+
+priv fn enc_hex_value(args: Vec<bd.types.Value>, arg_types: Vec<bd.types.LogicalType>) -> bd.types.Value fails { bd.types.DbError } {
+    let v = vget(args, 0)
+    let ty = arg_types.get_cloned(0) ?? .BigInt
+    match v {
+        .Text(s) => .Text(bd.crypto.hex_encode_upper(std.bytes.of_str(s).view_of())),
+        .Blob(b) => .Text(bd.crypto.hex_encode_upper(b.view_of())),
+        .Int(x) => {
+            if x < 0 {
+                .Text(enc_hex_u64_width(x.to_u64(), 16))
+            } else {
+                .Text(enc_hex_u64_min(x.to_u64()))
+            }
+        }
+        .UInt(x) => .Text(enc_hex_u64_min(x)),
+        .Double(x) => {
+            let b = enc_double_to_bignum(x, ty)?
+            .Text(enc_bignum_hex(b))
+        }
+        .HugeInt { hi, lo } => {
+            if hi < 0 {
+                let out = enc_hex_u64_width(hi.to_u64(), 16)
+                out.push(enc_hex_u64_width(lo, 16))
+                .Text(out)
+            } else if hi != 0 {
+                let out = enc_hex_u64_min(hi.to_u64())
+                out.push(enc_hex_u64_width(lo, 16))
+                .Text(out)
+            } else {
+                .Text(enc_hex_u64_min(lo))
+            }
+        }
+        .UHugeInt(u) => {
+            let hi: u64 = bd.types.U128.high_u64(u)
+            let lo: u64 = bd.types.U128.low_u64(u)
+            if hi != 0 {
+                let out = enc_hex_u64_min(hi)
+                out.push(enc_hex_u64_width(lo, 16))
+                .Text(out)
+            } else {
+                .Text(enc_hex_u64_min(lo))
+            }
+        }
+        .BigNum(b) => .Text(enc_bignum_hex(b)),
+        _ => fail bd.types.DbError.new(.Binder, "No function matches the given name and argument types 'hex(${ty.name()})'")
+    }
+}
+
+priv fn enc_bin_value(args: Vec<bd.types.Value>, arg_types: Vec<bd.types.LogicalType>) -> bd.types.Value fails { bd.types.DbError } {
+    let v = vget(args, 0)
+    let ty = arg_types.get_cloned(0) ?? .BigInt
+    match v {
+        .Text(s) => .Text(enc_bits_bytes(std.bytes.of_str(s).view_of())),
+        .Int(x) => {
+            if x < 0 {
+                .Text(enc_bits_u64_width(x.to_u64(), 64))
+            } else {
+                .Text(enc_bits_u64_min(x.to_u64()))
+            }
+        }
+        .UInt(x) => .Text(enc_bits_u64_min(x)),
+        .Double(x) => {
+            let b = enc_double_to_bignum(x, ty)?
+            .Text(enc_bignum_bin(b))
+        }
+        .HugeInt { hi, lo } => {
+            if hi < 0 {
+                let out = enc_bits_u64_width(hi.to_u64(), 64)
+                out.push(enc_bits_u64_width(lo, 64))
+                .Text(out)
+            } else if hi != 0 {
+                let out = enc_bits_u64_min(hi.to_u64())
+                out.push(enc_bits_u64_width(lo, 64))
+                .Text(out)
+            } else {
+                .Text(enc_bits_u64_min(lo))
+            }
+        }
+        .UHugeInt(u) => {
+            let hi: u64 = bd.types.U128.high_u64(u)
+            let lo: u64 = bd.types.U128.low_u64(u)
+            if hi != 0 {
+                let out = enc_bits_u64_min(hi)
+                out.push(enc_bits_u64_width(lo, 64))
+                .Text(out)
+            } else {
+                .Text(enc_bits_u64_min(lo))
+            }
+        }
+        .BigNum(b) => .Text(enc_bignum_bin(b)),
+        _ => fail bd.types.DbError.new(.Binder, "No function matches the given name and argument types 'bin(${ty.name()})'")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// parse_formatted_bytes.
+
+priv fn enc_pow10_u64(n: u64) -> u64 {
+    let v: u64 = 1
+    let i: u64 = 0
+    while i < n {
+        v *= 10
+        i += 1
+    }
+    v
+}
+
+priv fn enc_parse_formatted_bytes(s_in: str) -> u64 fails { bd.types.DbError } {
+    let s = s_in.trim()
+    let n: u64 = s.len
+    if n == 0 {
+        fail bd.types.DbError.new(.InvalidInput, "Memory must have a number (e.g. 1GB)")
+    }
+    if s.byte(0) == '-' {
+        fail bd.types.DbError.new(.InvalidInput, "Memory cannot be negative")
+    }
+    let i: u64 = 0
+    let saw_digit = false
+    let saw_dot = false
+    let int_part: u64 = 0
+    let frac_part: u64 = 0
+    let frac_digits: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b >= '0' && b <= '9' {
+            saw_digit = true
+            let d: u64 = (b - '0').to_u64()
+            if !saw_dot {
+                int_part = try { std.u64.checked_mul(int_part, 10u64)? } catch { std.Overflow { .. } => fail bd.types.DbError.new(.InvalidInput, "Memory value out of range: value is too large") }
+                int_part = try { std.u64.checked_add(int_part, d)? } catch { std.Overflow { .. } => fail bd.types.DbError.new(.InvalidInput, "Memory value out of range: value is too large") }
+            } else if frac_digits < 18 {
+                frac_part = frac_part * 10u64 + d
+                frac_digits += 1
+            }
+        } else if b == '.' && !saw_dot {
+            saw_dot = true
+        } else {
+            break
+        }
+        i += 1
+    }
+    if !saw_digit {
+        fail bd.types.DbError.new(.InvalidInput, "Memory must have a number (e.g. 1GB)")
+    }
+    let ub: Vec<u8> = Vec.new()
+    while i < n {
+        let b = s.byte(i)
+        if b != ' ' && b != '\t' && b != '\n' && b != '\r' {
+            ub.push(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+        }
+        i += 1
+    }
+    let unit: str = std.text.from_utf8(ub) ?? ""
+    let mult: u64 = match unit {
+        "b" => 1u64,
+        "k" | "kb" => 1_000u64,
+        "m" | "mb" => 1_000_000u64,
+        "g" | "gb" => 1_000_000_000u64,
+        "t" | "tb" => 1_000_000_000_000u64,
+        "ki" | "kib" => 1_024u64,
+        "mi" | "mib" => 1_048_576u64,
+        "gi" | "gib" => 1_073_741_824u64,
+        "ti" | "tib" => 1_099_511_627_776u64,
+        _ => fail bd.types.DbError.new(.InvalidInput, "Unknown unit for memory: '$unit' (expected: KB, MB, GB, TB for 1000^i units or KiB, MiB, GiB, TiB for 1024^i units)")
+    }
+    let base: u64 = try { std.u64.checked_mul(int_part, mult)? } catch { std.Overflow { .. } => fail bd.types.DbError.new(.InvalidInput, "Memory value out of range: value is too large") }
+    let frac_term: u64 = if frac_digits == 0 || frac_part == 0 {
+        0u64
+    } else {
+        let den_u: u64 = enc_pow10_u64(frac_digits)
+        let prod = bd.types.U128.mul(bd.types.U128.from_u64(frac_part), bd.types.U128.from_u64(mult))?
+        let q = bd.types.U128.div(prod, bd.types.U128.from_u64(den_u))?
+        match bd.types.U128.to_u64(q) {
+            .Some(x) => x,
+            .None => fail bd.types.DbError.new(.InvalidInput, "Memory value out of range: value is too large")
+        }
+    }
+    match try std.u64.checked_add(base, frac_term) {
+        .Ok(v) => v,
+        .Err(_) => fail bd.types.DbError.new(.InvalidInput, "Memory value out of range: value is too large")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// hash(value).
+
+priv fn enc_mix_u64(x: u64) -> u64 {
+    bd.crypto.hash_u64(x)
+}
+
+priv fn enc_hash_dec(d: bd.types.Decimal128) -> u64 {
+    let iv = bd.types.I128.to_i64(d.value) ?? 0
+    if d.width <= 9 {
+        return bd.crypto.hash_u32(iv.to_i32().to_u32())
+    }
+    if d.width <= 18 {
+        return bd.crypto.hash_i64(iv)
+    }
+    bd.crypto.hash_u64(bd.types.I128.low_u64(d.value)) ^ bd.crypto.hash_u64(bd.types.I128.high_i64(d.value).to_u64())
+}
+
+priv fn enc_uuid_halves(raw_hi: u64, raw_lo: u64) -> (u64, u64) {
+    // DuckDB stores UUIDs as hugeint with the high sign bit flipped for ordering.
+    (raw_lo, raw_hi ^ 0x8000_0000_0000_0000u64)
+}
+
+priv fn enc_parse_uuid_opt(s: str) -> Option<(u64, u64)> {
+    let n: u64 = s.len
+    let lo_idx: u64 = if n > 0 && s.byte(0) == '{' { 1 } else { 0 }
+    let hi_idx: u64 = if lo_idx == 1u64 {
+        if n < 2 || s.byte(n - 1) != '}' { return .None }
+        n - 1
+    } else {
+        n
+    }
+    let hi: u64 = 0
+    let lo: u64 = 0
+    let count: u64 = 0
+    let i: u64 = lo_idx
+    while i < hi_idx {
+        let c = s.byte(i)
+        if c == '-' {
+            i += 1
+            continue
+        }
+        let d: u64 = if c >= '0' && c <= '9' {
+            (c - '0').to_u64()
+        } else if c >= 'a' && c <= 'f' {
+            (c - 'a').to_u64() + 10u64
+        } else if c >= 'A' && c <= 'F' {
+            (c - 'A').to_u64() + 10u64
+        } else {
+            return .None
+        }
+        if count >= 32 { return .None }
+        if count < 16 {
+            hi = (hi << 4) | d
+        } else {
+            lo = (lo << 4) | d
+        }
+        count += 1
+        i += 1
+    }
+    if count != 32 { return .None }
+    .Some((hi, lo))
+}
+
+priv fn enc_parse_uuid_halves(s: str) -> (u64, u64) fails { bd.types.DbError } {
+    match enc_parse_uuid_opt(s) {
+        .Some(p) => p,
+        .None => fail bd.types.DbError.new(.Conversion, "Could not convert string '$s' to UUID")
+    }
+}
+
+priv fn enc_hash_value(v: bd.types.Value, ty: bd.types.LogicalType) -> u64 {
+    match v {
+        .Null => ENC_HASH_NULL,
+        .Bool(b) => bd.crypto.hash_bool(b),
+        .Int(x) => match ty {
+            .TinyInt | .SmallInt | .Integer => bd.crypto.hash_i32(x.to_i32()),
+            .Date => bd.crypto.hash_i32(x.to_i32()),
+            .TimeTz => {
+                let local: i64 = bd.types.timetz_local_micros(x)
+                let off: i64 = bd.types.timetz_offset_secs(x).to_i64()
+                let bias: u64 = (57599i64 - off).to_u64()
+                let shifted: u64 = local.to_u64() + bias * 1_000_000u64
+                bd.crypto.hash_u64((shifted << 24u64) | bias)
+            }
+            .Decimal { width, .. } => {
+                let d = bd.types.Decimal128 { value: bd.types.I128.from_i64(x), width: width, scale: 0 }
+                enc_hash_dec(d)
+            }
+            .HugeInt => {
+                let hi: i64 = if x < 0 { -1 } else { 0 }
+                bd.crypto.hash_u64(x.to_u64()) ^ bd.crypto.hash_u64(hi.to_u64())
+            }
+            _ => bd.crypto.hash_i64(x)
+        }
+        .UInt(x) => match ty {
+            .UTinyInt | .USmallInt | .UInteger => bd.crypto.hash_u32(x.to_u32()),
+            _ => bd.crypto.hash_u64(x)
+        }
+        .Double(x) => {
+            if ty is .Float {
+                if x == 0.0 { return 0 }
+                if std.f64.is_nan(x) { return bd.crypto.hash_u64(0x7fc0_0000u64) }
+                return bd.crypto.hash_u64(std.f32.to_bits(x.to_f32()).to_u64())
+            }
+            bd.crypto.hash_f64(x)
+        }
+        .Decimal(d) => enc_hash_dec(d),
+        .Text(s) => {
+            if ty is .Uuid {
+                match enc_parse_uuid_opt(s) {
+                    .Some(p) => {
+                        let h = enc_uuid_halves(p.0, p.1)
+                        bd.crypto.hash_u64(h.0) ^ bd.crypto.hash_u64(h.1)
+                    }
+                    .None => bd.crypto.hash_str(s)
+                }
+            } else {
+                bd.crypto.hash_str(s)
+            }
+        }
+        .Blob(b) => bd.crypto.hash_bytes(b.view_of()),
+        .HugeInt { hi, lo } => bd.crypto.hash_u64(lo) ^ bd.crypto.hash_u64(hi.to_u64()),
+        .UHugeInt(u) => bd.crypto.hash_u64(bd.types.U128.low_u64(u)) ^ bd.crypto.hash_u64(bd.types.U128.high_u64(u)),
+        .BigNum(b) => enc_bignum_hash(b),
+        .Interval { months, days, micros } => {
+            let u: i64 = micros
+            let carry_days: i64 = u / 86_400_000_000i64
+            let um0: i64 = u - carry_days * 86_400_000_000i64
+            let cd: i64 = if um0 < 0 { carry_days - 1i64 } else { carry_days }
+            let um: i64 = u - cd * 86_400_000_000i64
+            let dm: i64 = days.to_i64() + cd
+            let carry_months: i64 = dm / 30i64
+            let dd0: i64 = dm - carry_months * 30i64
+            let cm: i64 = if dd0 < 0 { carry_months - 1i64 } else { carry_months }
+            let dd: i64 = dm - cm * 30i64
+            let mm: i64 = months.to_i64() + cm
+            bd.crypto.hash_i64(mm) ^ bd.crypto.hash_i64(dd) ^ bd.crypto.hash_i64(um)
+        }
+        .List(items) => {
+            if items.len() == 0 { return ENC_HASH_NULL }
+            let ety: bd.types.LogicalType = match ty {
+                .List(e) => e.get(),
+                _ => .Null
+            }
+            let acc: u64 = enc_hash_value(items[0].clone(), ety.clone())
+            let i: u64 = 1
+            while i < items.len() {
+                acc = enc_combine_hash(acc, enc_hash_value(items[i].clone(), ety.clone()))
+                i += 1
+            }
+            acc
+        }
+        .Tuple(items) => {
+            if items.len() == 0 { return ENC_HASH_NULL }
+            let fts: Vec<bd.types.LogicalType> = match ty {
+                .Tuple(ts) => ts.clone(),
+                _ => Vec.new()
+            }
+            let t0: bd.types.LogicalType = fts.get_cloned(0) ?? .Null
+            let acc: u64 = enc_hash_value(items[0].clone(), t0)
+            let i: u64 = 1
+            while i < items.len() {
+                let ti: bd.types.LogicalType = fts.get_cloned(i) ?? .Null
+                acc = enc_combine_hash(acc, enc_hash_value(items[i].clone(), ti))
+                i += 1
+            }
+            acc
+        }
+        .Struct(items) => {
+            if items.len() == 0 { return ENC_HASH_NULL }
+            let fts: Vec<bd.types.LogicalType> = Vec.new()
+            match ty {
+                .Struct(fields) => {
+                    for f in fields { fts.push(f.ty.clone()) }
+                }
+                _ => {}
+            }
+            let t0: bd.types.LogicalType = fts.get_cloned(0) ?? .Null
+            let acc: u64 = enc_hash_value(items[0].clone(), t0)
+            let i: u64 = 1
+            while i < items.len() {
+                let ti: bd.types.LogicalType = fts.get_cloned(i) ?? .Null
+                acc = enc_combine_hash(acc, enc_hash_value(items[i].clone(), ti))
+                i += 1
+            }
+            acc
+        }
+        .Map(pairs) => {
+            if pairs.len() == 0 { return ENC_HASH_NULL }
+            let kty: bd.types.LogicalType = match ty {
+                .Map(k, _) => k.get(),
+                _ => .Null
+            }
+            let vty: bd.types.LogicalType = match ty {
+                .Map(_, vv) => vv.get(),
+                _ => .Null
+            }
+            let acc: u64 = 0
+            let i: u64 = 0
+            while i < pairs.len() {
+                let ph: u64 = enc_combine_hash(
+                    enc_hash_value(pairs[i].0.clone(), kty.clone()),
+                    enc_hash_value(pairs[i].1.clone(), vty.clone())
+                )
+                if i == 0 { acc = ph } else { acc = enc_combine_hash(acc, ph) }
+                i += 1
+            }
+            acc
+        }
+        .Union { value, .. } => enc_hash_value(value.get().clone(), .Null)
+    }
+}
