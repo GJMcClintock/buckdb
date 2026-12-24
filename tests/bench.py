@@ -134,8 +134,7 @@ def main():
         "import duckdb, sys\n"
         "con = duckdb.connect()\n"
         "rows = con.execute(sys.argv[1]).fetchall()\n"
-        "print(len(rows))\n"
-        "for r in rows: print('|'.join(str(v) for v in r))\n")
+        "for r in rows: sys.stdout.write('|'.join(str(v) for v in r) + '\\n')\n")
     duck_script.close()
 
     engines = [("duckdb", [duckdb_py(), duck_script.name])]
@@ -152,7 +151,7 @@ def main():
         for engine, base in engines:
             out, wall, rss = run_measured(base + [sql])
             lines = out.strip().splitlines()
-            nrows = int(lines[0]) if engine == "duckdb" else len(lines) - 1
+            nrows = len(lines) - (1 if engine == "bloodduck" else 0)
             print(f"{engine:<10} {name:<13} {wall:>8.3f} {rss:>12.1f} "
                   f"{nrows:>7}  {checksum(out)}")
 
