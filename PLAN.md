@@ -110,5 +110,26 @@ extensions only help once planner/exec know them; performance work after the par
   130/130. Remaining: streaming limited to direct Filter/Project->Aggregate, no CSV streaming,
   no selection-vector late materialization, Update/Delete/Returning pushdown not traversed,
   TIME(NANOS)/logicalType-only non-TIME types.
-- Test counts now: types 43, parser 79, planner 61, exec 77, functions 78, storage 36, cli 10,
-  bux_backend 17, bux VM 11 (401 package tests).
+- Test counts now: types 43, parser 79, planner 61, exec 78, functions 78, storage 40, cli 10,
+  bux_backend 17, bux VM 11 (406 package tests).
+- 2026-12-24: reviewer-gate fixes (R1-R3). `leaf_ty` now maps INT32 logicalType TIME(MILLIS) /
+  converted TIME_MILLIS/TIME_MICROS (and INT64 logicalType TIME millis/micros) to TIME with the
+  existing millis->micros conversion; TIME(NANOS) stays clean NotImplemented. DuckDB 1.4.0 probes:
+  PyArrow time32(s/ms) and time64(us) return TIME 00:00:00 / 12:34:56.789; PyArrow time64(ns) also
+  returns TIME in DuckDB, we keep NotImplemented. `Node.Distinct` gained visible key columns
+  (`keys`); `order_tail` dedupes the projected visible columns keeping the first row's hidden ORDER
+  BY values before sorting, matching DuckDB (`SELECT DISTINCT s ... ORDER BY a` probes incl.
+  DESC/NULLS FIRST/expressions/LIMIT and hidden-key ties: first occurrence wins, ties unspecified).
+  V2 page-header arithmetic is bounded (def_len <= body/uncomp, num_nulls <= nv, non-negative
+  thrift counts, safe varint/binary skips), RLE/bit-packed/delta/plain count bounds no longer
+  overflow, and DELTA_BYTE_ARRAY prefix reconstruction works on bytes (UTF-8 validated on output).
+  Robustness adds 3 targeted mutated-V2 page-header cases (uncompressed_page_size 0/1 and
+  num_nulls > num_values) asserting clean `Error:` exits. Fixtures added: `time32_ms.parquet`,
+  `time64_us.parquet`, `time64_ns.parquet`, `v2_delta.parquet`, `all_null.parquet`,
+  `zero_rows.parquet` (all generated with PyArrow 27.0.0 via
+  `/home/garrett/workspace/goose/.venv-gt/bin/python`; `v2_delta.parquet` uses
+  `data_page_version="2.0"`, `use_dictionary=False`, `compression="NONE"`,
+  `column_encoding={"dl": "DELTA_LENGTH_BYTE_ARRAY", "db": "DELTA_BYTE_ARRAY"}`; robustness
+  targeted mutations patch the checked-in `v2.parquet` header). Gates: check ok, 406 pass + 11
+  refusals, bux VM 11, parity 128/128,
+  v02 139/140, robustness 133/133; bench q6 0.08-0.09s/10MB, q6_group_by 0.12s/15MB.

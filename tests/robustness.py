@@ -208,6 +208,125 @@ def mutate(data, tag, rng):
     raise ValueError(tag)
 
 
+def _ct_varint(data, p):
+    out = 0
+    sh = 0
+    while True:
+        b = data[p]
+        p += 1
+        out |= (b & 0x7F) << sh
+        if not (b & 0x80):
+            return out, p
+        sh += 7
+
+
+def _zz(v):
+    return (v >> 1) ^ -(v & 1)
+
+
+def _ct_skip(data, p, wt):
+    if wt in (1, 2):
+        return p
+    if wt in (3, 4, 5, 6):
+        return _ct_varint(data, p)[1]
+    if wt == 7:
+        return p + 8
+    if wt == 13:
+        return p + 16
+    if wt == 8:
+        n, p = _ct_varint(data, p)
+        return p + n
+    if wt in (9, 10):
+        b = data[p]
+        p += 1
+        size, et = b >> 4, b & 0x0F
+        if size == 15:
+            size, p = _ct_varint(data, p)
+        for _ in range(size):
+            p = _ct_skip(data, p, et)
+        return p
+    if wt == 11:
+        n, p = _ct_varint(data, p)
+        if n == 0:
+            return p
+        b = data[p]
+        p += 1
+        for _ in range(n):
+            p = _ct_skip(data, p, b >> 4)
+            p = _ct_skip(data, p, b & 0x0F)
+        return p
+    if wt == 12:
+        return _ct_struct(data, p)[0]
+    raise ValueError(f"thrift wire type {wt}")
+
+
+def _ct_struct(data, p):
+    fields = {}
+    last = 0
+    while True:
+        b = data[p]
+        p += 1
+        if b == 0:
+            return p, fields
+        wt = b & 0x0F
+        delta = b >> 4
+        if delta == 0:
+            fid, p = _ct_varint(data, p)
+            fid = _zz(fid)
+        else:
+            fid = last + delta
+        last = fid
+        if wt in (5, 6):
+            start = p
+            v, p = _ct_varint(data, p)
+            fields[fid] = (start, p - start, _zz(v))
+        elif wt == 12:
+            p, fields[fid] = _ct_struct(data, p)
+        elif wt in (1, 2):
+            fields[fid] = wt == 1
+        else:
+            p = _ct_skip(data, p, wt)
+    return p, fields
+
+
+def _encode_zz_same_len(value, length):
+    z = value << 1
+    out = bytearray()
+    for i in range(length):
+        b = (z >> (7 * i)) & 0x7F
+        if i < length - 1:
+            b |= 0x80
+        out.append(b)
+    return bytes(out)
+
+
+def targeted_v2_checks(checks, tmpdir):
+    """Mutate the v2 page header to underflow-check paths: clean DbError, no trap."""
+    with open(os.path.join(FIXTURES, "v2.parquet"), "rb") as f:
+        base = f.read()
+    _, hdr = _ct_struct(base, 4)
+    uncomp_start, uncomp_len, _ = hdr[2]
+    v2 = hdr[8]
+    nv = v2[1][2]
+    nulls_start, nulls_len, _ = v2[2]
+    muts = []
+    for val in (0, 1):
+        b = bytearray(base)
+        b[uncomp_start:uncomp_start + uncomp_len] = _encode_zz_same_len(val, uncomp_len)
+        muts.append((f"uncompressed_size_{val}", bytes(b)))
+    b = bytearray(base)
+    b[nulls_start:nulls_start + nulls_len] = _encode_zz_same_len(nv + 1, nulls_len)
+    muts.append(("num_nulls_gt_num_values", bytes(b)))
+    for tag, data in muts:
+        path = os.path.join(tmpdir, f"v2.parquet.{tag}")
+        with open(path, "wb") as f:
+            f.write(data)
+        checks.append({"name": f"smoke_read_parquet_v2.parquet.{tag}",
+                       "kind": "error",
+                       "sql": f"SELECT * FROM read_parquet('{path}')"})
+    return len(muts)
+
+
 def expand_file_checks(checks, tmpdir):
     """Materialize file-based finding checks + the deterministic mutated-file smoke.
 
@@ -235,6 +354,7 @@ def expand_file_checks(checks, tmpdir):
             checks.append({"name": f"smoke_{tfn}_{fname}_{tag}", "kind": "clean",
                            "sql": f"SELECT * FROM {tfn}('{path}')"})
             n_smoke += 1
+    n_smoke += targeted_v2_checks(checks, tmpdir)
     for i, sql in enumerate(MALFORMED_SQL):
         checks.append({"name": f"smoke_sql_{i:02d}", "kind": "clean", "sql": sql})
     return n_finding, n_smoke

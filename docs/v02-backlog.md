@@ -208,3 +208,45 @@ Still open: streaming only covers direct Filter/Project chains into Aggregate (L
 windows still materialize); CSV scans still read whole files; pushdown skips Update/Delete/Returning
 expression subqueries; no late-materialization selection vectors (a row group's projected columns
 are still fully decoded, just faster); TIME(NANOS) and logicalType-only non-TIME types unsupported.
+
+## 2026-12-24 — reviewer-gate fixes (R1-R3)
+
+- **R1 TIME leaf typing**: `leaf_ty` maps INT32 columns with `logicalType TIME(MILLIS)` (PyArrow
+  `pa.time32('ms')`/`('s')`, converted_type NONE) and `converted_type` TIME_MILLIS/TIME_MICROS to
+  `.Time`; INT64 logicalType TIME millis/micros still map to `.Time`; the existing millis→micros
+  conversion applies on decode. Probed DuckDB 1.4.0 + PyArrow 27.0.0: time32(s/ms) and time64(us)
+  all give TIME values (`00:00:00`, `12:34:56.789`); DuckDB also converts time64(ns) to TIME, while
+  our reader keeps the clean `NotImplemented` error for TIME(NANOS).
+- **R2 DISTINCT + hidden ORDER BY**: `Node.Distinct` now carries `keys: Vec<u64>` (empty = all
+  input columns). `order_tail` passes the visible projection indices so Project(visible+hidden) →
+  Distinct dedupes only visible columns, keeping the first occurrence row (including its hidden
+  order values), then Order sorts by the hidden keys and the final Project trims. Matches DuckDB
+  1.4.0 probes for ASC/DESC, NULLS FIRST/LAST, `ORDER BY a+1`, LIMIT, and ties (DuckDB tie order on
+  hidden keys is unspecified; first-occurrence dedupe is what its VALUES agree on).
+- **R3 malformed V2/DELTA traps**: Thrift page-header parser rejects negative counts/sizes and
+  bounds binary skips; `decode_data_page` checks `def_len <= body.len()/hdr.uncomp` and
+  `num_nulls <= nv`; RLE/bit-packed/delta/plain/byte-array paths use bounds-first arithmetic
+  (`count > len/N`, `groups > (len-pos)/bit_width`, no `pos + n`) so crafted headers return clean
+  `DbError.InvalidInput`; `decode_delta_byte_array` reconstructs prefixes on a `Vec<u8>` and
+  validates UTF-8 on output (no `str` slice utf8 trap). `tests/robustness.py` adds three targeted
+  mutated-V2 header cases (`uncompressed_page_size` 0 and 1, `num_nulls > num_values`) asserting
+  clean `Error:` exits (no trap).
+- **Fixtures** (`tests/fixtures/`, generated deterministically with PyArrow 27.0.0 from
+  `/home/garrett/workspace/goose/.venv-gt/bin/python`):
+  - `time32_ms.parquet` — `pa.array([0, 45296789, None], pa.time32('ms'))` (INT32 logicalType
+    TIME(MILLIS), converted_type NONE).
+  - `time64_us.parquet` — `pa.array([0, 45296789000, None], pa.time64('us'))`.
+  - `time64_ns.parquet` — `pa.array([0, 45296789000000, None], pa.time64('ns'))` (clean
+    NotImplemented).
+  - `v2_delta.parquet` — 7-row strings `dl=["alpha","alphabet","alpine",None,"beta","betamax",""]`,
+    `db=["x","xy","xyz",None,"q","qq","apple"]`, written with `use_dictionary=False`,
+    `compression="NONE"`, `data_page_version="2.0"`,
+    `column_encoding={"dl":"DELTA_LENGTH_BYTE_ARRAY","db":"DELTA_BYTE_ARRAY"}`.
+  - `all_null.parquet` — `a=[1,2,3] INT64`, `s=[None,None,None] string`,
+    `n=[None,None,None] INT32`.
+  - `zero_rows.parquet` — schema `id INT32, name string`, 0 rows.
+  - Regression tests: storage 36→40 (TIME millis/micros, TIME(NANOS) error, delta byte arrays,
+    all-null + zero-row); exec 77→78 (DISTINCT hidden ORDER BY incl. DESC/NULLS FIRST/expr/LIMIT).
+  - Robustness 130→133. Gates: check ok; 406 package tests pass + 11 expected bux native-link
+    refusals; bux VM 11; parity 128/128; parity_v02 139/140 (known flake `fn_agg_string_agg`);
+    bench q6 0.08s/10MB, q6_group_by 0.12s/15MB unchanged.
