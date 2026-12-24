@@ -82,9 +82,13 @@ def run_duckdb(case):
 
 # -------------------------------------------------------------- bloodduck side
 
+CSV_SENTINEL = "__bloodduck_parity_end__"
+CSV_SENTINEL_SQL = f"SELECT '{CSV_SENTINEL}' AS {CSV_SENTINEL}"
+
+
 def run_bloodduck(bin_path, case):
     """Return bloodduck result rows (list of rows of str|None) from CSV output."""
-    stmts = list(case.get("setup", [])) + [case["query"]]
+    stmts = list(case.get("setup", [])) + [case["query"], CSV_SENTINEL_SQL]
     sql = "; ".join(stmts)
     p = subprocess.run([bin_path, "--csv", "-c", sql],
                        capture_output=True, text=True, timeout=60)
@@ -94,15 +98,17 @@ def run_bloodduck(bin_path, case):
 
 
 def parse_last_csv_block(text):
-    """Last blank-line-separated block of `--csv` output; first line is header."""
-    text = text.strip("\n")
-    if not text.strip():
+    """Parse the query's CSV result block (before the trailing sentinel)."""
+    # The sentinel marks the end of the query result; don't split on blank lines
+    # because a blank line is also a valid single-column NULL row.
+    text = re.sub(rf"\n?{CSV_SENTINEL}\n{CSV_SENTINEL}\n$", "", text)
+    if not text:
         return []
-    blocks = re.split(r"\n\s*\n", text)
-    rows = list(csv.reader(io.StringIO(blocks[-1])))
+    rows = list(csv.reader(io.StringIO(text)))
     if len(rows) <= 1:
         return []  # header only (or nothing): zero result rows
-    return [[None if cell == "" else cell for cell in r] for r in rows[1:]]
+    return [[None if cell == "" else cell for cell in (r or [""])]
+            for r in rows[1:]]
 
 
 # ------------------------------------------------------------------ comparison

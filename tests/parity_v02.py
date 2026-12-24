@@ -34,6 +34,7 @@ sys.path.insert(0, HERE)
 from cases_v02 import CASES_V02  # noqa: E402
 from parity import (  # noqa: E402
     BLOODDUCK_BIN,
+    CSV_SENTINEL_SQL,
     DUCKDB_PY,
     fmt_rows,
     norm_expected,
@@ -111,7 +112,7 @@ def run_bloodduck(bin_path, case):
     tmpdir = tempfile.mkdtemp(prefix="bdv02-b-")
     try:
         setup, query = prepare(case, tmpdir)
-        sql = "; ".join(setup + [query])
+        sql = "; ".join(setup + [query, CSV_SENTINEL_SQL])
         p = subprocess.run([bin_path, "--csv", "-c", sql],
                            capture_output=True, text=True, timeout=60)
     finally:
