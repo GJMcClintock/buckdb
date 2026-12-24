@@ -118,6 +118,7 @@ priv fn literal_text_of(e: bd.parser.Expr) -> Option<str> {
 priv fn const_num_literal(e: bd.parser.Expr) -> Option<f64> {
     match e {
         .Literal(.Int(v)) => .Some(v.to_f64()),
+        .Literal(.Decimal(t)) => try { .Some(std.num.parse_f64(t)?) } catch { _ => .None },
         .Literal(.Float(v)) => .Some(v),
         .Unary { op, arg } => {
             if op is .Neg {
@@ -439,6 +440,7 @@ pub fn ast_render(e: bd.parser.Expr) -> str {
             .Bool(b) => if b { "true".clone() } else { "false".clone() }
             .Int(v) => "${v}"
             .BigInt(t) => t.clone()
+            .Decimal(t) => t.clone()
             .Float(v) => std.text.show(v)
             .Text(s) => "'${s.replace("'", "''")}'"
         }
@@ -885,19 +887,20 @@ priv fn parse_type_field(spec: str) -> (str, str) fails { bd.types.DbError } {
 
 priv struct DecLit {
     value: i64
-    width: u8
-    scale: u8
+    width: u64
+    scale: u64
+    overflow: bool
 }
 
-// DuckDB types plain decimal-point literals as DECIMAL(width, scale) from their
-// shortest decimal text; exponent/inf/nan text and >18-digit values stay DOUBLE.
-priv fn parse_decimal_literal(v: f64) -> Option<DecLit> {
-    let text = std.text.show(v)
-    let neg = text.len() > 0 && text.byte(0) == '-'
-    let acc: i64 = 0
+// DuckDB types plain decimal-point literals as DECIMAL(width, scale) from the
+// raw literal text: width counts every written digit (leading/trailing zeros
+// included), scale counts digits after the point; width > 38 becomes DOUBLE.
+priv fn parse_decimal_literal(text: str) -> Option<DecLit> {
     let digits: u64 = 0
+    let acc: u64 = 0
     let scale: u64 = 0
     let seen_dot = false
+    let overflow = false
     let ok = true
     for i in 0..text.len() {
         let c = text.byte(i)
@@ -910,12 +913,24 @@ priv fn parse_decimal_literal(v: f64) -> Option<DecLit> {
         if c < '0' || c > '9' { ok = false; break }
         digits += 1
         if seen_dot { scale += 1 }
-        if digits > 18 || scale > 18 { ok = false; break }
-        acc = acc * 10 + (c - '0').to_i64()
+        let d = (c - '0').to_u64()
+        if !overflow {
+            if acc > (std.u64.MAX - d) / 10 { overflow = true }
+            else { acc = acc * 10 + d }
+        }
     }
     if !ok || !seen_dot || digits == 0 { return .None }
-    let signed = if neg { -acc } else { acc }
-    .Some(DecLit { value: signed, width: digits.to_u8(), scale: scale.to_u8() })
+    if acc > 9_223_372_036_854_775_807 { overflow = true }
+    let signed: i64 = if overflow { 0 } else { acc.to_i64() }
+    .Some(DecLit { value: signed, width: digits, scale: scale, overflow: overflow })
+}
+
+priv fn decimal_double_literal(text: str) -> bd.plan.Expr fails { bd.types.DbError } {
+    let of: Option<f64> = try { .Some(std.num.parse_f64(text)?) } catch { _ => .None }
+    match of {
+        .Some(v) => bd.plan.Expr { kind: .Literal(bd.types.Value.Double(v)), ty: .Double },
+        .None => fail bd.types.DbError.new(.OutOfRange, "invalid number literal")
+    }
 }
 
 priv fn fold_neg_literal(e: bd.parser.Expr, negs: u64) -> Option<bd.plan.Expr> {
@@ -964,13 +979,29 @@ pub fn literal_expr(l: bd.parser.Literal) -> bd.plan.Expr fails { bd.types.DbErr
             }
             .None => fail bd.types.DbError.new(.OutOfRange, "Could not convert string '${t}' to HUGEINT")
         },
-        .Float(v) => match parse_decimal_literal(v) {
-            .Some(d) => bd.plan.Expr {
-                kind: .Literal(bd.types.Value.Decimal { value: d.value, scale: d.scale })
-                ty: .Decimal { width: d.width, scale: d.scale }
-            },
-            .None => bd.plan.Expr { kind: .Literal(bd.types.Value.Double(v)), ty: .Double }
+        .Decimal(text) => match parse_decimal_literal(text) {
+            .Some(d) => {
+                if d.width > 38 {
+                    decimal_double_literal(text)?
+                } else if d.overflow {
+                    let dty: bd.types.LogicalType = .Decimal { width: d.width.to_u8(), scale: d.scale.to_u8() }
+                    // shortcut: Decimal storage is i64-backed, so unscaled values wider
+                    // than i64 are typed DECIMAL and rejected by exec's text->decimal cast;
+                    // upgrade to i128-backed storage to represent them.
+                    bd.plan.Expr {
+                        kind: .Cast { arg: Box.new(bd.plan.Expr { kind: .Literal(bd.types.Value.Text(text.clone())), ty: .Varchar }), ty: dty.clone(), try_: false }
+                        ty: dty
+                    }
+                } else {
+                    bd.plan.Expr {
+                        kind: .Literal(bd.types.Value.Decimal { value: d.value, scale: d.scale.to_u8() })
+                        ty: .Decimal { width: d.width.to_u8(), scale: d.scale.to_u8() }
+                    }
+                }
+            }
+            .None => decimal_double_literal(text)?
         }
+        .Float(v) => bd.plan.Expr { kind: .Literal(bd.types.Value.Double(v)), ty: .Double }
         .Text(s) => bd.plan.Expr { kind: .Literal(bd.types.Value.Text(s.clone())), ty: .Varchar }
     }
 }
@@ -1654,7 +1685,7 @@ priv fn bind_expr_go(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog,
                 for i in start..bound_args.len() {
                     ut = coerce_unify(ut, bound_args[i].ty)
                 }
-                if ut != .Null && ut != rt {
+                if ut != .Null {
                     for i in start..bound_args.len() {
                         bound_args[i] = to_cast(bound_args[i].clone(), ut)
                     }
