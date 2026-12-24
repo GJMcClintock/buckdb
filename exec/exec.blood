@@ -1211,6 +1211,16 @@ priv fn is_cmp_op(op: bd.parser.BinaryOp) -> bool {
     }
 }
 
+priv fn flip_cmp_op(op: bd.parser.BinaryOp) -> bd.parser.BinaryOp {
+    match op {
+        .Less => .Greater,
+        .LessEq => .GreaterEq,
+        .Greater => .Less,
+        .GreaterEq => .LessEq,
+        _ => op
+    }
+}
+
 /// Evaluate a column-free cast/literal expression once.
 priv fn try_const(e: bd.plan.Expr) -> Option<bd.types.Value> {
     match e.kind {
@@ -1232,6 +1242,140 @@ priv fn try_const(e: bd.plan.Expr) -> Option<bd.types.Value> {
     }
 }
 
+/// Typed `column op constant` comparison straight off the column vectors,
+/// avoiding per-row `Value` boxing and generic compare. None = use the slow path.
+priv fn fast_cmp_mask(c: bd.types.Column, cv: bd.types.Value, op: bd.parser.BinaryOp, n: u64) -> Option<Vec<u8>> {
+    if cv is .Null {
+        let out: Vec<u8> = Vec.with_capacity(n)
+        for _ in 0..n { out.push(0) }
+        return .Some(out)
+    }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    if c.ty is .Boolean {
+        if cv is .Bool(k) {
+            for r in 0..n {
+                if !c.is_valid(r) {
+                    out.push(0)
+                } else {
+                    let x = c.bools[r]
+                    let t = match op {
+                        .Eq => x == k,
+                        .NotEq => x != k,
+                        .Less => !x && k,
+                        .LessEq => !x || k,
+                        .Greater => x && !k,
+                        _ => x || !k
+                    }
+                    out.push(if t { 2 } else { 1 })
+                }
+            }
+            return .Some(out)
+        }
+        return .None
+    }
+    if c.ty.is_unsigned() {
+        if cv is .UInt(k) {
+            for r in 0..n {
+                if !c.is_valid(r) {
+                    out.push(0)
+                } else {
+                    let x = c.uints[r]
+                    let t = match op {
+                        .Eq => x == k,
+                        .NotEq => x != k,
+                        .Less => x < k,
+                        .LessEq => x <= k,
+                        .Greater => x > k,
+                        _ => x >= k
+                    }
+                    out.push(if t { 2 } else { 1 })
+                }
+            }
+            return .Some(out)
+        }
+        return .None
+    }
+    if c.ty.is_float() {
+        if cv is .Double(k) {
+            let kn = std.f64.is_nan(k)
+            for r in 0..n {
+                if !c.is_valid(r) {
+                    out.push(0)
+                } else {
+                    let x = c.doubles[r]
+                    let xn = std.f64.is_nan(x)
+                    let t = if kn {
+                        if xn {
+                            op is .Eq || op is .LessEq || op is .GreaterEq
+                        } else {
+                            op is .Less || op is .LessEq || op is .NotEq
+                        }
+                    } else if xn {
+                        op is .Greater || op is .GreaterEq || op is .NotEq
+                    } else {
+                        match op {
+                            .Eq => x == k,
+                            .NotEq => x != k,
+                            .Less => x < k,
+                            .LessEq => x <= k,
+                            .Greater => x > k,
+                            _ => x >= k
+                        }
+                    }
+                    out.push(if t { 2 } else { 1 })
+                }
+            }
+            return .Some(out)
+        }
+        return .None
+    }
+    if c.ty.uses_int_storage() && !c.ty.is_decimal() {
+        if cv is .Int(k) {
+            for r in 0..n {
+                if !c.is_valid(r) {
+                    out.push(0)
+                } else {
+                    let x = c.ints[r]
+                    let t = match op {
+                        .Eq => x == k,
+                        .NotEq => x != k,
+                        .Less => x < k,
+                        .LessEq => x <= k,
+                        .Greater => x > k,
+                        _ => x >= k
+                    }
+                    out.push(if t { 2 } else { 1 })
+                }
+            }
+            return .Some(out)
+        }
+        return .None
+    }
+    if c.ty.is_text() {
+        if cv is .Text(k) {
+            for r in 0..n {
+                if !c.is_valid(r) {
+                    out.push(0)
+                } else {
+                    let x = c.texts[r]
+                    let t = match op {
+                        .Eq => x == k,
+                        .NotEq => x != k,
+                        .Less => std.text.cmp(x, k) is .Less,
+                        .LessEq => !(std.text.cmp(x, k) is .Greater),
+                        .Greater => std.text.cmp(x, k) is .Greater,
+                        _ => !(std.text.cmp(x, k) is .Less)
+                    }
+                    out.push(if t { 2 } else { 1 })
+                }
+            }
+            return .Some(out)
+        }
+        return .None
+    }
+    .None
+}
+
 priv fn fill_cmp_mask(cat: bd.types.Catalog, outer: [bd.types.Value], left: bd.plan.Expr, right: bd.plan.Expr, op: bd.parser.BinaryOp, cols: [bd.types.Column], n: u64) -> Vec<u8> needs { std.sys.Fs } fails { bd.types.DbError } {
     let out: Vec<u8> = Vec.with_capacity(n)
     let lc: Option<u64> = match left.kind { .Column(i) => .Some(i), _ => .None }
@@ -1245,6 +1389,8 @@ priv fn fill_cmp_mask(cat: bd.types.Catalog, outer: [bd.types.Value], left: bd.p
     if lc is .Some(li) {
         let rv = try_const(right)
         if rv is .Some(cv) {
+            let fm = fast_cmp_mask(cols[li], cv, op, n)
+            if fm is .Some(m) { return m }
             for r in 0..n {
                 out.push(cmp_tri(cols[li].get(r), cv, op))
             }
@@ -1254,6 +1400,8 @@ priv fn fill_cmp_mask(cat: bd.types.Catalog, outer: [bd.types.Value], left: bd.p
     if rc is .Some(ri) {
         let lv = try_const(left)
         if lv is .Some(cv) {
+            let fm = fast_cmp_mask(cols[ri], cv, flip_cmp_op(op), n)
+            if fm is .Some(m) { return m }
             for r in 0..n {
                 out.push(cmp_tri(cv, cols[ri].get(r), op))
             }
@@ -1344,8 +1492,8 @@ priv fn pred_mask(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Exp
     out
 }
 
-priv fn run_filter(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd.plan.Rel>, predicate: bd.plan.Expr, outer: [bd.types.Value]) -> (Vec<bd.types.Column>, u64) needs { std.sys.Fs } fails { bd.types.DbError } {
-    let (icols, inrows) = run_rel_o(cat, input.view(), outer)?
+priv fn run_filter(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd.plan.Rel>, predicate: bd.plan.Expr, outer: [bd.types.Value], smask: [bool]) -> (Vec<bd.types.Column>, u64) needs { std.sys.Fs } fails { bd.types.DbError } {
+    let (icols, inrows) = run_rel_m(cat, input.view(), outer, smask)?
     let icols_ref: [bd.types.Column] = icols.view_of()
     let mask = pred_mask(cat, outer, predicate, icols_ref, inrows)?
     let out = new_cols(schema)
@@ -1359,8 +1507,8 @@ priv fn run_filter(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd
     (out, count)
 }
 
-priv fn run_project(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd.plan.Rel>, exprs: Vec<bd.plan.Expr>, outer: [bd.types.Value]) -> (Vec<bd.types.Column>, u64) needs { std.sys.Fs } fails { bd.types.DbError } {
-    let (icols, inrows) = run_rel_o(cat, input.view(), outer)?
+priv fn run_project(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd.plan.Rel>, exprs: Vec<bd.plan.Expr>, outer: [bd.types.Value], smask: [bool]) -> (Vec<bd.types.Column>, u64) needs { std.sys.Fs } fails { bd.types.DbError } {
+    let (icols, inrows) = run_rel_m(cat, input.view(), outer, smask)?
     let icols_ref: [bd.types.Column] = icols.view_of()
     let out = new_cols(schema)
     let en = exprs.len()
@@ -1405,8 +1553,8 @@ priv fn new_agg_states(aggs: Vec<bd.plan.AggCall>) -> (Vec<bd.functions.AggState
     (states, seen)
 }
 
-priv fn run_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd.plan.Rel>, groups: Vec<bd.plan.Expr>, aggs: Vec<bd.plan.AggCall>, outer: [bd.types.Value]) -> (Vec<bd.types.Column>, u64) needs { std.sys.Fs } fails { bd.types.DbError } {
-    let (icols, inrows) = run_rel_o(cat, input.view(), outer)?
+priv fn run_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd.plan.Rel>, groups: Vec<bd.plan.Expr>, aggs: Vec<bd.plan.AggCall>, outer: [bd.types.Value], smask: [bool]) -> (Vec<bd.types.Column>, u64) needs { std.sys.Fs } fails { bd.types.DbError } {
+    let (icols, inrows) = run_rel_m(cat, input.view(), outer, smask)?
     let icols_ref: [bd.types.Column] = icols.view_of()
     let gcount = groups.len()
     let acount = aggs.len()
@@ -2498,8 +2646,8 @@ priv fn run_window(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd
     (out, inrows)
 }
 
-priv fn run_order(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd.plan.Rel>, keys: Vec<bd.plan.OrderKey>, outer: [bd.types.Value]) -> (Vec<bd.types.Column>, u64) needs { std.sys.Fs } fails { bd.types.DbError } {
-    let (icols, inrows) = run_rel_o(cat, input.view(), outer)?
+priv fn run_order(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd.plan.Rel>, keys: Vec<bd.plan.OrderKey>, outer: [bd.types.Value], smask: [bool]) -> (Vec<bd.types.Column>, u64) needs { std.sys.Fs } fails { bd.types.DbError } {
+    let (icols, inrows) = run_rel_m(cat, input.view(), outer, smask)?
     let icols_ref: [bd.types.Column] = icols.view_of()
     let kcount = keys.len()
     let kv: Vec<Vec<bd.types.Value>> = Vec.new()
@@ -2525,8 +2673,8 @@ priv fn run_order(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd.
     (out, idx.len())
 }
 
-priv fn run_limit(cat: bd.types.Catalog, input: Box<bd.plan.Rel>, limit: Option<bd.plan.Expr>, offset: Option<bd.plan.Expr>, outer: [bd.types.Value]) -> (Vec<bd.types.Column>, u64) needs { std.sys.Fs } fails { bd.types.DbError } {
-    let (icols, inrows) = run_rel_o(cat, input.view(), outer)?
+priv fn run_limit(cat: bd.types.Catalog, input: Box<bd.plan.Rel>, limit: Option<bd.plan.Expr>, offset: Option<bd.plan.Expr>, outer: [bd.types.Value], smask: [bool]) -> (Vec<bd.types.Column>, u64) needs { std.sys.Fs } fails { bd.types.DbError } {
+    let (icols, inrows) = run_rel_m(cat, input.view(), outer, smask)?
     let empty: Vec<bd.types.Column> = Vec.new()
     let empty_ref: [bd.types.Column] = empty.view_of()
     let lim: Option<u64> = .None
@@ -2575,8 +2723,8 @@ priv fn run_limit(cat: bd.types.Catalog, input: Box<bd.plan.Rel>, limit: Option<
     (out, end - start)
 }
 
-priv fn run_distinct(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd.plan.Rel>, outer: [bd.types.Value]) -> (Vec<bd.types.Column>, u64) needs { std.sys.Fs } fails { bd.types.DbError } {
-    let (icols, inrows) = run_rel_o(cat, input.view(), outer)?
+priv fn run_distinct(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd.plan.Rel>, outer: [bd.types.Value], smask: [bool]) -> (Vec<bd.types.Column>, u64) needs { std.sys.Fs } fails { bd.types.DbError } {
+    let (icols, inrows) = run_rel_m(cat, input.view(), outer, smask)?
     let icols_ref: [bd.types.Column] = icols.view_of()
     let seen: Set<str> = Set.new()
     let out = new_cols(schema)
@@ -2651,12 +2799,155 @@ priv fn run_setop(cat: bd.types.Catalog, schema: bd.types.Schema, left: Box<bd.p
 // Relation execution: returns output columns and explicit row count (needed
 // for zero-column relations such as FROM-less SELECT count(*)).
 
+priv fn no_cols(n: u64) -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(false) }
+    out
+}
+
+priv fn all_cols(n: u64) -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(true) }
+    out
+}
+
+/// Mark every column referenced by `e` in `need`; false for subquery expressions.
+priv fn mark_expr(e: bd.plan.Expr, mut need: Vec<bool>) -> bool {
+    match e.kind {
+        .Column(i) => {
+            if i < need.len() { need[i] = true }
+            true
+        }
+        .Literal(_) => true,
+        .Unary { arg, .. } => mark_expr(arg.view(), mut need),
+        .Binary { left, right, .. } => {
+            if !mark_expr(left.view(), mut need) { return false }
+            mark_expr(right.view(), mut need)
+        }
+        .Func { args, .. } => {
+            for i in 0..args.len() {
+                if !mark_expr(args[i], mut need) { return false }
+            }
+            true
+        }
+        .Cast { arg, .. } => mark_expr(arg.view(), mut need),
+        .Case { whens, else_ } => {
+            for i in 0..whens.len() {
+                if !mark_expr(whens[i].0, mut need) { return false }
+                if !mark_expr(whens[i].1, mut need) { return false }
+            }
+            match else_ {
+                .Some(ee) => mark_expr(ee.view(), mut need),
+                .None => true
+            }
+        }
+        .IsNull { arg, .. } => mark_expr(arg.view(), mut need),
+        .InList { arg, list, .. } => {
+            if !mark_expr(arg.view(), mut need) { return false }
+            for i in 0..list.len() {
+                if !mark_expr(list[i], mut need) { return false }
+            }
+            true
+        }
+        .Like { arg, pattern, .. } => {
+            if !mark_expr(arg.view(), mut need) { return false }
+            mark_expr(pattern.view(), mut need)
+        }
+        _ => false
+    }
+}
+
+/// Column mask for the single ScanFile in a simple Filter/Project/Aggregate/
+/// Order/Limit chain; None means decode every column.
+priv fn rel_scan_need(rel: bd.plan.Rel, need_out: Vec<bool>) -> Option<Vec<bool>> {
+    match rel.node {
+        .ScanFile { .. } => {
+            if need_out.len() == rel.schema.len() { .Some(need_out.clone()) } else { .None }
+        }
+        .Filter { input, predicate } => {
+            if need_out.len() != input.view().schema.len() { return .None }
+            let need_in = need_out.clone()
+            if !mark_expr(predicate, mut need_in) { return .None }
+            rel_scan_need(input.view(), need_in)
+        }
+        .Project { input, exprs } => {
+            if need_out.len() != exprs.len() { return .None }
+            let need_in = no_cols(input.view().schema.len())
+            for j in 0..exprs.len() {
+                if need_out[j] {
+                    if !mark_expr(exprs[j], mut need_in) { return .None }
+                }
+            }
+            rel_scan_need(input.view(), need_in)
+        }
+        .Aggregate { input, groups, aggs } => {
+            let gc = groups.len()
+            if need_out.len() != gc + aggs.len() { return .None }
+            let need_in = no_cols(input.view().schema.len())
+            for k in 0..gc {
+                if !mark_expr(groups[k], mut need_in) { return .None }
+            }
+            for a in 0..aggs.len() {
+                if need_out[gc + a] {
+                    let ac = aggs[a]
+                    match ac.arg {
+                        .Some(ae) => if !mark_expr(ae, mut need_in) { return .None },
+                        .None => {}
+                    }
+                    match ac.arg2 {
+                        .Some(ae) => if !mark_expr(ae, mut need_in) { return .None },
+                        .None => {}
+                    }
+                    match ac.filter {
+                        .Some(fe) => if !mark_expr(fe, mut need_in) { return .None },
+                        .None => {}
+                    }
+                }
+            }
+            rel_scan_need(input.view(), need_in)
+        }
+        .Order { input, keys } => {
+            if need_out.len() != input.view().schema.len() { return .None }
+            let need_in = need_out.clone()
+            for k in 0..keys.len() {
+                if !mark_expr(keys[k].expr, mut need_in) { return .None }
+            }
+            rel_scan_need(input.view(), need_in)
+        }
+        .Limit { input, .. } => {
+            if need_out.len() != input.view().schema.len() { return .None }
+            rel_scan_need(input.view(), need_out)
+        }
+        .Distinct { input } => {
+            let ins = input.view().schema.len()
+            if need_out.len() != ins { return .None }
+            rel_scan_need(input.view(), all_cols(ins))
+        }
+        _ => .None
+    }
+}
+
 priv fn run_rel(cat: bd.types.Catalog, rel: bd.plan.Rel) -> (Vec<bd.types.Column>, u64) needs { std.sys.Fs } fails { bd.types.DbError } {
     let eo: Vec<bd.types.Value> = Vec.new()
     run_rel_o(cat, rel, eo.view_of())?
 }
 
+priv fn run_query_planned(cat: bd.types.Catalog, rel: bd.plan.Rel) -> (Vec<bd.types.Column>, u64) needs { std.sys.Fs } fails { bd.types.DbError } {
+    let roots = all_cols(rel.schema.len())
+    let smask: Vec<bool> = match rel_scan_need(rel, roots) {
+        .Some(m) => m,
+        .None => Vec.new()
+    }
+    let eo: Vec<bd.types.Value> = Vec.new()
+    run_rel_m(cat, rel, eo.view_of(), smask.view_of())?
+}
+
 priv fn run_rel_o(cat: bd.types.Catalog, rel: bd.plan.Rel, outer: [bd.types.Value]) -> (Vec<bd.types.Column>, u64) needs { std.sys.Fs } fails { bd.types.DbError } {
+    let nomask: Vec<bool> = Vec.new()
+    run_rel_m(cat, rel, outer, nomask.view_of())?
+}
+
+priv fn run_rel_m(cat: bd.types.Catalog, rel: bd.plan.Rel, outer: [bd.types.Value], smask: [bool]) -> (Vec<bd.types.Column>, u64) needs { std.sys.Fs } fails { bd.types.DbError } {
     let schema = rel.schema.clone()
     match rel.node {
         .Scan { table } => {
@@ -2674,16 +2965,22 @@ priv fn run_rel_o(cat: bd.types.Catalog, rel: bd.plan.Rel, outer: [bd.types.Valu
         }
         .ScanFile { path, format } => {
             let nm = path.clone()
-            let tbl = match format {
-                .Csv => bd.storage.read_csv(nm)?,
-                .Parquet => bd.storage.read_parquet(nm)?
+            match format {
+                .Csv => {
+                    let tbl = bd.storage.read_csv(nm)?
+                    let n = tbl.row_count()
+                    (tbl.into_columns(), n)
+                }
+                .Parquet => {
+                    if smask.len() > 0 {
+                        bd.storage.read_parquet_columns(nm, smask)?
+                    } else {
+                        let tbl = bd.storage.read_parquet(nm)?
+                        let n = tbl.row_count()
+                        (tbl.into_columns(), n)
+                    }
+                }
             }
-            let out: Vec<bd.types.Column> = Vec.new()
-            for j in 0..tbl.batch.columns.len() {
-                out.push(tbl.batch.columns[j].clone())
-            }
-            let n = tbl.batch.len()
-            (out, n)
         }
         .TableFunction { args, inclusive, .. } => {
             let out = bd.types.Column.new(.BigInt)
@@ -2753,8 +3050,8 @@ priv fn run_rel_o(cat: bd.types.Catalog, rel: bd.plan.Rel, outer: [bd.types.Valu
             }
             (out, rows.len())
         }
-        .Filter { input, predicate } => run_filter(cat, schema, input, predicate, outer)?,
-        .Project { input, exprs } => run_project(cat, schema, input, exprs, outer)?,
+        .Filter { input, predicate } => run_filter(cat, schema, input, predicate, outer, smask)?,
+        .Project { input, exprs } => run_project(cat, schema, input, exprs, outer, smask)?,
         .Unnest { input, lists } => {
             let (icols, inrows) = run_rel_o(cat, input.view(), outer)?
             let out = new_cols(schema)
@@ -2796,11 +3093,11 @@ priv fn run_rel_o(cat: bd.types.Catalog, rel: bd.plan.Rel, outer: [bd.types.Valu
             }
             (out, total)
         }
-        .Aggregate { input, groups, aggs } => run_aggregate(cat, schema, input, groups, aggs, outer)?,
+        .Aggregate { input, groups, aggs } => run_aggregate(cat, schema, input, groups, aggs, outer, smask)?,
         .Join { left, right, kind, on } => run_join(cat, schema, left, right, kind, on, outer)?,
-        .Order { input, keys } => run_order(cat, schema, input, keys, outer)?,
-        .Limit { input, limit, offset } => run_limit(cat, input, limit, offset, outer)?,
-        .Distinct { input } => run_distinct(cat, schema, input, outer)?,
+        .Order { input, keys } => run_order(cat, schema, input, keys, outer, smask)?,
+        .Limit { input, limit, offset } => run_limit(cat, input, limit, offset, outer, smask)?,
+        .Distinct { input } => run_distinct(cat, schema, input, outer, smask)?,
         .SetOp { left, right, kind } => run_setop(cat, schema, left, right, kind, outer)?,
         .Window { input, funcs } => run_window(cat, schema, input, funcs, outer)?,
         .Empty => {
@@ -2870,7 +3167,7 @@ priv fn returning_outcome(cat: bd.types.Catalog, items: [bd.plan.ReturnItem], sr
 pub fn execute(mut catalog: bd.types.Catalog, stmt: bd.plan.Statement) -> bd.types.Outcome needs { std.sys.Fs } fails { bd.types.DbError } {
     match stmt {
         .Query(rel) => {
-            let (cols, _n) = run_rel(catalog, rel)?
+            let (cols, _n) = run_query_planned(catalog, rel)?
             let b = make_batch(cols)
             let sc = rel.schema.clone()
             .Rows(bd.types.ResultSet { schema: sc, batch: b })

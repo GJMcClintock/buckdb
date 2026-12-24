@@ -125,3 +125,41 @@ Remaining cross-lane work (not edited here):
 - **tests**: existing golden cases are unaffected; `sum` behavior change may need a v0.2 case for
   overflow error (our engine errors where duckdb returns HUGEINT) and float display parity should be
   compared with text casts (DuckDB CSV prints `0.1`, Python fetchall widens to `0.10000000149011612`).
+
+## Exec/storage perf lane status (2M-row lineitem Parquet, tests/bench.py --skip-generate)
+
+Baseline before this lane (built `bloodduck-bin`, 29.7MB fixture):
+
+```
+engine     query           wall_s  peak_rss_mb    rows
+duckdb     q6               0.110         77.0       1
+bloodduck  q6               2.040        919.5       1
+duckdb     q6_group_by      0.120         85.7       6
+bloodduck  q6_group_by      2.050        925.3       6
+```
+
+After storage/exec fixes (`blood check`, `blood test` 401 pass / 11 expected bux link refusals,
+`blood test storage exec types` 36/77/43, `parity.py` 128/128, `parity_v02.py` 139/140 with the
+known `fn_agg_string_agg` order flake, `robustness.py` 130/130):
+
+```
+engine     query           wall_s  peak_rss_mb    rows
+duckdb     q6               0.110         77.2       1
+bloodduck  q6               0.160         79.6       1
+duckdb     q6_group_by      0.110         84.7       6
+bloodduck  q6_group_by      0.250        171.7       6
+```
+
+- Removed the per-cell `Value` matrix and row-major table build; Parquet pages decode straight into
+  pre-sized `Column` vectors (plain/dict fast paths, RLE accumulator, all-valid def-level shortcut,
+  V1/V2 and all existing encodings kept). Chunk data is read with `pread` (`read_exact_at`) and
+  metadata uses a footer-only read; no whole-file buffer.
+- `ScanFile` moves columns out of the table (no clone). Exec computes a conservative single-scan
+  column mask for simple `Filter`/`Project`/`Aggregate`/`Order`/`Limit`/`Distinct` chains and
+  decodes only referenced columns; joins/subqueries/windows fall back to all columns. Filter has a
+  typed `column op constant` mask fast path.
+- Remaining gap: query execution still materializes whole columns per operator (no streaming/batch
+  pipeline); q6_group_by RSS is dominated by the two materialized string columns (~96MB) and
+  filter/project still copy rows via `Column.get`/`push_value`. A planner-side projection column
+  list on `ScanFile` (or streaming row groups) would remove the exec-side mask heuristic and cut
+  q6_group_by further.
