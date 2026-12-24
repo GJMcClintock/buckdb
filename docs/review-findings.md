@@ -31,3 +31,16 @@ Open / documented divergences (non-blocking):
 - Planner literal widening: `127::TINYINT + 1` computes as INTEGER (DuckDB keeps TINYINT and overflows); `typeof` INTEGER.
 - LIKE backslash escapes; ASCII-only case folding; parity.py single-column-NULL block blind spot.
 - CSV mismatch messages count records, not physical lines, after skipped blanks.
+
+## Wave A types/functions delta review status
+
+Fixed in `types/**` and `functions/**` (`blood check/test types` 25/25, `functions` 53/53, `parser` 66/66):
+- Exact UBIGINT/DECIMAL comparisons: `Value.compare`/`sql_eq` now compare UInt via u64, mixed Int/UInt by DuckDB signed/unsigned rules, and decimals across scales exactly without f64 (`types/types.blood` `cmp_*` helpers). Fixes ORDER BY, MIN/MAX, equality and IN.
+- NaN semantics: `sql_eq` makes NaN = NaN true; `cmp_f64_pair` orders NaN equal to NaN and after +inf (ASC NaN last, DESC NaN first); NULL ordering untouched. Added `Value.is_nan`.
+- DOUBLE→FLOAT range error: finite DOUBLE rounding to f32 infinity raises Conversion out-of-range; ±inf/NaN remain valid and text→FLOAT overflow still yields inf like DuckDB.
+- SUM unsigned: u64 accumulator with checked overflow (OutOfRange); `agg_return_type(.Sum, unsigned)` = `UBigInt`, `SUM(BOOLEAN)` = `HugeInt`. Fixed silent UInt→i64 truncation/drop in signed/decimal aggregate paths and UInt→Decimal cast; unsupported values now Conversion errors.
+
+Remaining for planner/exec lanes:
+- Planner must reject invalid aggregate argument types (frozen `agg_return_type` cannot fail): `sum(DATE/TIMESTAMP/TIME/VARCHAR/BLOB)` and `avg(BOOLEAN/VARCHAR)` are Binder Errors in DuckDB; `avg(DATE/TIMESTAMP)` returns TIMESTAMP and `avg(TIME)` returns TIME (our Avg still returns Double).
+- Exec `numeric_order_dec`/`sql_eq_values` can delegate to `Value.compare`/`sql_eq` for all numeric pairs so mixed decimal/float and NaN-vs-decimal follow the same total order and NaN equality.
+- `functions/eval.blood` `mod_impl` still uses `as_i64() ?? 0` for integers, so MOD on UInt values > i64::MAX would drop to 0 (outside the requested aggregate/types scan).
