@@ -39,3 +39,89 @@ bloodduck  q6               0.120         52.9       0  (bug: date/timestamp com
 duckdb     q6_group_by      0.100         59.4       6  b25663a75f42
 bloodduck  q6_group_by      0.120         52.4       0
 ```
+
+## Reviewer findings status (types/functions/planner lane)
+
+Fixed in this lane (`blood check` + `blood test` green: types 20, functions 51, planner 36):
+
+- **DECIMAL precision > 18** — `planner/bind_expr.blood` `resolve_type` now rejects `DECIMAL(p,s)` with
+  `p > 18 || s > 18` with `NotImplemented: DECIMAL precision above 18 is not supported` (DuckDB accepts
+  up to 38, but `Value.Decimal` stores an i64 so this is a documented limitation, not a trap).
+  `types.pow10_i64` saturates at 10^18 for `scale > 18` and cannot overflow; callers validate first.
+  `1::DECIMAL(38,20)` and `1::DECIMAL(38,2)` now exit 1 with the clean error (was trap 101).
+- **Integer width ranges (#2)** — `types.Value.into_column_value` enforces TINYINT -128..127, SMALLINT
+  -32768..32767, INTEGER -2^31..2^31-1, BIGINT i64, UTINYINT 0..255, USMALLINT 0..65535, UINTEGER
+  0..4294967295, UBIGINT 0..u64max (negative → unsigned is a `.Conversion` error, matching DuckDB
+  1.4.0 which rejects `(-1)::UTINYINT`; it does NOT wrap). Text/decimal/double conversions range-check
+  after rounding. `planner` types integer literals > int32 as BIGINT, so `2147483648::INTEGER` fails
+  cleanly (`Type BIGINT with value 2147483648 can't be cast...`).
+- **Text → number/boolean casts (#4)** — `types.parse_f64_text` accepts trimmed `inf`/`-inf`/`Infinity`/
+  `nan` (case-insensitive) via `std.num.parse_f64`; boolean text casts are untrimmed, case-insensitive
+  `true/t/yes/y/1` and `false/f/no/n/0` (DuckDB rejects `' true '` and `'1.0'`); new
+  `types.parse_i64_cast_text` accepts decimal/exponent text rounded half-away-from-zero, and
+  `parse_u64_text` now accepts non-negative decimal/exponent text. `parse_i64_text` intentionally stays
+  **strict integer syntax** because `storage/csv_reader.blood:30,46` uses it for CSV type inference
+  (changing it would infer `"1.5"` as BigInt); `into_column_value` and exec casts use the cast helper.
+  Double → integer now rounds ties-to-even in `types` (`CAST(2.5::DOUBLE AS INTEGER)` = 2) while text
+  casts round half-away (`'2.5'` = 3), both matching DuckDB.
+- **FLOAT as f32 (#5, types/planner side)** — `types.f32_round` rounds to f32 precision in
+  `into_column_value(.Float)`; `types.format_float` prints shortest f32 round-trip text (`0.1`,
+  `1.2345679`, `16777216.0`) and `format_double`/`format_float` print lowercase `nan`. Planner
+  arithmetic/unify rules keep FLOAT for Float+Float / Float+Integer / Float+Decimal and widen to
+  DOUBLE only when a Double is involved (`decimal_arith_type`, `Div`, `IntDiv`, `unify_types`,
+  `LogicalType.unify`). `SELECT 16777216::FLOAT + 1::FLOAT` → `16777216.0`, typeof FLOAT.
+- **SUM bigint overflow (#6)** — `functions/aggregate.blood` removed `@overflow(wrap)` and uses checked
+  i64 addition; `AggState.step`/`finish` now return `fails { bd.types.DbError }` and overflow is an
+  `OutOfRange` error (`Overflow in sum of BIGINT`) instead of silent wrap. Divergence documented:
+  DuckDB 1.4.0 returns HUGEINT `9223372036854775808`; `Value` has no i128 yet.
+- **SUM(decimal) precision + return type (#7)** — accumulates scaled i64 exactly in `AggState.isum`
+  with checked addition, `finish` returns `Value.Decimal { value, scale }`, and
+  `agg_return_type(.Sum, Decimal{w,s})` returns `Decimal { width: 18, scale: s }` (DuckDB reports
+  DECIMAL(38,s); i64 storage caps width at 18 — values/format match, `typeof` differs).
+  `sum(DECIMAL(18,2))` over 12345678901234.56 + 0.23 = `12345678901234.79`, negatives and all-NULL
+  verified against DuckDB.
+- **String arithmetic (extra reviewer finding)** — `planner/bind_expr.blood` rejects Varchar operands on
+  `+ - * / // %` and unary `-` with `Binder: Could not choose a best candidate function for the
+  function call "+(VARCHAR, INTEGER)"` before any Cast is inserted; queries involving `'a' + 1`,
+  `'1' + 1`, `1 + '1'` now exit 1 (no trap). Comparisons / IN / BETWEEN / CASE / COALESCE still coerce
+  text as before. Note DuckDB 1.4.0 literal quirk: `'1' * 2`, `'1' // 2`, `'1' % 2` actually succeed
+  via implicit literal cast while VARCHAR columns error; we reject all Varchar arithmetic per the
+  reviewer contract. `types.Column.get` was also hardened to check vector bounds and fall back to
+  whichever vector holds the row, so a raw mismatched push can never trap (previously
+  `Column.get(0)` on a 0-length vector trapped through `cli.format_csv`).
+- **Checked arithmetic helpers (#3 support)** — `types.checked_add_typed` / `checked_sub_typed` /
+  `checked_mul_typed` / `checked_neg_typed` / `check_arith_width` implement i64 + target-width
+  (TinyInt/SmallInt/Integer) overflow as `OutOfRange`; see exec work below to wire them.
+
+Remaining cross-lane work (not edited here):
+
+- **exec (`exec/exec.blood`)**:
+  - #3 arithmetic overflow by width: `eval_arith` (Add/Sub/Mul branch ~590-618 and Unary Neg
+    ~642-659) computes in i64 and only checks i64 bounds; replace `iadd/isub/imul` with
+    `bd.types.checked_add_typed/checked_sub_typed/checked_mul_typed(x, y, res_ty)?` and unary minus
+    with `checked_neg_typed(x, res_ty)?` so `2147483647::INTEGER + 1` / `32767::SMALLINT + 1`
+    raise `Overflow in addition of INTEGER/SMALLINT`. Also `IntDiv`/`Mod` narrow results bypass
+    width checks.
+  - #5 float arithmetic rounding / cast: (a) `cast_value` ~433-437 early-returns `.Decimal → ty`
+    for FLOAT as raw `/ pow10` and bypasses `bd.types.f32_round`; use `f32_round` or fall through to
+    `into_column_value` (makes `0.1::FLOAT = 0.1::DOUBLE` false and rounds `CAST(1.234567890123 AS FLOAT)`); (b) `cast_value_from` ~502-537 needs `from_ty is .Float && ty is .Varchar` →
+    `bd.types.format_float(x)` (fixes `CAST(0.1::FLOAT AS VARCHAR)` / wide float text);
+    (c) `eval_arith` Float branch / `push_typed` should `f32_round` results when `res_ty is .Float`
+    (exec `push_typed` at ~830 bypasses `Column.push_value` coercion for Project/Join/Aggregate
+    outputs — either call `push_value` or round/range-check before push, which also stops raw
+    variant/vector mismatches).
+  - #4 exec-side text→int path: `cast_value` ~444-450 tries strict `parse_i64_text` then
+    `parse_f64_text`, which works for signed ints; switch to `bd.types.parse_i64_cast_text` for
+    consistency and use `std.f64.round_ties_even` at ~441/449 for Double→int (currently half-away;
+    DuckDB ties-to-even: `CAST(2.5::DOUBLE AS INTEGER)` = 2), plus `bd.types.int_range_ok` for
+    widths. Unsigned casts delegate to `into_column_value` and are already fixed.
+  - #6/#7 `run_aggregate` already propagates `?` on `step`/`finish` (updated in the concurrent exec
+    edit); ensure the aggregate output column uses `Column.push_value`/handles Decimal values (exec
+    `push_typed` pushes `.Decimal` into `ints`, which is fine for Decimal columns).
+- **storage (`storage/csv_reader.blood:30,46`)**: keep using strict `parse_i64_text` for inference
+  (do not switch to `parse_i64_cast_text`).
+- **cli**: no changes required; `format_csv` / `format_box` pick up `Value.format` float/decimal
+  formatting automatically (`Column.get` no longer traps on malformed column state).
+- **tests**: existing golden cases are unaffected; `sum` behavior change may need a v0.2 case for
+  overflow error (our engine errors where duckdb returns HUGEINT) and float display parity should be
+  compared with text casts (DuckDB CSV prints `0.1`, Python fetchall widens to `0.10000000149011612`).
