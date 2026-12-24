@@ -1243,14 +1243,27 @@ priv fn run_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box
                 .Some(ae) => eval(cat, outer, ae, icols_ref, r)?,
                 .None => .Null
             }
+            let argv2: bd.types.Value = match ac.arg2 {
+                .Some(a2e) => eval(cat, outer, a2e, icols_ref, r)?,
+                .None => .Null
+            }
+            let has_arg2 = ac.arg2 is .Some(_)
             if ac.distinct {
                 let dk = ""
-                append_key(mut dk, argv)
+                append_key(mut dk, argv.clone())
                 if seen[g][a].insert(move dk) {
-                    states[g][a].step(argv)?
+                    if has_arg2 {
+                        states[g][a].step_pair(argv, argv2)?
+                    } else {
+                        states[g][a].step(argv)?
+                    }
                 }
             } else {
-                states[g][a].step(argv)?
+                if has_arg2 {
+                    states[g][a].step_pair(argv, argv2)?
+                } else {
+                    states[g][a].step(argv)?
+                }
             }
         }
     }
@@ -1674,18 +1687,121 @@ priv fn win_val_f64(v: bd.types.Value) -> f64 {
     }
 }
 
-priv fn win_bound_offset(cat: bd.types.Catalog, outer: [bd.types.Value], b: bd.plan.FrameBound) -> i64 needs { std.sys.Fs } fails { bd.types.DbError } {
+// Exact RANGE-bound arithmetic: signed 128-bit values for integers/decimals/temporal days/micros.
+@derive(Copy, Eq)
+priv struct Wi128 {
+    hi: u64
+    lo: u64
+}
+
+priv fn wi_zero() -> Wi128 {
+    Wi128 { hi: 0, lo: 0 }
+}
+
+priv fn wi_from_i64(x: i64) -> Wi128 {
+    Wi128 { hi: if x < 0 { std.u64.MAX } else { 0 }, lo: x.to_u64() }
+}
+
+priv fn wi_from_u64(x: u64) -> Wi128 {
+    Wi128 { hi: 0, lo: x }
+}
+
+priv fn wi_add(a: Wi128, b: Wi128) -> Wi128 {
+    let (lo, carry) = std.u64.add_carry(a.lo, b.lo, 0)
+    Wi128 { hi: a.hi.wrapping_add(b.hi).wrapping_add(carry), lo: lo }
+}
+
+priv fn wi_sub(a: Wi128, b: Wi128) -> Wi128 {
+    let (lo, borrow) = std.u64.sub_borrow(a.lo, b.lo, 0)
+    Wi128 { hi: a.hi.wrapping_sub(b.hi).wrapping_sub(borrow), lo: lo }
+}
+
+priv fn wi_shl1(a: Wi128) -> Wi128 {
+    Wi128 { hi: (a.hi << 1u64) | (a.lo >> 63u64), lo: a.lo << 1u64 }
+}
+
+priv fn wi_mul10(a: Wi128) -> Wi128 {
+    let s1 = wi_shl1(a)
+    let s3 = wi_shl1(wi_shl1(s1))
+    wi_add(s3, s1)
+}
+
+priv fn wi_scale(a_in: Wi128, by: u8) -> Wi128 {
+    let a = a_in
+    for _ in 0..by { a = wi_mul10(a) }
+    a
+}
+
+priv fn wi_cmp(a: Wi128, b: Wi128) -> Ordering {
+    let ah = a.hi.to_i64()
+    let bh = b.hi.to_i64()
+    if ah < bh { Ordering.Less }
+    else if ah > bh { Ordering.Greater }
+    else if a.lo < b.lo { Ordering.Less }
+    else if a.lo > b.lo { Ordering.Greater }
+    else { Ordering.Equal }
+}
+
+priv fn wi_lte(a: Wi128, b: Wi128) -> bool {
+    let c = wi_cmp(a, b)
+    c is .Less || c is .Equal
+}
+
+priv fn wi_gte(a: Wi128, b: Wi128) -> bool {
+    let c = wi_cmp(a, b)
+    c is .Greater || c is .Equal
+}
+
+priv fn wi_fits_int(t: Wi128, ty: bd.types.LogicalType) -> bool {
+    match ty {
+        .TinyInt => wi_gte(t, wi_from_i64(-128)) && wi_lte(t, wi_from_i64(127)),
+        .SmallInt => wi_gte(t, wi_from_i64(-32768)) && wi_lte(t, wi_from_i64(32767)),
+        .Integer => wi_gte(t, wi_from_i64(-2147483648)) && wi_lte(t, wi_from_i64(2147483647)),
+        .BigInt | .HugeInt => wi_gte(t, wi_from_i64(std.i64.MIN)) && wi_lte(t, wi_from_i64(std.i64.MAX)),
+        .UTinyInt => wi_gte(t, wi_zero()) && wi_lte(t, wi_from_u64(255)),
+        .USmallInt => wi_gte(t, wi_zero()) && wi_lte(t, wi_from_u64(65535)),
+        .UInteger => wi_gte(t, wi_zero()) && wi_lte(t, wi_from_u64(4294967295)),
+        .UBigInt => wi_gte(t, wi_zero()) && wi_lte(t, wi_from_u64(std.u64.MAX)),
+        _ => true
+    }
+}
+
+priv fn wi_of_val(v: bd.types.Value) -> (Wi128, u8) {
+    match v {
+        .Int(x) => (wi_from_i64(x), 0),
+        .UInt(x) => (wi_from_u64(x), 0),
+        .Decimal { value, scale } => (wi_from_i64(value), scale),
+        .Double(x) => (wi_from_i64(x.to_i64()), 0),
+        .Bool(b) => (wi_from_i64(if b { 1 } else { 0 }), 0),
+        _ => (wi_zero(), 0)
+    }
+}
+
+priv fn win_bound_offset(cat: bd.types.Catalog, outer: [bd.types.Value], b: bd.plan.FrameBound) -> bd.types.Value needs { std.sys.Fs } fails { bd.types.DbError } {
     match b.offset.clone() {
         .Some(e) => {
             let empty: Vec<bd.types.Column> = Vec.new()
             let eref: [bd.types.Column] = empty.view_of()
-            let v = eval(cat, outer, e, eref, 0)?
-            match v.as_i64() {
-                .Some(x) => x,
-                .None => fail bd.types.DbError.new(.InvalidInput, "window frame offset must be a constant integer")
-            }
+            eval(cat, outer, e, eref, 0)?
         }
-        .None => 0
+        .None => bd.types.Value.Int(0)
+    }
+}
+
+priv fn win_offset_i64(v: bd.types.Value) -> i64 fails { bd.types.DbError } {
+    match v.as_i64() {
+        .Some(x) => x,
+        .None => fail bd.types.DbError.new(.InvalidInput, "window frame offset must be a constant integer")
+    }
+}
+
+priv fn win_check_range_offset(v: bd.types.Value, what: str) fails { bd.types.DbError } {
+    match v {
+        .Null => fail bd.types.DbError.new(.Binder, "Window RANGE expressions cannot be NULL"),
+        .Int(x) => if x < 0 { fail bd.types.DbError.new(.OutOfRange, "Invalid RANGE ${what} value") },
+        .Decimal { value, .. } => if value < 0 { fail bd.types.DbError.new(.OutOfRange, "Invalid RANGE ${what} value") },
+        .Double(x) => if x < 0.0 { fail bd.types.DbError.new(.OutOfRange, "Invalid RANGE ${what} value") },
+        _ => {}
     }
 }
 
@@ -1714,7 +1830,7 @@ priv fn win_rows_bound(kind: bd.plan.FrameBoundKind, off: i64, pos: i64, plen: i
     }
 }
 
-priv fn win_range_bound(kind: bd.plan.FrameBoundKind, off: i64, skv: [Vec<bd.types.Value>], peer_s: [u64], peer_e: [u64], pos: u64, plen: u64, desc: bool, is_start: bool) -> i64 {
+priv fn win_range_bound(kind: bd.plan.FrameBoundKind, off: bd.types.Value, key_ty: bd.types.LogicalType, skv: [Vec<bd.types.Value>], peer_s: [u64], peer_e: [u64], pos: u64, plen: u64, desc: bool, is_start: bool) -> i64 fails { bd.types.DbError } {
     match kind {
         .UnboundedPreceding => if is_start { 0 } else { -1 },
         .UnboundedFollowing => if is_start { plen.to_i64() } else { plen.to_i64() - 1 },
@@ -1727,36 +1843,78 @@ priv fn win_range_bound(kind: bd.plan.FrameBoundKind, off: i64, skv: [Vec<bd.typ
             if cur is .Null {
                 return if is_start { peer_s[pos].to_i64() } else { peer_e[pos].to_i64() }
             }
-            let cf = win_val_f64(cur)
-            let d = off.to_f64()
-            let t: f64 = if kind is .Preceding {
-                if desc { cf + d } else { cf - d }
-            } else {
-                if desc { cf - d } else { cf + d }
-            }
-            if is_start {
-                let found: i64 = plen.to_i64()
-                for j in 0..plen {
-                    let v = skv[0][j].clone()
-                    if v is .Null { continue }
-                    let vf = win_val_f64(v)
-                    let ok = if desc { vf <= t } else { vf >= t }
-                    if ok {
-                        found = j.to_i64()
-                        break
+            let float_path = key_ty is .Float || key_ty is .Double || cur is .Double || off is .Double
+            if float_path {
+                let cf = win_val_f64(cur)
+                let d = win_val_f64(off)
+                let t: f64 = if kind is .Preceding {
+                    if desc { cf + d } else { cf - d }
+                } else {
+                    if desc { cf - d } else { cf + d }
+                }
+                if is_start {
+                    let found: i64 = plen.to_i64()
+                    for j in 0..plen {
+                        let v = skv[0][j].clone()
+                        if v is .Null { continue }
+                        let vf = win_val_f64(v)
+                        let ok = if desc { vf <= t } else { vf >= t }
+                        if ok {
+                            found = j.to_i64()
+                            break
+                        }
                     }
+                    found
+                } else {
+                    let found: i64 = -1
+                    for j in 0..plen {
+                        let v = skv[0][j].clone()
+                        if v is .Null { continue }
+                        let vf = win_val_f64(v)
+                        let ok = if desc { vf >= t } else { vf <= t }
+                        if ok { found = j.to_i64() }
+                    }
+                    found
                 }
-                found
             } else {
-                let found: i64 = -1
-                for j in 0..plen {
-                    let v = skv[0][j].clone()
-                    if v is .Null { continue }
-                    let vf = win_val_f64(v)
-                    let ok = if desc { vf >= t } else { vf <= t }
-                    if ok { found = j.to_i64() }
+                let cur_p = wi_of_val(cur)
+                let off_p = wi_of_val(off)
+                let sc: u8 = if cur_p.1 > off_p.1 { cur_p.1 } else { off_p.1 }
+                let cur_s = wi_scale(cur_p.0, sc - cur_p.1)
+                let off_s = wi_scale(off_p.0, sc - off_p.1)
+                let sub_shift = (kind is .Preceding && !desc) || (kind is .Following && desc)
+                let t = if sub_shift { wi_sub(cur_s, off_s) } else { wi_add(cur_s, off_s) }
+                let off_integral = !(off is .Decimal { .. } || off is .Double(_))
+                if off_integral && key_ty.is_integer() && !wi_fits_int(t, key_ty) {
+                    let what = if sub_shift { "subtraction" } else { "addition" }
+                    fail bd.types.DbError.new(.OutOfRange, "Overflow in ${what} of ${key_ty.name()}")
                 }
-                found
+                if is_start {
+                    let found: i64 = plen.to_i64()
+                    for j in 0..plen {
+                        let v = skv[0][j].clone()
+                        if v is .Null { continue }
+                        let vp = wi_of_val(v)
+                        let vs = wi_scale(vp.0, sc - vp.1)
+                        let ok = if desc { wi_lte(vs, t) } else { wi_gte(vs, t) }
+                        if ok {
+                            found = j.to_i64()
+                            break
+                        }
+                    }
+                    found
+                } else {
+                    let found: i64 = -1
+                    for j in 0..plen {
+                        let v = skv[0][j].clone()
+                        if v is .Null { continue }
+                        let vp = wi_of_val(v)
+                        let vs = wi_scale(vp.0, sc - vp.1)
+                        let ok = if desc { wi_gte(vs, t) } else { wi_lte(vs, t) }
+                        if ok { found = j.to_i64() }
+                    }
+                    found
+                }
             }
         }
     }
@@ -1765,9 +1923,9 @@ priv fn win_range_bound(kind: bd.plan.FrameBoundKind, off: i64, skv: [Vec<bd.typ
 priv fn win_compute_frames(cat: bd.types.Catalog, outer: [bd.types.Value], f: bd.plan.WindowCall, skv: [Vec<bd.types.Value>], plen: u64) -> (Vec<u64>, Vec<u64>, Vec<bool>) needs { std.sys.Fs } fails { bd.types.DbError } {
     let mode: bd.plan.FrameMode = .Range
     let sb_kind: bd.plan.FrameBoundKind = .UnboundedPreceding
-    let sb_off: i64 = 0
+    let sb_off: bd.types.Value = bd.types.Value.Int(0)
     let eb_kind: bd.plan.FrameBoundKind = .CurrentRow
-    let eb_off: i64 = 0
+    let eb_off: bd.types.Value = bd.types.Value.Int(0)
     let nkeys = f.order_by.len()
     match f.frame.clone() {
         .Some(fr) => {
@@ -1778,10 +1936,12 @@ priv fn win_compute_frames(cat: bd.types.Catalog, outer: [bd.types.Value], f: bd
                 .Preceding => {
                     sb_kind = .Preceding
                     sb_off = win_bound_offset(cat, outer, sb.clone())?
+                    if mode is .Range { win_check_range_offset(sb_off.clone(), "PRECEDING")? }
                 }
                 .Following => {
                     sb_kind = .Following
                     sb_off = win_bound_offset(cat, outer, sb.clone())?
+                    if mode is .Range { win_check_range_offset(sb_off.clone(), "FOLLOWING")? }
                 }
                 .UnboundedPreceding => { sb_kind = .UnboundedPreceding },
                 .CurrentRow => { sb_kind = .CurrentRow },
@@ -1791,10 +1951,12 @@ priv fn win_compute_frames(cat: bd.types.Catalog, outer: [bd.types.Value], f: bd
                 .Preceding => {
                     eb_kind = .Preceding
                     eb_off = win_bound_offset(cat, outer, eb.clone())?
+                    if mode is .Range { win_check_range_offset(eb_off.clone(), "PRECEDING")? }
                 }
                 .Following => {
                     eb_kind = .Following
                     eb_off = win_bound_offset(cat, outer, eb.clone())?
+                    if mode is .Range { win_check_range_offset(eb_off.clone(), "FOLLOWING")? }
                 }
                 .UnboundedPreceding => { eb_kind = .UnboundedPreceding },
                 .CurrentRow => { eb_kind = .CurrentRow },
@@ -1834,16 +1996,19 @@ priv fn win_compute_frames(cat: bd.types.Catalog, outer: [bd.types.Value], f: bd
     let peer_s_ref: [u64] = peer_s.view_of()
     let peer_e_ref: [u64] = peer_e.view_of()
     let desc = nkeys > 0 && f.order_by[0].desc
+    let key_ty: bd.types.LogicalType = if nkeys > 0 { f.order_by[0].expr.ty } else { .Null }
     let plen_i = plen.to_i64()
+    let sb_off_i: i64 = if mode is .Rows { win_offset_i64(sb_off.clone())? } else { 0 }
+    let eb_off_i: i64 = if mode is .Rows { win_offset_i64(eb_off.clone())? } else { 0 }
     for pos in 0..plen {
         let start_i: i64 = 0
         let end_i: i64 = -1
         if mode is .Rows {
-            start_i = win_rows_bound(sb_kind, sb_off, pos.to_i64(), plen_i, true)
-            end_i = win_rows_bound(eb_kind, eb_off, pos.to_i64(), plen_i, false)
+            start_i = win_rows_bound(sb_kind, sb_off_i, pos.to_i64(), plen_i, true)
+            end_i = win_rows_bound(eb_kind, eb_off_i, pos.to_i64(), plen_i, false)
         } else {
-            start_i = win_range_bound(sb_kind, sb_off, skv, peer_s_ref, peer_e_ref, pos, plen, desc, true)
-            end_i = win_range_bound(eb_kind, eb_off, skv, peer_s_ref, peer_e_ref, pos, plen, desc, false)
+            start_i = win_range_bound(sb_kind, sb_off.clone(), key_ty, skv, peer_s_ref, peer_e_ref, pos, plen, desc, true)?
+            end_i = win_range_bound(eb_kind, eb_off.clone(), key_ty, skv, peer_s_ref, peer_e_ref, pos, plen, desc, false)?
         }
         if start_i < 0 { start_i = 0 }
         if start_i > plen_i { start_i = plen_i }
@@ -1863,15 +2028,47 @@ priv fn win_compute_frames(cat: bd.types.Catalog, outer: [bd.types.Value], f: bd
 }
 
 priv fn win_agg_kind(nm: str, star: bool) -> bd.functions.AggKind {
-    if nm == "count" {
-        if star { return .CountStar }
-        return .Count
+    match nm {
+        "count" => if star { .CountStar } else { .Count },
+        "sum" => .Sum,
+        "avg" => .Avg,
+        "min" => .Min,
+        "max" => .Max,
+        "first" => .First,
+        "count_if" => .CountIf,
+        "bool_and" => .BoolAnd,
+        "bool_or" => .BoolOr,
+        "arg_min" => .ArgMin,
+        "arg_max" => .ArgMax,
+        "stddev" | "stddev_samp" => .StddevSamp,
+        "stddev_pop" => .StddevPop,
+        "variance" | "var_samp" => .VarianceSamp,
+        "var_pop" => .VariancePop,
+        "median" => .Median,
+        "quantile_cont" => .QuantileCont,
+        "quantile_disc" => .QuantileDisc,
+        "string_agg" => .StringAgg,
+        _ => .First
     }
-    if nm == "sum" { return .Sum }
-    if nm == "avg" { return .Avg }
-    if nm == "min" { return .Min }
-    if nm == "max" { return .Max }
-    .First
+}
+
+priv fn win_arg_i64(v: bd.types.Value) -> i64 fails { bd.types.DbError } {
+    match v {
+        .Int(x) => x,
+        .UInt(x) => {
+            if x > 9_223_372_036_854_775_807 { fail bd.types.DbError.new(.InvalidInput, "argument is out of range") }
+            x.to_i64()
+        }
+        .Bool(b) => if b { 1 } else { 0 },
+        _ => {
+            let c = cast_value(v, .BigInt)?
+            match c {
+                .Int(x) => x,
+                .UInt(x) => if x > 9_223_372_036_854_775_807 { fail bd.types.DbError.new(.InvalidInput, "argument is out of range") } else { x.to_i64() },
+                _ => fail bd.types.DbError.new(.InvalidInput, "offset argument must be an integer")
+            }
+        }
+    }
 }
 
 priv fn compute_window_col(cat: bd.types.Catalog, cols: [bd.types.Column], inrows: u64, f: bd.plan.WindowCall, outer: [bd.types.Value]) -> bd.types.Column needs { std.sys.Fs } fails { bd.types.DbError } {
@@ -1879,33 +2076,6 @@ priv fn compute_window_col(cat: bd.types.Catalog, cols: [bd.types.Column], inrow
     let res: Vec<bd.types.Value> = Vec.with_capacity(inrows)
     for _ in 0..inrows {
         res.push(bd.types.Value.Null)
-    }
-    let empty: Vec<bd.types.Column> = Vec.new()
-    let empty_ref: [bd.types.Column] = empty.view_of()
-    let off_val: i64 = 1
-    let def_val: bd.types.Value = bd.types.Value.Null
-    if nm == "lag" || nm == "lead" {
-        if f.args.len() >= 2 {
-            let v = eval(cat, outer, f.args[1].clone(), empty_ref, 0)?
-            match v.as_i64() {
-                .Some(x) => { off_val = x },
-                .None => fail bd.types.DbError.new(.InvalidInput, "offset argument must be an integer")
-            }
-        }
-        if f.args.len() >= 3 {
-            def_val = eval(cat, outer, f.args[2].clone(), empty_ref, 0)?
-        }
-    }
-    let ntile_n: i64 = 1
-    if nm == "ntile" {
-        let v = eval(cat, outer, f.args[0].clone(), empty_ref, 0)?
-        match v.as_i64() {
-            .Some(x) => {
-                if x <= 0 { fail bd.types.DbError.new(.InvalidInput, "Argument to ntile must be greater than 0") }
-                ntile_n = x
-            }
-            .None => fail bd.types.DbError.new(.InvalidInput, "Argument to ntile must be an integer")
-        }
     }
     let pmap: Map<str, u64> = Map.new()
     let parts: Vec<Vec<u64>> = Vec.new()
@@ -1979,27 +2149,55 @@ priv fn compute_window_col(cat: bd.types.Catalog, cols: [bd.types.Column], inrow
                 res[row] = bd.types.Value.Int(rv)
             }
         } else if nm == "ntile" {
-            let n = ntile_n.to_u64()
-            let base = plen / n
-            let rem = plen % n
-            let big = base + 1
-            let firstpart = rem * big
             for pos in 0..plen {
-                let bucket: u64 = if pos < firstpart { pos / big + 1 } else { rem + (pos - firstpart) / base + 1 }
                 let row = srow[pos]
-                res[row] = bd.types.Value.Int(bucket.to_i64())
+                let nv = eval(cat, outer, f.args[0].clone(), cols, row)?
+                if nv is .Null {
+                    res[row] = bd.types.Value.Null
+                } else {
+                    let ni = win_arg_i64(nv)?
+                    if ni <= 0 {
+                        fail bd.types.DbError.new(.InvalidInput, "Argument for ntile must be greater than zero")
+                    }
+                    let n = ni.to_u64()
+                    let base = plen / n
+                    let rem = plen % n
+                    let big = base + 1
+                    let firstpart = rem * big
+                    let bucket: u64 = if pos < firstpart { pos / big + 1 } else { rem + (pos - firstpart) / base + 1 }
+                    res[row] = bd.types.Value.Int(bucket.to_i64())
+                }
             }
         } else if nm == "lag" || nm == "lead" {
             for pos in 0..plen {
                 let row = srow[pos]
-                let p_i = pos.to_i64()
-                let t: i64 = if nm == "lag" { p_i - off_val } else { p_i + off_val }
-                if t >= 0 && t < plen.to_i64() {
-                    let trow = srow[t.to_u64()]
-                    let v = eval(cat, outer, f.args[0].clone(), cols, trow)?
-                    res[row] = v
+                let off_i: i64 = 1
+                let null_off = false
+                if f.args.len() >= 2 {
+                    let ov = eval(cat, outer, f.args[1].clone(), cols, row)?
+                    if ov is .Null {
+                        null_off = true
+                    } else {
+                        off_i = win_arg_i64(ov)?
+                    }
+                }
+                if null_off {
+                    res[row] = bd.types.Value.Null
                 } else {
-                    res[row] = def_val.clone()
+                    let defv: bd.types.Value = if f.args.len() >= 3 {
+                        eval(cat, outer, f.args[2].clone(), cols, row)?
+                    } else {
+                        bd.types.Value.Null
+                    }
+                    let p_i = pos.to_i64()
+                    let t: i64 = if nm == "lag" { p_i - off_i } else { p_i + off_i }
+                    if t >= 0 && t < plen.to_i64() {
+                        let trow = srow[t.to_u64()]
+                        let v = eval(cat, outer, f.args[0].clone(), cols, trow)?
+                        res[row] = v
+                    } else {
+                        res[row] = defv
+                    }
                 }
             }
         } else {
@@ -2045,7 +2243,12 @@ priv fn compute_window_col(cat: bd.types.Catalog, cols: [bd.types.Column], inrow
                             } else {
                                 bd.types.Value.Null
                             }
-                            st.step(v)?
+                            if f.args.len() > 1 {
+                                let v2 = eval(cat, outer, f.args[1].clone(), cols, trow)?
+                                st.step_pair(v, v2)?
+                            } else {
+                                st.step(v)?
+                            }
                         }
                     }
                     let outv = st.finish()?
