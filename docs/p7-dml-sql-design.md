@@ -1,0 +1,397 @@
+# P7 — DML/DDL execution and SQL surface completion: design + gap ledger
+
+Status: **design + gap ledger only** (2026-12-24). This lane is READ-ONLY on code/tests;
+the only artifact written is this document. No commit.
+
+Scope boundary (from `docs/duckdb-2.0-parity-plan.md` §3 P7 and the just-landed
+`docs/p2-parser-catalog-design.md`): **P2 owns parse/bind/catalog metadata** (its ledger
+IDs ST-*/QG-*/EX-*/CT-* are cited below rather than re-derived). **P7 owns execution
+semantics and the SQL surface that needs real plan/exec work**: UPDATE FROM/DELETE USING
+exec, MERGE, ON CONFLICT execution, RETURNING completeness, transaction boundary +
+DML-in-CTE atomicity, constraint enforcement beyond P2's metadata/basic checks, sequence
+evaluation, recursive CTE / recursive views, DML CTEs, LATERAL, ASOF/POSITIONAL/SEMI/ANTI
+join execution, sampling, PIVOT/UNPIVOT, FROM-first/LIMIT %, set-op BY NAME exec, ALTER
+TABLE completion, DROP CASCADE, EXPLAIN/DESCRIBE/SUMMARIZE shapes, optimizer passes,
+prepared-statement execution boundary, table-function boundary (W7).
+
+Evidence:
+- Oracle probes (this lane): `/tmp/p7probe/out_oracle.txt`, `out_oracle2.txt`
+  (DuckDB 2.0.1, `~/.venvs/duckdb-2.0/bin/python`, `duckdb.__version__ == 2.0.1`).
+- buckdb current-state probe: `/tmp/p7probe/out_buckdb.txt` (repo-root `bloodduck-bin`,
+  git `e11da88` + uncommitted P1b edits in flight; parser/catalog code matches the P2 doc
+  tree). Every "current" claim is a probe of that binary or a code read; every "2.0.1"
+  claim is an oracle probe output quoted in `/tmp/p7probe/out_oracle*.txt`.
+- P2 doc verified current-state for parse/bind; where a P2 row already proves current
+  state, this doc cites it (e.g. `P2 §5.1 ST-28`) instead of re-probing.
+- slt baseline: 356/573 (`docs/v20-p0-slt.md`), fail map cited from `P2 §6.3`.
+
+Sizes: S ≤ ~1 day, M a few days, L 1–2 weeks (same scale as the parity plan).
+
+---
+
+## 1. Current state (verified)
+
+Plan/execution core (code read, current tree):
+
+- `planner/plan.blood`: `Node` has Scan/ScanFile/TableFunction/Values/Filter/Project/
+  Unnest/Aggregate/Join/Order/Limit/Distinct/SetOp/Window/Empty — **no Merge, no
+  conflict-action, no recursive-CTE, no sample, no lateral, no pivot node**. `JoinKind`
+  has Inner/Left/Right/Full/Cross (+Semi/Anti used for subquery lowering only).
+  `Statement` has CreateTable/CreateTableAs/DropTable/Insert/Update/Delete/Truncate/
+  AlterTable/CreateView/DropView/CreateType/Copy — all single flat `name: str`, no
+  schema/db, no constraints, no FROM/USING, no OnConflict, no Merge.
+- `exec/exec.blood` `execute(mut catalog, stmt)` (:3434): DML arms are full-batch rebuilds
+  — Insert pushes rows (:3504), Update rebuilds columns with per-row eval of assignments
+  against the **old row** (:3539, atomic via `catalog.tables[idx].batch = make_batch(out)`
+  only after all rows succeed), Delete splits kept/deleted (:3595), Truncate replaces the
+  batch (:3633), AlterTable add/drop/rename (:3643). `returning_outcome` supports RETURNING
+  on Insert/Update/Delete (probe: INSERT/DELETE/UPDATE ... RETURNING all work,
+  `/tmp/p7probe/out_buckdb.txt [returning]`).
+- Joins: `run_join` (:2125) materializes both sides; equi-keys → `run_hash_join` (:2043)
+  with stringified-key map; else nested loop. Semi/Anti handled inside nested loops. No
+  ASOF/range/positional machinery, no build/probe choice, no spill.
+- Aggregation: string-serialized group keys, grouping sets as separate sets, no ordered
+  aggregates. Windows: per-call partition/sort, ROWS/RANGE frames. Set ops/limit/distinct:
+  in-memory hash/key ops (`run_setop` :2989, `run_limit` :2912, `run_distinct` :2972).
+- Optimizer: binder `prune_stmt`/`prune_rel` (projection pushdown) is the only pass
+  (`planner/bind.blood:480-860`). Oracle has 47 optimizers (`out_oracle.txt [optimizers]`,
+  full list recorded).
+- Transactions: none — `execute` mutates the catalog per statement, no undo, no abort
+  state (P2 §4.6/S5d design owns the in-memory undo; P7 owns DML-CTE/atomicity semantics
+  on top of it).
+- Constraints: none at all — `parse.blood:581-591 skip_column_constraints` silently drops
+  DEFAULT/NOT NULL/PK/UNIQUE/CHECK/REFERENCES/GENERATED (P2 CT-03). Probe
+  `[fk_enforce]`: `INSERT INTO c VALUES (9)` against `REFERENCES p(k)` **succeeds
+  silently** (rc=0). Probe `[constraints]`: duplicate PK insert also rc=0 (no error).
+  P2 owns storing constraints + basic enforcement (§4.7); P7 owns the execution-depth
+  items in §4 below.
+
+Current-state probe summary (`/tmp/p7probe/out_buckdb.txt`, bloodduck-bin):
+
+| Probe | Result |
+|---|---|
+| `UPDATE ... FROM s WHERE` | `Parser Error ... near 'from'` (parse P2 ST-28; exec P7) |
+| `DELETE ... USING s WHERE` | `Parser Error near 'using'` (P2 ST-29) |
+| `MERGE INTO ...` | `Parser Error near 'merge'` (P2 ST-21) |
+| `INSERT ... ON CONFLICT` / `OR IGNORE` | `Parser Error near 'on'` (P2 ST-27) |
+| `INSERT INTO t DEFAULT VALUES` | `Parser Error near 'default'` |
+| `INSERT/DELETE/UPDATE ... RETURNING` | **works** (returning_outcome) |
+| `TRUNCATE TABLE t` | works, batch replaced; returns Done (2.0.1 returns a Count row with the number of truncated rows) |
+| `BEGIN/ROLLBACK` | `Parser Error near 'begin'` (P2 ST-19) |
+| `CREATE SEQUENCE` / `nextval` | parser error / unknown function (P2 ST-03) |
+| `CREATE TABLE t1 AS SELECT 42 WITH NO DATA` | `Parser Error near 'with'` |
+| `ALTER TABLE t ALTER COLUMN ...` | `Parser Error near 'alter' (expected ADD, DROP or RENAME)` |
+| `WITH RECURSIVE` | `Parser Error` (parse) + binder `NotImplemented` (`bind.blood:1412`) |
+| DML CTE `WITH d AS (DELETE...) SELECT` | `Parser Error near 'delete'` |
+| `LATERAL (SELECT ...)` | `Parser Error` |
+| `ASOF JOIN` / `POSITIONAL JOIN` | parser error / silent misparse (P2 §0: SEMI/ANTI/ASOF consumed as alias — **wrong results, not just errors**) |
+| `unnest(...) WITH ORDINALITY` | `Parser Error near 'with'` |
+| `PIVOT` | `Parser Error near 'pivot'` |
+| `GROUP BY ALL` / `ORDER BY ALL` | `Binder Error: Referenced column "all" not found` |
+| `DISTINCT ON (a)` | `Parser Error near 'on'` |
+| `WINDOW w AS (...)` | `Parser Error near 'w' (expected '(')` |
+| `* EXCLUDE (b)` / `COLUMNS(*)` | `Parser Error near 'exclude'` / function-missing |
+| `FROM range(3) SELECT *` | `Parser Error near 'from'` |
+| `LIMIT 50%` / `FETCH FIRST` | `Parser Error` |
+| `UNION ALL BY NAME` | `Parser Error near 'by'` |
+| `EXPLAIN` / `DESCRIBE` / `SUMMARIZE` | `Parser Error near 'explain'` etc. |
+| `CREATE SCHEMA s; INSERT INTO s.t` | `Parser Error near 'schema'` (P2 CT-01) |
+| GROUPING SETS/ROLLUP/CUBE, QUALIFY | **implemented** (non-gaps; regression set) |
+
+---
+
+## 2. DuckDB 2.0.1 ground truth (probed this lane)
+
+### 2.1 Audit corrections (verified; supersede `docs/audits/duckdb-2.0-missing-engine.md`)
+
+1. **FK referential actions**: `ON DELETE CASCADE / SET NULL / SET DEFAULT` are
+   **parser-rejected** in 2.0.1: `Parser Error: FOREIGN KEY constraints cannot use
+   CASCADE, SET NULL or SET DEFAULT` (both out_oracle.txt [constraints] and out_oracle2.txt
+   [fk2]). Only `RESTRICT`/`NO ACTION` exist. The audit's "implement NO ACTION/RESTRICT/
+   CASCADE/SET NULL/SET DEFAULT" (and P2 §4.7's CASCADE row) is wrong; P7 implements
+   RESTRICT/NO ACTION only and parse-rejects the rest with the exact message.
+2. **UNNEST**: single list argument only in 2.0.1. `unnest([1,2],[10,20])` →
+   `Binder Error: No function matches ... 'unnest(INTEGER[], INTEGER[])'`;
+   `unnest(l, recursive := true)` / `max_depth := 2` →
+   `Binder Error: Invalid named parameter "recursive" for function unnest / Function does
+   not accept any named parameters` (even though the extra-argument error text mentions
+   those params — do not implement them). `WITH ORDINALITY` works and appends a BIGINT
+   `ordinality` column (1-based), also on `range(3)`.
+3. **Typed PREPARE**: `PREPARE p1(INT) AS ...` through the Python API →
+   `Not implemented Error: TypeList for prepared statement has not been implemented.`
+   (out_oracle2 [explain2]). Untyped `PREPARE p AS SELECT $1+1` is fine per P2 ST-34
+   probes. Verify via the 2.0.1 CLI before matching this message; mark the exact typed-
+   PREPARE surface **unverified**.
+4. **`DROP CONSTRAINT`**: `ALTER TABLE t DROP CONSTRAINT pk_t_a` →
+   `Not implemented Error: No support for that ALTER TABLE option yet!` (parse + binder
+   NotImplemented only, matching P2 ST-24).
+5. **ALTER ADD generated column**: `ALTER TABLE q ADD COLUMN c INT GENERATED ALWAYS AS
+   (a*2) VIRTUAL` → `Parser Error: Adding generated columns after table creation is not
+   supported yet`. Parse-reject, no exec work.
+6. **MERGE RETURNING**: `RETURNING merge_action, *` works; `merge_action` ∈
+   `UPDATE`/`INSERT`/`DELETE` (out_oracle.txt [merge]).
+7. **TRUNCATE**: single table only (`TRUNCATE a, b` parser error — confirmed again in
+   2.0.1 probe; P2 §0 already corrected this), returns a `Count` row `0`.
+8. **`EXCEPT BY NAME`**: `Parser Error: Invalid combination of EXCEPT and BY NAME`
+   (UNION/INTERSECT accept BY NAME).
+9. **Recursive views**: `CREATE RECURSIVE VIEW rv(n) AS SELECT 1 UNION ALL SELECT n+1
+   FROM rv WHERE n < 3` **executes in 2.0.1** and yields 1,2,3. This is real P7 exec work
+   once recursive CTE lands (P2 ST-26 only parses the flag).
+10. **Transaction abort**: after an error inside a transaction, every following statement
+    fails `TransactionContext Error: Current transaction is aborted (please ROLLBACK)`
+    (out_oracle2 [txn_abort]); DDL rollback leaves `duckdb_tables()` clean and OIDs are
+    not reused (P2 §4.6). `SELECT 1/0` does **not** abort (DuckDB returns `inf`).
+11. **UPDATE FROM multi-match**: with source rows (1,11),(1,12) matching target a=1, the
+    final table holds **b=11** (first match wins in this probe) while
+    `RETURNING t.a, t.b` shows **all three joined rows** (1,11),(1,12),(2,22). First-match
+    semantics may be order-dependent (no ORDER BY guarantee on the join); mark which
+    match wins as **unverified/nondeterministic** — tests must not assert which one.
+12. **`INSERT BY NAME`**: only with a SELECT source (`... BY NAME can only be used when
+    inserting from a SELECT statement`); `INSERT INTO t BY NAME (b) SELECT ...` →
+    `Binder Error: INSERT BY NAME cannot be combined with an explicit column list`.
+    `INSERT INTO t VALUES (DEFAULT)` and `INSERT INTO t DEFAULT VALUES` both work.
+13. **`ON CONFLICT` mechanics** (out_oracle2 [onconflict]): `ON CONFLICT (a) DO NOTHING`
+    (0 rows), bare `ON CONFLICT DO UPDATE SET b = excluded.b`, `DO UPDATE SET b = t.b +
+    100` (109 — qualified target ref allowed), `INSERT OR REPLACE` (delete+insert),
+    `INSERT OR IGNORE`, `DO NOTHING ... RETURNING *` returns **empty** for skipped rows.
+    Without a PK/UNIQUE, ON CONFLICT/OR-* error
+    `There are no UNIQUE/PRIMARY KEY constraints that refer to this table...` /
+    `The specified columns as conflict target are not referenced by a UNIQUE/PRIMARY KEY
+    CONSTRAINT or INDEX` — i.e. ON CONFLICT **requires constraint metadata** (P2 CT-03
+    prerequisite).
+14. **Sequences** (out_oracle.txt [sequences], out_oracle2 [seq2]): nextval advances by
+    increment from START; `currval` before nextval → `Sequence Error: currval: sequence
+    is not yet defined in this session`; unknown sequence → `Catalog Error: Sequence with
+    name nope does not exist!`; `setval` past MAXVALUE → `Sequence Error: setval: value
+    100 is out of bounds for sequence "s2" (1..3)`; CYCLE wraps; DEFAULT nextval works on
+    INSERT.
+15. **EXPLAIN shapes** (out_oracle.txt [explain_shapes]): `EXPLAIN` → 2 columns
+    `explain_key, explain_value`, row `physical_plan` + boxed plan text;
+    `EXPLAIN ANALYZE` → `analyzed_plan` with Summary timings; `EXPLAIN (FORMAT JSON)` →
+    `physical_plan` with a JSON array; `EXPLAIN INSERT ...` works (Batch Insert plan);
+    `EXPLAIN ... FORMAT JSON` (without parens) is a parser error — options go inside
+    parens. `DESCRIBE t`/`DESCRIBE SELECT` → 6 cols (`column_name, column_type, null,
+    key, default, extra`, null=`YES`); `SUMMARIZE` → 12 cols (min/max/approx_unique/avg/
+    std/q25/q50/q75/count/null_percentage; empty table → NULLs, count 0).
+
+### 2.2 Expected behavior table (probe-backed, exec semantics P7 must reproduce)
+
+| Feature | 2.0.1 observed behavior |
+|---|---|
+| UPDATE FROM | joins target × FROM on WHERE; every joined row returns in RETURNING; one update per target row (first match in probe); `SET (a,b) = (10,20)` tuple form; alias `UPDATE test t SET ...` |
+| DELETE USING | `DELETE FROM t USING s WHERE t.a = s.k` deletes joined matches; RETURNING returns deleted rows |
+| MERGE INTO | WHEN MATCHED UPDATE/DELETE, WHEN NOT MATCHED INSERT, WHEN NOT MATCHED BY SOURCE DELETE; RETURNING incl. `merge_action` |
+| ON CONFLICT | target-column or bare; DO NOTHING / DO UPDATE (excluded + qualified refs, WHERE); OR REPLACE/IGNORE; RETURNING empty for skipped |
+| Transactions | BEGIN/COMMIT/ROLLBACK; DDL+DML atomic; nested BEGIN error; abort-on-error; OIDs never reused |
+| Constraints | PK/UNIQUE (composite) `Constraint Error: Duplicate key "a: 1, b: 1" violates unique constraint.`; NOT NULL; CHECK with expression text; FK RESTRICT blocks parent DELETE **and UPDATE of referenced key** |
+| Generated cols | VIRTUAL evaluated on read; insert into generated → `Binder Error: Cannot insert into a generated column` |
+| Sequences | nextval/currval/setval + DEFAULT nextval; bounds/cycle errors above |
+| Recursive CTE | `WITH RECURSIVE r(n) AS (...)`; correlated (graph walk) works: `FROM edges e, walk w WHERE e.a = w.x`; `CREATE RECURSIVE VIEW` executes |
+| DML CTEs | `WITH d AS (DELETE FROM t WHERE ... RETURNING a) SELECT * FROM d`; also INSERT/UPDATE bodies; `WITH c AS (...) INSERT/UPDATE/DELETE` prefix form |
+| LATERAL | `FROM range(3) r, LATERAL (SELECT r.range AS x) s` and `LATERAL range(r.range)` table-function form |
+| ASOF | inequality `ON b.t <= a.t`; LEFT variant yields NULL-padded unmatched rows |
+| POSITIONAL | zip by row index, NULL-padded to longest |
+| PIVOT | `PIVOT sales ON yr USING sum(amt)` and `FROM sales PIVOT (sum(amt) FOR yr IN (2020,2021))`; UNPIVOT both directions |
+| GROUP BY ALL | expands to non-aggregate projection exprs; ORDER BY ALL |
+| DISTINCT ON | first row per key after ORDER BY |
+| WINDOW clause | `WINDOW w AS (...)`, `OVER w`, `OVER (w ORDER BY b)` |
+| Set ops BY NAME | UNION/UNION ALL BY NAME align by column name, NULL-fill, ordered union of names |
+| FROM-first | `FROM t SELECT ... WHERE ...` (WHERE may precede a SELECT-less projection); `FROM t LIMIT 3` |
+| LIMIT % | `LIMIT 50%` / `LIMIT 25 PERCENT` / `FETCH FIRST n ROWS ONLY` / `LIMIT ALL` |
+
+---
+
+## 3. Gap ledger (P7 execution scope)
+
+Legend — files: `Pl/plan`=`planner/plan.blood`, `Pl/bind`=`planner/bind.blood`,
+`Pl/bindexpr`=`planner/bind_expr.blood`, `Pl/render`=`planner/render.blood`,
+`E/exec`=`exec/exec.blood`, `E/tests`=`exec/exec_tests.blood`,
+`T/catalog`=`types/catalog.blood` (P2's new file). All IDs continue P2's numbering.
+
+| ID | Item | Current (verified) | 2.0.1 (probe) | Design / files | Depends | Size |
+|---|---|---|---|---|---|---|
+| P7-01 | UPDATE FROM exec | parse fails (P2 ST-28) | §2.2 row 1 | `Statement.Update` gains `from_: Option<Vec<Rel>>`; binder builds joined rel of target rows (implicit rowid column) × FROM; exec groups joined rows by rowid, applies assignments once per target row, RETURNING per joined row. Reuse `run_join`; no new Node. Multi-match: apply first (matches probe; document nondeterminism) | P2 ST-28 (parse/bind) | M |
+| P7-02 | DELETE USING exec | parse fails (P2 ST-29) | §2.2 row 2 | `Statement.Delete` gains `using_: Vec<Rel>`; same join, delete matched rowids. Reuse P7-01 join helper | P2 ST-29 | S/M |
+| P7-03 | MERGE INTO exec | no AST (P2 ST-21) | §2.2 row 3 | Plan: left-join target×source on ON with `merge_action` classification (matched+not-matched-by-source); exec processes clauses in order (WHEN MATCHED THEN UPDATE/DELETE; WHEN NOT MATCHED THEN INSERT; BY SOURCE variants), `merge_action` pseudo-column for RETURNING. New `Statement.Merge`; error when one target row matches multiple source rows? **unverified** — probe first, else last-write-wins | P2 ST-21 parse; P7-01 join infra | L |
+| P7-04 | ON CONFLICT / OR REPLACE / OR IGNORE exec | parse fails (P2 ST-27) | §2.2 rows + §2.1.13 | P2 CT-03 stores constraints. Exec: for each incoming row, probe target columns against existing rows (linear scan now, `shortcut: linear conflict probe, P5 ART index makes it O(log n)`); DO NOTHING skips (RETURNING omits), DO UPDATE evaluates SET with `excluded` bound as pseudo-relation + target alias, OR REPLACE = delete+insert; OR IGNORE skips. Error texts per §2.1.13 when no constraint | P2 ST-27 parse, P2 CT-03 constraints metadata | M |
+| P7-05 | DEFAULT VALUES / VALUES(DEFAULT) / DEFAULT expr | parse fails | probed (oracle: `(5,1)`, `(42,None)`) | Binder resolves `Expr.Default` per target column default from `col_meta` (P2 CT-03); exec none needed beyond binder | P2 CT-03 | S |
+| P7-06 | INSERT BY NAME exec | parse fails | §2.1.12 | Binder aligns source columns to target by name (ordered union, NULL-fill) instead of position; exec unchanged | P2 ST-27 | S |
+| P7-07 | RETURNING completeness | INSERT/DELETE/UPDATE RETURNING works | MERGE `merge_action`; `RETURNING *`; expressions; empty for ON CONFLICT-skipped | Extend `returning_outcome` for Merge; verify RETURNING on UPDATE FROM returns per-joined-row (probe nuance §2.1.11) | P7-01/03 | S |
+| P7-08 | Transaction boundary | none (P2 S5d owns undo) | §2.1.10 abort semantics | P2 S5d lands BEGIN/COMMIT/ROLLBACK + undo. P7 adds: (a) `aborted` state — after any statement error inside txn, all statements fail `.TransactionContext` "Current transaction is aborted (please ROLLBACK)" until ROLLBACK; (b) DML CTE atomicity (P7-09) under the same undo log; (c) TRUNCATE records undo. Keep `TxnState` in Catalog; no exec signature change | P2 S5d | M (P2 owns the undo core) |
+| P7-09 | DML CTEs (data-modifying) | parse fails (P2 QG-03) | §2.2 DML CTEs | Bind: `CteBody.Dml(stmt)` binds the DML to a `Statement.*` whose RETURNING rows become a materialized relation (temp `Values`-like rel cached per CTE name); exec: run DML arms in order (each mutation goes through the txn undo log), cache returning batch as the CTE relation. COPY-in-CTE: NotImplemented | P2 QG-03 parse, P7-08 | L |
+| P7-10 | Recursive CTE exec | binder NotImplemented (`bind.blood:1412`) | §2.2 recursive CTE | Iterative exec: bind CTE body, split anchor/recursive sides (UNION/UNION ALL); loop: evaluate recursive side with working-table bound as the CTE rel, append rows, stop when empty; UNION dedups full rows (hash on serialized key — same pattern as `run_distinct`); depth guard + cycle safety via dedup; `CREATE RECURSIVE VIEW` works via lazy reparse once this exists (P2 ST-26). New `Node.RecursiveCte` or binder-lowered loop in exec | P2 QG-01 parse | L |
+| P7-11 | CTE MATERIALIZED / inlining control | inline always (P2 QG-02 parse) | probed OK (P2 QG-02) | `materialized: Some(true)` → evaluate once, share batch (cheap win: CTEs referenced >1 time already clone); `Some(false)` → keep inline. P3 may refine | P2 QG-02 | S/M |
+| P7-12 | Sequence evaluation | none | §2.1.14 | `SequenceDef` (P2 CT-06) + eval: `ExprKind.SequenceNext`/currval/setval evaluated in the DML/Project arms where `mut catalog` is reachable (`execute(mut catalog)` already owns it; thread `mut` through the few arms, P2 §4.8 option 1). Error texts: Sequence/Catalog classes per §2.1.14. DEFAULT nextval evaluated per inserted row | P2 CT-06 metadata | M |
+| P7-13 | Constraint enforcement (exec depth) | none (silent drops) | §2.2 constraints | P2 §4.7 implements DEFAULT/NOT NULL/CHECK/PK/UNIQUE linear-scan + FK RESTRICT basic. P7 adds: composite PK/UNIQUE key formatting (`Duplicate key "a: 1, b: 1"`), FK blocks parent DELETE **and referenced-key UPDATE** (probe fk2), constraint errors inside txn trigger abort (P7-08), enforcement on UPDATE assignments too (not just INSERT). `shortcut: linear scans; P5 ART replaces` | P2 CT-03/§4.7 | M |
+| P7-14 | ALTER TABLE completion | add/drop/rename only | §2.1.4/§2.2; oracle: ALTER COLUMN TYPE ... USING works, SET DEFAULT persists to future inserts, ADD PRIMARY KEY validates existing data (`Data contains duplicates...`), DROP CONSTRAINT NotImplemented | Extend `AlterAction`: `AlterColumnType { ty, using_ }` (rebuild column with cast expr per row), `SetDefault/DropDefault/SetNotNull/DropNotNull`, `AddConstraint` (PK/UNIQUE validate rows; CHECK → NotImplemented matching 2.0.1), `DropConstraint` → NotImplemented text. Undo via P2 `TableUpdated` | P2 ST-24 | M |
+| P7-15 | DROP CASCADE / RESTRICT | absent | out_oracle [drop_cascade]: schema/type drop blocked with `Dependency Error: Cannot drop entry ... entries that depend on it.` + `Use DROP...CASCADE to drop all dependents.`; CASCADE drops contents | P2 CT-09 builds deps graph + `check_drop`. P7: exec passes `cascade` through; CASCADE = recursive drop of dependents (schema→tables, type→columns, table→indexes); RESTRICT = block. Error class `Dependency` (P2 adds `DbError.Dependency`) | P2 CT-09 | S/M |
+| P7-16 | SEMI / ANTI join exec | plan nodes exist; **parser silently misparses as INNER with alias** (P2 §0/QG-06 — wrong results) | oracle: SEMI = left rows with ≥1 match; ANTI = no match | P2 QG-06 fixes parse. P7: verify `run_join` Semi/Anti semantics against oracle (probe `a ANTI JOIN b USING (x)` → `[1]`), add tests; no new machinery (plan.JoinKind.Semi/Anti already plumbed) | P2 QG-06 | S |
+| P7-17 | POSITIONAL JOIN | absent | oracle: zip by row index, NULL-pad to longest (probe row: `(None,None,3,300)` tail) | `JoinKind.Positional`: exec zip both sides by index (reuse full-outer logic), no ON. Parser P2 QG-06 | P2 QG-06 | S/M |
+| P7-18 | ASOF JOIN (+ LEFT) | absent; silent misparse | oracle: inequality `ON b.t <= a.t`; LEFT variant NULL-pads | `JoinKind.Asof`: binder validates inequality condition; exec: per left row, best right match by inequality (sort right by key + binary search, or nested loop first pass — `shortcut: nested loop per left row, upgrade to sorted IEJoin in P3 if bench demands`). LEFT variant pads | P2 QG-05 | M/L |
+| P7-19 | NEAREST JOIN / JOIN BY (TYPE ...) | absent | grammar only; oracle probe inconclusive (P2 QG-06) | parse-only (P2), binder NotImplemented; P7 defers until grammar/semantics verified | P2 QG-06 | defer |
+| P7-20 | TABLESAMPLE / USING SAMPLE | absent | P2 QG-07 parse | `Node.Sample`/binder-lowered: bernoulli (per-row p), system (per-block), reservoir (fixed rows w/ seed); deterministic seed (DuckDB `REPEATABLE`). Percent on scan side is an optimizer case (`sampling_pushdown`) later | P2 QG-07 | M |
+| P7-21 | PIVOT / UNPIVOT | absent | §2.2 pivot | Binder lowers PIVOT to Aggregate: group keys = GROUP BY/passthrough cols; generated per-value projection `sum(amt) FILTER (WHERE yr = 2020)` per IN value or distinct-value scan (statement form scans values first via bound subquery). UNPIVOT: union-projection of (name,value) pairs. Both statement + table-ref forms | P2 ST-22 parse | L |
+| P7-22 | FROM-first | parse fails | oracle rows §2.2 | P2 QG-13 parses; binder maps to existing select pipeline (no exec change) | P2 QG-13 | S |
+| P7-23 | LIMIT %/PERCENT/FETCH/LIMIT ALL | parse fails | oracle: `LIMIT 50%` → 2 of 4 (ceil rounding), `FETCH FIRST/NEXT n ROWS [ONLY]`, `LIMIT ALL` | `LimitClause` (P2 QG-12); exec `run_limit` gains percent mode: `ceil(n * rows / 100)` (verify rounding against oracle with odd counts), ALL = no limit | P2 QG-12 | S |
+| P7-24 | Set-op BY NAME exec | parse fails | oracle: name-aligned union, NULL-fill, ordered name union | P2 QG-17 binder aligns schemas; exec unchanged (`run_setop` on aligned rels) | P2 QG-17 | S |
+| P7-25 | EXPLAIN / EXPLAIN ANALYZE / FORMAT JSON | none (bux-only renderer) | §2.1.15 shapes | `Statement.Explain` (P2 ST-17 parse); P7 renders the bound plan through a shared `planner/explain.blood` (extract from `bux_backend/backend.blood:567-640`), wraps as 2-col Values rel (`explain_key/explain_value`); ANALYZE requires P3 timing hooks — P7 returns plan text with `analyzed_plan` key and P3 fills timings; JSON format = flat-node rendering. EXPLAIN of DML wraps the statement | P2 ST-17, P3 for ANALYZE timings | M |
+| P7-26 | DESCRIBE / SHOW / SUMMARIZE shapes | none | §2.1.15: 6-col DESCRIBE, 12-col SUMMARIZE (empty table → NULL stats, count 0) | P2 S5c owns lowering; P7 verifies exact column contracts + SUMMARIZE stats computation via existing aggregates (min/max/avg/std/quantiles; approx_unique → exact count distinct first, `shortcut: approx_unique returns exact distinct count until P4 W6 lands`) | P2 S5c | S/M |
+| P7-27 | Optimizer passes v1 | projection pruning only | 47 names in oracle | Implement, in order of leverage for slt/bench, registered under matching names for `duckdb_optimizers()` parity: `expression_rewriter` (constant folding, comparison normalization), `filter_pushdown` (into joins/scans — currently only constant masks at exec), `unused_columns` (generalize prune_stmt beyond ScanFile), `limit_pushdown` (top-N into sort), `common_subexpressions` (dedupe eval exprs per Project), `reorder_filter`, `empty_result_pullup`. Gate each with bench (q6 no >10% regression) + EXPLAIN text showing the shape | P3 (framework overlap — coordinate: P3 owns vectorized runtime; P7 owns correctness-shaped passes) | L |
+| P7-28 | Prepared statement execution | none | §2.1.3 + P2 ST-34 | P2 stores PREPARE AST/SQL; EXECUTE rebinds with `Expr.Param` values (no plan cache — `shortcut: rebind per EXECUTE, P3 adds plan cache`); DEALLOCATE drops; `duckdb_prepared_statements()` 4 cols (name, statement, parameter_types, result_types) via P2 S5c metadata; missing-param error text per P2 ST-34 | P2 ST-34, P3 cache | M |
+| P7-29 | Table functions boundary (W7) | binder whitelist only (`bind.blood:1495-1569`) | `query('SELECT ...')` / `query_table('t')` work in oracle | `query` = parse+bind SQL string at bind time (view-like recursion guard); `query_table` = resolve relation by name; both are binder features, registered in W7's table-function wave. Named-arg option plumbing lands with W7/W6 | P2 QG-15/16, W7 | S/M |
+| P7-30 | GROUP BY ALL / ORDER BY ALL | binder error | oracle works | P2 QG-09 binder expansion (no exec); P7 verifies group-key ordering/dedup parity | P2 QG-09 | S |
+| P7-31 | DISTINCT ON | parse fails | oracle: first row per key after ORDER BY | P2 QG-26 parse; binder lowers to window row_number() partitioned by ON-keys ordered by query ORDER BY, filter rn=1 (reuses existing window exec) | P2 QG-26 | M |
+| P7-32 | WINDOW clause / named windows | parse fails | oracle works incl. `OVER (w ORDER BY b)` | P2 QG-11 parse+bind; exec unchanged (existing `run_window` handles specs) | P2 QG-11 | S |
+| P7-33 | Star modifiers / COLUMNS(*) | parse fails | oracle works | P2 QG-08/EX-15 binder expansion (no exec change) | P2 QG-08 | S |
+| P7-34 | CREATE TABLE AS WITH NO DATA / column list | parse fails | oracle: `WITH NO DATA` → 0 rows schema-only; `(col1,col2) AS` renames; typed cols → parser error | P2 ST-25 parse; exec: skip `run_rel` when `with_data=false`, take schema only; CTAS column list = rename projection | P2 ST-25 | S |
+| P7-35 | TRUNCATE shape | works, returns Done | returns a `Count <number of truncated rows>` row; CASCADE parses → NotImplemented | Exec returns `.Rows` with the count of truncated rows (or verify harness doesn't care — slt `statement ok` ignores; check parity harnesses before changing); CASCADE/RESTRICT binder NotImplemented; TRUNCATE records undo (P7-08) | P2 ST-30 | S |
+| P7-36 | Qualify/order parity nits | QUALIFY accepted without window fn (2.0.1 rejects) | P2 QG-10 | P2 owns binder check; P7 regression-test | P2 QG-10 | S |
+
+---
+
+## 4. Implementation design notes
+
+### 4.1 Shared DML-join infrastructure (P7-01/02/03)
+
+One helper in `exec/exec.blood`:
+
+```blood
+// Join target rows (with implicit rowid u64 col) against a source rel under
+// `cond`; returns (joined rows, target rowid, source cols). Reuses run_join
+// machinery; used by UPDATE FROM, DELETE USING, MERGE.
+priv fn dml_join(cat, schema, target: Table, sources: Vec<Rel>, cond: Option<Expr>,
+                 outer: [Value]) -> (Vec<Column>, Vec<u64>, u64)
+```
+
+- Binder gives target rows a hidden `rowid` column (u64) appended to the target schema;
+  exec maps rowids back to batch indices. No catalog storage change (rowid = batch index;
+  in-memory only, P5 MVCC will replace with real row identifiers).
+- UPDATE: group joined rows by rowid preserving first-match (probe §2.1.11), evaluate
+  assignments against the joined row (source refs visible, matching oracle `SET b = s.b`),
+  keep atomic full-batch rebuild like the current Update arm.
+- RETURNING on UPDATE FROM evaluates per joined row (probe shows duplicated target rows
+  for multi-match) — matches oracle.
+- DELETE USING: collect matched rowids, split kept/deleted (current Delete arm shape).
+
+### 4.2 MERGE (P7-03)
+
+`Statement.Merge { target, using_: Rel, on: Expr, clauses: Vec<MergeClause>, returning }`.
+Exec: build the P7-01 join with a `merge_action` pseudo-column:
+`WHEN MATCHED THEN UPDATE/DELETE` → matched rows in clause order;
+`WHEN NOT MATCHED THEN INSERT` → source-only rows; `WHEN NOT MATCHED BY SOURCE THEN
+DELETE/UPDATE` → target-only rows. Clause evaluation order matches SQL semantics (first
+satisfied clause wins per row). **Unverified**: multiple-match error text; probe
+`MERGE` with duplicate ON matches against the oracle before locking behavior.
+
+### 4.3 Recursive CTE (P7-10)
+
+Binder: `Query.recursive` + CTE body = set-op (UNION/UNION ALL) of anchor and recursive
+rel where the recursive side references the CTE name. Exec loop:
+
+```
+work = eval(anchor); emit work
+while work not empty:
+    work = eval(recursive_side with CTE bound to work)
+    if UNION: drop rows already emitted (hash on serialized key)
+    emit work
+```
+
+Safety: dedup on UNION terminates cycles; for UNION ALL add a `max recursion depth`
+guard (DuckDB has none documented — probe needed; **unverified**). Output order: oracle
+probes don't test order; don't promise order parity. `CREATE RECURSIVE VIEW` needs the
+column-list parse (P2 ST-26) and rebinds lazily per use — no catalog change.
+
+### 4.4 Transactions + DML CTE atomicity (P7-08/09)
+
+P2 S5d owns `TxnState` undo. P7 adds on top:
+- `aborted` flag in `TxnState`; every `execute` checks it first (error class
+  `.TransactionContext`, text per §2.1.10); ROLLBACK clears.
+- DML CTEs run each mutation arm inside the active undo log, so a mid-CTE error rolls
+  back the whole statement — matches DuckDB statement-level atomicity. CTE relations
+  from RETURNING are materialized before the outer query runs (they are already
+  computed by the time the outer query binds them).
+
+### 4.5 Constraint enforcement placement (P7-13)
+
+All checks are pure functions over `(Table, Vec<Value>)` row + `Vec<TableConstraint>`
+(P2 CT-03 metadata): `enforce_insert(t, row)`, `enforce_update(t, old, new)`. Called from
+Insert/Update arms before the batch swap (atomicity preserved — a failing row aborts
+before any mutation, matching the current Update design comment in plan.blood). FK: on
+child insert/update verify parent key exists; on parent delete/update-of-key scan child
+tables (catalog-wide; index later in P5). Error texts from §2.2 probes (verify each with
+slt regexes — several `error_message_mismatch` rows in insert/ create/ shards are these).
+
+### 4.6 Optimizer pass framework (P7-27)
+
+BUT keep it small: a `Vec<fn(Rel) -> Rel>` pipeline in `planner/plan.blood`-adjacent new
+file `planner/optimize.blood`, run post-bind pre-exec. Passes are pure Rel→Rel rewrites;
+`EXPLAIN` renders post-optimization plan (matches oracle showing pushed plans). Do NOT
+build a rule registry, cost model, or stats propagation — that's P3. Register implemented
+names in the static `duckdb_optimizers()` table (P2 S5c).
+
+---
+
+## 5. Sequencing (slices with gates)
+
+Prerequisites: P2 S0/S5a/S5b (catalog, constraints metadata, DML parse) and P2 S5d
+(txn undo) land first. Coordination: `exec/exec.blood` is also touched by P2 S7 and P3 —
+P7 slices must be sequenced with those lanes (disjoint functions, shared file: agree on
+arm boundaries; P7 owns DML/join/MERGE/CTE arms, P2 S7 owns error-message parity sweeps,
+P3 owns operator internals).
+
+| Slice | Content | Size | Test gate (must pass to land) |
+|---|---|---|---|
+| **P7-A** | UPDATE FROM + DELETE USING exec (P7-01/02/07), qualified-name DML | M | parity cases (multi-match, RETURNING, tuple SET); slt `update/test_update_from` result_mismatch 9 → target +9 (parse 10 are P2); `delete/test_delete` +1; blood test exec; bench unchanged (no hot path) |
+| **P7-B** | Transactions on top of P2 S5d: abort semantics, TRUNCATE undo, txn probes (P7-08) + ON CONFLICT/OR-*/DEFAULT VALUES/BY NAME exec (P7-04/05/06) | M | oracle probes as parity cases (§2.1.10/13/12); slt `insert` +3-5; `create` txn rows; robustness (error-in-txn inputs) |
+| **P7-C** | Recursive CTE + MATERIALIZED + recursive views (P7-10/11) | L | slt `cte` shard: recursive rows in test_cte/test_cte_in_cte → target +8-12 of the 31; recursive-view parity case; cycle/depth robustness tests |
+| **P7-D** | DML CTEs (P7-09) | M | parity cases `WITH d AS (DELETE...) SELECT`; txn rollback of failed DML CTE; slt cte residual |
+| **P7-E** | Sequences eval (P7-12) + constraint exec depth (P7-13) + ALTER completion (P7-14) + DROP CASCADE (P7-15) | L | sequence probes (§2.1.14) as parity; FK restrict/delete+update-of-key parity; ALTER probes §2.1.4; slt `create` shard +8-10 (constraints/alter messages); **no slt sequences** (corpus has none) |
+| **P7-F** | MERGE exec (P7-03) + SEMI/ANTI verify (P7-16) + POSITIONAL/ASOF (P7-17/18) | M/L | MERGE parity incl. merge_action RETURNING; join probes §2.2 as parity (incl. ANTI = `1` case from P2 §0); slt `join` +3-6 |
+| **P7-G** | PIVOT/UNPIVOT (P7-21), sampling (P7-20) | M/L | parity vs oracle PIVOT shapes (both syntaxes); seed determinism test; slt 0 (not in corpus) |
+| **P7-H** | EXPLAIN/DESCRIBE/SUMMARIZE shapes (P7-25/26) + optimizer v1 (P7-27) + prepared EXECUTE (P7-28) + W7 boundary (P7-29) | L | EXPLAIN shape snapshot tests (2-col, physical_plan); DESCRIBE/SUMMARIZE 6/12-col snapshot vs oracle; slt filter/order residuals + optimizer-gated EXPLAIN; bench q6 before/after each optimizer pass (no >10% regression) |
+
+Expected slt trajectory: baseline 356 → P2 lands ~450-480 (P2 §6.3) → P7-A..E add
+~+25-40 → P7-F..H +~10 → realistic P7-exit **~480-510 (84-89%)**. Every slice runs the
+full gate set from the parity plan (blood check/test, parity.py, parity_v02.py,
+robustness.py, sqllogictest.py --json, bench when exec touched), fresh reviewer APPROVE.
+
+Sequencing rationale: A/B first — they unlock the biggest failmap items (update 19,
+insert/create messages) and are independent of parser-lane work landing after P2 S5b.
+C before D (DML CTEs reuse recursive-CTE materialization). E is broad but shallow per
+item. F/G/H can interleave with P3 as long as `exec` arm boundaries are respected.
+
+---
+
+## 6. Unverified / open items
+
+1. **MERGE multiple-match behavior** (same target row matching >1 source row): not
+   probed; DuckDB may error. Probe before implementing P7-03.
+2. **UPDATE FROM first-match** (§2.1.11): observed first-match wins, but join order is
+   not guaranteed — do not encode which source row wins in tests; probe with both orders.
+3. **Typed `PREPARE p(INT) AS`**: oracle probe hit the Python API path
+   (`TypeList ... has not been implemented`) — verify via the 2.0.1 CLI/`bloodduck`-style
+   harness before matching.
+4. **UNION ALL recursive CTE infinite loop behavior** in 2.0.1 (no depth guard found in
+   docs; timeout behavior unverified).
+5. **`TRUNCATE` result row**: 2.0.1 returns a `Count` row holding the number of truncated rows (not always 0); current buckdb returns Done.
+   Verify whether parity/slt harnesses observe this before changing (P7-35).
+6. **`LIMIT %` rounding** (ceil vs round) with odd row counts: probe with 5 rows/10%.
+7. **QUALIFY/GROUP BY ALL edge ordering** (duplicate aliases, aggregates mixed with
+   plain exprs): P2 QG-09/QG-10 note rules; probe matrix before P7-30 tests.
+8. **ASOF LEFT unmatched-row NULL padding type inference** (probe showed NULLs; exact
+   column types not captured).
+9. **EXPLAIN ANALYZE timing source** — requires P3 profiling hooks; P7 can only emit the
+   key/shape, not timings.
+10. **`duckdb_optimizers()` ordering** — static list must match oracle order? Probe only
+    captured the 47-name set, not whether order matters to tests.
+11. **`SUMMARIZE` of a view / `DESCRIBE` of a view**: probed tables only.
+12. **Savepoint/SAVEPOINT**: parse error in 2.0.1 (P2 §4.6); no savepoint work anywhere.
+
+## 7. Evidence index
+
+- Oracle probes: `/tmp/p7probe/out_oracle.txt` (25 scenarios), `/tmp/p7probe/out_oracle2.txt`
+  (8 scenarios); scripts `probe_oracle.py`, `probe_oracle2.py` in the same dir.
+- buckdb probe: `/tmp/p7probe/out_buckdb.txt` (28 scenarios, `probe_buckdb.py`).
+- P2 ledger cross-refs: ST-21/24/25/27/28/29/30/34, QG-01..17/26, EX-15, CT-01/03/06/09,
+  P2 §0 (audit corrections), §4.5-4.9, §6.3 (failmap).
+- slt baseline: `docs/v20-p0-slt.md` (356/573; CI gate `pass >= 356`).

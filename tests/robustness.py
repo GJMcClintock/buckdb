@@ -491,14 +491,14 @@ def targeted_temporal_checks(checks):
         "SELECT DATE '-5877641-06-25', DATE '5881580-07-10', "
         "TIMESTAMP '-290308-12-22 00:00:00', CAST('12:00:00+02:00' AS TIME), "
         "CAST('12:00:00Z' AS TIME)",
-        [["-5877641-06-25", "5881580-07-10", "-290308-12-22 00:00:00",
+        [["5877642-06-25 (BC)", "5881580-07-10", "290309-12-22 (BC) 00:00:00",
           "12:00:00", "12:00:00"]])
     n += 1
     add("targeted_cast_ts_date_negative", "value",
         "SELECT CAST(make_timestamp(-1) AS DATE), "
         "CAST(make_timestamp(-86400000001) AS DATE), "
         "CAST(make_timestamp(-9223372022400000000) AS DATE)",
-        [["1969-12-31", "1969-12-30", "-290308-12-22"]])
+        [["1969-12-31", "1969-12-30", "290309-12-22 (BC)"]])
     n += 1
     add("targeted_time_trailing_dot", "value",
         "SELECT CAST('00:00:00.' AS TIME)", [["00:00:00"]])
