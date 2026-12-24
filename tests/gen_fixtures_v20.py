@@ -1,0 +1,491 @@
+#!/usr/bin/env python
+"""Generate DuckDB 2.0.1 P0 fixtures into tests/fixtures/v20/ + MANIFEST.json.
+
+Run with the 2.0.1 oracle:
+  /home/garrett/.venvs/duckdb-2.0/bin/python tests/gen_fixtures_v20.py
+
+Every fixture is generated, then read back twice from fresh connections and
+compared; key values/types are asserted. Logical content is deterministic.
+The .duckdb v2 file's bytes differ run-to-run (DuckDB randomizes its header),
+so size is recorded but no file hash.
+
+Arrow IPC needs pyarrow, which the 2.0.1 oracle venv does not have, and DuckDB
+2.0.1 has no arrow extension (no read_arrow / COPY FORMAT arrow). sample.arrow
+is therefore written and verified with pyarrow from a helper interpreter, and
+the DuckDB read-back failure is recorded verbatim in MANIFEST.json.
+"""
+import datetime
+import glob
+import json
+import os
+import subprocess
+import sys
+from decimal import Decimal
+
+import duckdb
+
+VERSION = "2.0.1"
+assert duckdb.__version__ == VERSION, f"need duckdb {VERSION}, got {duckdb.__version__}"
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+os.chdir(ROOT)
+REL = "tests/fixtures/v20"
+os.makedirs(os.path.join(ROOT, REL), exist_ok=True)
+
+COLLATION_WORDS = [
+    "Ångström", "ångström", "apple", "Apple", "Äpfel", "äpfel",
+    "banana", "Banana", "café", "Cafe", "Zebra", "zebra", "İstanbul", "istanbul",
+]
+JSON_TEXT = """[
+  {"id": 1, "name": "alpha", "active": true, "score": 1.5, "tags": ["x", "y"], "meta": {"k": 1}},
+  {"id": 2, "name": "béta", "active": false, "score": null, "tags": [], "meta": null}
+]
+"""
+NDJSON_TEXT = """{"id": 1, "name": "alpha", "active": true, "score": 1.5, "tags": ["x", "y"]}
+{"id": 2, "name": "béta", "active": false, "score": null, "tags": []}
+"""
+ARROW_SCRIPT = """
+import json, sys
+import pyarrow as pa
+import pyarrow.ipc as ipc
+path = sys.argv[1]
+table = pa.table({
+    "id": pa.array([1, 2, 3], type=pa.int32()),
+    "name": pa.array(["alpha", "béta", None], type=pa.string()),
+    "score": pa.array([1.5, None, -2.25], type=pa.float64()),
+    "active": pa.array([True, False, True], type=pa.bool_()),
+})
+with pa.OSFile(path, "wb") as sink:
+    with ipc.new_file(sink, table.schema) as writer:
+        writer.write_table(table)
+with ipc.open_file(path) as reader:
+    t = reader.read_all()
+print(json.dumps({"pyarrow_version": pa.__version__,
+                  "schema": [[f.name, str(f.type)] for f in t.schema],
+                  "rows": t.to_pylist()}))
+"""
+
+
+def assert_eq(got, want):
+    if got != want:
+        raise AssertionError(f"{got!r} != {want!r}")
+    return True
+
+
+def canon(v):
+    if isinstance(v, Decimal):
+        return str(v)
+    if isinstance(v, (datetime.datetime, datetime.date, datetime.time)):
+        return v.isoformat()
+    if isinstance(v, bytes):
+        return v.hex()
+    if isinstance(v, dict):
+        return {str(k): canon(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [canon(x) for x in v]
+    return v
+
+
+def connect(path=None, read_only=False):
+    con = duckdb.connect(path or ":memory:", read_only=read_only)
+    con.execute("SET TimeZone='UTC'")
+    return con
+
+
+def probe_fresh(opener, sql):
+    con = opener()
+    try:
+        return [canon(r) for r in con.execute(sql).fetchall()]
+    finally:
+        con.close()
+
+
+def fixture_path(name):
+    p = os.path.join(ROOT, REL, name)
+    if os.path.exists(p):
+        os.remove(p)
+    return p
+
+
+fixtures = []
+
+
+def record(name, generating_statements, probe_query, expected, readback=None, **extra):
+    """Compare two fresh read-backs, assert against expected, append manifest entry."""
+    if readback is None:
+        readback = probe_fresh(lambda: connect(), probe_query)
+    assert expected == readback, f"{name}: expected != readback\n{expected}\n{readback}"
+    entry = {
+        "file": f"{REL}/{name}",
+        "duckdb_version": VERSION,
+        "size_bytes": os.path.getsize(os.path.join(ROOT, REL, name)),
+        "generating_statements": generating_statements,
+        "probe_query": probe_query,
+        "expected_output": expected,
+        "readback_rows": readback,
+        "readback_verified": True,
+    }
+    entry.update(extra)
+    fixtures.append(entry)
+
+
+def verify_sql(name, probe_sql, check):
+    """Two independent fresh-connection probes must agree; check() asserts semantics."""
+    a = probe_fresh(lambda: connect(), probe_sql)
+    b = probe_fresh(lambda: connect(), probe_sql)
+    assert a == b, f"{name}: fresh probes disagree"
+    check(a)
+    return a
+
+
+# 1. .duckdb v2 database written by 2.0.1 -----------------------------------
+db_name = "duckdb2_v2.duckdb"
+db_path = fixture_path(db_name)
+db_gen = [
+    f"ATTACH '{REL}/{db_name}' AS fx (BLOCK_SIZE 16384);",
+    "USE fx;",
+    "CREATE TABLE items(id INTEGER, name VARCHAR, price DECIMAL(10,2));",
+    "INSERT INTO items VALUES (1,'alpha',12.34),(2,'beta',56.78),(3,'gamma',NULL);",
+    "CREATE VIEW items_v AS SELECT id, name FROM items WHERE id <= 2;",
+    "CREATE SEQUENCE item_seq START 10 INCREMENT 2;",
+    "CHECKPOINT;",
+]
+con = connect()
+for s in db_gen:
+    con.execute(s)
+con.close()
+with open(db_path, "rb") as f:
+    header = f.read(16)
+assert header[8:12] == b"DUCK", f"bad magic {header[8:12]!r}"
+assert int.from_bytes(header[12:16], "little") == 999, f"bad version {header[12:16]!r}"
+db_probe = """
+SELECT 'row' AS kind, CAST(id AS VARCHAR) AS k, name AS v, CAST(price AS VARCHAR) AS extra FROM items
+UNION ALL SELECT 'view', CAST(id AS VARCHAR), name, NULL FROM items_v
+UNION ALL SELECT 'sequence', sequence_name,
+             CAST(start_value AS VARCHAR) || '/' || CAST(increment_by AS VARCHAR) || '/' || CAST(cycle AS VARCHAR), NULL
+  FROM duckdb_sequences()
+ORDER BY kind, k
+""".strip()
+
+
+def db_open():
+    return connect(f"{REL}/{db_name}", read_only=True)
+
+
+db_expected = probe_fresh(db_open, db_probe)
+db_readback = probe_fresh(db_open, db_probe)
+assert db_expected == db_readback
+assert db_readback == [
+    ["row", "1", "alpha", "12.34"],
+    ["row", "2", "beta", "56.78"],
+    ["row", "3", "gamma", None],
+    ["sequence", "item_seq", "10/2/false", None],
+    ["view", "1", "alpha", None],
+    ["view", "2", "beta", None],
+], db_readback
+record(db_name, db_gen, db_probe, db_expected, db_readback,
+       probe_connection=f"duckdb.connect('{REL}/{db_name}', read_only=True)",
+       header_check={"magic": "DUCK", "magic_offset": 8, "header_version": 999,
+                     "version_offset": 12, "version_endian": "little"},
+       notes="DuckDB 2.0.1 v2 format; BLOCK_SIZE 16384 keeps the file small. "
+             "File bytes are not byte-reproducible across runs (randomized header); "
+             "schema/rows are deterministic.")
+
+# 2. DECIMAL(20,2) parquet --------------------------------------------------
+dec_name = "decimal20.parquet"
+fixture_path(dec_name)
+dec_gen = [f"""COPY (
+  SELECT * FROM (VALUES
+    (1, CAST('123456789012345678.90' AS DECIMAL(20,2))),
+    (2, CAST('-987654321098765432.10' AS DECIMAL(20,2))),
+    (3, CAST('0.01' AS DECIMAL(20,2))),
+    (4, NULL::DECIMAL(20,2))
+  ) t(id, amount)
+) TO '{REL}/{dec_name}' (FORMAT parquet);"""]
+con = connect()
+con.execute(dec_gen[0])
+con.close()
+dec_probe = (f"SELECT id, amount, typeof(amount) AS ty "
+             f"FROM read_parquet('{REL}/{dec_name}') ORDER BY id")
+dec_check = lambda r: (
+    assert_eq([x[1] for x in r], ["123456789012345678.90", "-987654321098765432.10", "0.01", None])
+    or assert_eq([x[2] for x in r], ["DECIMAL(20,2)"] * 4))
+dec_expected = verify_sql(dec_name, dec_probe, dec_check)
+record(dec_name, dec_gen, dec_probe, dec_expected,
+       notes="DECIMAL(20,2): 18 integer digits (>18 total digits); null row included.")
+
+# 3. Temporal nanosecond parquet --------------------------------------------
+tmp_name = "temporal_ns.parquet"
+fixture_path(tmp_name)
+tmp_gen = [f"""COPY (
+  SELECT * FROM (VALUES
+    (1, TIME_NS '12:34:56.123456789',
+        TIMESTAMP_NS '2024-02-29 23:59:59.123456789',
+        TIMESTAMP_S '2024-02-29 23:59:59',
+        TIMESTAMP_MS '2024-02-29 23:59:59.123',
+        TIMESTAMPTZ '2024-02-29 23:59:59.123456+00'),
+    (2, TIME_NS '00:00:00',
+        TIMESTAMP_NS '1970-01-01 00:00:00',
+        TIMESTAMP_S '1970-01-01 00:00:00',
+        TIMESTAMP_MS '1970-01-01 00:00:00',
+        TIMESTAMPTZ '1970-01-01 00:00:00+00'),
+    (3, NULL, NULL, NULL, NULL, NULL)
+  ) t(id, t_ns, ts_ns, ts_s, ts_ms, tstz)
+) TO '{REL}/{tmp_name}' (FORMAT parquet);"""]
+con = connect()
+con.execute(tmp_gen[0])
+con.close()
+tmp_probe = (f"""SELECT id, CAST(t_ns AS VARCHAR) AS t_ns, CAST(ts_ns AS VARCHAR) AS ts_ns,
+       CAST(ts_s AS VARCHAR) AS ts_s, CAST(ts_ms AS VARCHAR) AS ts_ms,
+       CAST(tstz AS VARCHAR) AS tstz,
+       typeof(t_ns) AS ty_t_ns, typeof(ts_ns) AS ty_ts_ns, typeof(ts_s) AS ty_ts_s,
+       typeof(ts_ms) AS ty_ts_ms, typeof(tstz) AS ty_tstz
+FROM read_parquet('{REL}/{tmp_name}') ORDER BY id""")
+tmp_check = lambda r: (
+    assert_eq(r[0][1:6], ["12:34:56.123456789", "2024-02-29 23:59:59.123456789",
+                          "2024-02-29 23:59:59", "2024-02-29 23:59:59.123",
+                          "2024-02-29 23:59:59.123456+00"])
+    or assert_eq(r[0][6:], ["TIME_NS", "TIMESTAMP_NS", "TIMESTAMP", "TIMESTAMP",
+                            "TIMESTAMP WITH TIME ZONE"])
+    or assert_eq(r[2], [3, None, None, None, None, None, "TIME_NS", "TIMESTAMP_NS",
+                        "TIMESTAMP", "TIMESTAMP", "TIMESTAMP WITH TIME ZONE"]))
+tmp_expected = verify_sql(tmp_name, tmp_probe, tmp_check)
+record(tmp_name, tmp_gen, tmp_probe, tmp_expected,
+       notes="TimeZone=UTC. Parquet keeps TIME_NS/TIMESTAMP_NS values at "
+             "nanosecond precision (CAST AS VARCHAR); TIMESTAMP_S/MS read back as "
+             "TIMESTAMP (microsecond) with values intact. Python's fetchall truncates "
+             "ns, hence the VARCHAR casts in the probe.")
+
+# 4. Nested LIST/STRUCT/MAP parquet -----------------------------------------
+nest_name = "nested.parquet"
+fixture_path(nest_name)
+nest_gen = [f"""COPY (
+  SELECT * FROM (VALUES
+    (1, [1,2,3]::INTEGER[], {{'a': 1, 'b': 'x'}}, MAP {{'k1': 1, 'k2': 2}}),
+    (2, []::INTEGER[], {{'a': NULL, 'b': NULL}}, MAP {{}}),
+    (3, NULL::INTEGER[], NULL::STRUCT(a INTEGER, b VARCHAR), NULL::MAP(VARCHAR, INTEGER)),
+    (4, [4,NULL,6]::INTEGER[], {{'a': 4, 'b': NULL}}, MAP {{'k3': NULL::INTEGER}})
+  ) t(id, lst, st, mp)
+) TO '{REL}/{nest_name}' (FORMAT parquet);"""]
+con = connect()
+con.execute(nest_gen[0])
+con.close()
+nest_probe = f"SELECT id, lst, st, mp FROM read_parquet('{REL}/{nest_name}') ORDER BY id"
+nest_check = lambda r: (
+    assert_eq(r[1], [2, [], {"a": None, "b": None}, {}])
+    or assert_eq(r[2], [3, None, None, None])
+    or assert_eq(r[3], [4, [4, None, 6], {"a": 4, "b": None}, {"k3": None}]))
+nest_expected = verify_sql(nest_name, nest_probe, nest_check)
+record(nest_name, nest_gen, nest_probe, nest_expected,
+       notes="LIST<INTEGER>, STRUCT(a INTEGER, b VARCHAR), MAP(VARCHAR, INTEGER); "
+             "empty and NULL values for each nested type, NULL element/value included.")
+
+# 5. VARIANT parquet --------------------------------------------------------
+var_name = "variant.parquet"
+fixture_path(var_name)
+var_gen = [f"""COPY (
+  SELECT * FROM (VALUES
+    (1, 42::VARIANT),
+    (2, 'hello'::VARIANT),
+    (3, NULL::VARIANT),
+    (4, {{'a': 1, 'b': [true, null]}}::VARIANT)
+  ) t(id, v)
+) TO '{REL}/{var_name}' (FORMAT parquet);"""]
+con = connect()
+con.execute(var_gen[0])
+con.close()
+var_probe = f"SELECT id, v, typeof(v) AS ty FROM read_parquet('{REL}/{var_name}') ORDER BY id"
+var_check = lambda r: (
+    assert_eq([x[2] for x in r], ["VARIANT"] * 4)
+    or assert_eq(r[0], [1, 42, "VARIANT"])
+    or assert_eq(r[3], [4, {"a": 1, "b": [True, None]}, "VARIANT"]))
+var_expected = verify_sql(var_name, var_probe, var_check)
+record(var_name, var_gen, var_probe, var_expected,
+       notes="VARIANT column (scalar, string, NULL, nested struct/list) round-trips "
+             "through parquet in DuckDB 2.0.1 with logical type VARIANT.")
+
+# 6. JSON / NDJSON ----------------------------------------------------------
+with open(os.path.join(ROOT, REL, "sample.json"), "w", encoding="utf-8", newline="\n") as f:
+    f.write(JSON_TEXT)
+with open(os.path.join(ROOT, REL, "sample.ndjson"), "w", encoding="utf-8", newline="\n") as f:
+    f.write(NDJSON_TEXT)
+json_probe = (f"SELECT id, name, active, score, tags, meta "
+              f"FROM read_json_auto('{REL}/sample.json') ORDER BY id")
+json_check = lambda r: assert_eq(r[1], [2, "béta", False, None, [], None])
+json_expected = verify_sql("sample.json", json_probe, json_check)
+record("sample.json", ["-- literal UTF-8 text, byte-exact:", JSON_TEXT], json_probe,
+       json_expected, notes="JSON array read via read_json_auto (STRUCT meta, VARCHAR[] tags).")
+
+ndjson_probe = (f"SELECT id, name, active, score, tags "
+                f"FROM read_ndjson_auto('{REL}/sample.ndjson') ORDER BY id")
+ndjson_check = lambda r: assert_eq(r[1], [2, "béta", False, None, []])
+ndjson_expected = verify_sql("sample.ndjson", ndjson_probe, ndjson_check)
+record("sample.ndjson", ["-- literal UTF-8 text, byte-exact:", NDJSON_TEXT], ndjson_probe,
+       ndjson_expected, notes="NDJSON (one object per line) read via read_ndjson_auto.")
+
+
+# 7. Arrow IPC -------------------------------------------------------------
+def pyarrow_version(path):
+    r = subprocess.run([path, "-c", "import pyarrow; print(pyarrow.__version__)"],
+                       capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def find_pyarrow_python():
+    env = os.environ.get("V20_ARROW_PYTHON")
+    if env and os.path.exists(env):
+        ver = pyarrow_version(env)
+        if ver:
+            return env, ver
+    cands = [sys.executable]
+    for pat in ("~/.venvs/*/bin/python", "~/workspace/*/.venv/bin/python",
+                "~/workspace/*/.venv-*/bin/python"):
+        cands += sorted(glob.glob(os.path.expanduser(pat)))
+    best = None
+    seen = set()
+    for c in cands:
+        if not c or c in seen or not os.path.exists(c):
+            continue
+        seen.add(c)
+        ver = pyarrow_version(c)
+        if ver:
+            key = tuple(int(x) for x in ver.split(".") if x.isdigit())
+            if best is None or key > best[0]:
+                best = (key, c, ver)
+    return (best[1], best[2]) if best else (None, None)
+
+
+arrow_name = "sample.arrow"
+arrow_path = fixture_path(arrow_name)
+arrow_py, arrow_ver = find_pyarrow_python()
+impossible = []
+if arrow_py is None:
+    impossible.append("sample.arrow: no pyarrow-capable Python interpreter found; "
+                      "cannot generate or verify Arrow IPC.")
+else:
+    r = subprocess.run([arrow_py, "-c", ARROW_SCRIPT, f"{REL}/{arrow_name}"],
+                       capture_output=True, text=True, check=True)
+    arrow_info = json.loads(r.stdout)
+    assert arrow_info["pyarrow_version"] == arrow_ver
+    arrow_expected = arrow_info["rows"]
+    # Independent second read-back with pyarrow.
+    r3 = subprocess.run([arrow_py, "-c",
+        "import json,sys,pyarrow.ipc as ipc;"
+        "t=ipc.open_file(sys.argv[1]).read_all();"
+        "print(json.dumps(t.to_pylist()))", f"{REL}/{arrow_name}"],
+        capture_output=True, text=True, check=True)
+    arrow_readback = json.loads(r3.stdout)
+    assert arrow_readback == arrow_expected
+    assert arrow_expected[1] == {"id": 2, "name": "béta", "score": None, "active": False}
+    con = connect()
+    try:
+        con.execute(f"SELECT * FROM read_arrow('{REL}/{arrow_name}')")
+        arrow_err = None
+    except Exception as e:
+        arrow_err = f"{type(e).__name__}: {str(e).splitlines()[0]}"
+    try:
+        con.execute(f"SELECT * FROM '{REL}/{arrow_name}'")
+        arrow_err2 = None
+    except Exception as e:
+        arrow_err2 = f"{type(e).__name__}: {str(e).splitlines()[0]}"
+    con.close()
+    assert arrow_err and "read_arrow" in arrow_err
+    assert arrow_err2 and "No extension found" in arrow_err2
+    impossible.append(
+        "sample.arrow DuckDB-2.0.1 read-back: this DuckDB build has no arrow extension "
+        f"(not in duckdb_extensions()), no read_arrow() ({arrow_err}) and no Arrow file "
+        f"scanner ({arrow_err2}). The IPC file itself is valid and verified with "
+        f"pyarrow {arrow_info['pyarrow_version']}.")
+    fixtures.append({
+        "file": f"{REL}/{arrow_name}",
+        "duckdb_version": VERSION,
+        "size_bytes": os.path.getsize(arrow_path),
+        "generating_statements": [ARROW_SCRIPT.strip()],
+        "probe_query": f"pyarrow {arrow_info['pyarrow_version']}: "
+                       f"pyarrow.ipc.open_file('{REL}/{arrow_name}').read_all().to_pylist()",
+        "expected_output": arrow_expected,
+        "readback_rows": arrow_readback,
+        "readback_verified": False,
+        "readback_verified_with": f"pyarrow {arrow_info['pyarrow_version']}",
+        "schema": arrow_info["schema"],
+        "duckdb_readback_attempts": [
+            {"sql": f"SELECT * FROM read_arrow('{REL}/{arrow_name}')", "error": arrow_err},
+            {"sql": f"SELECT * FROM '{REL}/{arrow_name}'", "error": arrow_err2},
+        ],
+        "notes": "Arrow IPC file (ARROW1 magic). Verified by pyarrow read-back; "
+                 "DuckDB 2.0.1 read-back is impossible in this build (no arrow extension).",
+    })
+
+# 8. ICU collation sample + probes ------------------------------------------
+col_name = "collation_sample.txt"
+with open(os.path.join(ROOT, REL, col_name), "w", encoding="utf-8", newline="\n") as f:
+    f.write("\n".join(COLLATION_WORDS) + "\n")
+word_sql = (f"SELECT word FROM read_csv('{REL}/{col_name}', "
+            f"columns={{'word':'VARCHAR'}}, header=false, auto_detect=false) "
+            f"ORDER BY word COLLATE en_US")
+col_probe = word_sql
+col_check = lambda r: assert_eq([x[0] for x in r[:2]], ["ångström", "Ångström"])
+col_expected = verify_sql(col_name, col_probe, col_check)
+
+con = connect()
+col_names = [r[0] for r in con.execute("SELECT * FROM pragma_collations()").fetchall()]
+assert len(col_names) == 144 and "en_us" in col_names
+extra_probes = []
+for coll in ["en_US", "en", "de", "sv", "tr", "ja", "nocase", "noaccent"]:
+    sql = (f"SELECT word FROM read_csv('{REL}/{col_name}', "
+           f"columns={{'word':'VARCHAR'}}, header=false, auto_detect=false) "
+           f"ORDER BY word COLLATE {coll}")
+    extra_probes.append({"collation": coll, "sql": sql,
+                         "expected_output": probe_fresh(lambda: connect(), sql)})
+by_coll = {p["collation"]: [x[0] for x in p["expected_output"]] for p in extra_probes}
+assert by_coll["en_US"] == by_coll["en"] == by_coll["de"]
+assert by_coll["en_US"] != by_coll["sv"]
+assert by_coll["en_US"] != by_coll["nocase"]
+eq_sql = ("SELECT 'café' = 'cafe' COLLATE noaccent AS noaccent_eq, "
+          "'i' = 'I' COLLATE tr AS tr_case_eq, 'a' < 'B' COLLATE nocase AS nocase_lt")
+eq_rows = probe_fresh(lambda: connect(), eq_sql)
+assert eq_rows == [[True, False, True]], eq_rows
+extra_probes.append({"collation": "mixed", "sql": eq_sql, "expected_output": eq_rows})
+missing = {}
+for coll in ["la", "und"]:
+    sql = f"SELECT 'a' < 'B' COLLATE {coll}"
+    try:
+        con.execute(sql)
+        raise AssertionError(f"expected {coll} to be unavailable")
+    except duckdb.CatalogException as e:
+        missing[coll] = f"CatalogException: {str(e).splitlines()[0]}"
+con.close()
+record(col_name, ["-- literal UTF-8 text, one word per line:", "\n".join(COLLATION_WORDS) + "\n"],
+       col_probe, col_expected, extra_probes=extra_probes,
+       notes="ICU collation names in DuckDB 2.0.1 are lowercase language/region tags "
+             "(144 from pragma_collations()); SQL resolution is case-insensitive. "
+             "Requested names 'la' and 'und' do not exist in 2.0.1 (see collations section).")
+
+manifest = {
+    "duckdb_version": VERSION,
+    "generated_by": "tests/gen_fixtures_v20.py",
+    "probe_session": {"SET TimeZone": "UTC"},
+    "fixtures": fixtures,
+    "collations": {
+        "available_source": "SELECT * FROM pragma_collations()",
+        "count": len(col_names),
+        "names": col_names,
+        "missing_requested_names": missing,
+        "note": "DuckDB 2.0.1 ICU exposes 144 lowercase language/region collations "
+                "(e.g. en_us, sv, de, nocase, noaccent, nfc, icu_noaccent); "
+                "'la' and 'und' are not registered.",
+    },
+    "impossible": impossible,
+}
+with open(os.path.join(ROOT, REL, "MANIFEST.json"), "w", encoding="utf-8", newline="\n") as f:
+    json.dump(manifest, f, indent=2, ensure_ascii=False)
+    f.write("\n")
+
+print(f"duckdb {VERSION}: wrote {len(fixtures)} fixture records + MANIFEST.json under {REL}")
+for e in fixtures:
+    flag = "OK " if e["readback_verified"] else "IMP"
+    print(f"  {flag} {e['file']} ({e['size_bytes']} bytes)")
+if impossible:
+    print("impossible:")
+    for msg in impossible:
+        print("  -", msg)

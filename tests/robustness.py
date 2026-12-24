@@ -29,11 +29,14 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+from parity import resolve_oracle  # noqa: E402
+
 FIXTURES = os.path.join(HERE, "fixtures")
 BLOODDUCK_BIN = os.environ.get(
     "BLOODDUCK_BIN", os.path.join(REPO, "bloodduck-bin"))
-# ground-truth duckdb (goose venv); queried via subprocess for typeof checks
-DUCKDB_PY = "/home/garrett/workspace/goose/.venv-gt/bin/python"
+# ground-truth duckdb oracle (resolved like tests/parity.py: DUCKDB_ORACLE > default 2.0.1 path > sys.executable)
+DUCKDB_PY = resolve_oracle()
 
 TRAP_MARKERS = ("blood trap", "crash", "SIGSEGV", "SIGILL")
 

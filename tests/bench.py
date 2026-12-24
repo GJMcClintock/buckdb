@@ -21,9 +21,12 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(HERE, "bench-data", "lineitem.parquet")
-DUCKDB_PY = "/home/garrett/workspace/goose/.venv-gt/bin/python"
-BLOODDUCK_BIN = os.environ.get("BLOODDUCK_BIN",
-                               "/home/garrett/workspace/bloodduck/bloodduck-bin")
+sys.path.insert(0, HERE)
+from parity import ORACLE_1_4_PY, resolve_oracle  # noqa: E402
+
+DUCKDB_PY = resolve_oracle()
+BLOODDUCK_BIN = os.environ.get(
+    "BLOODDUCK_BIN", os.path.join(os.path.dirname(HERE), "bloodduck-bin"))
 
 Q6_WHERE = ("WHERE l_shipdate >= DATE '1994-01-01' AND l_shipdate < DATE '1995-01-01' "
             "AND l_discount BETWEEN 0.05 AND 0.07 AND l_quantity < 24")
@@ -54,20 +57,11 @@ COPY lineitem TO '{path}' (FORMAT PARQUET);
 """
 
 
-def duckdb_py():
-    """Interpreter with duckdb: current one if importable, else the goose venv."""
-    try:
-        import duckdb  # noqa: F401
-        return sys.executable
-    except ImportError:
-        return DUCKDB_PY
-
-
 def generate(rows):
     os.makedirs(os.path.dirname(DATA), exist_ok=True)
     sql = GEN_SQL.format(rows=rows, path=DATA)
     py = f"import duckdb; duckdb.execute({sql!r})"
-    p = subprocess.run([duckdb_py(), "-c", py], capture_output=True, text=True)
+    p = subprocess.run([DUCKDB_PY, "-c", py], capture_output=True, text=True)
     if p.returncode != 0:
         sys.exit(f"parquet generation failed:\n{p.stderr}")
     print(f"generated {DATA} ({rows:,} rows, "
@@ -123,7 +117,12 @@ def main():
     ap.add_argument("--skip-generate", action="store_true")
     ap.add_argument("--no-group", action="store_true",
                     help="skip the GROUP BY variant")
+    ap.add_argument("--duckdb-1.4", dest="duckdb_1_4", action="store_true",
+                    help=f"use the legacy 1.4.0 oracle ({ORACLE_1_4_PY})")
     args = ap.parse_args()
+    global DUCKDB_PY
+    if args.duckdb_1_4:
+        DUCKDB_PY = ORACLE_1_4_PY
 
     if not args.skip_generate or not os.path.exists(DATA):
         generate(args.rows)
@@ -137,7 +136,7 @@ def main():
         "for r in rows: sys.stdout.write('|'.join(str(v) for v in r) + '\\n')\n")
     duck_script.close()
 
-    engines = [("duckdb", [duckdb_py(), duck_script.name])]
+    engines = [("duckdb", [DUCKDB_PY, duck_script.name])]
     if os.path.isfile(BLOODDUCK_BIN) and os.access(BLOODDUCK_BIN, os.X_OK):
         engines.append(("bloodduck", [BLOODDUCK_BIN, "--csv", "-c"]))
     else:

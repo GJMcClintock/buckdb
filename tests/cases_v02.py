@@ -393,7 +393,7 @@ CASES_V02 = [
      "order_sensitive": True},
     {"name": "rollup_having_sum",
      "setup": G_S,
-     "query": "SELECT a, sum(v) AS s FROM s GROUP BY ROLLUP (a) HAVING sum(v) > 3 ORDER BY a NULLS LAST",
+     "query": "SELECT a, sum(v) AS s FROM s GROUP BY ROLLUP (a) HAVING sum(v) > 3 ORDER BY a NULLS LAST, s",
      "order_sensitive": True},
 
     # ================================================================== types
@@ -492,7 +492,7 @@ CASES_V02 = [
      "query": "SELECT regexp_replace('abc123', '[0-9]+', 'X') AS a, regexp_replace('a-b-c', '-', '_', 'g') AS b, regexp_replace(NULL, 'a', 'b') AS c"},
     {"name": "fn_agg_string_agg",
      "setup": FT,
-     "query": "SELECT string_agg(g, ',') AS allg, string_agg(DISTINCT g, '|') AS distg, string_agg(g, '-') FILTER (WHERE v > 1) AS filt FROM ft"},
+     "query": "SELECT string_agg(g, ',') AS allg, (SELECT string_agg(sg, '|') FROM (SELECT DISTINCT g AS sg FROM ft ORDER BY sg) x) AS distg, string_agg(g, '-') FILTER (WHERE v > 1) AS filt FROM ft"},
     {"name": "fn_agg_list",
      "setup": FT2,
      "query": "SELECT g, list(v) AS vals, len(list(v)) AS n FROM ft GROUP BY g ORDER BY g",

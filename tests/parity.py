@@ -1,21 +1,34 @@
 #!/usr/bin/env python3
-"""Bloodduck vs DuckDB 1.4.0 parity harness.
+"""Bloodduck vs DuckDB 2.0.1 parity harness.
 
 Runs every case in tests/cases.py on duckdb-python (golden) and on the bloodduck
 binary (`BIN --csv -c "<setup...; query>"`), compares VALUES only (headers ignored).
 Exit 0 only if all cases pass.
 
-Known divergence to watch when bloodduck lands (verified against duckdb 1.4.0):
-- DuckDB's default ORDER BY puts NULL LAST for both ASC and DESC (check
-  order_nulls_default_* cases); INTERFACES.md now matches this.
-- `1 / 0` is DOUBLE inf in DuckDB; only `//` and `%` by zero yield NULL.
-- DuckDB LIKE has no backslash escapes; the bloodduck like_match contract does.
+Known DuckDB 2.0.1 deltas vs 1.4.0 (see docs/v20-p0-triage.md):
+- `//` and `%` by zero are errors by default (1.4.0 returned NULL).
+- `1 / 0` is still DOUBLE inf.
+- `round(double, n)` rounds the exact binary value (2.675 -> 2.67, was 2.68).
+- date_trunc always returns TIMESTAMP.
+
+Known-failure allowance: against a 2.0.1 oracle (and only then, and not with
+--strict), cases named in KNOWN_2_0_DELTAS are reported as XFAIL and do not fail
+the run. Exit 0 iff every non-xfail case passes; --strict exits 1 on any failure,
+and with a non-2.0.1 oracle (e.g. --duckdb-1.4) the allowance is off.
 
 Usage:
-  python3 tests/parity.py                # full parity run
-  python3 tests/parity.py -k join        # only cases whose name contains 'join'
-  python3 tests/parity.py --list         # list case names
-  python3 tests/parity.py --check-duckdb # run cases on duckdb only, report pass/fail
+  python3 tests/parity.py                    # full parity run against 2.0.1
+  python3 tests/parity.py -k join            # only cases whose name contains 'join'
+  python3 tests/parity.py --list             # list case names
+  python3 tests/parity.py --check-duckdb     # run cases on duckdb only, report pass/fail
+  python3 tests/parity.py --strict           # no known-2.0.1-delta allowance
+  DUCKDB_ORACLE=/path/python tests/parity.py # another oracle interpreter
+  python3 tests/parity.py --duckdb-1.4       # legacy 1.4.0 oracle
+
+Oracle resolution: DUCKDB_ORACLE verbatim if set; else ORACLE_2_0_PY if that path
+exists; else sys.executable. In-process `import duckdb` is used only when its
+__version__ equals the resolved oracle's version; otherwise the oracle runs as a
+child process. --check-duckdb checks the oracle itself and is not xfail-aware.
 """
 import argparse
 import csv
@@ -31,7 +44,32 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from cases import CASES  # noqa: E402
 
-DUCKDB_PY = "/home/garrett/workspace/goose/.venv-gt/bin/python"
+ORACLE_2_0_PY = "/home/garrett/.venvs/duckdb-2.0/bin/python"
+ORACLE_1_4_PY = "/home/garrett/workspace/goose/.venv-gt/bin/python"  # legacy, --duckdb-1.4
+ORACLE_2_0_VERSION = "2.0.1"
+
+# Known 2.0.1 oracle deltas buckdb has not adopted yet: case name -> (reason, backlog).
+KNOWN_2_0_DELTAS = {
+    "int_div_mod_by_zero_null":
+        "2.0.1 makes // and % by zero errors by default; buckdb returns NULL (1.4.0 rule) [backlog P4/P8]",
+    "round_with_digits":
+        "2.0.1 round(DOUBLE, n) rounds the exact binary value; buckdb matches 1.4.0 [backlog P4 functions/math]",
+    "fn_date_trunc":
+        "2.0.1 date_trunc always returns TIMESTAMP; buckdb matches 1.4.0 DATE rule [backlog P4 functions/date-time]",
+}
+
+
+def resolve_oracle():
+    """DUCKDB_ORACLE verbatim if set, else ORACLE_2_0_PY if present, else this python."""
+    env = os.environ.get("DUCKDB_ORACLE")
+    if env:
+        return env
+    if os.path.exists(ORACLE_2_0_PY):
+        return ORACLE_2_0_PY
+    return sys.executable
+
+
+DUCKDB_PY = resolve_oracle()
 BLOODDUCK_BIN = os.environ.get(
     "BLOODDUCK_BIN", os.path.join(os.path.dirname(HERE), "bloodduck-bin"))
 TOL = 1e-9
@@ -39,12 +77,42 @@ TOL = 1e-9
 
 # ---------------------------------------------------------------- duckdb side
 
-def _duckdb_importable():
+_oracle_ver = None
+
+
+def set_oracle(path):
+    """Point the duckdb side at another interpreter (env DUCKDB_ORACLE / --duckdb-1.4)."""
+    global DUCKDB_PY, _oracle_ver
+    DUCKDB_PY, _oracle_ver = path, None
+
+
+def oracle_duckdb_version():
+    """duckdb version of the chosen oracle, cached; '' if it cannot be queried."""
+    global _oracle_ver
+    if _oracle_ver is None:
+        try:
+            p = subprocess.run(
+                [DUCKDB_PY, "-c", "import duckdb; print(duckdb.__version__)"],
+                capture_output=True, text=True, timeout=60)
+            _oracle_ver = p.stdout.strip() if p.returncode == 0 else ""
+        except OSError:
+            _oracle_ver = ""
+    return _oracle_ver
+
+
+def duckdb_importable():
+    """True only if this interpreter's duckdb matches the chosen oracle's version."""
     try:
-        import duckdb  # noqa: F401
-        return True
+        import duckdb
     except ImportError:
         return False
+    # version guard: a stray duckdb here must not silently override the oracle
+    return duckdb.__version__ == oracle_duckdb_version()
+
+
+def xfail_enabled(strict):
+    """Known 2.0.1 deltas are excused only against a 2.0.1 oracle and not --strict."""
+    return not strict and oracle_duckdb_version() == ORACLE_2_0_VERSION
 
 
 def _duckdb_child():
@@ -61,7 +129,7 @@ def _duckdb_child():
 
 def run_duckdb(case):
     """Return duckdb result rows (list of tuples) for one case."""
-    if _duckdb_importable():
+    if duckdb_importable():
         import duckdb
         con = duckdb.connect()
         try:
@@ -237,12 +305,18 @@ def main():
     ap.add_argument("--list", action="store_true", help="list case names and exit")
     ap.add_argument("--check-duckdb", action="store_true",
                     help="run cases on duckdb only and report pass/fail")
+    ap.add_argument("--duckdb-1.4", dest="duckdb_1_4", action="store_true",
+                    help=f"use the legacy 1.4.0 oracle ({ORACLE_1_4_PY})")
+    ap.add_argument("--strict", action="store_true",
+                    help="exit 1 on any failure, including known 2.0.1 deltas (KNOWN_2_0_DELTAS)")
     ap.add_argument("--duckdb-child", action="store_true",
                     help=argparse.SUPPRESS)  # internal: subprocess helper
     args = ap.parse_args()
 
     if args.duckdb_child:
         return _duckdb_child()
+    if args.duckdb_1_4:
+        set_oracle(ORACLE_1_4_PY)
 
     cases = CASES
     if args.k:
@@ -287,6 +361,13 @@ def main():
             failures.append((c, duck_rows, bd_rows, "row mismatch "
                              f"({'ordered' if osens else 'multiset'})"))
 
+    xfails = []
+    if xfail_enabled(args.strict):
+        hard = []
+        for item in failures:
+            (xfails if item[0]["name"] in KNOWN_2_0_DELTAS else hard).append(item)
+        failures = hard
+
     for c, duck_rows, bd_rows, why in failures:
         print(f"\n=== FAIL {c['name']}: {why}")
         print(f"  setup: {c.get('setup', [])}")
@@ -300,9 +381,13 @@ def main():
             for line in fmt_rows(bd_rows):
                 print(line)
 
+    for c, _duck_rows, _bd_rows, why in xfails:
+        print(f"\n=== XFAIL {c['name']}: {KNOWN_2_0_DELTAS[c['name']]} ({why})")
+
     total = len(cases)
-    passed = total - len(failures)
-    print(f"\n{passed}/{total} passed")
+    passed = total - len(failures) - len(xfails)
+    xnote = f", {len(xfails)} known xfail" if xfails else ""
+    print(f"\n{passed}/{total} passed{xnote}")
     return 0 if not failures else 1
 
 

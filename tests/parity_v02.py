@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bloodduck v0.2 vs DuckDB 1.4.0 parity harness.
+"""Bloodduck v0.2 vs DuckDB 2.0.1 parity harness.
 
 Same contract as tests/parity.py, but runs tests/cases_v02.py (the v0.2 "beyond goose"
 ledger). Compares VALUES only (headers ignored), float tolerance 1e-9, ordered or multiset.
@@ -11,6 +11,9 @@ Extras beyond parity.py:
 - `skip_duckdb` cases are skipped in --check-duckdb (none currently).
 - `--baseline` tolerates failing bloodduck comparisons (prints failures + summary, exit 0
   when the binary exists) since v0.2 features are not implemented yet.
+- Known 2.0.1 oracle deltas (shared `parity.KNOWN_2_0_DELTAS`, e.g. `fn_date_trunc`) are
+  reported as XFAIL and do not fail the run against a 2.0.1 oracle; `--strict` or a
+  non-2.0.1 oracle (e.g. `--duckdb-1.4`) disables the allowance.
 - `--summary-only` prints only the failing case names and the summary.
 
 Usage:
@@ -20,6 +23,7 @@ Usage:
   python3 tests/parity_v02.py --check-duckdb   # run cases on duckdb only, report pass/fail
   python3 tests/parity_v02.py --summary-only   # failing names + summary only
   python3 tests/parity_v02.py --baseline       # tolerate bloodduck failures, exit 0
+  python3 tests/parity_v02.py --strict         # no known-2.0.1-delta allowance
 """
 import argparse
 import json
@@ -32,14 +36,18 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from cases_v02 import CASES_V02  # noqa: E402
+import parity  # noqa: E402
 from parity import (  # noqa: E402
     BLOODDUCK_BIN,
     CSV_SENTINEL_SQL,
-    DUCKDB_PY,
+    KNOWN_2_0_DELTAS,
+    ORACLE_1_4_PY,
+    duckdb_importable,
     fmt_rows,
     norm_expected,
     parse_last_csv_block,
     rows_equal,
+    xfail_enabled,
 )
 
 TMP_TOKEN = "{TMP}"
@@ -54,14 +62,6 @@ def prepare(case, tmpdir):
 
 
 # ---------------------------------------------------------------- duckdb side
-
-def _duckdb_importable():
-    try:
-        import duckdb  # noqa: F401
-        return True
-    except ImportError:
-        return False
-
 
 def _duckdb_exec(case):
     """Run one case with duckdb. Returns (rows, error_str_or_None)."""
@@ -90,10 +90,10 @@ def _duckdb_child():
 
 
 def run_duckdb(case):
-    """Return (rows, error_str_or_None) for one case on duckdb 1.4.0."""
-    if _duckdb_importable():
+    """Return (rows, error_str_or_None) for one case on the chosen duckdb oracle."""
+    if duckdb_importable():
         return _duckdb_exec(case)
-    p = subprocess.run([DUCKDB_PY, os.path.abspath(__file__), "--duckdb-child"],
+    p = subprocess.run([parity.DUCKDB_PY, os.path.abspath(__file__), "--duckdb-child"],
                        input=json.dumps(case), capture_output=True, text=True,
                        timeout=60)
     if p.returncode != 0:
@@ -141,12 +141,18 @@ def main():
                     help="print only failing case names and the summary")
     ap.add_argument("--baseline", action="store_true",
                     help="tolerate bloodduck failures (exit 0 if binary exists)")
+    ap.add_argument("--strict", action="store_true",
+                    help="exit 1 on any failure, including known 2.0.1 deltas (KNOWN_2_0_DELTAS)")
+    ap.add_argument("--duckdb-1.4", dest="duckdb_1_4", action="store_true",
+                    help=f"use the legacy 1.4.0 oracle ({ORACLE_1_4_PY})")
     ap.add_argument("--duckdb-child", action="store_true",
                     help=argparse.SUPPRESS)
     args = ap.parse_args()
 
     if args.duckdb_child:
         return _duckdb_child()
+    if args.duckdb_1_4:
+        parity.set_oracle(ORACLE_1_4_PY)
 
     cases = CASES_V02
     if args.k:
@@ -216,6 +222,13 @@ def main():
             failures.append((c, duck_rows, bd_rows, "row mismatch "
                              f"({'ordered' if osens else 'multiset'})"))
 
+    xfails = []
+    if xfail_enabled(args.strict):
+        hard = []
+        for item in failures:
+            (xfails if item[0]["name"] in KNOWN_2_0_DELTAS else hard).append(item)
+        failures = hard
+
     if not args.summary_only:
         for c, duck_rows, bd_rows, why in failures:
             print(f"\n=== FAIL {c['name']}: {why}")
@@ -229,13 +242,18 @@ def main():
                 print("  actual (bloodduck):")
                 for line in fmt_rows(bd_rows):
                     print(line)
+        for c, _duck_rows, _bd_rows, why in xfails:
+            print(f"\n=== XFAIL {c['name']}: {KNOWN_2_0_DELTAS[c['name']]} ({why})")
 
     total = len(cases) - skipped
-    passed = total - len(failures)
+    passed = total - len(failures) - len(xfails)
     if args.summary_only:
         for c, _d, _b, why in failures:
             print(f"FAIL {c['name']}: {why}")
-    print(f"\n{passed}/{total} passed")
+        for c, _d, _b, why in xfails:
+            print(f"XFAIL {c['name']}: {KNOWN_2_0_DELTAS[c['name']]} ({why})")
+    xnote = f", {len(xfails)} known xfail" if xfails else ""
+    print(f"\n{passed}/{total} passed{xnote}")
     if failures and not args.baseline:
         return 1
     return 0

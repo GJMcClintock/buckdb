@@ -1,6 +1,7 @@
 # duckdb 2.0 parity closeout plan
 
-Status: **PLAN ONLY — nothing in this document is implemented yet.**
+Status: **P0 landed (`docs/v20-p0-*.md`, oracle 2.0.1 + all harnesses + sqllogictest baseline);
+P1–P9 plan only — nothing later in this document is implemented yet.**
 Baseline: `origin/main` @ `c9ea1de` (v0.2 feature parity against DuckDB **1.4.0**: 128/128
 v0.1 golden cases, 140/140 v0.2 golden cases, 411 package tests, robustness 248/248,
 bench q6 0.09 s / 10 MB vs DuckDB 0.11 s / 77 MB).
@@ -151,8 +152,53 @@ introspect via `duckdb_settings()` / `current_setting()` / `SET` / `RESET`); CLI
 commands, output modes (csv/json/line/box/markdown/insert/table/…), history/manual, agent
 mode, argument flags; secrets (`CREATE SECRET`, `duckdb_secrets()`); logging (`enable_
 logging`, `write_log`, `duckdb_logs`); static extension registry listing all 32 names with
-`INSTALL/LOAD` semantics; optional Quack wire server/client; bux: JSON/TSV open, async
+`INSTALL/LOAD` semantics; optional Quack server/client; bux: JSON/TSV open, async
 query execution, background threads, more file types.
+
+### 3.2 P3 execution-engine performance workstream (measured causes behind the q6 gap)
+
+Baseline measured against the native DuckDB 2.0.1 CLI on the 2M-row lineitem Parquet
+(`tests/bench.py --skip-generate`): buckdb q6 ~0.09 s / 10 MB vs DuckDB ~0.06 s / 60 MB,
+q6_group_by ~0.13 s / 15 MB vs ~0.06 s / 60 MB. The gap is **not** disk/file IO — it is
+one-row-at-a-time evaluation on one core. Profiling caveat: decode vs filter vs aggregate
+share is inferred from code paths; run a `blood profile` / timing split per phase before
+committing P3 effort to any single item.
+
+P3 sub-lanes, ordered by measured leverage (each lands with bench numbers + parity gate):
+
+1. **Profiler / phase timing split first** — wall and RSS per phase (parquet decode,
+   decompress, filter, projection, aggregate, group-key hashing) on q6 and q6_group_by, so
+   the rest is prioritized by measured share, not guesswork.
+2. **Vectorized selection-vector runtime** — replace per-row boxed `Value` evaluation with
+   primitive typed column vectors and selection vectors (2048-wide morsels):
+   - filter produces a selection vector instead of `pred_mask` + per-row copy
+     (`filter_cols`, `exec/exec.blood:1499-1509`);
+   - projection evaluates per vector, not `for r in 0..inrows { eval(...) }` (`:1521-1540`);
+   - fused filter+aggregate feeding multi-arg aggregates (`sum(l_extendedprice * l_discount)`)
+     without per-row `.step(v)` (`agg_feed`, `:1574-1637`).
+3. **Parallel row-group decode** — `for rg in 0..src.num_row_groups()` (`exec/exec.blood:1717`)
+   is single-threaded; add worker morsels over row groups with prefetch, per-row-group
+   batch handoff, and a thread setting (default honoring `threads`/`worker_threads`).
+   Explicit Blood worker tasks only (no captured mutable lambdas); measure RSS.
+4. **Typed hash aggregate** — replace per-row `str` group keys (`append_key` + `Map<str,u64>`,
+   `:1577-1582`) with typed hash/compare over fixed-width key columns; group-by delta is
+   larger than plain q6 because of this.
+5. **Row-group statistics + page-index pruning** — use Parquet row-group min/max statistics
+   and column-index/page-index data (`storage/parquet_reader.blood` currently reads only
+   `num_rows`/offsets) to skip row groups/pages for constant filters like `l_shipdate` and
+   `l_discount`; also collect stats on write.
+6. **IO + decode micro-optimizations** — reuse one file handle across row groups instead of
+   `open_input` per row group (`storage/parquet_reader.blood:542-561`), batch/read-ahead
+   column-chunk reads instead of per-page `read_exact_at`, SIMD/vectorized
+   `snappy_decompress` (C++ parity vs scalar loop with per-value overflow checks), faster
+   RLE/dictionary/delta decoders, and buffer reuse from a per-query buffer pool instead of
+   allocating fresh `Column` buffers per row group.
+7. **Memory manager / buffer reuse** (also unlocks spill) — explicit per-query allocation
+   budget and vector buffer reuse so parallel morsels stay ≤ DuckDB RSS.
+
+Exit gate unchanged from P3: bench q6 and q6_group_by ≤ DuckDB 2.0.1 wall time and RSS on the
+2M-row lineitem suite; no >10% regression on prior benchmarks; parity, robustness, and
+reviewer gate green.
 
 ---
 
