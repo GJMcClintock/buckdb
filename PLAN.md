@@ -77,5 +77,18 @@ extensions only help once planner/exec know them; performance work after the par
 ## Status log
 
 - 2026-12-23: skeleton + types package (11 tests green) + frozen AST/plan/API contracts.
-- 2026-12-23: v0.1 packages built by lanes (parser 54, functions 35, storage 13, planner 33, exec 25 tests);
-  114-case duckdb parity harness + bench script. v0.2 ledger opened (beyond goose).
+- 2026-12-23: v0.1 packages built by lanes; 114-case duckdb parity harness + bench script;
+  v0.2 ledger opened (beyond goose).
+- 2026-12-23/24: parity suite at 128/128 (added 14 temporal/numeric coercion cases);
+  functions v2 date/time library + eval_scalar_typed wired; storage v2 writers/extensions;
+  decimal semantics; FIRST matches DuckDB; parser depth guard; CLI dot commands.
+- 2026-12-23/24: reviewer gate BLOCK findings routed and fixed (types/functions/planner/parser/
+  storage/exec): DECIMAL>18 error, width ranges, cast text, f32 FLOAT, SUM checked/decimal,
+  Varchar-arith binder, CSV blank lines, deep-nesting guard. tests/robustness.py 130/130.
+- 2026-12-23/24: .duckdb reader in storage (uncompressed/constant segments; duckdb 1.4/1.5
+  fixtures) + docs/duckdb-interop.md. Storage 33 tests.
+- 2026-12-23/24: exec perf: hash joins, ORDER BY key precompute, vectorized filters
+  (q6 @500k rows: 0.80s -> 0.44s vs duckdb 0.10s; RSS floor ~232MB from parquet read).
+- 2026-12-23/24: Wave A plan-IR design written (docs/plan-v02-design.md); implementation next.
+- Test counts now: types 20, parser 57, functions 51, storage 33, planner 36, exec 31(+), cli 10.
+- v0.2 golden suite: tests/parity_v02.py (140 duckdb-verified cases; 19/140 baseline before Wave A).
