@@ -123,7 +123,8 @@ MALFORMED_SQL = [
 PARQUET_FIXTURES = ["plain.parquet", "decimal.parquet", "dict.parquet",
                     "typed.parquet", "gz.parquet", "ts.parquet",
                     "time32_ms.parquet", "time64_us.parquet", "time64_ns.parquet",
-                    "v2_delta.parquet", "all_null.parquet", "zero_rows.parquet"]
+                    "v2_delta.parquet", "all_null.parquet", "zero_rows.parquet",
+                    "ts_ms_overflow.parquet"]
 CSV_FIXTURES = ["out.csv", "bom.csv", "crlf.csv"]
 MUTATIONS = ["trunc_quarter", "trunc_64b", "flip_mid", "flip_head", "append_junk",
              "random_junk", "empty"]
@@ -381,6 +382,7 @@ def targeted_v2_checks(checks, tmpdir):
     for tag, val in (("num_values_gt_chunk", nv + 1),
                      ("num_values_1e12", 1_000_000_000_000)):
         muts.append((tag, _rebuild_v2_header(base, {"nv": val})))
+    muts.append(("num_rows_1e12", _rebuild_v2_header(base, {"nrows": 1_000_000_000_000})))
     for tag, data in muts:
         path = os.path.join(tmpdir, f"v2.parquet.{tag}")
         with open(path, "wb") as f:
@@ -389,6 +391,36 @@ def targeted_v2_checks(checks, tmpdir):
                        "kind": "error",
                        "sql": f"SELECT * FROM read_parquet('{path}')"})
     return len(muts)
+
+
+def targeted_arith_checks(checks, tmpdir):
+    """Crafted integer-overflow values: clean DbError, no trap."""
+    ts_path = os.path.join(FIXTURES, "ts_ms_overflow.parquet")
+    checks.append({"name": "targeted_ts_ms_overflow", "kind": "error",
+                   "sql": f"SELECT * FROM read_parquet('{ts_path}')"})
+    with open(os.path.join(FIXTURES, "int96.parquet"), "rb") as f:
+        base = f.read()
+    muts = []
+    b = bytearray(base)
+    pats = ((0, 2_440_588), (86_399_000_000_000, 2_460_310))
+    for nanos, jd in pats:
+        pat = nanos.to_bytes(8, "little") + jd.to_bytes(4, "little")
+        i = bytes(b).find(pat)
+        if i < 0:
+            raise ValueError("int96 value not found in fixture")
+        if nanos == 0:
+            nb = bytearray(b)
+            nb[i:i + 8] = (86_400_000_000_000).to_bytes(8, "little")
+            muts.append(("nanos_out_of_range", bytes(nb)))
+        b[i + 8:i + 12] = b"\xff\xff\xff\xff"
+    muts.append(("jd_max", bytes(b)))
+    for tag, data in muts:
+        path = os.path.join(tmpdir, f"int96.parquet.{tag}")
+        with open(path, "wb") as f:
+            f.write(data)
+        checks.append({"name": f"targeted_int96.{tag}", "kind": "error",
+                       "sql": f"SELECT * FROM read_parquet('{path}')"})
+    return 1 + len(muts)
 
 
 def expand_file_checks(checks, tmpdir):
@@ -419,6 +451,7 @@ def expand_file_checks(checks, tmpdir):
                            "sql": f"SELECT * FROM {tfn}('{path}')"})
             n_smoke += 1
     n_smoke += targeted_v2_checks(checks, tmpdir)
+    n_smoke += targeted_arith_checks(checks, tmpdir)
     for i, sql in enumerate(MALFORMED_SQL):
         checks.append({"name": f"smoke_sql_{i:02d}", "kind": "clean", "sql": sql})
     return n_finding, n_smoke
