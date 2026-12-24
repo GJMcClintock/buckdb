@@ -1,0 +1,311 @@
+#!/usr/bin/env python3
+"""Robustness harness for the reviewer findings in docs/review-findings.md.
+
+Two layers:
+- Finding checks: for FIXED findings, full value/error assertions (DuckDB-matching
+  where expected); for findings still routed to in-flight lanes, only the
+  no-trap/no-crash property is asserted (they currently FAIL their full contract
+  on purpose -- when a lane lands its fix, tighten the check to a value/error one).
+- Malformed-input smoke: deterministic (fixed seed) mutated parquet/CSV fixtures
+  plus malformed SQL strings. Each must exit 0, or exit 1 with 'Error:' -- never
+  a signal death (rc < 0), a trap exit (rc >= 100), or 'blood trap'/'crash' output.
+
+Usage:
+  python3 tests/robustness.py [--bin PATH] [--verbose]
+
+Exit 0 only if every check passes; 1 on failures; 2 if the binary is missing.
+"""
+import argparse
+import csv
+import io
+import json
+import os
+import random
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(HERE)
+FIXTURES = os.path.join(HERE, "fixtures")
+BLOODDUCK_BIN = os.environ.get(
+    "BLOODDUCK_BIN", os.path.join(REPO, "bloodduck-bin"))
+# ground-truth duckdb (goose venv); queried via subprocess for typeof checks
+DUCKDB_PY = "/home/garrett/workspace/goose/.venv-gt/bin/python"
+
+TRAP_MARKERS = ("blood trap", "crash", "SIGSEGV", "SIGILL")
+
+# ---------------------------------------------------------------------------
+# Finding checks.
+# kind: "value"  -> exit 0, CSV result rows == expect (None = NULL cell)
+#       "duckdb" -> exit 0, CSV result rows == duckdb's rows for the query
+#       "error"  -> exit 1, stderr startswith 'Error:' (DuckDB-style refusal)
+#       "clean"  -> no trap/no crash: exit 0, or exit 1 with 'Error:'
+#                   (used for findings routed to in-flight lanes + smoke)
+# ---------------------------------------------------------------------------
+CHECKS = [
+    # --- finding 5 (FIXED): DATE - DATE = BIGINT days
+    {"name": "f05_date_minus_date_is_days", "kind": "value",
+     "sql": "SELECT DATE '2020-01-01' - DATE '2019-01-01'",
+     "expect": [["365"]]},
+    # --- finding 4 (FIXED): fractional seconds keep the '.'
+    {"name": "f04_timestamp_frac_seconds", "kind": "value",
+     "sql": "SELECT TIMESTAMP '1969-12-31 23:59:59.999999'",
+     "expect": [["1969-12-31 23:59:59.999999"]]},
+    {"name": "f04_time_frac_seconds", "kind": "value",
+     "sql": "SELECT TIME '12:34:56.789'",
+     "expect": [["12:34:56.789"]]},
+    # --- finding 6 (FIXED): invalid calendar dates must not roll over
+    {"name": "f06_cast_invalid_date_errors", "kind": "error",
+     "sql": "SELECT CAST('2020-02-30' AS DATE)"},
+    {"name": "f06_try_cast_invalid_date_no_rollover", "kind": "clean",
+     "sql": "SELECT TRY_CAST('2020-02-30' AS DATE)",
+     "forbid": ["2020-03-01"]},
+    # --- finding 7 (FIXED): typeof() reports the bound type
+    {"name": "f07_typeof_bound_tinyint", "kind": "duckdb",
+     "sql": "SELECT typeof(CAST(1 AS TINYINT))"},
+    {"name": "f07_typeof_decimal_literal", "kind": "duckdb",
+     "sql": "SELECT typeof(2.1)"},
+    # --- finding 2 (routed: types/planner): DECIMAL(38,20) must not trap pow10_i64
+    {"name": "f02_decimal38_no_trap", "kind": "clean",
+     "sql": "SELECT 1::DECIMAL(38,20)"},
+    # --- finding 3 (routed: parser depth guard): deep input must not SIGSEGV
+    {"name": "f03_nested_parens_900_no_sigsegv", "kind": "clean",
+     "sql": "SELECT " + "(" * 900 + "1" + ")" * 900},
+    {"name": "f03_chained_adds_2000_no_sigsegv", "kind": "clean",
+     "sql": "SELECT 1" + " + 1" * 2000},
+    # --- finding 8 (routed: functions): SUM(BIGINT) overflow must not silently wrap
+    {"name": "f08_sum_bigint_overflow_no_silent_wrap", "kind": "clean",
+     "setup": ["CREATE TABLE t(x BIGINT)",
+               "INSERT INTO t VALUES (9223372036854775807),(1)"],
+     "sql": "SELECT sum(x) FROM t",
+     "forbid": ["-9223372036854775808"]},
+    # --- finding 9 (routed: functions): SUM(DECIMAL) must not go through f64/DOUBLE
+    {"name": "f09_sum_decimal_no_f64", "kind": "clean",
+     "setup": ["CREATE TABLE d(x DECIMAL(18,2))",
+               "INSERT INTO d VALUES (0.1),(0.2)"],
+     "sql": "SELECT sum(x) FROM d", "forbid": ["0.30000000000000004"]},
+    # --- finding 10 (routed: types/exec): integer width/range enforcement
+    {"name": "f10_tinyint_range_no_trap", "kind": "clean",
+     "sql": "SELECT 300::TINYINT"},
+    # --- finding 11 (routed: types/exec): FLOAT must round like f32
+    {"name": "f11_float_not_double_no_trap", "kind": "clean",
+     "sql": "SELECT (0.1::FLOAT) = (0.1::DOUBLE)"},
+    # --- finding 12 (routed: types/exec): text->number/bool cast parity
+    {"name": "f12_cast_text_bool_no_trap", "kind": "clean",
+     "sql": "SELECT CAST('TRUE' AS BOOLEAN)"},
+    # --- finding 13 (routed: storage): CSV blank lines between rows must be accepted
+    #     (file materialized into the temp dir by expand_file_checks)
+    {"name": "f13_csv_blank_lines_no_trap", "kind": "clean",
+     "file": ("blank_lines", "a,b\n1,2\n\n3,4\n"),
+     "sql": None},
+]
+
+# Deterministic malformed-SQL smoke (parser/binder/executor must refuse, not trap).
+MALFORMED_SQL = [
+    "", "SELECT", "SELECT FROM", "(((", "SELECT 1 +", "SELECT -", "SELECT 2 :: ",
+    "SELECT 1 GROUP BY", "SELECT 1 UNION", "SELECT 1 ORDER BY", "SELECT 1 LIMIT 'a'",
+    "SELECT 1, ", "SELECT [1]", "SELECT {{", "SELECT \\", "SELECT `t`", "SELECT @",
+    "SELECT ^", "SELECT 0x", "SELECT $", "SELECT e'", "SELECT 'unterminated",
+    "SELECT 'a' 'b", "SELECT CAST(", "SELECT TRY_CAST(", "SELECT sum(",
+    "SELECT * FROM", "SELECT * FROM (SELECT 1)", "SELECT FROM WHERE", "SELECT 1 WHERE",
+    "CREATE TABLE", "CREATE TABLE t(", "INSERT INTO", "INSERT INTO t VALUES",
+    "DELETE FROM nope", "DROP TABLE nope", "DROP TABLE", "ALTER TABLE t",
+    "SELECT * FROM nope", "SELECT x", "SELECT 'a' + 1",
+    "SELECT 99999999999999999999999999", "SELECT 1; SELECT", "/*", "VALUES",
+    "SELECT NULL + 3", "SELECT 1/0", "SELECT CAST('abc' AS INT)",
+    "\x01\x02 garbage", "SÉLECT 1", "SELECT" + " nest" * 400,
+]
+
+# Fixture files to mutate, deterministically, for the file-format smoke.
+PARQUET_FIXTURES = ["plain.parquet", "decimal.parquet", "dict.parquet",
+                    "typed.parquet", "gz.parquet", "ts.parquet"]
+CSV_FIXTURES = ["out.csv", "bom.csv", "crlf.csv"]
+MUTATIONS = ["trunc_quarter", "trunc_64b", "flip_mid", "flip_head", "append_junk",
+             "random_junk", "empty"]
+MUT_SEED = 20261223  # fixed seed: the same mutated files every run
+
+
+# ----------------------------------------------------------------- execution
+
+def run_bin(bin_path, sql, timeout=60):
+    return subprocess.run([bin_path, "--csv", "-c", sql],
+                          capture_output=True, text=True, timeout=timeout)
+
+
+def trap_reason(p):
+    """Return why this run counts as a trap/crash, or None if it is clean."""
+    if p.returncode < 0:
+        return f"killed by signal {signal.Signals(-p.returncode).name}"
+    if p.returncode >= 100:
+        return f"exit {p.returncode} (trap exit range)"
+    for m in TRAP_MARKERS:
+        if m in p.stdout or m in p.stderr:
+            return f"output contains trap marker {m!r}"
+    return None
+
+
+def check_clean(p, forbid=()):
+    why = trap_reason(p)
+    if why is not None:
+        return why
+    text = p.stdout if p.returncode == 0 else p.stdout + p.stderr
+    for bad in forbid:
+        if bad in text:
+            return f"output contains forbidden {bad!r}"
+    if p.returncode == 0:
+        return None
+    if p.returncode == 1 and p.stderr.startswith("Error:"):
+        return None
+    return f"unexpected exit {p.returncode}: {p.stderr.strip()[:100]}"
+
+
+def parse_last_csv_block(text):
+    """Last blank-line-separated block of `--csv` output; first line is header."""
+    text = text.strip("\n")
+    if not text.strip():
+        return []
+    blocks = re.split(r"\n\s*\n", text)
+    rows = list(csv.reader(io.StringIO(blocks[-1])))
+    if len(rows) <= 1:
+        return []  # header only (or nothing): zero result rows
+    return [[None if cell == "" else cell for cell in r] for r in rows[1:]]
+
+
+def duckdb_rows(sql):
+    """Rows of str|None from the pinned ground-truth duckdb python."""
+    snippet = ("import sys, json, duckdb\n"
+               "q = sys.stdin.read()\n"
+               "con = duckdb.connect()\n"
+               "print(json.dumps(con.execute(q).fetchall(), default=str))")
+    p = subprocess.run([DUCKDB_PY, "-c", snippet], input=sql,
+                       capture_output=True, text=True, timeout=60)
+    if p.returncode != 0:
+        raise RuntimeError(f"duckdb ground truth failed: {p.stderr.strip()[:120]}")
+    return [[c if isinstance(c, str) else
+             ("true" if c else "false") if isinstance(c, bool) else str(c)
+             for c in row] for row in json.loads(p.stdout)]
+
+
+def mutate(data, tag, rng):
+    if tag == "trunc_quarter":
+        return data[:len(data) // 4]
+    if tag == "trunc_64b":
+        return data[:64]
+    if tag == "flip_mid":
+        mid = len(data) // 2
+        return data[:mid] + bytes(b ^ 0x5A for b in data[mid:mid + 32]) + data[mid + 32:]
+    if tag == "flip_head":
+        return bytes(b ^ 0xFF for b in data[:64]) + data[64:]
+    if tag == "append_junk":
+        return data + rng.randbytes(64)
+    if tag == "random_junk":
+        return rng.randbytes(128)
+    if tag == "empty":
+        return b""
+    raise ValueError(tag)
+
+
+def expand_file_checks(checks, tmpdir):
+    """Materialize file-based finding checks + the deterministic mutated-file smoke.
+
+    Returns (n_finding_files, n_smoke_files)."""
+    rng = random.Random(MUT_SEED)
+    n_finding = 0
+    for c in checks:
+        if "file" not in c:
+            continue
+        name, content = c["file"]
+        path = os.path.join(tmpdir, name + ".csv")
+        with open(path, "w", newline="") as f:
+            f.write(content)
+        c["sql"] = f"SELECT * FROM read_csv('{path}')"
+        n_finding += 1
+    n_smoke = 0
+    for fname in PARQUET_FIXTURES + CSV_FIXTURES:
+        with open(os.path.join(FIXTURES, fname), "rb") as f:
+            data = f.read()
+        tfn = "read_parquet" if fname.endswith(".parquet") else "read_csv"
+        for tag in MUTATIONS:
+            path = os.path.join(tmpdir, f"{fname}.{tag}")
+            with open(path, "wb") as f:
+                f.write(mutate(data, tag, rng))
+            checks.append({"name": f"smoke_{tfn}_{fname}_{tag}", "kind": "clean",
+                           "sql": f"SELECT * FROM {tfn}('{path}')"})
+            n_smoke += 1
+    for i, sql in enumerate(MALFORMED_SQL):
+        checks.append({"name": f"smoke_sql_{i:02d}", "kind": "clean", "sql": sql})
+    return n_finding, n_smoke
+
+
+def check_value(expect, actual):
+    if expect != actual:
+        return f"row mismatch: expected {expect}, got {actual}"
+    return None
+
+
+# ---------------------------------------------------------------------- main
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--bin", default=BLOODDUCK_BIN, help="bloodduck binary to test")
+    ap.add_argument("--verbose", action="store_true", help="show SQL and output on failures")
+    args = ap.parse_args()
+
+    if not (os.path.isfile(args.bin) and os.access(args.bin, os.X_OK)):
+        print(f"bloodduck binary not found or not executable: {args.bin}")
+        print("Set BLOODDUCK_BIN=/path/to/bloodduck-bin, pass --bin, or run "
+              "`blood build cli -o bloodduck-bin` from the repo root.")
+        return 2
+
+    checks = [dict(c) for c in CHECKS]
+    with tempfile.TemporaryDirectory(prefix="robustness-") as tmpdir:
+        n_finding_files, n_smoke_files = expand_file_checks(checks, tmpdir)
+        failures = 0
+        for c in checks:
+            p = None
+            why = None
+            try:
+                p = run_bin(args.bin, c["sql"])
+                if c["kind"] == "clean":
+                    why = check_clean(p, c.get("forbid", ()))
+                elif c["kind"] == "error":
+                    why = trap_reason(p)
+                    if why is None and (p.returncode != 1
+                                        or not p.stderr.startswith("Error:")):
+                        why = (f"expected exit 1 with 'Error:', got exit "
+                               f"{p.returncode}: {p.stderr.strip()[:80]!r}")
+                elif c["kind"] == "value":
+                    why = trap_reason(p) or check_value(
+                        c["expect"], parse_last_csv_block(p.stdout))
+                elif c["kind"] == "duckdb":
+                    why = trap_reason(p) or check_value(
+                        duckdb_rows(c["sql"]), parse_last_csv_block(p.stdout))
+            except subprocess.TimeoutExpired:
+                why = "timed out after 60s"
+            except Exception as e:  # noqa: BLE001 -- harness must survive any input
+                why = f"harness error: {e}"
+
+            if why is None:
+                print(f"PASS {c['name']}")
+            else:
+                failures += 1
+                print(f"FAIL {c['name']}: {why}")
+                if args.verbose:
+                    print(f"  sql: {c['sql'][:160]!r}")
+                    if p is not None:
+                        print(f"  rc: {p.returncode}  stderr: {p.stderr.strip()[:160]!r}"
+                              f"  stdout: {p.stdout.strip()[:120]!r}")
+
+    total = len(checks)
+    n_finding = len(CHECKS) - 1  # CHECKS minus the file-based one
+    print(f"\n{total - failures}/{total} checks passed "
+          f"({n_finding} finding checks, {n_smoke_files} mutated-file smoke, "
+          f"{len(MALFORMED_SQL)} malformed-SQL smoke)")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
