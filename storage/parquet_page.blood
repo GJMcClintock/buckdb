@@ -386,12 +386,9 @@ priv fn delta_unpack_value(raw: [u8], start: u64, index: u64, bw: u64) -> u64 {
     v
 }
 
-/// DELTA_BINARY_PACKED decoder for INT32 / INT64 value streams.
+/// DELTA_BINARY_PACKED decoder for int value streams: values + consumed bytes.
 @overflow(wrap)
-priv fn decode_delta_binary_packed(raw: [u8], pt: parquet.PhysicalType, unsigned: bool, count: u64) -> Vec<bd.types.Value> fails { bd.types.DbError } {
-    if pt != parquet.PhysicalType.Int32 && pt != parquet.PhysicalType.Int64 {
-        fail page_unsupported("DELTA_BINARY_PACKED only supported for INT32/INT64")
-    }
+priv fn decode_delta_ints(raw: [u8], count: u64) -> (Vec<i64>, u64) fails { bd.types.DbError } {
     let c = TCur { p: 0 }
     let block_size: u64 = t_varint(raw, mut c)?
     let nminis: u64 = t_varint(raw, mut c)?
@@ -403,9 +400,10 @@ priv fn decode_delta_binary_packed(raw: [u8], pt: parquet.PhysicalType, unsigned
     if total != count {
         fail page_err("DELTA_BINARY_PACKED value count mismatch")
     }
+    let out: Vec<i64> = Vec.with_capacity(count)
+    if count == 0 { return (out, c.p) }
+    out.push(first)
     let per_mb: u64 = block_size / nminis
-    let out: Vec<bd.types.Value> = Vec.with_capacity(count)
-    if unsigned { out.push(bd.types.Value.UInt(first.to_u64())) } else { out.push(bd.types.Value.Int(first)) }
     let prev: i64 = first
     while out.len() < count {
         let min_delta: i64 = t_i64(raw, mut c)?
@@ -427,12 +425,71 @@ priv fn decode_delta_binary_packed(raw: [u8], pt: parquet.PhysicalType, unsigned
             for i in 0..take {
                 let u: u64 = if bw == 0 { 0 } else { delta_unpack_value(raw, start, i, bw) }
                 let val: i64 = prev + min_delta + u.to_i64()
-                if unsigned { out.push(bd.types.Value.UInt(val.to_u64())) } else { out.push(bd.types.Value.Int(val)) }
+                out.push(val)
                 prev = val
             }
             c.p += mb_bytes
             m += 1
         }
+    }
+    (out, c.p)
+}
+
+/// DELTA_BINARY_PACKED decoder for INT32 / INT64 value streams.
+priv fn decode_delta_binary_packed(raw: [u8], pt: parquet.PhysicalType, unsigned: bool, count: u64) -> Vec<bd.types.Value> fails { bd.types.DbError } {
+    if pt != parquet.PhysicalType.Int32 && pt != parquet.PhysicalType.Int64 {
+        fail page_unsupported("DELTA_BINARY_PACKED only supported for INT32/INT64")
+    }
+    let (vals, _off) = decode_delta_ints(raw, count)?
+    let out: Vec<bd.types.Value> = Vec.with_capacity(vals.len())
+    for i in 0..vals.len() {
+        if unsigned { out.push(bd.types.Value.UInt(vals[i].to_u64())) } else { out.push(bd.types.Value.Int(vals[i])) }
+    }
+    out
+}
+
+/// DELTA_LENGTH_BYTE_ARRAY (6): delta-packed lengths then concatenated bytes.
+priv fn decode_delta_length_byte_array(raw: [u8], count: u64) -> Vec<bd.types.Value> fails { bd.types.DbError } {
+    let out: Vec<bd.types.Value> = Vec.with_capacity(count)
+    if count == 0 { return out }
+    let (lens, off) = decode_delta_ints(raw, count)?
+    if off > raw.len() { fail page_err("DELTA_LENGTH_BYTE_ARRAY length stream out of range") }
+    let pos: u64 = off
+    for i in 0..count {
+        let ln = lens[i]
+        if ln < 0 { fail page_err("negative DELTA_LENGTH_BYTE_ARRAY length") }
+        let lu = ln.to_u64()
+        if pos > raw.len() || lu > raw.len() - pos { fail page_err("truncated DELTA_LENGTH_BYTE_ARRAY value") }
+        out.push(bd.types.Value.Text(field_text(raw[pos..pos + lu])?))
+        pos += lu
+    }
+    out
+}
+
+/// DELTA_BYTE_ARRAY (7): delta-packed prefix lengths, then suffix lengths+bytes.
+priv fn decode_delta_byte_array(raw: [u8], count: u64) -> Vec<bd.types.Value> fails { bd.types.DbError } {
+    let out: Vec<bd.types.Value> = Vec.with_capacity(count)
+    if count == 0 { return out }
+    let (plens, p1) = decode_delta_ints(raw, count)?
+    if p1 > raw.len() { fail page_err("DELTA_BYTE_ARRAY prefix stream out of range") }
+    let (slens, p2) = decode_delta_ints(raw[p1..raw.len()], count)?
+    let pos: u64 = p1 + p2
+    if pos > raw.len() { fail page_err("DELTA_BYTE_ARRAY suffix stream out of range") }
+    let prev: str = ""
+    for i in 0..count {
+        let pl = plens[i]
+        if pl < 0 || pl.to_u64() > prev.len() { fail page_err("invalid DELTA_BYTE_ARRAY prefix length") }
+        let sl = slens[i]
+        if sl < 0 { fail page_err("negative DELTA_BYTE_ARRAY suffix length") }
+        let su = sl.to_u64()
+        if pos > raw.len() || su > raw.len() - pos { fail page_err("truncated DELTA_BYTE_ARRAY value") }
+        let b = std.bytes.Bytes.new()
+        if pl > 0 { b.push_str(prev[0..pl.to_u64()]) }
+        if su > 0 { b.push_bytes(raw[pos..pos + su]) }
+        pos += su
+        let s = field_text(b.view_of())?
+        prev = s.clone()
+        out.push(bd.types.Value.Text(s))
     }
     out
 }
@@ -474,6 +531,12 @@ priv fn decode_values(raw_vals: [u8], enc: i64, pt: parquet.PhysicalType, unsign
     }
     if enc == 5 {
         return decode_delta_binary_packed(raw_vals, pt, unsigned, count)?
+    }
+    if enc == 6 {
+        return decode_delta_length_byte_array(raw_vals, count)?
+    }
+    if enc == 7 {
+        return decode_delta_byte_array(raw_vals, count)?
     }
     if enc == 9 {
         return decode_byte_stream_split(raw_vals, pt, flba_len, count)?
@@ -664,6 +727,10 @@ priv fn append_page_values(
         fail page_err("empty value stream")
     }
     if enc == 2 || enc == 8 {
+        if max_def == 0 && count == nv && dict.kind == 5 {
+            decode_dict_text_into(raw_vals, count, dict, mut col)?
+            return
+        }
         decode_dict_into(raw_vals, count, dict, max_def, defs, nv, dec_bytes, uuid_col, mut col)?
         return
     }
@@ -705,6 +772,62 @@ priv fn decode_plain_into(
     mut col: bd.types.Column,
 ) -> () fails { bd.types.DbError } {
     let k: u64 = 0
+    if max_def == 0 && nv == count && pt != parquet.PhysicalType.FixedLenByteArray {
+        match pt {
+            .Boolean => {
+                if (count + 7) / 8 > raw.len() { fail page_err("truncated boolean page") }
+                col.begin_valid_rows(count)
+                for i in 0..count {
+                    let bit: u64 = (raw[i / 8].to_u64() >> (i % 8)) & 1
+                    col.push_prevalid_bool(bit == 1)
+                }
+                col.finish_prevalid_rows(count)
+                return
+            }
+            .Int32 => {
+                if count * 4 > raw.len() { fail page_err("truncated int32 page") }
+                col.begin_valid_rows(count)
+                if unsigned {
+                    for i in 0..count { col.push_prevalid_uint(std.bytes.load_u32_le(raw, i * 4).to_u64()) }
+                } else {
+                    for i in 0..count { col.push_prevalid_int(std.bytes.load_i32_le(raw, i * 4).to_i64()) }
+                }
+                col.finish_prevalid_rows(count)
+                return
+            }
+            .Int64 => {
+                if count * 8 > raw.len() { fail page_err("truncated int64 page") }
+                col.begin_valid_rows(count)
+                if unsigned {
+                    for i in 0..count { col.push_prevalid_uint(std.bytes.load_u64_le(raw, i * 8)) }
+                } else {
+                    for i in 0..count { col.push_prevalid_int(std.bytes.load_i64_le(raw, i * 8)) }
+                }
+                col.finish_prevalid_rows(count)
+                return
+            }
+            .Float => {
+                if count * 4 > raw.len() { fail page_err("truncated float page") }
+                col.begin_valid_rows(count)
+                for i in 0..count {
+                    let f: f32 = std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4))
+                    col.push_prevalid_double(f.to_f64())
+                }
+                col.finish_prevalid_rows(count)
+                return
+            }
+            .Double => {
+                if count * 8 > raw.len() { fail page_err("truncated double page") }
+                col.begin_valid_rows(count)
+                for i in 0..count {
+                    col.push_prevalid_double(std.f64.from_bits(std.bytes.load_u64_le(raw, i * 8)))
+                }
+                col.finish_prevalid_rows(count)
+                return
+            }
+            _ => {}
+        }
+    }
     match pt {
         .Boolean => {
             if (count + 7) / 8 > raw.len() {
@@ -825,6 +948,106 @@ priv fn decode_plain_into(
     }
 }
 
+/// Fused RLE_DICTIONARY -> Column texts for the all-valid text fast path
+/// (avoids materializing a codes vector then a second pass).
+priv fn decode_dict_text_into(raw_vals: [u8], count: u64, dict: PDict, mut col: bd.types.Column) fails { bd.types.DbError } {
+    if raw_vals.len() < 1 {
+        fail page_err("empty dictionary code stream")
+    }
+    let ntext = dict.texts.len()
+    col.begin_valid_rows(count)
+    let bit_width: u64 = raw_vals[0].to_u64()
+    if bit_width > 32 {
+        fail page_err("unsupported RLE bit width $bit_width")
+    }
+    if bit_width == 0 {
+        if ntext == 0 && count > 0 { fail page_err("dictionary code out of range") }
+        if count > 0 {
+            let t = dict.texts[0].clone()
+            for _ in 0..count { col.push_prevalid_text(t.clone()) }
+            col.finish_prevalid_rows(count)
+        }
+        return
+    }
+    let src: [u8] = raw_vals[1..raw_vals.len()]
+    let mask: u64 = (1u64 << bit_width) - 1
+    let byte_w: u64 = (bit_width + 7) / 8
+    let pos: u64 = 0
+    let done: u64 = 0
+    while done < count {
+        let (hdr, p2) = read_uleb128(src, pos)?
+        pos = p2
+        if (hdr & 1) == 0 {
+            let run: u64 = hdr >> 1
+            if pos + byte_w > src.len() {
+                fail page_err("truncated RLE run value")
+            }
+            let code: u64 = read_le_val(src, pos, byte_w) & mask
+            pos += byte_w
+            if code >= ntext { fail page_err("dictionary code out of range") }
+            let take: u64 = if run < count - done { run } else { count - done }
+            let t = dict.texts[code].clone()
+            for _ in 0..take { col.push_prevalid_text(t.clone()) }
+            done += take
+        } else {
+            let groups: u64 = hdr >> 1
+            let nbits: u64 = groups * bit_width
+            if pos + nbits > src.len() {
+                fail page_err("truncated bit-packed run")
+            }
+            let n: u64 = groups * 8
+            let take: u64 = if n < count - done { n } else { count - done }
+            if bit_width == 1 || bit_width == 2 {
+                // One byte holds 8 or 4 codes; unpack straight into texts.
+                let per_byte: u64 = if bit_width == 1 { 8 } else { 4 }
+                let all_codes = ntext >= (if bit_width == 1 { 2 } else { 4 })
+                let bi: u64 = 0
+                let left: u64 = take
+                while left > 0 {
+                    let bu: u64 = src[pos + bi].to_u64()
+                    bi += 1
+                    let m: u64 = if left < per_byte { left } else { per_byte }
+                    if bit_width == 1 && all_codes {
+                        for j in 0..m {
+                            let code: u64 = (bu >> j) & 1
+                            col.push_prevalid_text(dict.texts[code].clone())
+                        }
+                    } else {
+                        for j in 0..m {
+                            let code: u64 = if bit_width == 1 { (bu >> j) & 1 } else { (bu >> (j * 2)) & 3 }
+                            if code >= ntext { fail page_err("dictionary code out of range") }
+                            col.push_prevalid_text(dict.texts[code].clone())
+                        }
+                    }
+                    left -= m
+                }
+                pos += nbits
+                done += take
+                continue
+            }
+            let end: u64 = pos + nbits
+            let p: u64 = pos
+            let buf: u64 = 0
+            let avail: u64 = 0
+            for _ in 0..take {
+                while avail < bit_width && p < end {
+                    buf |= src[p].to_u64() << avail
+                    p += 1
+                    avail += 8
+                }
+                let code: u64 = buf & mask
+                buf >>= bit_width
+                avail -= bit_width
+                if code >= ntext { fail page_err("dictionary code out of range") }
+                col.push_prevalid_text(dict.texts[code].clone())
+            }
+            pos += nbits
+            done += take
+        }
+    }
+    col.finish_prevalid_rows(count)
+}
+
 /// Dictionary-encoded data page straight into typed column vectors.
 priv fn decode_dict_into(
     raw_vals: [u8],
@@ -840,6 +1063,36 @@ priv fn decode_dict_into(
     let bw: u64 = raw_vals[0].to_u64()
     let codes = decode_rle(raw_vals[1..raw_vals.len()], bw, count)?
     let k: u64 = 0
+    if max_def == 0 && nv == count && dict.kind >= 1 && dict.kind <= 4 {
+        col.begin_valid_rows(nv)
+        if dict.kind == 1 {
+            for i in 0..nv {
+                let code: u64 = codes[i].to_u64()
+                if code >= dict.bools.len() { fail page_err("dictionary code out of range") }
+                col.push_prevalid_bool(dict.bools[code])
+            }
+        } else if dict.kind == 2 {
+            for i in 0..nv {
+                let code: u64 = codes[i].to_u64()
+                if code >= dict.ints.len() { fail page_err("dictionary code out of range") }
+                col.push_prevalid_int(dict.ints[code])
+            }
+        } else if dict.kind == 3 {
+            for i in 0..nv {
+                let code: u64 = codes[i].to_u64()
+                if code >= dict.uints.len() { fail page_err("dictionary code out of range") }
+                col.push_prevalid_uint(dict.uints[code])
+            }
+        } else {
+            for i in 0..nv {
+                let code: u64 = codes[i].to_u64()
+                if code >= dict.floats.len() { fail page_err("dictionary code out of range") }
+                col.push_prevalid_double(dict.floats[code])
+            }
+        }
+        col.finish_prevalid_rows(nv)
+        return
+    }
     if dict.kind == 1 {
         for i in 0..nv {
             if max_def > 0 && defs[i] == 0 {

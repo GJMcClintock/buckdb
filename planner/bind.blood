@@ -50,6 +50,11 @@ pub fn plan_sql(sql: str, catalog: bd.types.Catalog) -> Vec<Statement> needs { s
 }
 
 pub fn plan_stmt(stmt: bd.parser.Stmt, catalog: bd.types.Catalog) -> Statement needs { std.sys.Fs } fails { bd.types.DbError } {
+    let raw = plan_stmt_raw(stmt, catalog)?
+    prune_stmt(move raw)
+}
+
+priv fn plan_stmt_raw(stmt: bd.parser.Stmt, catalog: bd.types.Catalog) -> Statement needs { std.sys.Fs } fails { bd.types.DbError } {
     let ctx = Ctx.top()
     match stmt {
         .Query(q) => {
@@ -468,6 +473,396 @@ priv fn insert_mapping(table: str, schema: bd.types.Schema, columns: Vec<str>) -
         }
     }
     assigned
+}
+
+// ---------------------------------------------------------------------------
+// Projection pushdown: compute the leaf columns each ScanFile needs.
+// `need_out[i]` marks columns of a Rel's output used by its parent; every
+// expression Exec evaluates is scanned too, so pruned columns are never read.
+// `OuterRef`s directly inside a rel refer to the enclosing query's row and are
+// returned for the caller to mark on its own input columns.
+
+priv fn need_all(n: u64) -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(true) }
+    out
+}
+
+priv fn need_none(n: u64) -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(false) }
+    out
+}
+
+priv fn need_part(need: Vec<bool>, start: u64, n: u64) -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n {
+        let k = start + i
+        if k < need.len() { out.push(need[k]) } else { out.push(false) }
+    }
+    out
+}
+
+priv fn need_mark(mut need: Vec<bool>, i: u64) {
+    if i >= need.len() {
+        while need.len() <= i { need.push(false) }
+    }
+    need[i] = true
+}
+
+priv fn need_merge(mut dst: Vec<bool>, src: Vec<bool>) {
+    for i in 0..src.len() {
+        if src[i] { need_mark(mut dst, i) }
+    }
+}
+
+priv fn prune_bound(b: FrameBound, mut need: Vec<bool>, mut outer: Vec<bool>) -> FrameBound {
+    let off: Option<bd.plan.Expr> = match b.offset {
+        .Some(e) => .Some(prune_expr(e, mut need, mut outer)),
+        .None => .None
+    }
+    FrameBound { kind: b.kind, offset: off }
+}
+
+priv fn prune_frame(f: WindowFrame, mut need: Vec<bool>, mut outer: Vec<bool>) -> WindowFrame {
+    WindowFrame {
+        mode: f.mode
+        start: prune_bound(f.start, mut need, mut outer)
+        end: prune_bound(f.end, mut need, mut outer)
+    }
+}
+
+/// Mark free columns into `need`, outer refs into `outer`, and prune subquery rels.
+priv fn prune_expr(e: bd.plan.Expr, mut need: Vec<bool>, mut outer: Vec<bool>) -> bd.plan.Expr {
+    let ty = e.ty.clone()
+    match e.kind {
+        .Column(i) => {
+            need_mark(mut need, i)
+            bd.plan.Expr { kind: .Column(i), ty: ty }
+        }
+        .Literal(v) => bd.plan.Expr { kind: .Literal(v.clone()), ty: ty },
+        .Unary { op, arg } => bd.plan.Expr {
+            kind: .Unary { op: op, arg: Box.new(prune_expr(arg.view().to_owned(), mut need, mut outer)) }
+            ty: ty
+        },
+        .Binary { op, left, right } => bd.plan.Expr {
+            kind: .Binary {
+                op: op
+                left: Box.new(prune_expr(left.view().to_owned(), mut need, mut outer))
+                right: Box.new(prune_expr(right.view().to_owned(), mut need, mut outer))
+            }
+            ty: ty
+        },
+        .Func { name, args } => {
+            let out_args: Vec<bd.plan.Expr> = Vec.with_capacity(args.len())
+            for i in 0..args.len() {
+                out_args.push(prune_expr(args[i].clone(), mut need, mut outer))
+            }
+            bd.plan.Expr { kind: .Func { name: name.clone(), args: out_args }, ty: ty }
+        },
+        .Cast { arg, ty: cty, try_ } => bd.plan.Expr {
+            kind: .Cast { arg: Box.new(prune_expr(arg.view().to_owned(), mut need, mut outer)), ty: cty.clone(), try_: try_ }
+            ty: ty
+        },
+        .Case { whens, else_ } => {
+            let out_w: Vec<(bd.plan.Expr, bd.plan.Expr)> = Vec.with_capacity(whens.len())
+            for i in 0..whens.len() {
+                let c = prune_expr(whens[i].0.clone(), mut need, mut outer)
+                let v = prune_expr(whens[i].1.clone(), mut need, mut outer)
+                out_w.push((c, v))
+            }
+            let out_e: Option<Box<bd.plan.Expr>> = .None
+            if else_ is .Some(ee) {
+                out_e = .Some(Box.new(prune_expr(ee.view().to_owned(), mut need, mut outer)))
+            }
+            bd.plan.Expr { kind: .Case { whens: out_w, else_: out_e }, ty: ty }
+        },
+        .IsNull { arg, negated } => bd.plan.Expr {
+            kind: .IsNull { arg: Box.new(prune_expr(arg.view().to_owned(), mut need, mut outer)), negated: negated }
+            ty: ty
+        },
+        .InList { arg, list, negated } => {
+            let out_l: Vec<bd.plan.Expr> = Vec.with_capacity(list.len())
+            for i in 0..list.len() {
+                out_l.push(prune_expr(list[i].clone(), mut need, mut outer))
+            }
+            let a2 = prune_expr(arg.view().to_owned(), mut need, mut outer)
+            bd.plan.Expr { kind: .InList { arg: Box.new(a2), list: out_l, negated: negated }, ty: ty }
+        },
+        .Like { arg, pattern, negated, ilike } => bd.plan.Expr {
+            kind: .Like {
+                arg: Box.new(prune_expr(arg.view().to_owned(), mut need, mut outer))
+                pattern: Box.new(prune_expr(pattern.view().to_owned(), mut need, mut outer))
+                negated: negated
+                ilike: ilike
+            }
+            ty: ty
+        },
+        .ScalarSubquery { rel } => {
+            let inner_need: Vec<bool> = [true]
+            let (nr, reqs) = prune_rel(rel.view().to_owned(), inner_need)
+            need_merge(mut need, reqs)
+            bd.plan.Expr { kind: .ScalarSubquery { rel: Box.new(nr) }, ty: ty }
+        },
+        .InSubquery { arg, rel, negated } => {
+            let a2 = prune_expr(arg.view().to_owned(), mut need, mut outer)
+            let inner_need: Vec<bool> = [true]
+            let (nr, reqs) = prune_rel(rel.view().to_owned(), inner_need)
+            need_merge(mut need, reqs)
+            bd.plan.Expr { kind: .InSubquery { arg: Box.new(a2), rel: Box.new(nr), negated: negated }, ty: ty }
+        },
+        .Exists { rel, negated } => {
+            let inner_need = need_none(rel.view().schema.len())
+            let (nr, reqs) = prune_rel(rel.view().to_owned(), inner_need)
+            need_merge(mut need, reqs)
+            bd.plan.Expr { kind: .Exists { rel: Box.new(nr), negated: negated }, ty: ty }
+        },
+        .OuterRef(i) => {
+            need_mark(mut outer, i)
+            bd.plan.Expr { kind: .OuterRef(i), ty: ty }
+        },
+        .WindowRef(i) => bd.plan.Expr { kind: .WindowRef(i), ty: ty }
+    }
+}
+
+/// Returns the pruned rel plus the enclosing-row columns its direct OuterRefs need.
+priv fn prune_rel(rel: bd.plan.Rel, need_out: Vec<bool>) -> (bd.plan.Rel, Vec<bool>) {
+    let schema = rel.schema.clone()
+    let outer: Vec<bool> = Vec.new()
+    let node: Node = match rel.node {
+        .Scan { table } => Node.Scan { table: table.clone() },
+        .ScanFile { path, format, cols: _ } => {
+            let w = need_part(need_out, 0, schema.len())
+            let cols: Vec<u64> = Vec.with_capacity(schema.len())
+            for i in 0..w.len() {
+                if w[i] { cols.push(i) }
+            }
+            Node.ScanFile { path: path.clone(), format: format, cols: .Some(cols) }
+        },
+        .TableFunction { name, args, inclusive } => {
+            let no_need: Vec<bool> = Vec.new()
+            let out_args: Vec<bd.plan.Expr> = Vec.with_capacity(args.len())
+            for i in 0..args.len() {
+                out_args.push(prune_expr(args[i].clone(), mut no_need, mut outer))
+            }
+            Node.TableFunction { name: name.clone(), args: out_args, inclusive: inclusive }
+        },
+        .Values { rows } => {
+            let out_rows: Vec<Vec<bd.plan.Expr>> = Vec.with_capacity(rows.len())
+            for r in 0..rows.len() {
+                let no_need: Vec<bool> = Vec.new()
+                let row: Vec<bd.plan.Expr> = Vec.with_capacity(rows[r].len())
+                for c in 0..rows[r].len() {
+                    row.push(prune_expr(rows[r][c].clone(), mut no_need, mut outer))
+                }
+                out_rows.push(move row)
+            }
+            Node.Values { rows: out_rows }
+        },
+        .Filter { input, predicate } => {
+            let iw = input.view().schema.len()
+            let need_in = need_part(need_out, 0, iw)
+            let np = prune_expr(predicate, mut need_in, mut outer)
+            let (ni, reqs) = prune_rel(input.view().to_owned(), need_in)
+            need_merge(mut outer, reqs)
+            Node.Filter { input: Box.new(ni), predicate: np }
+        },
+        .Project { input, exprs } => {
+            let iw = input.view().schema.len()
+            let need_in = need_none(iw)
+            let out_exprs: Vec<bd.plan.Expr> = Vec.with_capacity(exprs.len())
+            for j in 0..exprs.len() {
+                out_exprs.push(prune_expr(exprs[j].clone(), mut need_in, mut outer))
+            }
+            let (ni, reqs) = prune_rel(input.view().to_owned(), need_in)
+            need_merge(mut outer, reqs)
+            Node.Project { input: Box.new(ni), exprs: out_exprs }
+        },
+        .Unnest { input, lists } => {
+            let iw = input.view().schema.len()
+            let need_in = need_part(need_out, 0, iw)
+            let out_lists: Vec<bd.plan.Expr> = Vec.with_capacity(lists.len())
+            for j in 0..lists.len() {
+                out_lists.push(prune_expr(lists[j].clone(), mut need_in, mut outer))
+            }
+            let (ni, reqs) = prune_rel(input.view().to_owned(), need_in)
+            need_merge(mut outer, reqs)
+            Node.Unnest { input: Box.new(ni), lists: out_lists }
+        },
+        .Aggregate { input, groups, aggs } => {
+            let iw = input.view().schema.len()
+            let need_in = need_none(iw)
+            let out_groups: Vec<bd.plan.Expr> = Vec.with_capacity(groups.len())
+            for k in 0..groups.len() {
+                out_groups.push(prune_expr(groups[k].clone(), mut need_in, mut outer))
+            }
+            let out_aggs: Vec<AggCall> = Vec.with_capacity(aggs.len())
+            for a in 0..aggs.len() {
+                let ac = aggs[a].clone()
+                let arg: Option<bd.plan.Expr> = match ac.arg {
+                    .Some(ae) => .Some(prune_expr(ae, mut need_in, mut outer)),
+                    .None => .None
+                }
+                let arg2: Option<bd.plan.Expr> = match ac.arg2 {
+                    .Some(ae) => .Some(prune_expr(ae, mut need_in, mut outer)),
+                    .None => .None
+                }
+                let filter: Option<bd.plan.Expr> = match ac.filter {
+                    .Some(fe) => .Some(prune_expr(fe, mut need_in, mut outer)),
+                    .None => .None
+                }
+                out_aggs.push(AggCall {
+                    kind: ac.kind
+                    arg: arg
+                    arg2: arg2
+                    distinct: ac.distinct
+                    filter: filter
+                    ty: ac.ty.clone()
+                    name: ac.name.clone()
+                })
+            }
+            let (ni, reqs) = prune_rel(input.view().to_owned(), need_in)
+            need_merge(mut outer, reqs)
+            Node.Aggregate { input: Box.new(ni), groups: out_groups, aggs: out_aggs }
+        },
+        .Join { left, right, kind, on } => {
+            let lw = left.view().schema.len()
+            let rw = right.view().schema.len()
+            let need_comb = need_part(need_out, 0, lw + rw)
+            let out_on: Option<bd.plan.Expr> = match on {
+                .Some(oe) => .Some(prune_expr(oe, mut need_comb, mut outer)),
+                .None => .None
+            }
+            let need_l = need_part(need_comb, 0, lw)
+            let need_r = need_part(need_comb, lw, rw)
+            let (nl, lreqs) = prune_rel(left.view().to_owned(), need_l)
+            let (nr, rreqs) = prune_rel(right.view().to_owned(), need_r)
+            need_merge(mut outer, lreqs)
+            need_merge(mut outer, rreqs)
+            Node.Join { left: Box.new(nl), right: Box.new(nr), kind: kind, on: out_on }
+        },
+        .Order { input, keys } => {
+            let iw = input.view().schema.len()
+            let need_in = need_part(need_out, 0, iw)
+            let out_keys: Vec<OrderKey> = Vec.with_capacity(keys.len())
+            for k in 0..keys.len() {
+                let ok = keys[k].clone()
+                out_keys.push(OrderKey {
+                    expr: prune_expr(ok.expr, mut need_in, mut outer)
+                    desc: ok.desc
+                    nulls_first: ok.nulls_first
+                })
+            }
+            let (ni, reqs) = prune_rel(input.view().to_owned(), need_in)
+            need_merge(mut outer, reqs)
+            Node.Order { input: Box.new(ni), keys: out_keys }
+        },
+        .Limit { input, limit, offset } => {
+            let iw = input.view().schema.len()
+            let need_in = need_part(need_out, 0, iw)
+            let no_need: Vec<bool> = Vec.new()
+            let out_lim: Option<bd.plan.Expr> = match limit {
+                .Some(e) => .Some(prune_expr(e, mut no_need, mut outer)),
+                .None => .None
+            }
+            let no_need2: Vec<bool> = Vec.new()
+            let out_off: Option<bd.plan.Expr> = match offset {
+                .Some(e) => .Some(prune_expr(e, mut no_need2, mut outer)),
+                .None => .None
+            }
+            let (ni, reqs) = prune_rel(input.view().to_owned(), need_in)
+            need_merge(mut outer, reqs)
+            Node.Limit { input: Box.new(ni), limit: out_lim, offset: out_off }
+        },
+        .Distinct { input } => {
+            let iw = input.view().schema.len()
+            let (ni, reqs) = prune_rel(input.view().to_owned(), need_all(iw))
+            need_merge(mut outer, reqs)
+            Node.Distinct { input: Box.new(ni) }
+        },
+        .SetOp { left, right, kind } => {
+            let lw = left.view().schema.len()
+            let rw = right.view().schema.len()
+            let (nl, lreqs) = prune_rel(left.view().to_owned(), need_all(lw))
+            let (nr, rreqs) = prune_rel(right.view().to_owned(), need_all(rw))
+            need_merge(mut outer, lreqs)
+            need_merge(mut outer, rreqs)
+            Node.SetOp { left: Box.new(nl), right: Box.new(nr), kind: kind }
+        },
+        .Window { input, funcs } => {
+            let iw = input.view().schema.len()
+            let need_in = need_part(need_out, 0, iw)
+            let out_funcs: Vec<WindowCall> = Vec.with_capacity(funcs.len())
+            for fi in 0..funcs.len() {
+                let wc = funcs[fi].clone()
+                let out_args: Vec<bd.plan.Expr> = Vec.with_capacity(wc.args.len())
+                for j in 0..wc.args.len() {
+                    out_args.push(prune_expr(wc.args[j].clone(), mut need_in, mut outer))
+                }
+                let out_part: Vec<bd.plan.Expr> = Vec.with_capacity(wc.partition_by.len())
+                for j in 0..wc.partition_by.len() {
+                    out_part.push(prune_expr(wc.partition_by[j].clone(), mut need_in, mut outer))
+                }
+                let out_ord: Vec<OrderKey> = Vec.with_capacity(wc.order_by.len())
+                for j in 0..wc.order_by.len() {
+                    let ok = wc.order_by[j].clone()
+                    out_ord.push(OrderKey {
+                        expr: prune_expr(ok.expr, mut need_in, mut outer)
+                        desc: ok.desc
+                        nulls_first: ok.nulls_first
+                    })
+                }
+                let out_frame: Option<WindowFrame> = match wc.frame {
+                    .Some(fr) => .Some(prune_frame(fr, mut need_in, mut outer)),
+                    .None => .None
+                }
+                out_funcs.push(WindowCall {
+                    name: wc.name.clone()
+                    args: out_args
+                    star: wc.star
+                    partition_by: out_part
+                    order_by: out_ord
+                    frame: out_frame
+                    ty: wc.ty.clone()
+                })
+            }
+            let (ni, reqs) = prune_rel(input.view().to_owned(), need_in)
+            need_merge(mut outer, reqs)
+            Node.Window { input: Box.new(ni), funcs: out_funcs }
+        },
+        .Empty => Node.Empty
+    }
+    (Rel { schema: schema, node: node }, outer)
+}
+
+priv fn prune_query_rel(rel: Rel) -> Rel {
+    let n = rel.schema.len()
+    let (r, _outer) = prune_rel(rel, need_all(n))
+    r
+}
+
+priv fn prune_stmt(move stmt: Statement) -> Statement {
+    match stmt {
+        .Query(rel) => Statement.Query(prune_query_rel(rel)),
+        .CreateTableAs { name, query, if_not_exists, or_replace } => Statement.CreateTableAs {
+            name: name.clone()
+            query: prune_query_rel(query)
+            if_not_exists: if_not_exists
+            or_replace: or_replace
+        },
+        .Insert { table, source, returning } => Statement.Insert {
+            table: table.clone()
+            source: prune_query_rel(source)
+            returning: returning
+        },
+        .Copy { query, path, format, header } => Statement.Copy {
+            query: prune_query_rel(query)
+            path: path.clone()
+            format: format
+            header: header
+        },
+        other => other
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1167,7 +1562,7 @@ priv fn bind_table_ref(r: bd.parser.TableRef, catalog: bd.types.Catalog, ctx: Ct
                 }
                 sch = bd.types.Schema { fields: rfields }
             }
-            let rel = Rel { schema: sch.clone(), node: Node.ScanFile { path: path.clone(), format: fmt } }
+            let rel = Rel { schema: sch.clone(), node: Node.ScanFile { path: path.clone(), format: fmt, cols: .None } }
             let al: str = match alias { .Some(a) => a.clone(), .None => nm.clone() }
             let sc = single_scope(al, sch)
             FromRes { rel: rel, scope: sc }

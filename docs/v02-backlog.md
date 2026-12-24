@@ -163,3 +163,48 @@ bloodduck  q6_group_by      0.250        171.7       6
   filter/project still copy rows via `Column.get`/`push_value`. A planner-side projection column
   list on `ScanFile` (or streaming row groups) would remove the exec-side mask heuristic and cut
   q6_group_by further.
+
+## 2026-12-24 — projection pushdown, streaming aggregates, parquet encoding/edge fixes
+
+- Planner projection pushdown: `ScanFile` now carries `cols: Option<Vec<u64>>` (None = all,
+  `Some([])` = count(*)); `plan_stmt` runs a full-tree `prune_stmt`/`prune_rel`/`prune_expr` pass
+  covering scans, filters, projections, joins (ON + left/right needs), set ops, aggregate
+  groups/args/filters, windows (args/partition/order/frame), unnest, order/limit, distinct,
+  values/table functions, scalar/IN/EXISTS subqueries, CTE/view-bound rels, direct and nested
+  `OuterRef`s, CTAS, `INSERT ... SELECT`, and `COPY (query)`. Exec uses `cols` first and keeps the
+  old mask only as a fallback for hand-built/legacy plans (CSV ignores `cols` and still reads all).
+- Streaming row-group aggregate path: `storage.ParquetSource` opens footer/schema once and
+  `read_group(rg, want)` decodes one row group; `exec.run_aggregate` streams
+  `ScanFile -> Filter/Project -> Aggregate` row group by row group into shared aggregate state;
+  complex plans (joins/windows/set ops/etc.) keep the full-materialization fallback. `copy_cols_to`
+  and `Column.slice` now skip pruned empty columns.
+- Decode fast paths: all-valid PLAIN int32/int64/float/double/bool and all-valid dictionary
+  text/numeric pages bulk-mark valid rows and push typed values without per-row validity checks
+  (`Column.begin_valid_rows`/`push_prevalid_*`); dictionary text bit widths 1/2 unpack a byte at a
+  time. No semantic change for null-containing pages (old path).
+- Parquet gaps closed: DELTA_LENGTH_BYTE_ARRAY (6) and DELTA_BYTE_ARRAY (7) decoders (shared
+  delta-int decoder; DELTA_BYTE_ARRAY prefix/suffix reconstruction validates UTF-8); zero-size
+  dictionary/data pages accepted (no `comp == 0 || uncomp == 0` rejection); zero-row PyArrow chunks
+  with `total_compressed_size == 0` return empty span; logicalType-only TIME parsed via a raw
+  footer schema scan (millis converted to micros; TIME(NANOS) clean NotImplemented). Verified
+  against DuckDB 1.4.0 + pyarrow fixtures: DuckDB v2 strings (enc 6), PyArrow DELTA_LENGTH and
+  DELTA_BYTE_ARRAY (with nulls, 20k rows, 0 mismatches), all-null dict/nodict, zero-row, pa_time.
+
+Bench (`tests/bench.py --skip-generate`, 3 runs, 2M rows):
+
+```
+engine     query           before (5d0df09)      after
+duckdb     q6               0.10-0.11s / 76.6MB  0.11s / 77.0-77.1MB
+bloodduck  q6               0.15-0.16s / 79.6MB  0.08-0.09s / 9.9-10.0MB
+duckdb     q6_group_by      0.11-0.12s / 84.7MB  0.11-0.12s / 83.7-85.5MB
+bloodduck  q6_group_by      0.24-0.26s / 171MB   0.12s / 15.1-15.2MB
+```
+
+q6 value unchanged (`956666.8276300031`); q6_group_by still 6 rows matching DuckDB. Gates:
+`blood check` ok; `blood test` 401 pass / 11 bux link refusals; parity 128/128; parity_v02
+139/140 (known DuckDB-order-flaky `fn_agg_string_agg`); robustness 130/130.
+
+Still open: streaming only covers direct Filter/Project chains into Aggregate (LIMIT/ORDER/joins/
+windows still materialize); CSV scans still read whole files; pushdown skips Update/Delete/Returning
+expression subqueries; no late-materialization selection vectors (a row group's projected columns
+are still fully decoded, just faster); TIME(NANOS) and logicalType-only non-TIME types unsupported.

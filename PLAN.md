@@ -96,9 +96,19 @@ extensions only help once planner/exec know them; performance work after the par
   (only DuckDB-order-flaky fn_agg_string_agg / rollup_having_sum), robustness 130/130.
   Four reviewer-gated fix rounds (docs/review-findings-4.md, docs/review-findings-5.md + delta rounds).
 - 2026-12-24: perf rewrite (5d0df09) — typed Column page decode, footer-only metadata,
-  projected scan, column mask, typed compare filter: bench 2M rows q6 2.04s/920MB ->
-  0.16s/80MB (duckdb 0.11s/76MB), q6_group_by 2.05s/925MB -> 0.26s/171MB (duckdb 0.12s/85MB);
+  projected scan, column mask, typed compare filter: bench 2M rows q6 2.04s/920MB -> 0.16s/80MB (duckdb 0.11s/76MB), q6_group_by 2.05s/925MB -> 0.26s/171MB (duckdb 0.12s/85MB);
   reviewer APPROVE. Still open: streaming row-group pipeline, planner projection pushdown,
   DELTA_LENGTH_BYTE_ARRAY / DELTA_BYTE_ARRAY decoding.
+- 2026-12-24: projection pushdown (`ScanFile.cols`, whole-plan needs incl. joins/subqueries/CTEs/
+  set ops/windows/grouping sets/ORDER/HAVING/QUALIFY/DISTINCT/CASE/OuterRefs/CTAS/INSERT-SELECT/
+  COPY/views) + streaming row-group ScanFile->Filter/Project->Aggregate pipeline + fused all-valid
+  dict/plain decode fast paths + Parquet DELTA_LENGTH_BYTE_ARRAY/DELTA_BYTE_ARRAY, zero-size
+  dictionary pages, zero-row chunks, logicalType-only TIME. Bench 3 runs: duckdb q6 0.11s/77MB,
+  bloodduck q6 0.08-0.09s/10MB; duckdb q6_group_by 0.11-0.12s/84-85MB, bloodduck q6_group_by
+  0.12s/15MB; q6 value 956666.8276300031, group_by 6 rows match duckdb. Gates: check ok, tests
+  401 pass + 11 refusals, parity 128/128, v02 139/140 (known flaky string_agg), robustness
+  130/130. Remaining: streaming limited to direct Filter/Project->Aggregate, no CSV streaming,
+  no selection-vector late materialization, Update/Delete/Returning pushdown not traversed,
+  TIME(NANOS)/logicalType-only non-TIME types.
 - Test counts now: types 43, parser 79, planner 61, exec 77, functions 78, storage 36, cli 10,
   bux_backend 17, bux VM 11 (401 package tests).
