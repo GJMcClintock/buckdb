@@ -92,3 +92,13 @@ extensions only help once planner/exec know them; performance work after the par
 - 2026-12-23/24: Wave A plan-IR design written (docs/plan-v02-design.md); implementation next.
 - Test counts now: types 20, parser 57, functions 51, storage 33, planner 36, exec 31(+), cli 10.
 - v0.2 golden suite: tests/parity_v02.py (140 duckdb-verified cases; 19/140 baseline before Wave A).
+- 2026-12-24: v0.2 feature parity complete — parity.py 128/128, parity_v02.py 138-140/140
+  (only DuckDB-order-flaky fn_agg_string_agg / rollup_having_sum), robustness 130/130.
+  Four reviewer-gated fix rounds (docs/review-findings-4.md, docs/review-findings-5.md + delta rounds).
+- 2026-12-24: perf rewrite (5d0df09) — typed Column page decode, footer-only metadata,
+  projected scan, column mask, typed compare filter: bench 2M rows q6 2.04s/920MB ->
+  0.16s/80MB (duckdb 0.11s/76MB), q6_group_by 2.05s/925MB -> 0.26s/171MB (duckdb 0.12s/85MB);
+  reviewer APPROVE. Still open: streaming row-group pipeline, planner projection pushdown,
+  DELTA_LENGTH_BYTE_ARRAY / DELTA_BYTE_ARRAY decoding.
+- Test counts now: types 43, parser 79, planner 61, exec 77, functions 78, storage 36, cli 10,
+  bux_backend 17, bux VM 11 (401 package tests).
