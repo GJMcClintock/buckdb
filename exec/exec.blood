@@ -516,16 +516,101 @@ priv fn format_timestamp_x(micros: i64) -> str {
     "${bd.types.format_date(days)} ${format_time_x(t)}"
 }
 
+priv fn is_composite_type(t: bd.types.LogicalType) -> bool {
+    match t {
+        .Struct(_) | .List(_) | .Map(_, _) => true,
+        _ => false
+    }
+}
+
+/// Match target struct field names to the source's declared casing so composite
+/// casts are case-insensitive regardless of the source/target field spelling.
+priv fn align_target_fields(from_ty: bd.types.LogicalType, ty: bd.types.LogicalType) -> bd.types.LogicalType {
+    match (from_ty.clone(), ty.clone()) {
+        (.Struct(sfs), .Struct(tfs)) => {
+            let out: Vec<bd.types.Field> = Vec.new()
+            for i in 0..tfs.len() {
+                let nm = tfs[i].name.clone()
+                let fty = tfs[i].ty.clone()
+                for j in 0..sfs.len() {
+                    if lower_ascii(sfs[j].name) == lower_ascii(tfs[i].name) {
+                        nm = sfs[j].name.clone()
+                        fty = align_target_fields(sfs[j].ty.clone(), tfs[i].ty.clone())
+                        break
+                    }
+                }
+                out.push(bd.types.Field.new(nm, fty))
+            }
+            .Struct(move out)
+        }
+        (.List(fe), .List(te)) => .List(Box.new(align_target_fields(fe.get(), te.get()))),
+        (.Map(fk, fv), .Map(tk, tv)) => .Map(Box.new(align_target_fields(fk.get(), tk.get())), Box.new(align_target_fields(fv.get(), tv.get()))),
+        _ => ty.clone()
+    }
+}
+
+priv fn duck_int_cast_name(ty: bd.types.LogicalType) -> str {
+    match ty {
+        .TinyInt => "INT8",
+        .SmallInt => "INT16",
+        .Integer => "INT32",
+        .BigInt => "INT64",
+        .HugeInt => "INT128",
+        .UTinyInt => "UINT8",
+        .USmallInt => "UINT16",
+        .UInteger => "UINT32",
+        .UBigInt => "UINT64",
+        _ => "INT32"
+    }
+}
+
+priv fn decimal_result_checked(value: i64, ty: bd.types.LogicalType, what: str) -> i64 fails { bd.types.DbError } {
+    match ty {
+        .Decimal { width, .. } => {
+            if width <= 18 {
+                let lim = bd.types.pow10_i64(width)
+                if value >= lim || value <= -lim {
+                    fail bd.types.DbError.new(.OutOfRange, "Overflow in ${what} of ${ty.name()} (${value})")
+                }
+            }
+        }
+        _ => {}
+    }
+    value
+}
+
 priv fn cast_value_from(v: bd.types.Value, from_ty: bd.types.LogicalType, ty: bd.types.LogicalType) -> bd.types.Value fails { bd.types.DbError } {
     if v is .Null { return .Null }
     if from_ty == ty { return v.clone() }
+    if is_composite_type(from_ty) || is_composite_type(ty) {
+        let aligned = align_target_fields(from_ty.clone(), ty.clone())
+        return bd.types.Value.cast_composite(v, from_ty, aligned)?
+    }
     match from_ty.clone() {
         .Enum { labels, .. } => {
-            if v is .Int(x) && (ty is .Varchar || ty is .Uuid) {
-                if x >= 0 && x.to_u64() < labels.len() {
-                    return .Text(labels[x.to_u64()].clone())
+            let lab = match v {
+                .Int(x) => {
+                    if x >= 0 && x.to_u64() < labels.len() {
+                        labels[x.to_u64()].clone()
+                    } else {
+                        std.text.show(x)
+                    }
                 }
-                return .Text(std.text.show(x))
+                .Text(s) => s.clone(),
+                _ => v.format(bd.types.LogicalType.Varchar)
+            }
+            if ty is .Varchar || ty is .Uuid {
+                return .Text(lab)
+            }
+            // DuckDB casts an ENUM through its string label for every other target.
+            match try cast_value(.Text(lab.clone()), ty.clone()) {
+                .Ok(cv) => return cv,
+                .Err(e) => {
+                    if ty.is_integer() {
+                        fail bd.types.DbError.new(.Conversion, "Could not convert string '${lab}' to ${duck_int_cast_name(ty)}")
+                    }
+                    fail e
+                }
             }
         }
         _ => {}
@@ -637,7 +722,8 @@ priv fn eval_arith(op: bd.parser.BinaryOp, a: bd.types.Value, b: bd.types.Value,
                 let rb = dec_rescale(vb, sb, sc)?
                 if rb == 0 { return .Null }
                 if ra == std.i64.MIN && rb == -1 { fail overflow_err("division") }
-                return .Decimal { value: ra % rb, scale: sc }
+                let rem = ra % rb
+                return .Decimal { value: decimal_result_checked(rem, res_ty, "modulo")?, scale: sc }
             }
             if a is .HugeInt || b is .HugeInt || res_ty is .HugeInt {
                 if is_zero_val(b) { return .Null }
@@ -668,13 +754,14 @@ priv fn eval_arith(op: bd.parser.BinaryOp, a: bd.types.Value, b: bd.types.Value,
                 if op is .Mul {
                     let r = imul(va, vb)?
                     let sc = sa + sb
-                    return .Decimal { value: r, scale: sc }
+                    return .Decimal { value: decimal_result_checked(r, res_ty, "multiplication")?, scale: sc }
                 }
                 let sc = if sa > sb { sa } else { sb }
                 let ra = dec_rescale(va, sa, sc)?
                 let rb = dec_rescale(vb, sb, sc)?
                 let r = if op is .Add { iadd(ra, rb)? } else { isub(ra, rb)? }
-                return .Decimal { value: r, scale: sc }
+                let what = if op is .Add { "addition" } else { "subtraction" }
+                return .Decimal { value: decimal_result_checked(r, res_ty, what)?, scale: sc }
             }
             if res_ty.is_float() || is_float_val(a) || is_float_val(b) || is_decimal_val(a) || is_decimal_val(b) || res_ty.is_decimal() {
                 let x = a.as_f64() ?? 0.0
@@ -2634,27 +2721,46 @@ priv fn run_rel_o(cat: bd.types.Catalog, rel: bd.plan.Rel, outer: [bd.types.Valu
         }
         .Filter { input, predicate } => run_filter(cat, schema, input, predicate, outer)?,
         .Project { input, exprs } => run_project(cat, schema, input, exprs, outer)?,
-        .Unnest { input, list } => {
+        .Unnest { input, lists } => {
             let (icols, inrows) = run_rel_o(cat, input.view(), outer)?
-            let out = bd.types.Column.new(schema.fields[0].ty.clone())
+            let out = new_cols(schema)
+            let n_in = input.view().schema.len()
+            let n_lists = lists.len()
             let total: u64 = 0
             let icol_ref: [bd.types.Column] = icols.view_of()
             for r in 0..inrows {
-                let lv = eval(cat, outer, list.clone(), icol_ref, r)?
-                match lv {
-                    .List(items) => {
-                        for it in items {
-                            out.push_value(it)?
-                            total += 1
+                let row_lists: Vec<Vec<bd.types.Value>> = Vec.with_capacity(n_lists)
+                let max_len: u64 = 0
+                for li in 0..n_lists {
+                    let lv = eval(cat, outer, lists[li].clone(), icol_ref, r)?
+                    match lv {
+                        .List(items) => {
+                            if items.len() > max_len { max_len = items.len() }
+                            row_lists.push(items)
+                        }
+                        .Null => {
+                            let empty: Vec<bd.types.Value> = Vec.new()
+                            row_lists.push(move empty)
+                        }
+                        _ => fail bd.types.DbError.new(.Binder, "UNNEST requires a list argument")
+                    }
+                }
+                for k in 0..max_len {
+                    for j in 0..n_in {
+                        out[j].push_value(icols[j].get(r))?
+                    }
+                    for li in 0..n_lists {
+                        let xs = row_lists[li].clone()
+                        if k < xs.len() {
+                            out[n_in + li].push_value(xs[k].clone())?
+                        } else {
+                            out[n_in + li].push_value(.Null)?
                         }
                     }
-                    .Null => {}
-                    _ => fail bd.types.DbError.new(.Binder, "UNNEST requires a list argument")
+                    total += 1
                 }
             }
-            let cols: Vec<bd.types.Column> = Vec.new()
-            cols.push(move out)
-            (cols, total)
+            (out, total)
         }
         .Aggregate { input, groups, aggs } => run_aggregate(cat, schema, input, groups, aggs, outer)?,
         .Join { left, right, kind, on } => run_join(cat, schema, left, right, kind, on, outer)?,
@@ -3069,6 +3175,13 @@ pub fn execute(mut catalog: bd.types.Catalog, stmt: bd.plan.Statement) -> bd.typ
             let nm = name.clone()
             if catalog.find_enum(nm) is .Some(_) {
                 fail bd.types.DbError.new(.Catalog, "Type with name \"${nm}\" already exists!")
+            }
+            for i in 0..labels.len() {
+                for j in (i + 1)..labels.len() {
+                    if labels[i] == labels[j] {
+                        fail bd.types.DbError.new(.InvalidInput, "Attempted to create ENUM type with duplicate value ${labels[i]}")
+                    }
+                }
             }
             catalog.add_enum(bd.types.EnumType.new(nm, labels))
             .Done

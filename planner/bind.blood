@@ -822,12 +822,12 @@ priv fn lower_using(lres: FromRes, rres: FromRes, kind: JoinKind, names: Vec<str
     for ki in 0..keys.len() {
         let le = bd.plan.Expr { kind: .Column(keys[ki].lk), ty: keys[ki].lty.clone() }
         let re = bd.plan.Expr { kind: .Column(lw + keys[ki].rk), ty: keys[ki].rty.clone() }
-        let eq = make_binary(.Eq, le, re)
+        let eq = make_binary(.Eq, le, re)?
         if !have_on {
             on_expr = eq
             have_on = true
         } else {
-            on_expr = make_binary(.And, on_expr, eq)
+            on_expr = make_binary(.And, on_expr, eq)?
         }
     }
     let jschema = combined_schema(lres.rel.schema.clone(), rres.rel.schema.clone())
@@ -1097,7 +1097,7 @@ priv fn bind_table_ref(r: bd.parser.TableRef, catalog: bd.types.Catalog, ctx: Ct
             let sc = single_scope(alias.clone(), rel.schema.clone())
             FromRes { rel: rel, scope: sc }
         }
-        .TableFunction { name, args, alias } => {
+        .TableFunction { name, args, alias, columns } => {
             let nm = lower_ascii(name)
             let is_csv = nm == "read_csv"
             let is_pq = nm == "read_parquet"
@@ -1121,8 +1121,9 @@ priv fn bind_table_ref(r: bd.parser.TableRef, catalog: bd.types.Catalog, ctx: Ct
                 if bound.len() < 1 || bound.len() > 3 {
                     fail bd.types.DbError.new(.Binder, "No function matches the given name and argument types '${nm}(${tys})'. You might need to add explicit type casts.")
                 }
+                let colname = if columns.len() > 0 { columns[0].clone() } else { nm.clone() }
                 let fields: Vec<bd.types.Field> = Vec.new()
-                fields.push(bd.types.Field.new(nm.clone(), .BigInt))
+                fields.push(bd.types.Field.new(colname, .BigInt))
                 let sch = bd.types.Schema { fields: fields }
                 let inclusive = nm == "generate_series"
                 let rel = Rel { schema: sch.clone(), node: Node.TableFunction { name: nm.clone(), args: bound, inclusive: inclusive } }
@@ -1157,6 +1158,14 @@ priv fn bind_table_ref(r: bd.parser.TableRef, catalog: bd.types.Catalog, ctx: Ct
             } else {
                 sch = bd.storage.parquet_schema(path.clone())?
                 fmt = .Parquet
+            }
+            if columns.len() > 0 {
+                let rfields: Vec<bd.types.Field> = Vec.new()
+                for i in 0..sch.fields.len() {
+                    let fnm = if i < columns.len() { columns[i].clone() } else { sch.fields[i].name.clone() }
+                    rfields.push(bd.types.Field.new(fnm, sch.fields[i].ty.clone()))
+                }
+                sch = bd.types.Schema { fields: rfields }
             }
             let rel = Rel { schema: sch.clone(), node: Node.ScanFile { path: path.clone(), format: fmt } }
             let al: str = match alias { .Some(a) => a.clone(), .None => nm.clone() }
@@ -1928,14 +1937,15 @@ pub fn bind_select(sel: bd.parser.Select, order_by: Vec<bd.parser.OrderItem>, ca
             let sch = mut_rel.schema.clone()
             mut_rel = Rel { schema: sch, node: Node.Filter { input: Box.new(mut_rel.clone()), predicate: hp } }
         }
-        // unnest(list) in the SELECT list: one output row per element.
-        let unnest_count: u64 = 0
+        // unnest(list) in the SELECT list: one output row per element; multiple
+        // unnests zip across the longest list, padding shorter/empty/NULL with NULL.
+        let unnest_idxs: Vec<u64> = []
         for ii in 0..items.len() {
             if items[ii].pre is .None {
                 match items[ii].ast.clone() {
                     .Some(ax) => match ax {
                         .Func { name, .. } => {
-                            if lower_ascii(name) == "unnest" { unnest_count += 1 }
+                            if lower_ascii(name) == "unnest" { unnest_idxs.push(ii) }
                         }
                         _ => {}
                     }
@@ -1943,54 +1953,82 @@ pub fn bind_select(sel: bd.parser.Select, order_by: Vec<bd.parser.OrderItem>, ca
                 }
             }
         }
-        if unnest_count > 1 {
-            fail bd.types.DbError.new(.NotImplemented, "multiple unnest expressions are not supported")
-        }
-        let handled_unnest = false
-        if unnest_count == 1 && items.len() == 1 {
-            let ax: bd.parser.Expr = match items[0].ast.clone() {
-                .Some(v) => v,
-                .None => fail bd.types.DbError.new(.Internal, "missing projection expression")
-            }
-            let is_f = false
-            let arg_a: bd.parser.Expr = .Literal(bd.parser.Literal.Null)
-            match ax {
-                .Func { name, args, .. } => {
-                    if lower_ascii(name) == "unnest" {
-                        is_f = true
+        if unnest_idxs.len() > 0 {
+            let base_width = mut_rel.schema.len()
+            let lists: Vec<bd.plan.Expr> = Vec.new()
+            let elems: Vec<bd.types.LogicalType> = Vec.new()
+            let list_names: Vec<str> = Vec.new()
+            for ui in 0..unnest_idxs.len() {
+                let ii = unnest_idxs[ui]
+                let ax: bd.parser.Expr = match items[ii].ast.clone() {
+                    .Some(v) => v,
+                    .None => fail bd.types.DbError.new(.Internal, "missing projection expression")
+                }
+                let arg_a: bd.parser.Expr = match ax {
+                    .Func { name, args, .. } => {
                         if args.len() != 1 {
                             fail bd.types.DbError.new(.Binder, "UNNEST requires a single argument")
                         }
                         match args.get_view(0) {
-                            .Some(x) => { arg_a = x.to_owned() }
-                            .None => { fail bd.types.DbError.new(.Internal, "missing unnest argument") }
+                            .Some(x) => x.to_owned(),
+                            .None => fail bd.types.DbError.new(.Internal, "missing unnest argument")
                         }
                     }
+                    _ => fail bd.types.DbError.new(.Internal, "missing unnest function")
                 }
-                _ => {}
-            }
-            if is_f {
                 let sink2: Vec<bd.plan.AggCall> = []
                 let wins2: Vec<bd.plan.WindowCall> = []
                 let lb = bind_expr_with_wins(arg_a, scope0.clone(), catalog, ctx, "SELECT", false, groups.clone(), mut sink2, mut wins2, .None)?
-                let elem = match lb.ty {
-                    .List(e) => e.get(),
+                let elem: bd.types.LogicalType = match lb.ty.clone() {
+                    .List(e) => {
+                        let ev = e.get()
+                        if ev is .Null { .Integer } else { ev }
+                    }
+                    .Null => .Integer,
                     _ => fail bd.types.DbError.new(.Binder, "UNNEST requires a list argument")
                 }
-                let fname = match items[0].alias {
+                lists.push(move lb)
+                elems.push(move elem)
+                let fname = match items[ii].alias {
                     .Some(a) => a.clone(),
                     .None => "unnest".clone()
                 }
-                let flds: Vec<bd.types.Field> = []
-                flds.push(bd.types.Field.new(fname, elem.clone()))
-                let uschema = bd.types.Schema { fields: flds }
-                mut_rel = Rel { schema: uschema, node: Node.Unnest { input: Box.new(mut_rel.clone()), list: lb } }
-                proj_bound.push(bd.plan.Expr { kind: .Column(0), ty: elem.clone() })
-                items[0].ty = elem
-                handled_unnest = true
+                list_names.push(move fname)
             }
-        }
-        if !handled_unnest {
+            let ufields: Vec<bd.types.Field> = Vec.new()
+            for fi in 0..mut_rel.schema.fields.len() {
+                ufields.push(mut_rel.schema.fields[fi].clone())
+            }
+            for ui in 0..lists.len() {
+                ufields.push(bd.types.Field.new(list_names[ui].clone(), elems[ui].clone()))
+            }
+            let uschema = bd.types.Schema { fields: ufields }
+            mut_rel = Rel { schema: uschema, node: Node.Unnest { input: Box.new(mut_rel.clone()), lists: move lists } }
+            let ui2: u64 = 0
+            for pi in 0..items.len() {
+                let is_un = ui2 < unnest_idxs.len() && unnest_idxs[ui2] == pi
+                if is_un {
+                    let elem = elems[ui2].clone()
+                    items[pi].ty = elem.clone()
+                    proj_bound.push(bd.plan.Expr { kind: .Column(base_width + ui2), ty: elem })
+                    ui2 += 1
+                } else {
+                    let bound = bd.plan.Expr { kind: .Literal(bd.types.Value.Null), ty: .Null }
+                    match items[pi].pre {
+                        .Some(pe) => { bound = pe.clone() }
+                        .None => {
+                            let av: bd.parser.Expr = match items[pi].ast {
+                                .Some(a) => a.clone(),
+                                .None => fail bd.types.DbError.new(.Internal, "missing projection expression")
+                            }
+                            bound = bind_expr_with_wins(av, scope0.clone(), catalog, ctx, "SELECT", false, groups, mut aggs, mut wins, items[pi].alias.clone())?
+                        }
+                    }
+                    items[pi].ty = bound.ty.clone()
+                    proj_bound.push(bound)
+                }
+            }
+        } else {
             let pi3: u64 = 0
             while pi3 < items.len() {
                 let bound = bd.plan.Expr { kind: .Literal(bd.types.Value.Null), ty: .Null }
