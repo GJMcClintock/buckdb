@@ -56,11 +56,11 @@ pub fn LogicalType.name(t: LogicalType) -> str {
         .Null => "NULL"
         .List(e) => {
             let inner = e.get()
-            let out = if inner is .Null { "\"NULL\"" } else { inner.name() }
+            let out = nested_type_name(inner)
             out.push("[]")
             out
         }
-        .Map(k, v) => "MAP(${k.get().name()}, ${v.get().name()})"
+        .Map(k, v) => "MAP(${nested_type_name(k.get())}, ${nested_type_name(v.get())})",
         .Struct(fields) => format_fields_type("STRUCT", fields)
         .Enum { labels, .. } => {
             let out = "ENUM("
@@ -77,13 +77,17 @@ pub fn LogicalType.name(t: LogicalType) -> str {
     }
 }
 
+priv fn nested_type_name(t: LogicalType) -> str {
+    if t is .Null { "\"NULL\"" } else { t.name() }
+}
+
 priv fn format_fields_type(kind: str, fields: Vec<Field>) -> str {
     let out = "${kind}("
     for i in 0..fields.len() {
         if i > 0 { out.push(", ") }
         out.push(fields[i].name.clone())
         out.push(" ")
-        out.push(fields[i].ty.name())
+        out.push(nested_type_name(fields[i].ty))
     }
     out.push(")")
     out
@@ -196,12 +200,41 @@ pub fn LogicalType.unify(a: LogicalType, b: LogicalType) -> LogicalType {
     match (a, b) {
         (.List(x), .List(y)) => .List(Box.new(x.get().unify(y.get()))),
         (.Map(k1, v1), .Map(k2, v2)) => .Map(Box.new(k1.get().unify(k2.get())), Box.new(v1.get().unify(v2.get()))),
-        (.Enum { name: n1, labels: l1 }, .Enum { name: n2, labels: l2 }) => {
-            if n1 == n2 && l1 == l2 { .Enum { name: n1.clone(), labels: l1.clone() } }
+        (.Struct(f1), .Struct(f2)) => {
+            // DuckDB merges struct shapes: fields from the second side first, then
+            // fields absent there.
+            let out: Vec<Field> = Vec.new()
+            for i in 0..f2.len() {
+                let uty = f2[i].ty.clone()
+                for j in 0..f1.len() {
+                    if f1[j].name == f2[i].name {
+                        uty = f1[j].ty.clone().unify(f2[i].ty.clone())
+                        break
+                    }
+                }
+                out.push(Field { name: f2[i].name.clone(), ty: uty, nullable: true })
+            }
+            for j in 0..f1.len() {
+                let present = false
+                for i in 0..f2.len() {
+                    if f1[j].name == f2[i].name { present = true; break }
+                }
+                if !present { out.push(f1[j].clone()) }
+            }
+            .Struct(move out)
+        }
+        (.Enum { labels: l1, .. }, .Enum { labels: l2, .. }) => {
+            if l1 == l2 { .Enum { name: "", labels: l1.clone() } }
             else { .Varchar }
         }
         (.Union(f1), .Union(f2)) => {
-            if f1 == f2 { .Union(f1.clone()) } else { .Varchar }
+            if f1.len() != f2.len() { return .Varchar }
+            let out: Vec<Field> = Vec.new()
+            for i in 0..f1.len() {
+                if f1[i].name != f2[i].name { return .Varchar }
+                out.push(Field { name: f1[i].name.clone(), ty: f1[i].ty.clone().unify(f2[i].ty.clone()), nullable: true })
+            }
+            .Union(move out)
         }
         _ => a.clone()
     }
@@ -498,9 +531,11 @@ pub fn hugeint_cmp(a: Value, b: Value) -> Ordering {
     c
 }
 
-priv fn mag_add(ah: u64, al: u64, bh: u64, bl: u64) -> (u64, u64) {
+priv fn mag_add(ah: u64, al: u64, bh: u64, bl: u64) -> (u64, u64, bool) {
     let (lo, carry) = std.u64.add_carry(al, bl, 0)
-    (ah.wrapping_add(bh).wrapping_add(carry), lo)
+    let (h1, hi_carry1) = std.u64.add_carry(ah, bh, 0)
+    let (hi, hi_carry2) = std.u64.add_carry(h1, carry, 0)
+    (hi, lo, hi_carry1 != 0 || hi_carry2 != 0)
 }
 
 priv fn mag_sub(ah: u64, al: u64, bh: u64, bl: u64) -> (u64, u64) {
@@ -519,8 +554,8 @@ pub fn hugeint_add_checked(a: Value, b: Value) -> Value fails { DbError } {
     let (an, ah, al) = hugeint_mag(a)
     let (bn, bh, bl) = hugeint_mag(b)
     if an == bn {
-        let (rh, rl) = mag_add(ah, al, bh, bl)
-        if !mag_fits(an, rh, rl) {
+        let (rh, rl, ov) = mag_add(ah, al, bh, bl)
+        if ov || !mag_fits(an, rh, rl) {
             fail DbError.new(.OutOfRange, "Overflow in addition of INT128")
         }
         return hi_make(an, rh, rl)
@@ -545,8 +580,23 @@ pub fn hugeint_neg(a: Value) -> Value fails { DbError } {
 }
 
 pub fn hugeint_sub_checked(a: Value, b: Value) -> Value fails { DbError } {
-    let nb = hugeint_neg(b)?
-    hugeint_add_checked(a, nb)?
+    let (an, ah, al) = hugeint_mag(a)
+    let (bn, bh, bl) = hugeint_mag(b)
+    if an != bn {
+        let (rh, rl, ov) = mag_add(ah, al, bh, bl)
+        if ov || !mag_fits(an, rh, rl) {
+            fail DbError.new(.OutOfRange, "Overflow in subtraction of INT128")
+        }
+        return hi_make(an, rh, rl)
+    }
+    let c = mag_cmp(ah, al, bh, bl)
+    if c is .Equal { return Value.HugeInt { hi: 0, lo: 0 } }
+    if c is .Greater {
+        let (rh, rl) = mag_sub(ah, al, bh, bl)
+        return hi_make(an, rh, rl)
+    }
+    let (rh, rl) = mag_sub(bh, bl, ah, al)
+    hi_make(!an, rh, rl)
 }
 
 pub fn hugeint_mul_checked(a: Value, b: Value) -> Value fails { DbError } {
@@ -776,7 +826,7 @@ pub fn format_interval(months: i32, days: i32, micros: i64) -> str {
         }
     }
     if days != 0 {
-        let ad = if days < 0 { -days } else { days }
+        let ad = if days < 0 { -days.to_i64() } else { days.to_i64() }
         if out.len() > 0 { out.push(" ") }
         out.push("${days} ")
         out.push(if ad == 1 { "day" } else { "days" })
@@ -809,34 +859,144 @@ pub fn format_interval(months: i32, days: i32, micros: i64) -> str {
     out
 }
 
-priv fn parse_interval_time_token(tok: str) -> Option<i64> {
-    let neg = tok.len() > 0 && tok.byte(0) == '-'
-    let start: u64 = if neg || (tok.len() > 0 && tok.byte(0) == '+') { 1 } else { 0 }
+priv fn interval_range_err(frac: bool) -> DbError {
+    if frac { DbError.new(.OutOfRange, "interval fraction is out of range") }
+    else { DbError.new(.OutOfRange, "interval value is out of range") }
+}
+
+priv fn interval_parse_err(s: str) -> DbError {
+    DbError.new(.Conversion, "Could not convert string '${s.trim()}' to INTERVAL")
+}
+
+priv fn interval_mul_mag(a: u64, b: u64, frac: bool) -> u64 fails { DbError } {
+    match try std.u64.checked_mul(a, b) {
+        .Ok(x) => x,
+        .Err(_) => fail interval_range_err(frac)
+    }
+}
+
+priv fn interval_add_mag(a: u64, b: u64, frac: bool) -> u64 fails { DbError } {
+    match try std.u64.checked_add(a, b) {
+        .Ok(x) => x,
+        .Err(_) => fail interval_range_err(frac)
+    }
+}
+
+priv fn interval_to_i64(neg: bool, mag: u64, frac: bool) -> i64 fails { DbError } {
+    if mag > 9_223_372_036_854_775_808 { fail interval_range_err(frac) }
+    if mag == 9_223_372_036_854_775_808 {
+        if !neg { fail interval_range_err(frac) }
+        return std.i64.MIN
+    }
+    let p = mag.to_i64()
+    if neg { -p } else { p }
+}
+
+priv fn interval_acc_add(acc: i64, delta: i64, frac: bool) -> i64 fails { DbError } {
+    match try std.i64.checked_add(acc, delta) {
+        .Ok(x) => x,
+        .Err(_) => fail interval_range_err(frac)
+    }
+}
+
+priv fn interval_neg(x: i64) -> i64 fails { DbError } {
+    match try std.i64.checked_neg(x) {
+        .Ok(y) => y,
+        .Err(_) => fail interval_range_err(false)
+    }
+}
+
+/// Unsigned interval number: digits with an optional fractional part truncated
+/// to 6 digits (DuckDB truncates, it does not round).
+priv fn parse_interval_uint_decimal(tok: str) -> Option<(u64, u64)> {
+    if tok.len() == 0 { return .None }
+    let i: u64 = 0
+    let whole: u64 = 0
+    let any = false
+    while i < tok.len() && tok.byte(i) >= '0' && tok.byte(i) <= '9' {
+        let d = (tok.byte(i) - '0').to_u64()
+        if whole > 922_337_203_685_477_580 { return .None }
+        whole = whole * 10 + d
+        if whole > 9_223_372_036_854_775_808 { return .None }
+        i += 1
+        any = true
+    }
+    let frac: u64 = 0
+    let scale: u64 = 0
+    if i < tok.len() && tok.byte(i) == '.' {
+        i += 1
+        while i < tok.len() && tok.byte(i) >= '0' && tok.byte(i) <= '9' {
+            if scale < 6 {
+                frac = frac * 10 + (tok.byte(i) - '0').to_u64()
+                scale += 1
+            }
+            i += 1
+            any = true
+        }
+    }
+    if i != tok.len() || !any { return .None }
+    while scale < 6 { frac *= 10; scale += 1 }
+    .Some((whole, frac))
+}
+
+priv fn parse_interval_number(txt: str) -> Option<(bool, u64, u64)> {
+    if txt.len() == 0 { return .None }
+    let neg = txt.byte(0) == '-'
+    let body = if neg { txt[1..] } else { txt }
+    match parse_interval_uint_decimal(body) {
+        .Some((w, f)) => {
+            if !neg && w == 9_223_372_036_854_775_808 { return .None }
+            if neg && w == 9_223_372_036_854_775_808 && f != 0 { return .None }
+            .Some((neg, w, f))
+        }
+        .None => .None
+    }
+}
+
+priv fn parse_interval_uint(tok: str) -> Option<u64> {
+    if tok.len() == 0 { return .None }
+    let v: u64 = 0
+    for i in 0..tok.len() {
+        let c = tok.byte(i)
+        if c < '0' || c > '9' { return .None }
+        let d = (c - '0').to_u64()
+        if v > 1_844_674_407_370_955_161 { return .None }
+        v = v * 10 + d
+    }
+    .Some(v)
+}
+
+priv fn parse_interval_time_token(tok: str, orig: str) -> i64 fails { DbError } {
+    if tok.len() == 0 || tok.byte(0) == '+' { fail interval_parse_err(orig) }
+    let neg = tok.byte(0) == '-'
+    let start: u64 = if neg { 1 } else { 0 }
     let c1: i64 = -1
     for i in start..tok.len() {
         if tok.byte(i) == ':' { c1 = i.to_i64(); break }
     }
-    if c1 < 0 { return .None }
+    if c1 < 0 { fail interval_parse_err(orig) }
     let c2: i64 = -1
     for i in (c1 + 1).to_u64()..tok.len() {
         if tok.byte(i) == ':' { c2 = i.to_i64(); break }
     }
-    if c2 < 0 { return .None }
+    if c2 < 0 { fail interval_parse_err(orig) }
     let hs = tok[start..c1.to_u64()].trim()
     let ms = tok[(c1 + 1).to_u64()..c2.to_u64()].trim()
     let ss = tok[(c2 + 1).to_u64()..tok.len()].trim()
-    let hopt = parse_u64_text(hs)
-    let mopt = parse_u64_text(ms)
-    // seconds may have fractional part; parse f64
-    let sopt = parse_f64_text(ss)
-    if hopt is .None || mopt is .None || sopt is .None { return .None }
+    let hopt = parse_interval_uint(hs)
+    let mopt = parse_interval_uint(ms)
+    if hopt is .None || mopt is .None { fail interval_parse_err(orig) }
+    if ss.len() == 0 || ss.byte(0) == '-' || ss.byte(0) == '+' { fail interval_parse_err(orig) }
+    let sopt = parse_interval_uint_decimal(ss)
+    if sopt is .None { fail interval_parse_err(orig) }
     let h = hopt ?? 0
     let m = mopt ?? 0
-    let sf = sopt ?? 0.0
-    if sf < 0.0 { return .None }
-    let us = std.f64.round(sf * 1_000_000.0).to_i64()
-    let total = (h * 3_600_000_000 + m * 60_000_000 + us.to_u64()).to_i64()
-    if neg { .Some(-total) } else { .Some(total) }
+    let (sw, sf) = sopt ?? (0, 0)
+    let t1 = interval_to_i64(false, interval_mul_mag(h, 3_600_000_000, false)?, false)?
+    let t2 = interval_acc_add(t1, interval_to_i64(false, interval_mul_mag(m, 60_000_000, false)?, false)?, false)?
+    let t3 = interval_acc_add(t2, interval_to_i64(false, interval_mul_mag(sw, 1_000_000, false)?, false)?, false)?
+    let t4 = interval_acc_add(t3, interval_to_i64(false, sf, true)?, true)?
+    if neg { interval_neg(t4)? } else { t4 }
 }
 
 priv fn lower_ascii_str(s: str) -> str {
@@ -855,13 +1015,21 @@ priv fn lower_ascii_str(s: str) -> str {
 }
 
 pub fn parse_interval_text(s: str) -> Option<Value> {
+    match try parse_interval_value(s) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None
+    }
+}
+
+priv fn parse_interval_value(s: str) -> Value fails { DbError } {
     let t = s.trim()
-    if t.is_empty() { return .None }
+    if t.is_empty() { fail interval_parse_err(s) }
     let months: i64 = 0
     let days: i64 = 0
     let micros: i64 = 0
     let i: u64 = 0
     let seen = false
+    let ago = false
     while i < t.len() {
         while i < t.len() && (t.byte(i) == ' ' || t.byte(i) == ',' || t.byte(i) == '\t') { i += 1 }
         if i >= t.len() { break }
@@ -873,13 +1041,23 @@ pub fn parse_interval_text(s: str) -> Option<Value> {
             j += 1
         }
         if has_colon {
-            let opt = parse_interval_time_token(t[i..j])
-            if opt is .None { return .None }
-            micros += opt ?? 0
+            if ago { fail interval_parse_err(s) }
+            let tv = parse_interval_time_token(t[i..j], s)?
+            micros = interval_acc_add(micros, tv, false)?
             seen = true
             i = j
             continue
         }
+        if lower_ascii_str(t[i..j]) == "ago" {
+            if !seen || ago { fail interval_parse_err(s) }
+            months = interval_neg(months)?
+            days = interval_neg(days)?
+            micros = interval_neg(micros)?
+            ago = true
+            i = j
+            continue
+        }
+        if ago { fail interval_parse_err(s) }
         // number token
         let num_end = i
         if num_end < t.len() && (t.byte(num_end) == '+' || t.byte(num_end) == '-') { num_end += 1 }
@@ -889,82 +1067,111 @@ pub fn parse_interval_text(s: str) -> Option<Value> {
             num_end += 1
             while num_end < t.len() && (t.byte(num_end) >= '0' && t.byte(num_end) <= '9') { num_end += 1; digits = true }
         }
-        if !digits { return .None }
+        if !digits { fail interval_parse_err(s) }
         let numtxt = t[i..num_end]
-        let nopt = parse_f64_text(numtxt)
-        if nopt is .None { return .None }
-        let n = nopt ?? 0.0
+        let nopt = parse_interval_number(numtxt)
+        if nopt is .None { fail interval_parse_err(s) }
+        let (neg, whole, frac) = nopt ?? (false, 0, 0)
         // unit token
         let u = num_end
         while u < t.len() && (t.byte(u) == ' ' || t.byte(u) == '\t') { u += 1 }
         let ue = u
         while ue < t.len() && t.byte(ue) != ' ' && t.byte(ue) != ',' && t.byte(ue) != '\t' { ue += 1 }
-        if ue == u { return .None }
+        if ue == u { fail interval_parse_err(s) }
         let unit = lower_ascii_str(t[u..ue])
-        let neg = n < 0.0
-        let mag = if neg { -n } else { n }
-        let whole = std.f64.trunc(mag)
-        let frac = mag - whole
-        let w = whole.to_i64()
-        let handled = true
-        if unit == "year" || unit == "years" || unit == "yr" || unit == "yrs" {
-            months += w * 12
-            days += (frac * 365.25).to_i64()
-        } else if unit == "month" || unit == "months" || unit == "mon" || unit == "mons" {
-            months += w
-            days += (frac * 30.0).to_i64()
-        } else if unit == "week" || unit == "weeks" || unit == "w" {
-            days += w * 7
-            micros += (frac * 7.0 * 86_400_000_000.0).to_i64()
-        } else if unit == "day" || unit == "days" || unit == "d" {
-            days += w
-            micros += (frac * 86_400_000_000.0).to_i64()
-        } else if unit == "hour" || unit == "hours" || unit == "h" || unit == "hr" || unit == "hrs" {
-            micros += w * 3_600_000_000 + (frac * 3_600_000_000.0).to_i64()
-        } else if unit == "minute" || unit == "minutes" || unit == "min" || unit == "mins" || unit == "m" {
-            micros += w * 60_000_000 + (frac * 60_000_000.0).to_i64()
-        } else if unit == "second" || unit == "seconds" || unit == "sec" || unit == "secs" || unit == "s" {
-            micros += w * 1_000_000 + (frac * 1_000_000.0).to_i64()
-        } else if unit == "millisecond" || unit == "milliseconds" || unit == "ms" {
-            micros += w * 1_000 + (frac * 1_000.0).to_i64()
-        } else if unit == "microsecond" || unit == "microseconds" || unit == "us" {
-            micros += w
-        } else {
-            handled = false
-        }
-        if !handled { return .None }
-        if neg {
-            // sign applies to this token's contribution: recompute signed for fields
-            // (we added positive magnitudes above; subtract twice)
-            if unit == "year" || unit == "years" || unit == "yr" || unit == "yrs" {
-                months -= w * 24
-                days -= (frac * 365.25).to_i64() * 2
-            } else if unit == "month" || unit == "months" || unit == "mon" || unit == "mons" {
-                months -= w * 2
-                days -= (frac * 30.0).to_i64() * 2
-            } else if unit == "week" || unit == "weeks" || unit == "w" {
-                days -= w * 14
-                micros -= (frac * 7.0 * 86_400_000_000.0).to_i64() * 2
-            } else if unit == "day" || unit == "days" || unit == "d" {
-                days -= w * 2
-                micros -= (frac * 86_400_000_000.0).to_i64() * 2
-            } else if unit == "hour" || unit == "hours" || unit == "h" || unit == "hr" || unit == "hrs" {
-                micros -= w * 7_200_000_000 + (frac * 3_600_000_000.0).to_i64() * 2
-            } else if unit == "minute" || unit == "minutes" || unit == "min" || unit == "mins" || unit == "m" {
-                micros -= w * 120_000_000 + (frac * 60_000_000.0).to_i64() * 2
-            } else if unit == "second" || unit == "seconds" || unit == "sec" || unit == "secs" || unit == "s" {
-                micros -= w * 2_000_000 + (frac * 1_000_000.0).to_i64() * 2
-            } else if unit == "millisecond" || unit == "milliseconds" || unit == "ms" {
-                micros -= w * 2_000 + (frac * 1_000.0).to_i64() * 2
-            } else if unit == "microsecond" || unit == "microseconds" || unit == "us" {
-                micros -= w * 2
+        let month_factor: u64 = if unit == "year" || unit == "years" || unit == "yr" || unit == "yrs" { 12 }
+            else if unit == "decade" || unit == "decades" { 120 }
+            else if unit == "century" || unit == "centuries" { 1_200 }
+            else if unit == "millennium" || unit == "millennia" { 12_000 }
+            else { 0 }
+        if month_factor != 0 {
+            let wm = interval_mul_mag(whole, month_factor, false)?
+            let fm = (frac * month_factor) / 1_000_000
+            let mm = interval_add_mag(wm, fm, false)?
+            months = interval_acc_add(months, interval_to_i64(neg, mm, false)?, false)?
+        } else if unit == "quarter" || unit == "quarters" {
+            let wm = interval_mul_mag(whole, 3, false)?
+            let ftot = frac * 3
+            let mm = interval_add_mag(wm, ftot / 1_000_000, false)?
+            months = interval_acc_add(months, interval_to_i64(neg, mm, false)?, false)?
+            let qd = ((ftot % 1_000_000) * 30) / 1_000_000
+            if qd != 0 {
+                days = interval_acc_add(days, interval_to_i64(neg, qd, true)?, true)?
             }
+        } else if unit == "month" || unit == "months" || unit == "mon" || unit == "mons" {
+            months = interval_acc_add(months, interval_to_i64(neg, whole, false)?, false)?
+            let md = (frac * 30) / 1_000_000
+            if md != 0 {
+                days = interval_acc_add(days, interval_to_i64(neg, md, true)?, true)?
+            }
+        } else if unit == "week" || unit == "weeks" || unit == "w" {
+            let wd = interval_mul_mag(whole, 7, false)?
+            days = interval_acc_add(days, interval_to_i64(neg, wd, false)?, false)?
+            let fus = frac * 604_800
+            let fd = fus / 86_400_000_000
+            let frem = fus % 86_400_000_000
+            if fd != 0 {
+                days = interval_acc_add(days, interval_to_i64(neg, fd, true)?, true)?
+            }
+            if frem != 0 {
+                micros = interval_acc_add(micros, interval_to_i64(neg, frem, true)?, true)?
+            }
+        } else if unit == "day" || unit == "days" || unit == "d" {
+            days = interval_acc_add(days, interval_to_i64(neg, whole, false)?, false)?
+            let fus = frac * 86_400
+            let fd = fus / 86_400_000_000
+            let frem = fus % 86_400_000_000
+            if fd != 0 {
+                days = interval_acc_add(days, interval_to_i64(neg, fd, true)?, true)?
+            }
+            if frem != 0 {
+                micros = interval_acc_add(micros, interval_to_i64(neg, frem, true)?, true)?
+            }
+        } else if unit == "hour" || unit == "hours" || unit == "h" || unit == "hr" || unit == "hrs" {
+            let wus = interval_mul_mag(whole, 3_600_000_000, false)?
+            micros = interval_acc_add(micros, interval_to_i64(neg, wus, false)?, false)?
+            let fus = frac * 3_600
+            if fus != 0 {
+                micros = interval_acc_add(micros, interval_to_i64(neg, fus, true)?, true)?
+            }
+        } else if unit == "minute" || unit == "minutes" || unit == "min" || unit == "mins" || unit == "m" {
+            let wus = interval_mul_mag(whole, 60_000_000, false)?
+            micros = interval_acc_add(micros, interval_to_i64(neg, wus, false)?, false)?
+            let fus = frac * 60
+            if fus != 0 {
+                micros = interval_acc_add(micros, interval_to_i64(neg, fus, true)?, true)?
+            }
+        } else if unit == "second" || unit == "seconds" || unit == "sec" || unit == "secs" || unit == "s" {
+            let wus = interval_mul_mag(whole, 1_000_000, false)?
+            micros = interval_acc_add(micros, interval_to_i64(neg, wus, false)?, false)?
+            if frac != 0 {
+                micros = interval_acc_add(micros, interval_to_i64(neg, frac, true)?, true)?
+            }
+        } else if unit == "millisecond" || unit == "milliseconds" || unit == "ms" {
+            let wus = interval_mul_mag(whole, 1_000, false)?
+            micros = interval_acc_add(micros, interval_to_i64(neg, wus, false)?, false)?
+            let fus = frac / 1_000
+            if fus != 0 {
+                micros = interval_acc_add(micros, interval_to_i64(neg, fus, true)?, true)?
+            }
+        } else if unit == "microsecond" || unit == "microseconds" || unit == "us" {
+            let r = (frac + 500_000) / 1_000_000
+            let mus = interval_add_mag(whole, r, true)?
+            micros = interval_acc_add(micros, interval_to_i64(neg, mus, true)?, true)?
+        } else {
+            fail interval_parse_err(s)
         }
         seen = true
         i = ue
     }
-    if !seen { return .None }
-    .Some(Value.Interval { months: months.to_i32(), days: days.to_i32(), micros: micros })
+    if !seen { fail interval_parse_err(s) }
+    if months < -2_147_483_648 || months > 2_147_483_647 {
+        fail DbError.new(.InvalidInput, "Type INT64 with value ${months} can't be cast because the value is out of range for the destination type INT32")
+    }
+    if days < -2_147_483_648 || days > 2_147_483_647 {
+        fail DbError.new(.InvalidInput, "Type INT64 with value ${days} can't be cast because the value is out of range for the destination type INT32")
+    }
+    Value.Interval { months: months.to_i32(), days: days.to_i32(), micros: micros }
 }
 
 // ---------------------------------------------------------------------------
@@ -1667,10 +1874,7 @@ pub fn Value.into_column_value(v: Value, ty: LogicalType) -> Value fails { DbErr
         match v {
             .Interval { .. } => return v.clone(),
             .Text(s) => {
-                match parse_interval_text(s) {
-                    .Some(iv) => return iv,
-                    .None => fail DbError.new(.Conversion, "Could not convert string '${s.trim()}' to INTERVAL")
-                }
+                return parse_interval_value(s)?
             }
             _ => fail DbError.new(.Conversion, "cannot cast ${v.type_name()} to INTERVAL")
         }
@@ -1748,13 +1952,11 @@ pub fn Value.into_column_value(v: Value, ty: LogicalType) -> Value fails { DbErr
             _ => Vec.new()
         }
         match v {
-            .Int(x) => {
-                if x >= 0 && x.to_u64() < labels.len() { return .Int(x) }
-                fail DbError.new(.Conversion, "cannot cast ${v.type_name()} to ${ty.name()}")
+            .Int(_) => {
+                fail DbError.new(.Conversion, "Unimplemented type for cast (${v.type_name()} -> ${ty.name()})")
             }
-            .UInt(x) => {
-                if x < labels.len() { return .Int(x.to_i64()) }
-                fail DbError.new(.Conversion, "cannot cast ${v.type_name()} to ${ty.name()}")
+            .UInt(_) => {
+                fail DbError.new(.Conversion, "Unimplemented type for cast (${v.type_name()} -> ${ty.name()})")
             }
             .Text(s) => {
                 for i in 0..labels.len() {
@@ -1770,6 +1972,7 @@ pub fn Value.into_column_value(v: Value, ty: LogicalType) -> Value fails { DbErr
             .Bool(b) => return .Bool(b),
             .Int(x) => return .Bool(x != 0),
             .UInt(x) => return .Bool(x != 0),
+            .HugeInt { hi, lo } => return .Bool(hi != 0 || lo != 0),
             .Text(s) => {
                 // DuckDB BOOLEAN cast is case-insensitive, untrimmed, and accepts
                 // true/t/yes/y/1 and false/f/no/n/0 (verified 1.4.0).
@@ -1812,13 +2015,8 @@ pub fn Value.into_column_value(v: Value, ty: LogicalType) -> Value fails { DbErr
                 return .UInt(check_unsigned_range(v, r.to_u64(), ty)?)
             }
             .HugeInt { hi, lo } => {
-                match v.as_i64() {
-                    .Some(x) => {
-                        if x < 0 { fail cast_range_err(v.type_name(), format_hugeint(hi, lo), ty) }
-                        return .UInt(check_unsigned_range(v, x.to_u64(), ty)?)
-                    }
-                    .None => fail cast_range_err(v.type_name(), format_hugeint(hi, lo), ty)
-                }
+                if hi != 0 { fail cast_range_err(v.type_name(), format_hugeint(hi, lo), ty) }
+                return .UInt(check_unsigned_range(v, lo, ty)?)
             }
             _ => {
                 match v.as_f64() {
@@ -1889,6 +2087,27 @@ pub fn Value.into_column_value(v: Value, ty: LogicalType) -> Value fails { DbErr
                 let r = parse_f64_text(s)
                 if r is .Some(x) { return .Decimal { value: (x * pow10_f64(scale)).to_i64(), scale: scale } }
                 fail DbError.new(.Conversion, "Could not convert string '${s.trim()}' to ${ty.name()}")
+            }
+            .HugeInt { hi, lo } => {
+                let width: u8 = match ty {
+                    .Decimal { width: w, .. } => w,
+                    _ => 38
+                }
+                let factor = pow10_i64(scale).to_u64()
+                let (neg, hm, lm) = hilo_mag(hi, lo)
+                let width_max: u64 = if width <= 18 { pow10_i64(width).to_u64() - 1 }
+                    else { 9_223_372_036_854_775_807 }
+                let max_mag: u64 = if neg && width > 18 { 9_223_372_036_854_775_808 } else { width_max }
+                if hm != 0 || lm > max_mag / factor {
+                    fail DbError.new(.Conversion, "Could not cast value ${format_hugeint(hi, lo)} to ${ty.name()}")
+                }
+                let prod = lm * factor
+                let sv: i64 = if neg {
+                    if prod == 9_223_372_036_854_775_808 { std.i64.MIN } else { -(prod.to_i64()) }
+                } else {
+                    prod.to_i64()
+                }
+                return .Decimal { value: sv, scale: scale }
             }
             _ => fail DbError.new(.Conversion, "cannot cast ${v.type_name()} to ${ty.name()}")
         }
@@ -1965,7 +2184,7 @@ priv fn hugeint_from_f64(x: f64) -> Value fails { DbError } {
     }
     let r = std.f64.round_ties_even(x)
     let limit: f64 = 170141183460469231731687303715884105728.0
-    if r >= limit || r < -limit {
+    if r >= limit || r <= -limit {
         fail DbError.new(.Conversion, "Type DOUBLE with value ${format_double(x)} can't be cast because the value is out of range for the destination type HUGEINT")
     }
     if r >= -9_223_372_036_854_775_808.0 && r < 9_223_372_036_854_775_808.0 {
@@ -2120,6 +2339,10 @@ pub fn checked_mul_typed(a: i64, b: i64, ty: LogicalType) -> i64 fails { DbError
 
 /// Append a value, coercing to the column type.
 pub fn Column.push_value(mut c: Column, v: Value) fails { DbError } {
+    if c.ty is .Enum { .. } && v is .Int(x) {
+        c.push_int(x)
+        return
+    }
     let cv = v.into_column_value(c.ty)?
     if cv is .Null { c.push_null(); return }
     if value_is_nested_value(cv) { c.push_nested(cv); return }
