@@ -104,6 +104,59 @@ CHECKS = [
     {"name": "f13_csv_blank_lines_no_trap", "kind": "clean",
      "file": ("blank_lines", "a,b\n1,2\n\n3,4\n"),
      "sql": None},
+    # --- finding 14 (FIXED): format zero-padding over-width content must not trap
+    {"name": "f14_format_zero_pad_overwidth", "kind": "duckdb",
+     "sql": "SELECT format('{:05d}',123456), format('{:+05d}',12345), "
+            "format('{:05.2f}',123456.789), format('{:05b}',123456), printf('%05d',123456)"},
+    {"name": "f14_format_zero_pad_large_content", "kind": "duckdb",
+     "sql": "SELECT format('{:05d}', 123456789012345), format('{:01000d}', 123456)"},
+    # --- finding 15 (FIXED): long regex input must fail cleanly, not SIGSEGV
+    {"name": "f15_regex_deep_input_no_sigsegv", "kind": "clean",
+     "sql": "SELECT regexp_matches(repeat('a',10000),'a*')"},
+    {"name": "f15_regex_split_deep_input_no_sigsegv", "kind": "clean",
+     "sql": "SELECT regexp_split_to_array(repeat('a',10000),'a*')"},
+    # --- round-3 W1: integer/decimal/format/interval extreme-value hardening
+    {"name": "w1_lcm_i64_min_clean_error", "kind": "error",
+     "sql": "SELECT lcm(-9223372036854775808, 4)"},
+    {"name": "w1_gcd_i64_min_zero_clean_error", "kind": "error",
+     "sql": "SELECT gcd(-9223372036854775808, 0)"},
+    {"name": "w1_mod_i64_min_minus1", "kind": "duckdb",
+     "sql": "SELECT mod(-9223372036854775808, -1)"},
+    {"name": "w1_decimal_add_overflow_clean", "kind": "clean",
+     "sql": "SELECT add(CAST(9223372036854775807 AS DECIMAL(38,0)), CAST(1 AS DECIMAL(38,0)))"},
+    {"name": "w1_decimal_sub_overflow_clean", "kind": "clean",
+     "sql": "SELECT subtract(CAST(9223372036854775807 AS DECIMAL(38,0)), CAST(-1 AS DECIMAL(38,0)))"},
+    {"name": "w1_decimal_mul_overflow_clean", "kind": "clean",
+     "sql": "SELECT multiply(CAST(1 AS DECIMAL(38,10)), CAST(-1 AS DECIMAL(38,10)))"},
+    {"name": "w1_round_even_decimal_extremes", "kind": "duckdb",
+     "sql": "SELECT round_even(CAST(-9223372036854775808 AS DECIMAL(38,0)), 0), "
+            "round_even(CAST(9223372036854775807 AS DECIMAL(38,0)), -18), "
+            "round_even(CAST(9223372036854775807 AS DECIMAL(38,0)), -20)"},
+    {"name": "w1_round_even_bigint_extremes", "kind": "duckdb",
+     "sql": "SELECT round_even(9223372036854775807, -18), round_even(9223372036854775807, -20)"},
+    {"name": "w1_format_string_numeric_flags", "kind": "duckdb",
+     "sql": "SELECT format('{:x}',-5), format('{:05b}',-5), format('{:#x}',-5), "
+            "format('{:#o}',-5), format('{:#b}',-5), printf('%05s','abc'), printf('%-05d',5)"},
+    {"name": "w1_format_string_numeric_flags_error", "kind": "error",
+     "sql": "SELECT format('{:05s}','abc')"},
+    {"name": "w1_format_hash_string_error", "kind": "error",
+     "sql": "SELECT format('{:#s}','abc')"},
+    {"name": "w1_format_precision_string_error", "kind": "error",
+     "sql": "SELECT format('{:05.2s}','abcdef')"},
+    {"name": "w1_decimal_division_explicit_scale", "kind": "duckdb",
+     "sql": "SELECT typeof(decimal_division(1::DECIMAL(30,10), 3::DECIMAL(30,10), 2)), "
+            "decimal_division(1::DECIMAL(30,10), 3::DECIMAL(30,10), 2), "
+            "decimal_division(1,3,'5'), typeof(round_even(2.555::DECIMAL(4,3),'1'))"},
+    {"name": "w1_round_even_text_scale_error", "kind": "error",
+     "sql": "SELECT round_even(1,'x')"},
+    {"name": "w1_decimal_division_scale_type_error", "kind": "error",
+     "sql": "SELECT decimal_division(1,3,5.0)"},
+    {"name": "w1_temporal_interval_overflow_clean", "kind": "clean",
+     "sql": "SELECT add(DATE '1970-01-01', INTERVAL '2147483647 months')"},
+    {"name": "w1_interval_mul_overflow_clean", "kind": "clean",
+     "sql": "SELECT multiply(INTERVAL '2147483647 months', 1000000)"},
+    {"name": "w1_interval_as_f64_no_trap", "kind": "clean",
+     "sql": "SELECT atan(INTERVAL '2147483647 months'), bar(INTERVAL '2147483647 months',0,1,10)"},
 ]
 
 # Deterministic malformed-SQL smoke (parser/binder/executor must refuse, not trap).

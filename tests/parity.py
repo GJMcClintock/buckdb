@@ -5,11 +5,17 @@ Runs every case in tests/cases.py on duckdb-python (golden) and on the bloodduck
 binary (`BIN --csv -c "<setup...; query>"`), compares VALUES only (headers ignored).
 Exit 0 only if all cases pass.
 
-Known DuckDB 2.0.1 deltas vs 1.4.0 (see docs/v20-p0-triage.md):
-- `//` and `%` by zero are errors by default (1.4.0 returned NULL).
+Known DuckDB 2.0.1 oracle notes (vs 1.4.0 unless noted; see docs/v20-p0-triage.md):
+- `//` and `%` by zero are errors by default (1.4.0 returned NULL); bloodduck still
+  returns NULL, so `int_div_mod_by_zero_null` is the only KNOWN_2_0_DELTAS xfail.
 - `1 / 0` is still DOUBLE inf.
 - `round(double, n)` rounds the exact binary value (2.675 -> 2.67, was 2.68).
 - date_trunc always returns TIMESTAMP.
+- W1 functions: `format`/`printf` enforce type specifiers, sign options and
+  unmatched-brace errors, render DATE/TIMESTAMP as ISO, use half-even `%.0f`, and
+  cap huge widths/precisions at 1e6 (2.0.1 caps at INT_MAX); `bar` width must be
+  in [1, 1000]; `path_join` rejects any absolute second path; `random`/`setseed`
+  are unregistered until session-local RNG state exists.
 
 Known-failure allowance: against a 2.0.1 oracle (and only then, and not with
 --strict), cases named in KNOWN_2_0_DELTAS are reported as XFAIL and do not fail
@@ -52,10 +58,6 @@ ORACLE_2_0_VERSION = "2.0.1"
 KNOWN_2_0_DELTAS = {
     "int_div_mod_by_zero_null":
         "2.0.1 makes // and % by zero errors by default; buckdb returns NULL (1.4.0 rule) [backlog P4/P8]",
-    "round_with_digits":
-        "2.0.1 round(DOUBLE, n) rounds the exact binary value; buckdb matches 1.4.0 [backlog P4 functions/math]",
-    "fn_date_trunc":
-        "2.0.1 date_trunc always returns TIMESTAMP; buckdb matches 1.4.0 DATE rule [backlog P4 functions/date-time]",
 }
 
 
