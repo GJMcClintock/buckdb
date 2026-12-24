@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""Generates the bux logo: build/icon.svg + build/icon.png (and 512),
+docs/images/logo.svg + logo.png, docs/images/banner.png.
+
+Run from the repo root: python3 build/icon.py
+"""
+import math
+import os
+from PIL import Image, ImageDraw, ImageFont
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BUILD = os.path.join(ROOT, "build")
+DOCS_IMG = os.path.join(ROOT, "docs", "images")
+
+PAPER = "#faf8f3"
+PAPER_EDGE = "#e8e0d2"
+BROWN = "#8a4b2a"
+AMBER = "#c2874a"
+DARK = "#5e3018"
+
+# ---- geometry (1024 x 1024 canvas, symmetric about x=512) ------------------
+
+# Right half of the head outline, top centre -> bottom centre.
+HEAD_RIGHT = [
+    (512, 344), (584, 358), (632, 436), (624, 520), (592, 598),
+    (578, 664), (558, 726), (512, 752),
+]
+# Right ear (base near head, tip outward).
+EAR_RIGHT = [(572, 430), (648, 408), (772, 380), (716, 480), (660, 556), (600, 512)]
+EAR_INNER_RIGHT = [(614, 452), (660, 436), (724, 416), (690, 474), (654, 512)]
+
+# Antler strokes on the right side: (points, stroke width). Mirror for left.
+ANTLERS_RIGHT = [
+    ([(574, 380), (632, 338), (680, 278), (706, 208), (714, 132), (696, 58)], 40),  # beam
+    ([(622, 344), (710, 330), (798, 300)], 34),                                        # brow tine
+    ([(664, 290), (750, 262), (826, 222)], 34),                                        # tine 2
+    ([(698, 218), (774, 178), (838, 128)], 32),                                        # tine 3
+    ([(710, 148), (764, 104), (798, 44)], 30),                                         # tine 4
+]
+EYE = (452, 512)
+EYE_R = 18
+NOSE = (512, 716)
+
+
+def mirror(pts):
+    return [(1024 - x, y) for x, y in pts]
+
+
+def catmull_closed(points, samples=8):
+    """Closed Catmull-Rom spline through points -> dense polygon."""
+    n = len(points)
+    out = []
+    for i in range(n):
+        p0 = points[(i - 1) % n]
+        p1 = points[i]
+        p2 = points[(i + 1) % n]
+        p3 = points[(i + 2) % n]
+        for s in range(samples):
+            t = s / samples
+            t2, t3 = t * t, t * t * t
+            x = 0.5 * ((2 * p1[0]) + (-p0[0] + p2[0]) * t +
+                       (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2 +
+                       (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * t3)
+            y = 0.5 * ((2 * p1[1]) + (-p0[1] + p2[1]) * t +
+                       (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2 +
+                       (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3)
+            out.append((x, y))
+    return out
+
+
+def catmull_open(points, samples=10):
+    """Open Catmull-Rom spline through points."""
+    pts = [points[0]] + list(points) + [points[-1]]
+    out = []
+    for i in range(1, len(pts) - 2):
+        p0, p1, p2, p3 = pts[i - 1], pts[i], pts[i + 1], pts[i + 2]
+        for s in range(samples):
+            t = s / samples
+            t2, t3 = t * t, t * t * t
+            x = 0.5 * ((2 * p1[0]) + (-p0[0] + p2[0]) * t +
+                       (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2 +
+                       (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * t3)
+            y = 0.5 * ((2 * p1[1]) + (-p0[1] + p2[1]) * t +
+                       (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2 +
+                       (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3)
+            out.append((x, y))
+    out.append(points[-1])
+    return out
+
+
+def head_polygon():
+    return catmull_closed(HEAD_RIGHT)
+
+
+def ear_polygon(side):
+    pts = EAR_RIGHT if side == 1 else mirror(EAR_RIGHT)
+    return catmull_closed(pts)
+
+
+def ear_inner_polygon(side):
+    pts = EAR_INNER_RIGHT if side == 1 else mirror(EAR_INNER_RIGHT)
+    return catmull_closed(pts)
+
+
+def antler_strokes(side):
+    out = []
+    for pts, w in ANTLERS_RIGHT:
+        p = pts if side == 1 else mirror(pts)
+        out.append((catmull_open(p), w))
+    return out
+
+
+def stroke_polygons(pts, w, samples=14):
+    """Round-capped stroke as a polygon (for flat silhouette rendering)."""
+    r = w / 2.0
+    left, right = [], []
+    for i, (x, y) in enumerate(pts):
+        if i == 0:
+            dx, dy = pts[1][0] - x, pts[1][1] - y
+        elif i == len(pts) - 1:
+            dx, dy = x - pts[i - 1][0], y - pts[i - 1][1]
+        else:
+            ax, ay = x - pts[i - 1][0], y - pts[i - 1][1]
+            bx, by = pts[i + 1][0] - x, pts[i + 1][1] - y
+            la = math.hypot(ax, ay) or 1
+            lb = math.hypot(bx, by) or 1
+            dx, dy = ax / la + bx / lb, ay / la + by / lb
+        d = math.hypot(dx, dy) or 1
+        nx, ny = -dy / d * r, dx / d * r
+        left.append((x + nx, y + ny))
+        right.append((x - nx, y - ny))
+    poly = left[:]
+    # end cap
+    ex, ey = pts[-1]
+    dx, dy = pts[-1][0] - pts[-2][0], pts[-1][1] - pts[-2][1]
+    a = math.atan2(dy, dx)
+    for k in range(1, 6):
+        ang = a + math.pi / 2 - math.pi * k / 6
+        poly.append((ex + r * math.cos(ang), ey + r * math.sin(ang)))
+    poly.extend(reversed(right))
+    # start cap
+    sx, sy = pts[0]
+    dx, dy = pts[0][0] - pts[1][0], pts[0][1] - pts[1][1]
+    a = math.atan2(dy, dx)
+    for k in range(1, 6):
+        ang = a + math.pi / 2 - math.pi * k / 6
+        poly.append((sx + r * math.cos(ang), sy + r * math.sin(ang)))
+    return poly
+
+
+def bitmap(size, backdrop, margin=0):
+    """1-bit mask? No: full RGBA render at `size` px."""
+    scale = size / 1024.0
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+
+    def S(pts):
+        return [(x * scale, y * scale) for x, y in pts]
+
+    def fill(pts, color):
+        if len(pts) >= 3:
+            d.polygon(S(pts), fill=color)
+
+    if backdrop:
+        r = 190 * scale
+        d.rounded_rectangle([0, 0, size - 1, size - 1], radius=r,
+                            fill=PAPER, outline=PAPER_EDGE,
+                            width=max(1, int(12 * scale)))
+
+    for side in (1, -1):
+        fill(ear_polygon(side), BROWN)
+        fill(ear_inner_polygon(side), AMBER)
+        for pts, w in antler_strokes(side):
+            fill(stroke_polygons(pts, w), BROWN)
+
+    fill(head_polygon(), BROWN)
+
+    # eyes
+    for ex in (EYE[0], 1024 - EYE[0]):
+        d.ellipse([
+            (ex - EYE_R) * scale, (EYE[1] - EYE_R * 1.25) * scale,
+            (ex + EYE_R) * scale, (EYE[1] + EYE_R * 1.25) * scale,
+        ], fill=PAPER)
+    # nose
+    nx, ny = NOSE
+    d.ellipse([
+        (nx - 32) * scale, (ny - 20) * scale,
+        (nx + 32) * scale, (ny + 20) * scale,
+    ], fill=DARK)
+    return img
+
+
+def fmt(pts):
+    return " ".join(f"{x:.0f},{y:.0f}" for x, y in pts)
+
+
+def svg(backdrop, size=1024):
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" '
+        f'width="{size}" height="{size}" role="img" aria-label="bux">',
+        "<title>bux</title>",
+    ]
+    if backdrop:
+        parts.append(f'<rect x="0" y="0" width="1024" height="1024" rx="190" '
+                     f'fill="{PAPER}" stroke="{PAPER_EDGE}" stroke-width="12"/>')
+    for side in (1, -1):
+        parts.append(f'<polygon points="{fmt(ear_polygon(side))}" fill="{BROWN}"/>')
+        parts.append(f'<polygon points="{fmt(ear_inner_polygon(side))}" fill="{AMBER}"/>')
+        for pts, w in antler_strokes(side):
+            parts.append(f'<polygon points="{fmt(stroke_polygons(pts, w))}" fill="{BROWN}"/>')
+    parts.append(f'<polygon points="{fmt(head_polygon())}" fill="{BROWN}"/>')
+    for ex in (EYE[0], 1024 - EYE[0]):
+        parts.append(f'<ellipse cx="{ex}" cy="{EYE[1]}" rx="{EYE_R}" ry="{EYE_R * 1.25:.1f}" fill="{PAPER}"/>')
+    parts.append(f'<ellipse cx="{NOSE[0]}" cy="{NOSE[1]}" rx="32" ry="20" fill="{DARK}"/>')
+    parts.append("</svg>")
+    return "\n".join(parts) + "\n"
+
+
+BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+REG = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+
+
+def banner():
+    W, H = 1200, 630
+    img = Image.new("RGB", (W, H), PAPER)
+    d = ImageDraw.Draw(img)
+    d.rectangle([0, H - 14, W, H], fill=AMBER)
+
+    logo = bitmap(1024, backdrop=False).resize((340, 340), Image.LANCZOS)
+    img.paste(logo, (96, (H - 340) // 2 - 8), logo)
+
+    title_font = ImageFont.truetype(BOLD, 168)
+    tag_font = ImageFont.truetype(REG, 46)
+    sub_font = ImageFont.truetype(REG, 30)
+
+    x = 500
+    d.text((x, 170), "bux", font=title_font, fill=BROWN)
+    d.text((x + 6, 372), "BuckDB User eXperience", font=tag_font, fill=BROWN)
+    d.line([(x + 6, 446), (x + 430, 446)], fill=AMBER, width=4)
+    d.text((x + 6, 474), "Look at and analyse your own data locally.", font=sub_font,
+           fill="#6b5a4b")
+    return img
+
+
+def main():
+    os.makedirs(BUILD, exist_ok=True)
+    os.makedirs(DOCS_IMG, exist_ok=True)
+
+    with open(os.path.join(BUILD, "icon.svg"), "w") as f:
+        f.write(svg(backdrop=True))
+    with open(os.path.join(DOCS_IMG, "logo.svg"), "w") as f:
+        f.write(svg(backdrop=False))
+
+    icon = bitmap(1024, backdrop=True)
+    icon.save(os.path.join(BUILD, "icon.png"))
+    icon.resize((512, 512), Image.LANCZOS).save(os.path.join(BUILD, "icon-512.png"))
+    logo = bitmap(512, backdrop=False)
+    logo.save(os.path.join(DOCS_IMG, "logo.png"))
+    banner().save(os.path.join(DOCS_IMG, "banner.png"))
+
+    # small-size readability preview
+    sheet = Image.new("RGB", (16 + 32 + 48 + 64 + 128 + 6 * 16, 148), "#ffffff")
+    x = 16
+    for s in (16, 32, 48, 64, 128):
+        thumb = icon.resize((s, s), Image.LANCZOS)
+        sheet.paste(thumb, (x, 10), thumb)
+        x += s + 16
+    sheet.resize((sheet.width * 2, sheet.height * 2), Image.NEAREST).save(
+        os.path.join(BUILD, "icon-preview.png"))
+    print("wrote icons")
+
+
+if __name__ == "__main__":
+    main()
