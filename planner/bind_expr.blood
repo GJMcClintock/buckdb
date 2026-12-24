@@ -14,16 +14,18 @@ pub struct Ctx {
     // true while binding inside an aggregate context, where an OuterRef would be
     // evaluated over the Aggregate output instead of the FROM row
     corr_blocked: bool
+    // hidden grouping-flag columns between groups and aggs (GROUPING SETS)
+    flag_cols: u64
 }
 
 pub fn Ctx.top() -> Ctx {
     let env: Vec<CteBinding> = []
     let active: Vec<str> = []
-    Ctx { env: env, active: active, outer: .None, corr_blocked: false }
+    Ctx { env: env, active: active, outer: .None, corr_blocked: false, flag_cols: 0 }
 }
 
 priv fn env_for_subquery(ctx: Ctx, scope: Scope, agg_mode: bool) -> Ctx {
-    Ctx { env: ctx.env.clone(), active: ctx.active.clone(), outer: .Some(scope.clone()), corr_blocked: agg_mode }
+    Ctx { env: ctx.env.clone(), active: ctx.active.clone(), outer: .Some(scope.clone()), corr_blocked: agg_mode, flag_cols: 0 }
 }
 
 priv fn lower_ascii(s: str) -> str {
@@ -67,6 +69,7 @@ priv fn agg_kind_for(nm: str) -> Option<bd.functions.AggKind> {
         "quantile_cont" => .Some(.QuantileCont),
         "quantile_disc" => .Some(.QuantileDisc),
         "string_agg" => .Some(.StringAgg),
+        "list" | "array_agg" => .Some(.List),
         _ => .None
     }
 }
@@ -77,7 +80,7 @@ priv fn agg_arity_ok(nm: str, argc: u64) -> bool {
         "arg_min" | "arg_max" | "quantile_cont" | "quantile_disc" => argc == 2,
         "sum" | "avg" | "min" | "max" | "first" | "count" | "count_if" | "bool_and" | "bool_or"
         | "stddev" | "stddev_samp" | "stddev_pop" | "variance" | "var_samp" | "var_pop"
-        | "median" => argc == 1,
+        | "median" | "list" | "array_agg" => argc == 1,
         _ => false
     }
 }
@@ -196,7 +199,7 @@ priv fn ast_has_agg(e: bd.parser.Expr) -> bool {
         .Unary { arg, .. } => ast_has_agg(arg.view())
         .Binary { left, right, .. } => ast_has_agg(left.view()) || ast_has_agg(right.view())
         .Func { name, args, filter, .. } => {
-            if is_agg_name(name) { return true }
+            if is_agg_name(name) || lower_ascii(name) == "grouping" { return true }
             for a in args {
                 if ast_has_agg(a) { return true }
             }
@@ -829,7 +832,16 @@ pub fn literal_expr(l: bd.parser.Literal) -> bd.plan.Expr fails { bd.types.DbErr
             let ity: bd.types.LogicalType = if v >= -2_147_483_648 && v <= 2_147_483_647 { .Integer } else { .BigInt }
             bd.plan.Expr { kind: .Literal(bd.types.Value.Int(v)), ty: ity }
         }
-        .BigInt(_) => fail bd.types.DbError.new(.NotImplemented, "HUGEINT literals are not implemented in the planner yet"),
+        .BigInt(t) => match bd.types.parse_hugeint_text(t) {
+            .Some(v) => match bd.types.hugeint_fits_i64(v) {
+                .Some(x) => {
+                    let ity: bd.types.LogicalType = if x >= -2_147_483_648 && x <= 2_147_483_647 { .Integer } else { .BigInt }
+                    bd.plan.Expr { kind: .Literal(bd.types.Value.Int(x)), ty: ity }
+                }
+                .None => bd.plan.Expr { kind: .Literal(v), ty: .HugeInt }
+            }
+            .None => fail bd.types.DbError.new(.OutOfRange, "Could not convert string '${t}' to HUGEINT")
+        },
         .Float(v) => match parse_decimal_literal(v) {
             .Some(d) => bd.plan.Expr {
                 kind: .Literal(bd.types.Value.Decimal { value: d.value, scale: d.scale })
@@ -1231,6 +1243,24 @@ priv fn bind_expr_go(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog,
         }
         .Literal(l) => literal_expr(l)?
         .Unary { op, arg } => {
+            if op is .Neg {
+                match arg.view() {
+                    .Literal(.BigInt(t)) => {
+                        let neg_text = "-${t}"
+                        match bd.types.parse_hugeint_text(neg_text) {
+                            .Some(v) => match bd.types.hugeint_fits_i64(v) {
+                                .Some(x) => {
+                                    let ity: bd.types.LogicalType = if x >= -2_147_483_648 && x <= 2_147_483_647 { .Integer } else { .BigInt }
+                                    return bd.plan.Expr { kind: .Literal(bd.types.Value.Int(x)), ty: ity }
+                                }
+                                .None => return bd.plan.Expr { kind: .Literal(v), ty: .HugeInt }
+                            }
+                            .None => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
             let a = bind_expr_go(arg.view(), scope, catalog, ctx, clause, agg_mode, groups, mut aggs, mut wins, .None)?
             match op {
                 .Neg => {
@@ -1262,6 +1292,52 @@ priv fn bind_expr_go(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog,
         }
         .Func { name, args, distinct, star, filter } => {
             let nm = lower_ascii(name)
+            if nm == "grouping" {
+                if !agg_mode {
+                    fail bd.types.DbError.new(.Binder, "GROUPING is only allowed in aggregate queries")
+                }
+                if args.len() == 0 {
+                    fail bd.types.DbError.new(.Binder, "GROUPING requires at least one argument")
+                }
+                let nargs = args.len()
+                let acc = bd.plan.Expr { kind: .Literal(bd.types.Value.Int(0)), ty: .BigInt }
+                for j in 0..nargs {
+                    let av = match args.get_view(j) {
+                        .Some(x) => x.clone(),
+                        .None => continue
+                    }
+                    let sink: Vec<bd.plan.AggCall> = []
+                    let subwins: Vec<bd.plan.WindowCall> = []
+                    let raw = bind_expr_go(av.clone(), scope.clone(), catalog.clone(), ctx.clone(), clause, false, groups, mut sink, mut subwins, .None)?
+                    let gi = match find_group(groups, raw) {
+                        .Some(idx) => idx,
+                        .None => fail bd.types.DbError.new(.Binder, "GROUPING child \"${ast_render(av)}\" must be a grouping column")
+                    }
+                    if ctx.flag_cols == 0 { continue }
+                    let flag = bd.plan.Expr { kind: .Column(groups.len() + gi), ty: .BigInt }
+                    let shift = nargs - 1 - j
+                    let weight: i64 = 1 << shift.to_i64()
+                    let term = if weight == 1 {
+                        flag
+                    } else {
+                        let lit = bd.plan.Expr { kind: .Literal(bd.types.Value.Int(weight)), ty: .BigInt }
+                        bd.plan.Expr {
+                            kind: .Binary { op: .Mul, left: Box.new(flag), right: Box.new(lit) }
+                            ty: .BigInt
+                        }
+                    }
+                    let next = if j == 0 {
+                        term
+                    } else {
+                        bd.plan.Expr {
+                            kind: .Binary { op: .Add, left: Box.new(acc.clone()), right: Box.new(term) }
+                            ty: .BigInt
+                        }
+                    }
+                    acc = next
+                }
+                return acc
+            }
             if is_agg_name(nm) {
                 if !agg_mode {
                     if clause == "WHERE" {
@@ -1287,7 +1363,7 @@ priv fn bind_expr_go(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog,
                 }
                 let use_idx: u64 = if found { idx } else { aggs.len() }
                 if !found { aggs.push(move cand) }
-                return bd.plan.Expr { kind: .Column(groups.len() + use_idx), ty: aty }
+                return bd.plan.Expr { kind: .Column(groups.len() + ctx.flag_cols + use_idx), ty: aty }
             }
             if !bd.functions.scalar_exists(nm) {
                 fail bd.types.DbError.new(.Catalog, "Scalar Function with name ${nm} does not exist")
