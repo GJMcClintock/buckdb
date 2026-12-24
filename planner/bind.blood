@@ -26,6 +26,14 @@ priv struct OrderBound {
     nulls_first: bool
 }
 
+priv struct KeyInfo {
+    name: str
+    lk: u64
+    rk: u64
+    lty: bd.types.LogicalType
+    rty: bd.types.LogicalType
+}
+
 // ---------------------------------------------------------------------------
 // Public entry points
 
@@ -42,11 +50,10 @@ pub fn plan_sql(sql: str, catalog: bd.types.Catalog) -> Vec<Statement> needs { s
 }
 
 pub fn plan_stmt(stmt: bd.parser.Stmt, catalog: bd.types.Catalog) -> Statement needs { std.sys.Fs } fails { bd.types.DbError } {
+    let ctx = Ctx.top()
     match stmt {
         .Query(q) => {
-            let env: Vec<CteBinding> = []
-            let active: Vec<str> = []
-            let rel = bind_query(q, catalog, env, active)?
+            let rel = bind_query(q, catalog, ctx)?
             Statement.Query(rel)
         }
         .CreateTable { name, columns, if_not_exists } => {
@@ -62,25 +69,14 @@ pub fn plan_stmt(stmt: bd.parser.Stmt, catalog: bd.types.Catalog) -> Statement n
             Statement.CreateTable { name: name.clone(), schema: schema, if_not_exists: if_not_exists }
         }
         .CreateTableAs { name, query, if_not_exists, or_replace } => {
-            let env: Vec<CteBinding> = []
-            let active: Vec<str> = []
-            let rel = bind_query(query, catalog, env, active)?
+            let rel = bind_query(query, catalog, ctx)?
             Statement.CreateTableAs { name: name.clone(), query: rel, if_not_exists: if_not_exists, or_replace: or_replace }
         }
         .DropTable { name, if_exists } => {
             Statement.DropTable { name: name.clone(), if_exists: if_exists }
         }
-        .Insert { table, columns, rows } => {
-            let sch_opt = catalog_lookup(catalog, table)
-            let canon = table.clone()
-            let sch = bd.types.Schema.empty()
-            match sch_opt {
-                .Some(pair) => {
-                    canon = pair.0.clone()
-                    sch = pair.1.clone()
-                }
-                .None => fail bd.types.DbError.new(.Catalog, "Table with name ${table} does not exist")
-            }
+        .Insert { table, columns, rows, returning } => {
+            let sch = insert_target(table, catalog)?
             let assigned = insert_mapping(table, sch, columns)?
             let width: u64 = if columns.len() > 0 { columns.len() } else { sch.len() }
             let out_rows: Vec<Vec<bd.plan.Expr>> = []
@@ -99,7 +95,7 @@ pub fn plan_stmt(stmt: bd.parser.Stmt, catalog: bd.types.Catalog) -> Statement n
                             let cellv = row.get_view(p)
                             if cellv is .Some(cell) {
                                 let sink: Vec<bd.plan.AggCall> = []
-                                let be = bind_expr_in(cell, empty_scope, catalog, "INSERT", false, eg, mut sink, .None)?
+                                let be = bind_expr_in(cell, empty_scope.clone(), catalog, ctx, "INSERT", false, eg, mut sink, .None)?
                                 orow.push(to_cast(be, fty))
                             }
                         } else {
@@ -110,24 +106,16 @@ pub fn plan_stmt(stmt: bd.parser.Stmt, catalog: bd.types.Catalog) -> Statement n
                 }
             }
             let src = Rel { schema: sch.clone(), node: Node.Values { rows: out_rows } }
-            Statement.Insert { table: canon.clone(), source: src }
+            let rscope = single_scope(canon_name(table, catalog), sch.clone())
+            let ret = bind_returning(returning, sch.clone(), rscope, canon_name(table, catalog), catalog, ctx)?
+            Statement.Insert { table: canon_name(table, catalog), source: src, returning: ret }
         }
-        .InsertSelect { table, columns, query } => {
-            let sch_opt = catalog_lookup(catalog, table)
-            let canon = table.clone()
-            let sch = bd.types.Schema.empty()
-            match sch_opt {
-                .Some(pair) => {
-                    canon = pair.0.clone()
-                    sch = pair.1.clone()
-                }
-                .None => fail bd.types.DbError.new(.Catalog, "Table with name ${table} does not exist")
-            }
+        .InsertSelect { table, columns, query, returning } => {
+            let sch = insert_target(table, catalog)?
+            let canon = canon_name(table, catalog)
             let assigned = insert_mapping(table, sch, columns)?
             let width: u64 = if columns.len() > 0 { columns.len() } else { sch.len() }
-            let env: Vec<CteBinding> = []
-            let active: Vec<str> = []
-            let rel = bind_query(query, catalog, env, active)?
+            let rel = bind_query(query, catalog, ctx)?
             if rel.schema.len() != width {
                 fail bd.types.DbError.new(.Binder, "table ${table} has ${width} columns but query has ${rel.schema.len()}")
             }
@@ -144,9 +132,261 @@ pub fn plan_stmt(stmt: bd.parser.Stmt, catalog: bd.types.Catalog) -> Statement n
                 }
             }
             let proj = Rel { schema: sch.clone(), node: Node.Project { input: Box.new(rel), exprs: exprs } }
-            Statement.Insert { table: canon.clone(), source: proj }
+            let rscope = single_scope(canon.clone(), sch.clone())
+            let ret = bind_returning(returning, sch.clone(), rscope, canon.clone(), catalog, ctx)?
+            Statement.Insert { table: canon.clone(), source: proj, returning: ret }
+        }
+        .Update { table, alias, assignments, where_, returning } => {
+            let tup = dml_table(table, catalog, "Can only update base table!")?
+            let canon = tup.0.clone()
+            let sch = tup.1.clone()
+            let al: str = match alias { .Some(a) => a.clone(), .None => canon.clone() }
+            let scope = single_scope(al, sch.clone())
+            let assigns: Vec<Assignment> = []
+            let used: Vec<u64> = []
+            for i in 0..assignments.len() {
+                let av = assignments.get_view(i)
+                if av is .Some(pair) {
+                    let colname = pair.0.clone()
+                    match find_column(sch.clone(), colname) {
+                        .None => fail bd.types.DbError.new(.Binder, "Referenced update column ${colname} not found in table!"),
+                        .Some(c) => {
+                            if used.contains(c) {
+                                fail bd.types.DbError.new(.Binder, "Multiple assignments to same column \"${colname}\"")
+                            }
+                            used.push(c)
+                            let eg: Vec<Group> = []
+                            let sink: Vec<bd.plan.AggCall> = []
+                            let be = bind_expr_in(pair.1, scope.clone(), catalog, ctx, "UPDATE", false, eg, mut sink, .None)?
+                            let fty = sch.fields[c].ty
+                            assigns.push(Assignment { col: c, expr: to_cast(be, fty) })
+                        }
+                    }
+                }
+            }
+            let where_b: Option<bd.plan.Expr> = .None
+            if where_ is .Some(we) {
+                let eg: Vec<Group> = []
+                let sink: Vec<bd.plan.AggCall> = []
+                let wb = bind_expr_in(we, scope.clone(), catalog, ctx, "WHERE", false, eg, mut sink, .None)?
+                where_b = .Some(to_cast(wb, .Boolean))
+            }
+            let ret = bind_returning(returning, sch.clone(), scope.clone(), canon.clone(), catalog, ctx)?
+            Statement.Update { table: canon, assignments: assigns, where_: where_b, returning: ret }
+        }
+        .Delete { table, alias, where_, returning } => {
+            let tup = dml_table(table, catalog, "Can only delete from base table!")?
+            let canon = tup.0.clone()
+            let sch = tup.1.clone()
+            let al: str = match alias { .Some(a) => a.clone(), .None => canon.clone() }
+            let scope = single_scope(al, sch.clone())
+            let where_b: Option<bd.plan.Expr> = .None
+            if where_ is .Some(we) {
+                let eg: Vec<Group> = []
+                let sink: Vec<bd.plan.AggCall> = []
+                let wb = bind_expr_in(we, scope.clone(), catalog, ctx, "WHERE", false, eg, mut sink, .None)?
+                where_b = .Some(to_cast(wb, .Boolean))
+            }
+            let ret = bind_returning(returning, sch.clone(), scope.clone(), canon.clone(), catalog, ctx)?
+            Statement.Delete { table: canon, where_: where_b, returning: ret }
+        }
+        .Truncate { table } => {
+            let tup = dml_table(table, catalog, "Can only delete from base table!")?
+            Statement.Truncate { table: tup.0.clone() }
+        }
+        .AlterTable { table, action } => {
+            let canon = table.clone()
+            let sch = bd.types.Schema.empty()
+            match catalog_lookup(catalog, table) {
+                .Some(pair) => {
+                    canon = pair.0.clone()
+                    sch = pair.1.clone()
+                }
+                .None => {
+                    match view_lookup(catalog, table) {
+                        .Some(_) => fail bd.types.DbError.new(.Catalog, "Can only modify view with ALTER VIEW statement"),
+                        .None => fail bd.types.DbError.new(.Catalog, "Table with name ${table} does not exist!")
+                    }
+                }
+            }
+            let pact: AlterAction = match action {
+                .AddColumn { name, type_name, default, if_not_exists } => {
+                    let ty = resolve_type(type_name)?
+                    let def_b: Option<bd.plan.Expr> = .None
+                    if default is .Some(de) {
+                        let fl = ast_default_flags(de)
+                        if fl.0 {
+                            fail bd.types.DbError.new(.Binder, "DEFAULT value cannot contain subqueries")
+                        }
+                        if fl.1 {
+                            fail bd.types.DbError.new(.Binder, "DEFAULT value cannot contain column names")
+                        }
+                        let eg: Vec<Group> = []
+                        let sink: Vec<bd.plan.AggCall> = []
+                        let db = bind_expr_in(de, Scope.empty(), catalog, ctx, "DEFAULT", false, eg, mut sink, .None)?
+                        def_b = .Some(to_cast(db, ty))
+                    }
+                    AlterAction.AddColumn { name: name.clone(), ty: ty, default: def_b, if_not_exists: if_not_exists }
+                }
+                .DropColumn { name, if_exists, cascade } => {
+                    match find_column(sch.clone(), name) {
+                        .Some(_) => {
+                            if sch.len() == 1 {
+                                fail bd.types.DbError.new(.Catalog, "Cannot drop column: table only has one column remaining!")
+                            }
+                        }
+                        .None => {
+                            if !if_exists {
+                                fail bd.types.DbError.new(.Binder, "Table \"${canon}\" does not have a column with name \"${name}\"")
+                            }
+                        }
+                    }
+                    AlterAction.DropColumn { name: name.clone(), if_exists: if_exists, cascade: cascade }
+                }
+                .RenameColumn { old, new } => {
+                    match find_column(sch.clone(), old) {
+                        .None => fail bd.types.DbError.new(.Binder, "Table \"${canon}\" does not have a column with name \"${old}\""),
+                        .Some(oi) => {
+                            match find_column(sch.clone(), new) {
+                                .Some(ni) => {
+                                    if ni != oi {
+                                        fail bd.types.DbError.new(.Catalog, "Column with name ${new} already exists!")
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                    }
+                    AlterAction.RenameColumn { old: old.clone(), new: new.clone() }
+                }
+                .RenameTable { new } => {
+                    if table_or_view_exists(catalog, new.clone()) {
+                        fail bd.types.DbError.new(.Catalog, "Could not rename \"${canon}\" to \"${new}\": another entry with this name already exists!")
+                    }
+                    AlterAction.RenameTable { new: new.clone() }
+                }
+            }
+            Statement.AlterTable { table: canon, action: pact }
+        }
+        .CreateView { name, query, or_replace, if_not_exists } => {
+            let _ = bind_query(query.clone(), catalog, ctx)?
+            let sql = render_query(query)
+            Statement.CreateView { name: name.clone(), sql: sql, or_replace: or_replace, if_not_exists: if_not_exists }
+        }
+        .DropView { name, if_exists } => {
+            Statement.DropView { name: name.clone(), if_exists: if_exists }
         }
     }
+}
+
+priv fn canon_name(table: str, catalog: bd.types.Catalog) -> str {
+    match catalog_lookup(catalog, table) {
+        .Some(pair) => pair.0.clone(),
+        .None => table.clone()
+    }
+}
+
+/// Target table for INSERT: tables only, with DuckDB's "is not an table" for views.
+priv fn insert_target(table: str, catalog: bd.types.Catalog) -> bd.types.Schema fails { bd.types.DbError } {
+    match catalog_lookup(catalog, table) {
+        .Some(pair) => pair.1.clone(),
+        .None => {
+            match view_lookup(catalog, table) {
+                .Some(_) => fail bd.types.DbError.new(.Catalog, "${table} is not an table"),
+                .None => fail bd.types.DbError.new(.Catalog, "Table with name ${table} does not exist")
+            }
+        }
+    }
+}
+
+/// Lookup for UPDATE/DELETE/TRUNCATE: missing view uses `view_msg`, missing table is Catalog.
+priv fn dml_table(table: str, catalog: bd.types.Catalog, view_msg: str) -> (str, bd.types.Schema) fails { bd.types.DbError } {
+    match catalog_lookup(catalog, table) {
+        .Some(pair) => (pair.0.clone(), pair.1.clone()),
+        .None => {
+            match view_lookup(catalog, table) {
+                .Some(_) => fail bd.types.DbError.new(.Binder, view_msg.clone()),
+                .None => fail bd.types.DbError.new(.Catalog, "Table with name ${table} does not exist")
+            }
+        }
+    }
+}
+
+priv fn find_column(schema: bd.types.Schema, name: str) -> Option<u64> {
+    match schema.field_index(name) {
+        .Some(i) => return .Some(i),
+        .None => {}
+    }
+    let low = lower_ascii(name)
+    for i in 0..schema.fields.len() {
+        if lower_ascii(schema.fields[i].name) == low { return .Some(i) }
+    }
+    .None
+}
+
+priv fn table_or_view_exists(catalog: bd.types.Catalog, name: str) -> bool {
+    match catalog_lookup(catalog, name) {
+        .Some(_) => return true,
+        .None => {}
+    }
+    match view_lookup(catalog, name) {
+        .Some(_) => true,
+        .None => false
+    }
+}
+
+priv fn view_lookup(catalog: bd.types.Catalog, name: str) -> Option<(str, str)> {
+    match catalog.view(name) {
+        .Some(v) => return .Some((v.name.clone(), v.sql.clone())),
+        .None => {}
+    }
+    let low = lower_ascii(name)
+    for i in 0..catalog.views.len() {
+        if lower_ascii(catalog.views[i].name) == low {
+            return .Some((catalog.views[i].name.clone(), catalog.views[i].sql.clone()))
+        }
+    }
+    .None
+}
+
+/// Bind RETURNING items against the target table's row (flat table schema).
+priv fn bind_returning(items: Vec<bd.parser.SelectItem>, schema: bd.types.Schema, scope: Scope, alias_name: str, catalog: bd.types.Catalog, ctx: Ctx) -> Vec<ReturnItem> needs { std.sys.Fs } fails { bd.types.DbError } {
+    let out: Vec<ReturnItem> = []
+    for i in 0..items.len() {
+        let iv = items.get_view(i)
+        if iv is .Some(item) {
+            match item {
+                .Star => {
+                    for j in 0..schema.fields.len() {
+                        out.push(ReturnItem { name: schema.fields[j].name.clone(), expr: bd.plan.Expr { kind: .Column(j), ty: schema.fields[j].ty } })
+                    }
+                }
+                .QualifiedStar(t) => {
+                    let ts: str = t.clone()
+                    if lower_ascii(ts) != lower_ascii(alias_name) {
+                        fail bd.types.DbError.new(.Binder, "Referenced table \"${ts}\" not found!")
+                    }
+                    for j in 0..schema.fields.len() {
+                        out.push(ReturnItem { name: schema.fields[j].name.clone(), expr: bd.plan.Expr { kind: .Column(j), ty: schema.fields[j].ty } })
+                    }
+                }
+                .Expr { expr, alias } => {
+                    let nm: str = match alias {
+                        .Some(a) => a.clone(),
+                        .None => match expr {
+                            .Column { name, .. } => name.clone(),
+                            _ => ast_render(expr)
+                        }
+                    }
+                    let eg: Vec<Group> = []
+                    let sink: Vec<bd.plan.AggCall> = []
+                    let be = bind_expr_in(expr, scope.clone(), catalog, ctx, "RETURNING", false, eg, mut sink, .None)?
+                    out.push(ReturnItem { name: nm, expr: be })
+                }
+            }
+        }
+    }
+    out
 }
 
 priv fn catalog_lookup(catalog: bd.types.Catalog, name: str) -> Option<(str, bd.types.Schema)> {
@@ -217,41 +457,43 @@ priv fn insert_mapping(table: str, schema: bd.types.Schema, columns: Vec<str>) -
 // ---------------------------------------------------------------------------
 // Queries, CTEs, set operations, ORDER/LIMIT
 
-pub fn bind_query(q: bd.parser.Query, catalog: bd.types.Catalog, env: Vec<CteBinding>, active: Vec<str>) -> Rel needs { std.sys.Fs } fails { bd.types.DbError } {
-    let local = env.clone()
+pub fn bind_query(q: bd.parser.Query, catalog: bd.types.Catalog, ctx: Ctx) -> Rel needs { std.sys.Fs } fails { bd.types.DbError } {
+    let env: Vec<CteBinding> = ctx.env.clone()
     for i in 0..q.ctes.len() {
         let cv = q.ctes.get_view(i)
         if cv is .Some(ct) {
             // e.g. hand-built recursive CTE: mark this name active while binding its body
-            let act = active.clone()
+            let act: Vec<str> = ctx.active.clone()
             act.push(ct.name.clone())
-            let bound = bind_query(ct.query, catalog, local, act)?
-            local.push(CteBinding { name: ct.name.clone(), rel: bound })
+            let cctx = Ctx { env: env.clone(), active: act, outer: ctx.outer.clone(), corr_blocked: ctx.corr_blocked }
+            let bound = bind_query(ct.query, catalog, cctx)?
+            env.push(CteBinding { name: ct.name.clone(), rel: bound })
         }
     }
+    let lctx = Ctx { env: env.clone(), active: ctx.active.clone(), outer: ctx.outer.clone(), corr_blocked: ctx.corr_blocked }
     let rel = Rel { schema: bd.types.Schema.empty(), node: Node.Empty }
     match q.body {
         .Select(sel) => {
-            rel = bind_select(sel, q.order_by, catalog, local, active)?
+            rel = bind_select(sel, q.order_by, catalog, lctx)?
         }
         .Values(rows) => {
-            let vr = bind_values(rows, catalog)?
-            rel = apply_order_rel(vr, q.order_by, catalog)?
+            let vr = bind_values(rows, catalog, lctx)?
+            rel = apply_order_rel(vr, q.order_by, catalog, lctx)?
         }
         .SetOp { op, all, left, right } => {
-            let l = bind_set_expr(left.view(), catalog, local, active)?
-            let r = bind_set_expr(right.view(), catalog, local, active)?
+            let l = bind_set_expr(left.view(), catalog, lctx)?
+            let r = bind_set_expr(right.view(), catalog, lctx)?
             let combined = combine_setop(l, r, op, all)?
-            rel = apply_order_rel(combined, q.order_by, catalog)?
+            rel = apply_order_rel(combined, q.order_by, catalog, lctx)?
         }
     }
     let lim: Option<bd.plan.Expr> = .None
     if q.limit is .Some(le) {
-        lim = .Some(bind_limit_expr(le, catalog, "LIMIT")?)
+        lim = .Some(bind_limit_expr(le, catalog, lctx, "LIMIT")?)
     }
     let off: Option<bd.plan.Expr> = .None
     if q.offset is .Some(oe) {
-        off = .Some(bind_limit_expr(oe, catalog, "OFFSET")?)
+        off = .Some(bind_limit_expr(oe, catalog, lctx, "OFFSET")?)
     }
     if lim.is_some() || off.is_some() {
         let schema = rel.schema.clone()
@@ -260,22 +502,22 @@ pub fn bind_query(q: bd.parser.Query, catalog: bd.types.Catalog, env: Vec<CteBin
     rel
 }
 
-priv fn bind_limit_expr(e: bd.parser.Expr, catalog: bd.types.Catalog, what: str) -> bd.plan.Expr fails { bd.types.DbError } {
+priv fn bind_limit_expr(e: bd.parser.Expr, catalog: bd.types.Catalog, ctx: Ctx, what: str) -> bd.plan.Expr needs { std.sys.Fs } fails { bd.types.DbError } {
     let eg: Vec<Group> = []
     let sink: Vec<bd.plan.AggCall> = []
-    bind_expr_in(e, Scope.empty(), catalog, what, false, eg, mut sink, .None)?
+    bind_expr_in(e, Scope.empty(), catalog, ctx, what, false, eg, mut sink, .None)?
 }
 
-priv fn bind_set_expr(se: bd.parser.SetExpr, catalog: bd.types.Catalog, env: Vec<CteBinding>, active: Vec<str>) -> Rel needs { std.sys.Fs } fails { bd.types.DbError } {
+priv fn bind_set_expr(se: bd.parser.SetExpr, catalog: bd.types.Catalog, ctx: Ctx) -> Rel needs { std.sys.Fs } fails { bd.types.DbError } {
     match se {
         .Select(sel) => {
             let no_order: Vec<bd.parser.OrderItem> = []
-            bind_select(sel, no_order, catalog, env, active)?
+            bind_select(sel, no_order, catalog, ctx)?
         }
-        .Values(rows) => bind_values(rows, catalog)?,
+        .Values(rows) => bind_values(rows, catalog, ctx)?,
         .SetOp { op, all, left, right } => {
-            let l = bind_set_expr(left.view(), catalog, env, active)?
-            let r = bind_set_expr(right.view(), catalog, env, active)?
+            let l = bind_set_expr(left.view(), catalog, ctx)?
+            let r = bind_set_expr(right.view(), catalog, ctx)?
             combine_setop(l, r, op, all)?
         }
     }
@@ -325,7 +567,7 @@ priv fn combine_setop(left: Rel, right: Rel, op: bd.parser.SetOpKind, all: bool)
 // ---------------------------------------------------------------------------
 // VALUES
 
-priv fn bind_values(rows: Vec<Vec<bd.parser.Expr>>, catalog: bd.types.Catalog) -> Rel fails { bd.types.DbError } {
+priv fn bind_values(rows: Vec<Vec<bd.parser.Expr>>, catalog: bd.types.Catalog, ctx: Ctx) -> Rel needs { std.sys.Fs } fails { bd.types.DbError } {
     let width: u64 = if rows.len() > 0 {
         let r0 = rows.get_view(0)
         match r0 { .Some(row) => row.len(), .None => 0 }
@@ -350,7 +592,7 @@ priv fn bind_values(rows: Vec<Vec<bd.parser.Expr>>, catalog: bd.types.Catalog) -
                 let cellv = row.get_view(j)
                 if cellv is .Some(cell) {
                     let sink: Vec<bd.plan.AggCall> = []
-                    let be = bind_expr_in(cell, empty_scope, catalog, "VALUES", false, eg, mut sink, .None)?
+                    let be = bind_expr_in(cell, empty_scope.clone(), catalog, ctx, "VALUES", false, eg, mut sink, .None)?
                     col_types[j] = coerce_unify(col_types[j], be.ty)
                     brow.push(be)
                 }
@@ -383,7 +625,7 @@ priv fn bind_values(rows: Vec<Vec<bd.parser.Expr>>, catalog: bd.types.Catalog) -
 // ---------------------------------------------------------------------------
 // FROM clause
 
-priv fn bind_from(from: Vec<bd.parser.TableRef>, catalog: bd.types.Catalog, env: Vec<CteBinding>, active: Vec<str>) -> FromRes needs { std.sys.Fs } fails { bd.types.DbError } {
+priv fn bind_from(from: Vec<bd.parser.TableRef>, catalog: bd.types.Catalog, ctx: Ctx) -> FromRes needs { std.sys.Fs } fails { bd.types.DbError } {
     if from.is_empty() {
         let row: Vec<bd.plan.Expr> = []
         let rows: Vec<Vec<bd.plan.Expr>> = []
@@ -395,30 +637,19 @@ priv fn bind_from(from: Vec<bd.parser.TableRef>, catalog: bd.types.Catalog, env:
     }
     let f0 = from.get_view(0)
     let acc: FromRes = match f0 {
-        .Some(r) => bind_table_ref(r, catalog, env, active)?,
+        .Some(r) => bind_table_ref(r, catalog, ctx)?,
         .None => fail bd.types.DbError.new(.Internal, "empty FROM")
     }
     let i: u64 = 1
     while i < from.len() {
         let rv = from.get_view(i)
         if rv is .Some(r) {
-            let right = bind_table_ref(r, catalog, env, active)?
+            let right = bind_table_ref(r, catalog, ctx)?
             acc = join_from(acc, right, .Cross, .None)
         }
         i += 1
     }
     acc
-}
-
-priv fn combine_scopes(l: Scope, r: Scope) -> Scope {
-    let sc = Scope.empty()
-    for src in l.sources {
-        let _ = sc.add(src.alias.clone(), src.schema.clone())
-    }
-    for src in r.sources {
-        let _ = sc.add(src.alias.clone(), src.schema.clone())
-    }
-    sc
 }
 
 priv fn combined_schema(l: bd.types.Schema, r: bd.types.Schema) -> bd.types.Schema {
@@ -433,8 +664,9 @@ priv fn combined_schema(l: bd.types.Schema, r: bd.types.Schema) -> bd.types.Sche
 }
 
 priv fn join_from(left: FromRes, right: FromRes, kind: JoinKind, on: Option<bd.plan.Expr>) -> FromRes {
-    let schema = combined_schema(left.rel.schema, right.rel.schema)
-    let scope = combine_scopes(left.scope, right.scope)
+    let lw = left.rel.schema.len()
+    let schema = combined_schema(left.rel.schema.clone(), right.rel.schema.clone())
+    let scope = combine_scopes(left.scope.clone(), right.scope.clone(), lw)
     let rel = Rel {
         schema: schema.clone()
         node: Node.Join { left: Box.new(left.rel.clone()), right: Box.new(right.rel.clone()), kind: kind, on: on.clone() }
@@ -448,28 +680,323 @@ priv fn single_scope(alias: str, schema: bd.types.Schema) -> Scope {
     sc
 }
 
-priv fn bind_table_ref(r: bd.parser.TableRef, catalog: bd.types.Catalog, env: Vec<CteBinding>, active: Vec<str>) -> FromRes needs { std.sys.Fs } fails { bd.types.DbError } {
+// ---------------------------------------------------------------------------
+// USING / NATURAL lowering: Join ON equalities + a Project whose visible columns
+// put coalesced key slots first (left order) and whose trailing hidden columns
+// keep each side's raw key for qualified access.
+
+priv fn star_indices(sc: Scope) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for src in sc.sources {
+        for ix in src.star { out.push(ix) }
+    }
+    out
+}
+
+priv fn index_in(xs: Vec<u64>, x: u64) -> bool {
+    for v in xs {
+        if v == x { return true }
+    }
+    false
+}
+
+priv fn key_output(k: KeyInfo, lw: u64, kind: JoinKind) -> bd.plan.Expr fails { bd.types.DbError } {
+    match kind {
+        .Right => bd.plan.Expr { kind: .Column(lw + k.rk), ty: k.rty },
+        .Full => {
+            let lv = k.lty is .Varchar
+            let rv = k.rty is .Varchar
+            if (lv && !(k.rty is .Varchar) && !(k.rty is .Null)) || (rv && !(k.lty is .Varchar) && !(k.lty is .Null)) {
+                fail bd.types.DbError.new(.Binder, "Cannot mix values of type ${k.lty.name()} and ${k.rty.name()} in COALESCE operator - an explicit cast is required")
+            }
+            let ut = unify_types(k.lty, k.rty)
+            let le = to_cast(bd.plan.Expr { kind: .Column(k.lk), ty: k.lty }, ut)
+            let re = to_cast(bd.plan.Expr { kind: .Column(lw + k.rk), ty: k.rty }, ut)
+            let args: Vec<bd.plan.Expr> = []
+            args.push(le)
+            args.push(re)
+            bd.plan.Expr { kind: .Func { name: "coalesce".clone(), args: args }, ty: ut }
+        }
+        _ => bd.plan.Expr { kind: .Column(k.lk), ty: k.lty }
+    }
+}
+
+priv fn natural_keys(lsc: Scope, lsch: bd.types.Schema, rsc: Scope, rsch: bd.types.Schema) -> Vec<str> {
+    let out: Vec<str> = []
+    let lvis = star_indices(lsc)
+    let rvis = star_indices(rsc)
+    for i in 0..lvis.len() {
+        let idx = lvis[i]
+        let nm = lsch.fields[idx].name
+        let low = lower_ascii(nm)
+        let seen = false
+        for x in out {
+            if lower_ascii(x) == low { seen = true }
+        }
+        if !seen {
+            let hit = false
+            for j in 0..rvis.len() {
+                let ridx = rvis[j]
+                if lower_ascii(rsch.fields[ridx].name) == low { hit = true }
+            }
+            if hit { out.push(nm.clone()) }
+        }
+    }
+    out
+}
+
+priv fn lower_using(lres: FromRes, rres: FromRes, kind: JoinKind, names: Vec<str>) -> FromRes fails { bd.types.DbError } {
+    let lw = lres.rel.schema.len()
+    let rw = rres.rel.schema.len()
+    // resolve and dedupe key names (ASCII case-insensitive, first occurrence wins)
+    let keys: Vec<KeyInfo> = []
+    for i in 0..names.len() {
+        let nv = names.get_view(i)
+        if nv is .Some(nmv) {
+            let nm: str = nmv.to_owned()
+            let low = lower_ascii(nm)
+            let dup = false
+            for ki in 0..keys.len() {
+                if lower_ascii(keys[ki].name) == low { dup = true }
+            }
+            if !dup {
+                let lk: u64 = 0
+                let lty = bd.types.LogicalType.Null
+                match lres.scope.resolve(.None, nm) {
+                    .Found { index, ty } => {
+                        lk = index
+                        lty = ty
+                    }
+                    .Ambiguous => fail bd.types.DbError.new(.Binder, "Ambiguous reference to column name \"${nm}\""),
+                    _ => fail bd.types.DbError.new(.Binder, "Column \"${nm}\" does not exist on left side of join!")
+                }
+                let rk: u64 = 0
+                let rty = bd.types.LogicalType.Null
+                match rres.scope.resolve(.None, nm) {
+                    .Found { index, ty } => {
+                        rk = index
+                        rty = ty
+                    }
+                    .Ambiguous => fail bd.types.DbError.new(.Binder, "Ambiguous reference to column name \"${nm}\""),
+                    _ => fail bd.types.DbError.new(.Binder, "Column \"${nm}\" does not exist on right side of join!")
+                }
+                keys.push(KeyInfo { name: nm.clone(), lk: lk, rk: rk, lty: lty, rty: rty })
+            }
+        }
+    }
+    // join condition: AND of key equalities
+    let on_expr = bd.plan.Expr { kind: .Literal(bd.types.Value.Bool(true)), ty: .Boolean }
+    let have_on = false
+    for ki in 0..keys.len() {
+        let le = bd.plan.Expr { kind: .Column(keys[ki].lk), ty: keys[ki].lty }
+        let re = bd.plan.Expr { kind: .Column(lw + keys[ki].rk), ty: keys[ki].rty }
+        let eq = make_binary(.Eq, le, re)
+        if !have_on {
+            on_expr = eq
+            have_on = true
+        } else {
+            on_expr = make_binary(.And, on_expr, eq)
+        }
+    }
+    let jschema = combined_schema(lres.rel.schema.clone(), rres.rel.schema.clone())
+    let jrel = Rel {
+        schema: jschema.clone()
+        node: Node.Join { left: Box.new(lres.rel.clone()), right: Box.new(rres.rel.clone()), kind: kind, on: .Some(on_expr) }
+    }
+    let left_vis = star_indices(lres.scope.clone())
+    let right_vis = star_indices(rres.scope.clone())
+    let total = lw + rw
+    let qual: Vec<Option<u64>> = []
+    let vis: Vec<Option<u64>> = []
+    for _ in 0..total {
+        qual.push(.None)
+        vis.push(.None)
+    }
+    let key_pos: Vec<Option<u64>> = []
+    let key_tys: Vec<bd.types.LogicalType> = []
+    for _ in 0..keys.len() {
+        key_pos.push(.None)
+        key_tys.push(.Null)
+    }
+    let exprs: Vec<bd.plan.Expr> = []
+    let fields: Vec<bd.types.Field> = []
+    // visible left columns in left order; key slots hold the join's output key
+    for i in 0..left_vis.len() {
+        let idx = left_vis[i]
+        let pos = exprs.len()
+        vis[idx] = .Some(pos)
+        let kf: Option<u64> = .None
+        for ki in 0..keys.len() {
+            if keys[ki].lk == idx { kf = .Some(ki) }
+        }
+        match kf {
+            .Some(ki) => {
+                let ke = key_output(keys[ki].clone(), lw, kind)?
+                key_pos[ki] = .Some(pos)
+                key_tys[ki] = ke.ty
+                fields.push(bd.types.Field.new(lres.rel.schema.fields[idx].name.clone(), ke.ty))
+                exprs.push(ke)
+            }
+            .None => {
+                let fty = lres.rel.schema.fields[idx].ty
+                qual[idx] = .Some(pos)
+                fields.push(bd.types.Field.new(lres.rel.schema.fields[idx].name.clone(), fty))
+                exprs.push(bd.plan.Expr { kind: .Column(idx), ty: fty })
+            }
+        }
+    }
+    // visible right columns that are not join keys, in right order
+    for i in 0..right_vis.len() {
+        let idx = right_vis[i]
+        let is_key = false
+        for ki in 0..keys.len() {
+            if keys[ki].rk == idx { is_key = true }
+        }
+        if !is_key {
+            let pos = exprs.len()
+            vis[lw + idx] = .Some(pos)
+            qual[lw + idx] = .Some(pos)
+            let fty = rres.rel.schema.fields[idx].ty
+            fields.push(bd.types.Field.new(rres.rel.schema.fields[idx].name.clone(), fty))
+            exprs.push(bd.plan.Expr { kind: .Column(lw + idx), ty: fty })
+        }
+    }
+    // hidden: previous left hidden columns keep their order
+    for idx in 0..lw {
+        if !index_in(left_vis.clone(), idx) {
+            let pos = exprs.len()
+            qual[idx] = .Some(pos)
+            let fty = lres.rel.schema.fields[idx].ty
+            fields.push(bd.types.Field.new(lres.rel.schema.fields[idx].name.clone(), fty))
+            exprs.push(bd.plan.Expr { kind: .Column(idx), ty: fty })
+        }
+    }
+    // hidden: previous right hidden columns
+    for idx in 0..rw {
+        if !index_in(right_vis.clone(), idx) {
+            let pos = exprs.len()
+            qual[lw + idx] = .Some(pos)
+            let fty = rres.rel.schema.fields[idx].ty
+            fields.push(bd.types.Field.new(rres.rel.schema.fields[idx].name.clone(), fty))
+            exprs.push(bd.plan.Expr { kind: .Column(lw + idx), ty: fty })
+        }
+    }
+    // hidden: this join's raw key columns (left then right for each key)
+    for ki in 0..keys.len() {
+        let lk = keys[ki].lk
+        let rk = keys[ki].rk
+        let pos = exprs.len()
+        qual[lk] = .Some(pos)
+        let lfty = lres.rel.schema.fields[lk].ty
+        fields.push(bd.types.Field.new(lres.rel.schema.fields[lk].name.clone(), lfty))
+        exprs.push(bd.plan.Expr { kind: .Column(lk), ty: lfty })
+        let pos2 = exprs.len()
+        qual[lw + rk] = .Some(pos2)
+        let rfty = rres.rel.schema.fields[rk].ty
+        fields.push(bd.types.Field.new(rres.rel.schema.fields[rk].name.clone(), rfty))
+        exprs.push(bd.plan.Expr { kind: .Column(lw + rk), ty: rfty })
+    }
+    let pschema = bd.types.Schema { fields: fields }
+    let prel = Rel { schema: pschema, node: Node.Project { input: Box.new(jrel), exprs: exprs } }
+    // remapped scope over the Project output
+    let sc = Scope.empty()
+    for src in lres.scope.sources {
+        let nind: Vec<u64> = []
+        for oi in src.indices {
+            match qual[oi] {
+                .Some(p) => nind.push(p),
+                .None => nind.push(0)
+            }
+        }
+        let nstar: Vec<u64> = []
+        for oi in src.star {
+            if vis[oi] is .Some(p) { nstar.push(p) }
+        }
+        sc.sources.push(Source { alias: src.alias.clone(), schema: src.schema.clone(), indices: nind, star: nstar })
+    }
+    for src in rres.scope.sources {
+        let nind: Vec<u64> = []
+        for oi in src.indices {
+            match qual[lw + oi] {
+                .Some(p) => nind.push(p),
+                .None => nind.push(0)
+            }
+        }
+        let nstar: Vec<u64> = []
+        for oi in src.star {
+            if vis[lw + oi] is .Some(p) { nstar.push(p) }
+        }
+        sc.sources.push(Source { alias: src.alias.clone(), schema: src.schema.clone(), indices: nind, star: nstar })
+    }
+    let ucols: Vec<UsingCol> = []
+    for u in lres.scope.using_cols {
+        match vis[u.index] {
+            .Some(p) => ucols.push(UsingCol { name: u.name.clone(), ty: u.ty, index: p }),
+            .None => {}
+        }
+    }
+    // this join's keys override/add using entries in left visible order
+    for i in 0..left_vis.len() {
+        let idx = left_vis[i]
+        let kf: Option<u64> = .None
+        for ki in 0..keys.len() {
+            if keys[ki].lk == idx { kf = .Some(ki) }
+        }
+        match kf {
+            .Some(ki) => {
+                let kn = lres.rel.schema.fields[idx].name.clone()
+                let kty = key_tys[ki]
+                let kp = match key_pos[ki] {
+                    .Some(p) => p,
+                    .None => 0
+                }
+                let replaced = false
+                for ui in 0..ucols.len() {
+                    if lower_ascii(ucols[ui].name) == lower_ascii(kn) {
+                        ucols[ui] = UsingCol { name: kn.clone(), ty: kty, index: kp }
+                        replaced = true
+                    }
+                }
+                if !replaced {
+                    ucols.push(UsingCol { name: kn.clone(), ty: kty, index: kp })
+                }
+            }
+            .None => {}
+        }
+    }
+    for u in ucols {
+        sc.using_cols.push(u.clone())
+    }
+    FromRes { rel: prel, scope: sc }
+}
+
+priv fn bind_table_ref(r: bd.parser.TableRef, catalog: bd.types.Catalog, ctx: Ctx) -> FromRes needs { std.sys.Fs } fails { bd.types.DbError } {
     match r {
         .Table { name, alias } => {
-            for a in active {
+            for a in ctx.active {
                 if a == name {
-                    fail bd.types.DbError.new(.NotImplemented, "recursive CTE \"${name}\" is not implemented")
+                    // an active name is a recursive CTE unless it names a view under bind
+                    let is_view = false
+                    match view_lookup(catalog, name) {
+                        .Some(_) => { is_view = true }
+                        .None => {}
+                    }
+                    if !is_view {
+                        fail bd.types.DbError.new(.NotImplemented, "recursive CTE \"${name}\" is not implemented")
+                    }
                 }
             }
             // CTE lookup, innermost/latest first
-            let found_cte = false
-            for i in 0..env.len() {
-                let idx = env.len() - 1 - i
-                if env[idx].name == name {
-                    found_cte = true
-                    let cr = env[idx].rel.clone()
+            for i in 0..ctx.env.len() {
+                let idx = ctx.env.len() - 1 - i
+                if ctx.env[idx].name == name {
+                    let cr = ctx.env[idx].rel.clone()
                     let al: str = match alias { .Some(a) => a.clone(), .None => name.clone() }
                     let sc = single_scope(al, cr.schema.clone())
                     return FromRes { rel: cr, scope: sc }
                 }
             }
-            let sch_opt = catalog_lookup(catalog, name)
-            match sch_opt {
+            match catalog_lookup(catalog, name) {
                 .Some(pair) => {
                     let cname = pair.0.clone()
                     let s = pair.1.clone()
@@ -478,11 +1005,50 @@ priv fn bind_table_ref(r: bd.parser.TableRef, catalog: bd.types.Catalog, env: Ve
                     let sc = single_scope(al, s)
                     FromRes { rel: rel, scope: sc }
                 }
-                .None => fail bd.types.DbError.new(.Catalog, "Table with name ${name} does not exist")
+                .None => {
+                    // late-bound view: re-parse and re-bind its stored SQL against the current catalog
+                    match view_lookup(catalog, name) {
+                        .Some(vp) => {
+                            let vname = vp.0.clone()
+                            let vsql = vp.1.clone()
+                            for a in ctx.active {
+                                if a == vname {
+                                    fail bd.types.DbError.new(.Binder, "infinite recursion detected in view ${vname}")
+                                }
+                            }
+                            let act: Vec<str> = []
+                            for a in ctx.active { act.push(a.clone()) }
+                            act.push(vname.clone())
+                            let stmts = bd.parser.parse_sql(vsql)?
+                            let q: Option<bd.parser.Query> = .None
+                            for i in 0..stmts.len() {
+                                let sv = stmts.get_view(i)
+                                if sv is .Some(st) {
+                                    match st {
+                                        .Query(qq) => { q = .Some(qq.clone()) }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            match q {
+                                .Some(qq) => {
+                                    let vctx = Ctx { env: ctx.env.clone(), active: act, outer: .None, corr_blocked: false }
+                                    let rel = bind_query(qq, catalog, vctx)?
+                                    let al: str = match alias { .Some(a) => a.clone(), .None => vname.clone() }
+                                    let sc = single_scope(al, rel.schema.clone())
+                                    return FromRes { rel: rel, scope: sc }
+                                }
+                                .None => fail bd.types.DbError.new(.Binder, "infinite recursion detected in view ${vname}")
+                            }
+                        }
+                        .None => fail bd.types.DbError.new(.Catalog, "Table with name ${name} does not exist")
+                    }
+                }
             }
         }
         .Subquery { query, alias } => {
-            let rel = bind_query(query.view(), catalog, env, active)?
+            let vctx = Ctx { env: ctx.env.clone(), active: ctx.active.clone(), outer: .None, corr_blocked: false }
+            let rel = bind_query(query.view(), catalog, vctx)?
             let sc = single_scope(alias.clone(), rel.schema.clone())
             FromRes { rel: rel, scope: sc }
         }
@@ -523,10 +1089,9 @@ priv fn bind_table_ref(r: bd.parser.TableRef, catalog: bd.types.Catalog, env: Ve
             let sc = single_scope(al, sch)
             FromRes { rel: rel, scope: sc }
         }
-        .Join { left, right, kind, on } => {
-            let lres = bind_table_ref(left.view(), catalog, env, active)?
-            let rres = bind_table_ref(right.view(), catalog, env, active)?
-            let cscope = combine_scopes(lres.scope, rres.scope)
+        .Join { left, right, kind, constraint } => {
+            let lres = bind_table_ref(left.view(), catalog, ctx)?
+            let rres = bind_table_ref(right.view(), catalog, ctx)?
             let jk: JoinKind = match kind {
                 .Inner => .Inner
                 .Left => .Left
@@ -534,14 +1099,24 @@ priv fn bind_table_ref(r: bd.parser.TableRef, catalog: bd.types.Catalog, env: Ve
                 .Full => .Full
                 .Cross => .Cross
             }
-            let on_bound: Option<bd.plan.Expr> = .None
-            if on is .Some(oe) {
-                let eg: Vec<Group> = []
-                let sink: Vec<bd.plan.AggCall> = []
-                let ob = bind_expr_in(oe, cscope, catalog, "ON", false, eg, mut sink, .None)?
-                on_bound = .Some(to_cast(ob, .Boolean))
+            match constraint {
+                .None => join_from(lres, rres, jk, .None),
+                .On(oe) => {
+                    let cscope = combine_scopes(lres.scope.clone(), rres.scope.clone(), lres.rel.schema.len())
+                    let eg: Vec<Group> = []
+                    let sink: Vec<bd.plan.AggCall> = []
+                    let ob = bind_expr_in(oe, cscope, catalog, ctx, "ON", false, eg, mut sink, .None)?
+                    join_from(lres, rres, jk, .Some(to_cast(ob, .Boolean)))
+                }
+                .Using(names) => lower_using(lres, rres, jk, names)?,
+                .Natural => {
+                    let nk = natural_keys(lres.scope.clone(), lres.rel.schema.clone(), rres.scope.clone(), rres.rel.schema.clone())
+                    if nk.len() == 0 {
+                        fail bd.types.DbError.new(.Binder, "No columns found to join on in NATURAL JOIN.")
+                    }
+                    lower_using(lres, rres, jk, nk)?
+                }
             }
-            join_from(lres, rres, jk, on_bound)
         }
     }
 }
@@ -752,7 +1327,7 @@ priv fn order_tail(input: Rel, visible_exprs: Vec<bd.plan.Expr>, visible_schema:
     rel2
 }
 
-priv fn apply_order_rel(rel: Rel, order_by: Vec<bd.parser.OrderItem>, catalog: bd.types.Catalog) -> Rel fails { bd.types.DbError } {
+priv fn apply_order_rel(rel: Rel, order_by: Vec<bd.parser.OrderItem>, catalog: bd.types.Catalog, ctx: Ctx) -> Rel needs { std.sys.Fs } fails { bd.types.DbError } {
     if order_by.is_empty() { return rel.clone() }
     let scope = single_scope("", rel.schema.clone())
     let visible_exprs: Vec<bd.plan.Expr> = []
@@ -780,7 +1355,7 @@ priv fn apply_order_rel(rel: Rel, order_by: Vec<bd.parser.OrderItem>, catalog: b
             } else {
                 let eg: Vec<Group> = []
                 let sink: Vec<bd.plan.AggCall> = []
-                let bound = bind_expr_in(item.expr, scope, catalog, "ORDER BY", false, eg, mut sink, .None)?
+                let bound = bind_expr_in(item.expr, scope, catalog, ctx, "ORDER BY", false, eg, mut sink, .None)?
                 let found: Option<u64> = .None
                 for vi in 0..visible_exprs.len() {
                     if expr_same(visible_exprs[vi], bound) {
@@ -800,9 +1375,9 @@ priv fn apply_order_rel(rel: Rel, order_by: Vec<bd.parser.OrderItem>, catalog: b
     order_tail(rel, visible_exprs, rel.schema.clone(), obs, false)?
 }
 
-pub fn bind_select(sel: bd.parser.Select, order_by: Vec<bd.parser.OrderItem>, catalog: bd.types.Catalog, env: Vec<CteBinding>, active: Vec<str>) -> Rel needs { std.sys.Fs } fails { bd.types.DbError } {
+pub fn bind_select(sel: bd.parser.Select, order_by: Vec<bd.parser.OrderItem>, catalog: bd.types.Catalog, ctx: Ctx) -> Rel needs { std.sys.Fs } fails { bd.types.DbError } {
     // 1. FROM
-    let from_res = bind_from(sel.from, catalog, env, active)?
+    let from_res = bind_from(sel.from, catalog, ctx)?
     let scope0 = from_res.scope
     let cur0 = from_res.rel
     // 2. WHERE
@@ -810,7 +1385,7 @@ pub fn bind_select(sel: bd.parser.Select, order_by: Vec<bd.parser.OrderItem>, ca
     if sel.where_ is .Some(we) {
         let eg: Vec<Group> = []
         let sink: Vec<bd.plan.AggCall> = []
-        let wb = bind_expr_in(we, scope0, catalog, "WHERE", false, eg, mut sink, .None)?
+        let wb = bind_expr_in(we, scope0.clone(), catalog, ctx, "WHERE", false, eg, mut sink, .None)?
         let wp = to_cast(wb, .Boolean)
         let sch = cur0.schema.clone()
         cur_where = Rel { schema: sch, node: Node.Filter { input: Box.new(cur0.clone()), predicate: wp } }
@@ -825,15 +1400,15 @@ pub fn bind_select(sel: bd.parser.Select, order_by: Vec<bd.parser.OrderItem>, ca
             match item {
                 .Star => {
                     for src in scope0.sources {
-                        for j in 0..src.schema.fields.len() {
-                            let idx = src.offset + j
-                            let fty = src.schema.fields[j].ty
+                        for k in 0..src.star.len() {
+                            let idx = src.star[k]
+                            let fty = cur0.schema.fields[idx].ty
                             let pe = bd.plan.Expr { kind: .Column(idx), ty: fty }
                             items.push(ProjItem {
                                 ast: .None
                                 pre: .Some(pe)
                                 alias: .None
-                                name: src.schema.fields[j].name.clone()
+                                name: cur0.schema.fields[idx].name.clone()
                                 ty: fty
                             })
                         }
@@ -847,7 +1422,7 @@ pub fn bind_select(sel: bd.parser.Select, order_by: Vec<bd.parser.OrderItem>, ca
                         if src.alias == tname_s || lower_ascii(src.alias) == tlow {
                             found = true
                             for j in 0..src.schema.fields.len() {
-                                let idx = src.offset + j
+                                let idx = src.indices[j]
                                 let fty = src.schema.fields[j].ty
                                 let pe = bd.plan.Expr { kind: .Column(idx), ty: fty }
                                 items.push(ProjItem {
@@ -964,7 +1539,7 @@ pub fn bind_select(sel: bd.parser.Select, order_by: Vec<bd.parser.OrderItem>, ca
                         }
                         let eg: Vec<Group> = []
                         let sink: Vec<bd.plan.AggCall> = []
-                        g_bound = bind_expr_in(av, scope0, catalog, "GROUP BY", false, eg, mut sink, .None)?
+                        g_bound = bind_expr_in(av, scope0.clone(), catalog, ctx, "GROUP BY", false, eg, mut sink, .None)?
                     }
                 }
                 // dedupe identical group expressions
@@ -1011,7 +1586,7 @@ pub fn bind_select(sel: bd.parser.Select, order_by: Vec<bd.parser.OrderItem>, ca
                         .None => fail bd.types.DbError.new(.Internal, "missing projection expression")
                     }
                     let al = items[pi2].alias.clone()
-                    bound = bind_expr_in(av, scope0, catalog, "SELECT", true, groups, mut aggs, al)?
+                    bound = bind_expr_in(av, scope0.clone(), catalog, ctx, "SELECT", true, groups, mut aggs, al)?
                 }
             }
             items[pi2].ty = bound.ty
@@ -1021,7 +1596,7 @@ pub fn bind_select(sel: bd.parser.Select, order_by: Vec<bd.parser.OrderItem>, ca
         // 5c. HAVING
         if sel.having is .Some(h) {
             let ha = subst_aliases(h, items)
-            let hb = bind_expr_in(ha, scope0, catalog, "HAVING", true, groups, mut aggs, .None)?
+            let hb = bind_expr_in(ha, scope0.clone(), catalog, ctx, "HAVING", true, groups, mut aggs, .None)?
             having_cond = .Some(to_cast(hb, .Boolean))
         }
         // 5d. ORDER BY (may append aggregates before Aggregate is built)
@@ -1059,7 +1634,7 @@ pub fn bind_select(sel: bd.parser.Select, order_by: Vec<bd.parser.OrderItem>, ca
                         refidx = .Some(idx)
                     } else {
                         let sa = subst_aliases(item.expr, items)
-                        let bound = bind_expr_in(sa, scope0, catalog, "ORDER BY", true, groups, mut aggs, .None)?
+                        let bound = bind_expr_in(sa, scope0.clone(), catalog, ctx, "ORDER BY", true, groups, mut aggs, .None)?
                         let pg: Option<u64> = .None
                         for kx in 0..proj_bound.len() {
                             if expr_same(proj_bound[kx], bound) {
@@ -1105,7 +1680,7 @@ pub fn bind_select(sel: bd.parser.Select, order_by: Vec<bd.parser.OrderItem>, ca
             let ha = subst_aliases(h, items)
             let eg: Vec<Group> = []
             let sink: Vec<bd.plan.AggCall> = []
-            let hb = bind_expr_in(ha, scope0, catalog, "HAVING", false, eg, mut sink, .None)?
+            let hb = bind_expr_in(ha, scope0.clone(), catalog, ctx, "HAVING", false, eg, mut sink, .None)?
             let hp = to_cast(hb, .Boolean)
             let sch = mut_rel.schema.clone()
             mut_rel = Rel { schema: sch, node: Node.Filter { input: Box.new(mut_rel.clone()), predicate: hp } }
@@ -1122,7 +1697,7 @@ pub fn bind_select(sel: bd.parser.Select, order_by: Vec<bd.parser.OrderItem>, ca
                     }
                     let eg: Vec<Group> = []
                     let sink: Vec<bd.plan.AggCall> = []
-                    bound = bind_expr_in(av, scope0, catalog, "SELECT", false, eg, mut sink, items[pi3].alias.clone())?
+                    bound = bind_expr_in(av, scope0.clone(), catalog, ctx, "SELECT", false, eg, mut sink, items[pi3].alias.clone())?
                 }
             }
             items[pi3].ty = bound.ty
@@ -1165,7 +1740,7 @@ pub fn bind_select(sel: bd.parser.Select, order_by: Vec<bd.parser.OrderItem>, ca
                         let sa = subst_aliases(item.expr, items)
                         let eg: Vec<Group> = []
                         let sink: Vec<bd.plan.AggCall> = []
-                        let bound = bind_expr_in(sa, scope0, catalog, "ORDER BY", false, eg, mut sink, .None)?
+                        let bound = bind_expr_in(sa, scope0.clone(), catalog, ctx, "ORDER BY", false, eg, mut sink, .None)?
                         let pg: Option<u64> = .None
                         for kx in 0..proj_bound.len() {
                             if expr_same(proj_bound[kx], bound) {

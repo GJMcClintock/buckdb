@@ -6,6 +6,26 @@ pub struct Group {
     name: str
 }
 
+/// Enclosing-query binding state threaded through expression binding.
+pub struct Ctx {
+    env: Vec<CteBinding>
+    active: Vec<str>
+    outer: Option<Scope>
+    // true while binding inside an aggregate context, where an OuterRef would be
+    // evaluated over the Aggregate output instead of the FROM row
+    corr_blocked: bool
+}
+
+pub fn Ctx.top() -> Ctx {
+    let env: Vec<CteBinding> = []
+    let active: Vec<str> = []
+    Ctx { env: env, active: active, outer: .None, corr_blocked: false }
+}
+
+priv fn env_for_subquery(ctx: Ctx, scope: Scope, agg_mode: bool) -> Ctx {
+    Ctx { env: ctx.env.clone(), active: ctx.active.clone(), outer: .Some(scope.clone()), corr_blocked: agg_mode }
+}
+
 priv fn lower_ascii(s: str) -> str {
     let b = std.bytes.Bytes.new()
     for i in 0..s.len() {
@@ -85,6 +105,98 @@ priv fn ast_has_agg(e: bd.parser.Expr) -> bool {
             false
         }
     }
+}
+
+/// (contains_subquery, contains_column) for a hand parsed DEFAULT expression.
+pub fn ast_default_flags(e: bd.parser.Expr) -> (bool, bool) {
+    match e {
+        .Column { .. } => (false, true),
+        .Literal(_) => (false, false),
+        .Subquery(_) => (true, false),
+        .Exists { .. } => (true, false),
+        .InSubquery { .. } => (true, false),
+        .Unary { arg, .. } => ast_default_flags(arg.view()),
+        .Binary { left, right, .. } => ast_flags_merge(ast_default_flags(left.view()), ast_default_flags(right.view())),
+        .Cast { arg, .. } => ast_default_flags(arg.view()),
+        .IsNull { arg, .. } => ast_default_flags(arg.view()),
+        .Like { arg, pattern, .. } => ast_flags_merge(ast_default_flags(arg.view()), ast_default_flags(pattern.view())),
+        .Between { arg, low, high, .. } => ast_flags_merge(ast_default_flags(arg.view()), ast_flags_merge(ast_default_flags(low.view()), ast_default_flags(high.view()))),
+        .Func { args, filter, .. } => {
+            let hs = false
+            let hc = false
+            for i in 0..args.len() {
+                let av = args.get_view(i)
+                if av is .Some(a) {
+                    let fl = ast_default_flags(a)
+                    if fl.0 { hs = true }
+                    if fl.1 { hc = true }
+                }
+            }
+            if filter is .Some(f) {
+                let fl = ast_default_flags(f.view())
+                if fl.0 { hs = true }
+                if fl.1 { hc = true }
+            }
+            (hs, hc)
+        }
+        .Case { operand, whens, else_ } => {
+            let hs = false
+            let hc = false
+            if operand is .Some(o) {
+                let fl = ast_default_flags(o.view())
+                if fl.0 { hs = true }
+                if fl.1 { hc = true }
+            }
+            for i in 0..whens.len() {
+                let pv = whens.get_view(i)
+                if pv is .Some(pair) {
+                    let f1 = ast_default_flags(pair.0)
+                    let f2 = ast_default_flags(pair.1)
+                    if f1.0 || f2.0 { hs = true }
+                    if f1.1 || f2.1 { hc = true }
+                }
+            }
+            if else_ is .Some(el) {
+                let fl = ast_default_flags(el.view())
+                if fl.0 { hs = true }
+                if fl.1 { hc = true }
+            }
+            (hs, hc)
+        }
+        .InList { arg, list, .. } => {
+            let hs = false
+            let hc = false
+            let fa = ast_default_flags(arg.view())
+            if fa.0 { hs = true }
+            if fa.1 { hc = true }
+            for i in 0..list.len() {
+                let xv = list.get_view(i)
+                if xv is .Some(x) {
+                    let fl = ast_default_flags(x)
+                    if fl.0 { hs = true }
+                    if fl.1 { hc = true }
+                }
+            }
+            (hs, hc)
+        }
+        .Tuple(items) => {
+            let hs = false
+            let hc = false
+            for i in 0..items.len() {
+                let xv = items.get_view(i)
+                if xv is .Some(x) {
+                    let fl = ast_default_flags(x)
+                    if fl.0 { hs = true }
+                    if fl.1 { hc = true }
+                }
+            }
+            (hs, hc)
+        }
+    }
+}
+
+priv fn ast_flags_merge(a: (bool, bool), b: (bool, bool)) -> (bool, bool) {
+    (a.0 || b.0, a.1 || b.1)
 }
 
 priv fn bin_op_text(op: bd.parser.BinaryOp) -> str {
@@ -345,6 +457,11 @@ pub fn expr_same(a: bd.plan.Expr, b: bd.plan.Expr) -> bool {
             }
             _ => false
         }
+        .OuterRef(i) => match b.kind {
+            .OuterRef(j) => i == j,
+            _ => false
+        }
+        _ => false
     }
 }
 
@@ -722,13 +839,13 @@ priv fn is_arith_op(op: bd.parser.BinaryOp) -> bool {
     }
 }
 
-priv fn bind_plain(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog, clause: str) -> bd.plan.Expr fails { bd.types.DbError } {
+priv fn bind_plain(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog, ctx: Ctx, clause: str) -> bd.plan.Expr needs { std.sys.Fs } fails { bd.types.DbError } {
     let sink: Vec<bd.plan.AggCall> = []
     let gs: Vec<Group> = []
-    bind_expr_in(e, scope, catalog, clause, false, gs, mut sink, .None)?
+    bind_expr_in(e, scope, catalog, ctx, clause, false, gs, mut sink, .None)?
 }
 
-priv fn make_agg_call(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog, alias: Option<str>) -> bd.plan.AggCall fails { bd.types.DbError } {
+priv fn make_agg_call(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog, ctx: Ctx, alias: Option<str>) -> bd.plan.AggCall needs { std.sys.Fs } fails { bd.types.DbError } {
     match e {
         .Func { name, args, distinct, star, filter } => {
             let nm = lower_ascii(name)
@@ -763,14 +880,14 @@ priv fn make_agg_call(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog
                 let gs: Vec<Group> = []
                 let av = args.get_view(0)
                 if av is .Some(a) {
-                    let ab = bind_expr_in(a, scope, catalog, "NESTED", false, gs, mut sink, .None)?
+                    let ab = bind_expr_in(a, scope, catalog, ctx, "NESTED", false, gs, mut sink, .None)?
                     arg_ty = ab.ty
                     arg_opt = .Some(ab.clone())
                 }
             }
             let filt: Option<bd.plan.Expr> = .None
             if filter is .Some(f) {
-                let fb = bind_plain(f.view(), scope, catalog, "NESTED")?
+                let fb = bind_plain(f.view(), scope, catalog, ctx, "NESTED")?
                 filt = .Some(to_cast(fb, .Boolean))
             }
             let ty = bd.functions.agg_return_type(kind, arg_ty)
@@ -791,10 +908,10 @@ priv fn make_agg_call(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog
     }
 }
 
-pub fn bind_expr_in(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog, clause: str, agg_mode: bool, groups: Vec<Group>, mut aggs: Vec<bd.plan.AggCall>, alias: Option<str>) -> bd.plan.Expr fails { bd.types.DbError } {
+pub fn bind_expr_in(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog, ctx: Ctx, clause: str, agg_mode: bool, groups: Vec<Group>, mut aggs: Vec<bd.plan.AggCall>, alias: Option<str>) -> bd.plan.Expr needs { std.sys.Fs } fails { bd.types.DbError } {
     if agg_mode && !ast_has_agg(e) {
         let sink: Vec<bd.plan.AggCall> = []
-        let raw = bind_expr_in(e, scope, catalog, clause, false, groups, mut sink, .None)?
+        let raw = bind_expr_in(e, scope, catalog, ctx, clause, false, groups, mut sink, .None)?
         let gi = find_group(groups, raw)
         if gi is .Some(idx) {
             let gty = groups[idx].expr.ty
@@ -813,11 +930,47 @@ pub fn bind_expr_in(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog, 
             match lr {
                 .Found { index, ty } => bd.plan.Expr { kind: .Column(index), ty: ty }
                 .NoTable => {
-                    let tn: str = match table { .Some(t) => t.clone(), .None => "" }
+                    // qualified name absent from the inner FROM: try the enclosing query's scope
+                    let tn: str = match table { .Some(t) => t.clone(), .None => "".clone() }
+                    if table is .Some(_) {
+                        match ctx.outer {
+                            .Some(os) => {
+                                match os.resolve(table, name) {
+                                    .Found { index, ty } => {
+                                        if ctx.corr_blocked {
+                                            fail bd.types.DbError.new(.NotImplemented, "correlated subqueries in aggregate context are not supported")
+                                        }
+                                        return bd.plan.Expr { kind: .OuterRef(index), ty: ty }
+                                    }
+                                    .NoColumn => fail bd.types.DbError.new(.Binder, "Referenced column \"${name}\" not found in FROM clause!"),
+                                    .Ambiguous => fail bd.types.DbError.new(.Binder, "Ambiguous reference to column name \"${name}\""),
+                                    .NoTable => {}
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
                     fail bd.types.DbError.new(.Binder, "Referenced table \"${tn}\" not found!")
                 }
                 .NoColumn => {
                     let cn: str = match table { .Some(_) => name.clone(), .None => name.clone() }
+                    if table is .None {
+                        match ctx.outer {
+                            .Some(os) => {
+                                match os.resolve(.None, name) {
+                                    .Found { index, ty } => {
+                                        if ctx.corr_blocked {
+                                            fail bd.types.DbError.new(.NotImplemented, "correlated subqueries in aggregate context are not supported")
+                                        }
+                                        return bd.plan.Expr { kind: .OuterRef(index), ty: ty }
+                                    }
+                                    .Ambiguous => fail bd.types.DbError.new(.Binder, "Ambiguous reference to column name \"${name}\""),
+                                    _ => {}
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
                     fail bd.types.DbError.new(.Binder, "Referenced column \"${cn}\" not found in FROM clause!")
                 }
                 .Ambiguous => fail bd.types.DbError.new(.Binder, "Ambiguous reference to column name \"${name}\"")
@@ -825,7 +978,7 @@ pub fn bind_expr_in(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog, 
         }
         .Literal(l) => literal_expr(l)
         .Unary { op, arg } => {
-            let a = bind_expr_in(arg.view(), scope, catalog, clause, agg_mode, groups, mut aggs, .None)?
+            let a = bind_expr_in(arg.view(), scope, catalog, ctx, clause, agg_mode, groups, mut aggs, .None)?
             match op {
                 .Neg => {
                     if a.ty.is_text() {
@@ -841,8 +994,8 @@ pub fn bind_expr_in(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog, 
             }
         }
         .Binary { op, left, right } => {
-            let l = bind_expr_in(left.view(), scope, catalog, clause, agg_mode, groups, mut aggs, .None)?
-            let r = bind_expr_in(right.view(), scope, catalog, clause, agg_mode, groups, mut aggs, .None)?
+            let l = bind_expr_in(left.view(), scope, catalog, ctx, clause, agg_mode, groups, mut aggs, .None)?
+            let r = bind_expr_in(right.view(), scope, catalog, ctx, clause, agg_mode, groups, mut aggs, .None)?
             if is_arith_op(op) && (l.ty.is_text() || r.ty.is_text()) {
                 fail bd.types.DbError.new(.Binder, "Could not choose a best candidate function for the function call \"${bin_op_text(op)}(${l.ty.name()}, ${r.ty.name()})\"")
             }
@@ -868,7 +1021,7 @@ pub fn bind_expr_in(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog, 
                         fail bd.types.DbError.new(.Binder, "aggregate functions are not allowed in ${clause}")
                     }
                 }
-                let cand = make_agg_call(e, scope, catalog, alias)?
+                let cand = make_agg_call(e, scope, catalog, ctx, alias)?
                 let aty = cand.ty
                 let idx: u64 = 0
                 let found = false
@@ -895,7 +1048,7 @@ pub fn bind_expr_in(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog, 
             let bound_args: Vec<bd.plan.Expr> = []
             let arg_types: Vec<bd.types.LogicalType> = []
             for a in args {
-                let ba = bind_expr_in(a, scope, catalog, clause, agg_mode, groups, mut aggs, .None)?
+                let ba = bind_expr_in(a, scope, catalog, ctx, clause, agg_mode, groups, mut aggs, .None)?
                 arg_types.push(ba.ty)
                 bound_args.push(move ba)
             }
@@ -921,7 +1074,7 @@ pub fn bind_expr_in(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog, 
         }
         .Cast { arg, type_name, try_ } => {
             let target = resolve_type(type_name)?
-            let ab = bind_expr_in(arg.view(), scope, catalog, clause, agg_mode, groups, mut aggs, .None)?
+            let ab = bind_expr_in(arg.view(), scope, catalog, ctx, clause, agg_mode, groups, mut aggs, .None)?
             bd.plan.Expr {
                 kind: .Cast { arg: Box.new(ab), ty: target, try_: try_ }
                 ty: target
@@ -930,7 +1083,7 @@ pub fn bind_expr_in(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog, 
         .Case { operand, whens, else_ } => {
             let op_bound: Option<bd.plan.Expr> = .None
             if operand is .Some(o) {
-                let ob = bind_expr_in(o.view(), scope, catalog, clause, agg_mode, groups, mut aggs, .None)?
+                let ob = bind_expr_in(o.view(), scope, catalog, ctx, clause, agg_mode, groups, mut aggs, .None)?
                 op_bound = .Some(ob)
             }
             let conds: Vec<bd.plan.Expr> = []
@@ -940,13 +1093,13 @@ pub fn bind_expr_in(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog, 
             while i < whens.len() {
                 let pv = whens.get_view(i)
                 if pv is .Some(pair) {
-                    let wb = bind_expr_in(pair.0, scope, catalog, clause, agg_mode, groups, mut aggs, .None)?
+                    let wb = bind_expr_in(pair.0, scope, catalog, ctx, clause, agg_mode, groups, mut aggs, .None)?
                     let cond = match op_bound {
                         .Some(ob) => make_binary(.Eq, ob.clone(), wb),
                         .None => to_cast(wb, .Boolean)
                     }
                     conds.push(move cond)
-                    let tb = bind_expr_in(pair.1, scope, catalog, clause, agg_mode, groups, mut aggs, .None)?
+                    let tb = bind_expr_in(pair.1, scope, catalog, ctx, clause, agg_mode, groups, mut aggs, .None)?
                     rty = coerce_unify(rty, tb.ty)
                     raws.push(move tb)
                 }
@@ -954,7 +1107,7 @@ pub fn bind_expr_in(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog, 
             }
             let else_raw: Option<bd.plan.Expr> = .None
             if else_ is .Some(el) {
-                let eb = bind_expr_in(el.view(), scope, catalog, clause, agg_mode, groups, mut aggs, .None)?
+                let eb = bind_expr_in(el.view(), scope, catalog, ctx, clause, agg_mode, groups, mut aggs, .None)?
                 rty = coerce_unify(rty, eb.ty)
                 else_raw = .Some(eb)
             }
@@ -976,18 +1129,18 @@ pub fn bind_expr_in(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog, 
             }
         }
         .IsNull { arg, negated } => {
-            let ab = bind_expr_in(arg.view(), scope, catalog, clause, agg_mode, groups, mut aggs, .None)?
+            let ab = bind_expr_in(arg.view(), scope, catalog, ctx, clause, agg_mode, groups, mut aggs, .None)?
             bd.plan.Expr {
                 kind: .IsNull { arg: Box.new(ab), negated: negated }
                 ty: .Boolean
             }
         }
         .InList { arg, list, negated } => {
-            let ab = bind_expr_in(arg.view(), scope, catalog, clause, agg_mode, groups, mut aggs, .None)?
+            let ab = bind_expr_in(arg.view(), scope, catalog, ctx, clause, agg_mode, groups, mut aggs, .None)?
             let raws: Vec<bd.plan.Expr> = []
             let ut = ab.ty
             for x in list {
-                let xb = bind_expr_in(x, scope, catalog, clause, agg_mode, groups, mut aggs, .None)?
+                let xb = bind_expr_in(x, scope, catalog, ctx, clause, agg_mode, groups, mut aggs, .None)?
                 ut = coerce_unify(ut, xb.ty)
                 raws.push(move xb)
             }
@@ -1002,9 +1155,9 @@ pub fn bind_expr_in(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog, 
             }
         }
         .Between { arg, low, high, negated } => {
-            let ab = bind_expr_in(arg.view(), scope, catalog, clause, agg_mode, groups, mut aggs, .None)?
-            let lb = bind_expr_in(low.view(), scope, catalog, clause, agg_mode, groups, mut aggs, .None)?
-            let hb = bind_expr_in(high.view(), scope, catalog, clause, agg_mode, groups, mut aggs, .None)?
+            let ab = bind_expr_in(arg.view(), scope, catalog, ctx, clause, agg_mode, groups, mut aggs, .None)?
+            let lb = bind_expr_in(low.view(), scope, catalog, ctx, clause, agg_mode, groups, mut aggs, .None)?
+            let hb = bind_expr_in(high.view(), scope, catalog, ctx, clause, agg_mode, groups, mut aggs, .None)?
             let c1 = make_binary(.GreaterEq, ab.clone(), lb)
             let c2 = make_binary(.LessEq, ab, hb)
             let base = make_binary(.And, c1, c2)
@@ -1015,8 +1168,8 @@ pub fn bind_expr_in(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog, 
             }
         }
         .Like { arg, pattern, negated, ilike } => {
-            let ab = bind_expr_in(arg.view(), scope, catalog, clause, agg_mode, groups, mut aggs, .None)?
-            let pb = bind_expr_in(pattern.view(), scope, catalog, clause, agg_mode, groups, mut aggs, .None)?
+            let ab = bind_expr_in(arg.view(), scope, catalog, ctx, clause, agg_mode, groups, mut aggs, .None)?
+            let pb = bind_expr_in(pattern.view(), scope, catalog, ctx, clause, agg_mode, groups, mut aggs, .None)?
             let ac = to_cast(ab, .Varchar)
             let pc = to_cast(pb, .Varchar)
             bd.plan.Expr {
@@ -1024,9 +1177,51 @@ pub fn bind_expr_in(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog, 
                 ty: .Boolean
             }
         }
-        .Subquery(_) => fail bd.types.DbError.new(.NotImplemented, "scalar subqueries are not implemented")
-        .Exists { .. } => fail bd.types.DbError.new(.NotImplemented, "EXISTS subqueries are not implemented")
-        .InSubquery { .. } => fail bd.types.DbError.new(.NotImplemented, "IN (subquery) is not implemented")
+        .Subquery(q) => {
+            let sctx = env_for_subquery(ctx, scope, agg_mode)
+            let r = bind_query(q.view(), catalog, sctx)?
+            if r.schema.len() != 1 {
+                fail bd.types.DbError.new(.Binder, "Subquery returns ${r.schema.len()} columns - expected 1")
+            }
+            let ty = r.schema.fields[0].ty
+            bd.plan.Expr { kind: .ScalarSubquery { rel: Box.new(r) }, ty: ty }
+        }
+        .Exists { query, negated } => {
+            let sctx = env_for_subquery(ctx, scope, agg_mode)
+            let r = bind_query(query.view(), catalog, sctx)?
+            bd.plan.Expr { kind: .Exists { rel: Box.new(r), negated: negated }, ty: .Boolean }
+        }
+        .InSubquery { arg, query, negated } => {
+            match arg.view() {
+                .Tuple(_) => fail bd.types.DbError.new(.NotImplemented, "row-valued IN (subquery) is not implemented"),
+                _ => {}
+            }
+            let ab = bind_expr_in(arg.view(), scope, catalog, ctx, clause, agg_mode, groups, mut aggs, .None)?
+            let sctx = env_for_subquery(ctx, scope, agg_mode)
+            let r = bind_query(query.view(), catalog, sctx)?
+            if r.schema.len() != 1 {
+                fail bd.types.DbError.new(.Binder, "Subquery returns ${r.schema.len()} columns - expected 1")
+            }
+            let rty0 = r.schema.fields[0].ty
+            let ut = coerce_unify(ab.ty, rty0)
+            let ac = to_cast(ab, ut)
+            let rel_c: Rel = if rty0 != ut {
+                let fname = r.schema.fields[0].name.clone()
+                let cexpr = to_cast(bd.plan.Expr { kind: .Column(0), ty: rty0 }, ut)
+                let flds: Vec<bd.types.Field> = []
+                flds.push(bd.types.Field.new(fname, ut))
+                Rel {
+                    schema: bd.types.Schema { fields: flds }
+                    node: Node.Project { input: Box.new(r), exprs: [cexpr] }
+                }
+            } else {
+                r.clone()
+            }
+            bd.plan.Expr {
+                kind: .InSubquery { arg: Box.new(ac), rel: Box.new(rel_c), negated: negated }
+                ty: .Boolean
+            }
+        }
         .Tuple(_) => fail bd.types.DbError.new(.NotImplemented, "tuple expressions are not implemented")
     }
 }
