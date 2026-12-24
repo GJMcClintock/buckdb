@@ -645,6 +645,7 @@ priv fn eval(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Expr, co
             }
             return cols[i].get(row)
         }
+        .WindowRef(_) => fail bd.types.DbError.new(.Internal, "unresolved window reference"),
         .Literal(v) => v.clone(),
         .Unary { op, arg } => {
             let v = eval(cat, outer, arg.view(), cols, row)?
@@ -1327,6 +1328,7 @@ priv fn shift_expr_cols(e: bd.plan.Expr, sub: u64) -> bd.plan.Expr {
         },
         // Subquery rels are not shifted: expr_side classifies them as residual.
         .OuterRef(i) => bd.plan.Expr { kind: .OuterRef(i), ty: ty },
+        .WindowRef(i) => bd.plan.Expr { kind: .WindowRef(i), ty: ty },
         .ScalarSubquery { rel } => bd.plan.Expr { kind: .ScalarSubquery { rel: Box.new(rel.view().to_owned()) }, ty: ty },
         .InSubquery { arg, rel, negated } => bd.plan.Expr {
             kind: .InSubquery { arg: Box.new(shift_expr_cols(arg.view(), sub)), rel: Box.new(rel.view().to_owned()), negated: negated }
@@ -1391,6 +1393,7 @@ priv fn expr_side(e: bd.plan.Expr, lw: u64) -> (bool, bool) {
             (a.0 || b.0, a.1 || b.1)
         }
         .OuterRef(_) => (false, false),
+        .WindowRef(_) => (false, false),
         .ScalarSubquery { .. } => (false, false),
         .InSubquery { .. } => (false, false),
         .Exists { .. } => (false, false)
@@ -1664,6 +1667,414 @@ priv fn run_join(cat: bd.types.Catalog, schema: bd.types.Schema, left: Box<bd.pl
     (out, count)
 }
 
+priv fn win_val_f64(v: bd.types.Value) -> f64 {
+    match v.as_f64() {
+        .Some(x) => x,
+        .None => 0.0
+    }
+}
+
+priv fn win_bound_offset(cat: bd.types.Catalog, outer: [bd.types.Value], b: bd.plan.FrameBound) -> i64 needs { std.sys.Fs } fails { bd.types.DbError } {
+    match b.offset.clone() {
+        .Some(e) => {
+            let empty: Vec<bd.types.Column> = Vec.new()
+            let eref: [bd.types.Column] = empty.view_of()
+            let v = eval(cat, outer, e, eref, 0)?
+            match v.as_i64() {
+                .Some(x) => x,
+                .None => fail bd.types.DbError.new(.InvalidInput, "window frame offset must be a constant integer")
+            }
+        }
+        .None => 0
+    }
+}
+
+priv fn win_peer_eq(skv: [Vec<bd.types.Value>], a: u64, b: u64) -> bool {
+    if skv.len() == 0 { return true }
+    for k in 0..skv.len() {
+        let x = skv[k][a].clone()
+        let y = skv[k][b].clone()
+        if x is .Null && y is .Null { continue }
+        if x is .Null || y is .Null { return false }
+        match compare_values(x, y) {
+            .Some(o) => if !(o is .Equal) { return false },
+            .None => return false
+        }
+    }
+    true
+}
+
+priv fn win_rows_bound(kind: bd.plan.FrameBoundKind, off: i64, pos: i64, plen: i64, is_start: bool) -> i64 {
+    match kind {
+        .UnboundedPreceding => if is_start { 0 } else { -1 },
+        .UnboundedFollowing => if is_start { plen } else { plen - 1 },
+        .CurrentRow => pos,
+        .Preceding => pos - off,
+        .Following => pos + off
+    }
+}
+
+priv fn win_range_bound(kind: bd.plan.FrameBoundKind, off: i64, skv: [Vec<bd.types.Value>], peer_s: [u64], peer_e: [u64], pos: u64, plen: u64, desc: bool, is_start: bool) -> i64 {
+    match kind {
+        .UnboundedPreceding => if is_start { 0 } else { -1 },
+        .UnboundedFollowing => if is_start { plen.to_i64() } else { plen.to_i64() - 1 },
+        .CurrentRow => if is_start { peer_s[pos].to_i64() } else { peer_e[pos].to_i64() },
+        .Preceding | .Following => {
+            if skv.len() == 0 {
+                return if is_start { peer_s[pos].to_i64() } else { peer_e[pos].to_i64() }
+            }
+            let cur = skv[0][pos].clone()
+            if cur is .Null {
+                return if is_start { peer_s[pos].to_i64() } else { peer_e[pos].to_i64() }
+            }
+            let cf = win_val_f64(cur)
+            let d = off.to_f64()
+            let t: f64 = if kind is .Preceding {
+                if desc { cf + d } else { cf - d }
+            } else {
+                if desc { cf - d } else { cf + d }
+            }
+            if is_start {
+                let found: i64 = plen.to_i64()
+                for j in 0..plen {
+                    let v = skv[0][j].clone()
+                    if v is .Null { continue }
+                    let vf = win_val_f64(v)
+                    let ok = if desc { vf <= t } else { vf >= t }
+                    if ok {
+                        found = j.to_i64()
+                        break
+                    }
+                }
+                found
+            } else {
+                let found: i64 = -1
+                for j in 0..plen {
+                    let v = skv[0][j].clone()
+                    if v is .Null { continue }
+                    let vf = win_val_f64(v)
+                    let ok = if desc { vf >= t } else { vf <= t }
+                    if ok { found = j.to_i64() }
+                }
+                found
+            }
+        }
+    }
+}
+
+priv fn win_compute_frames(cat: bd.types.Catalog, outer: [bd.types.Value], f: bd.plan.WindowCall, skv: [Vec<bd.types.Value>], plen: u64) -> (Vec<u64>, Vec<u64>, Vec<bool>) needs { std.sys.Fs } fails { bd.types.DbError } {
+    let mode: bd.plan.FrameMode = .Range
+    let sb_kind: bd.plan.FrameBoundKind = .UnboundedPreceding
+    let sb_off: i64 = 0
+    let eb_kind: bd.plan.FrameBoundKind = .CurrentRow
+    let eb_off: i64 = 0
+    let nkeys = f.order_by.len()
+    match f.frame.clone() {
+        .Some(fr) => {
+            mode = fr.mode
+            let sb = fr.start.clone()
+            let eb = fr.end.clone()
+            match sb.kind {
+                .Preceding => {
+                    sb_kind = .Preceding
+                    sb_off = win_bound_offset(cat, outer, sb.clone())?
+                }
+                .Following => {
+                    sb_kind = .Following
+                    sb_off = win_bound_offset(cat, outer, sb.clone())?
+                }
+                .UnboundedPreceding => { sb_kind = .UnboundedPreceding },
+                .CurrentRow => { sb_kind = .CurrentRow },
+                .UnboundedFollowing => { sb_kind = .UnboundedFollowing }
+            }
+            match eb.kind {
+                .Preceding => {
+                    eb_kind = .Preceding
+                    eb_off = win_bound_offset(cat, outer, eb.clone())?
+                }
+                .Following => {
+                    eb_kind = .Following
+                    eb_off = win_bound_offset(cat, outer, eb.clone())?
+                }
+                .UnboundedPreceding => { eb_kind = .UnboundedPreceding },
+                .CurrentRow => { eb_kind = .CurrentRow },
+                .UnboundedFollowing => { eb_kind = .UnboundedFollowing }
+            }
+        }
+        .None => {
+            if nkeys > 0 {
+                sb_kind = .UnboundedPreceding
+                eb_kind = .CurrentRow
+            } else {
+                sb_kind = .UnboundedPreceding
+                eb_kind = .UnboundedFollowing
+            }
+        }
+    }
+    let fstart: Vec<u64> = Vec.with_capacity(plen)
+    let fend: Vec<u64> = Vec.with_capacity(plen)
+    let fempty: Vec<bool> = Vec.with_capacity(plen)
+    let peer_s: Vec<u64> = Vec.with_capacity(plen)
+    let peer_e: Vec<u64> = Vec.with_capacity(plen)
+    if mode is .Range {
+        for pos in 0..plen {
+            let a = pos
+            while a > 0 && win_peer_eq(skv, a - 1, pos) { a -= 1 }
+            let b = pos
+            while b + 1 < plen && win_peer_eq(skv, b + 1, pos) { b += 1 }
+            peer_s.push(a)
+            peer_e.push(b)
+        }
+    } else {
+        for pos in 0..plen {
+            peer_s.push(pos)
+            peer_e.push(pos)
+        }
+    }
+    let peer_s_ref: [u64] = peer_s.view_of()
+    let peer_e_ref: [u64] = peer_e.view_of()
+    let desc = nkeys > 0 && f.order_by[0].desc
+    let plen_i = plen.to_i64()
+    for pos in 0..plen {
+        let start_i: i64 = 0
+        let end_i: i64 = -1
+        if mode is .Rows {
+            start_i = win_rows_bound(sb_kind, sb_off, pos.to_i64(), plen_i, true)
+            end_i = win_rows_bound(eb_kind, eb_off, pos.to_i64(), plen_i, false)
+        } else {
+            start_i = win_range_bound(sb_kind, sb_off, skv, peer_s_ref, peer_e_ref, pos, plen, desc, true)
+            end_i = win_range_bound(eb_kind, eb_off, skv, peer_s_ref, peer_e_ref, pos, plen, desc, false)
+        }
+        if start_i < 0 { start_i = 0 }
+        if start_i > plen_i { start_i = plen_i }
+        if end_i < -1 { end_i = -1 }
+        if end_i > plen_i - 1 { end_i = plen_i - 1 }
+        if start_i <= end_i && start_i < plen_i && end_i >= 0 {
+            fstart.push(start_i.to_u64())
+            fend.push(end_i.to_u64())
+            fempty.push(false)
+        } else {
+            fstart.push(0)
+            fend.push(0)
+            fempty.push(true)
+        }
+    }
+    (fstart, fend, fempty)
+}
+
+priv fn win_agg_kind(nm: str, star: bool) -> bd.functions.AggKind {
+    if nm == "count" {
+        if star { return .CountStar }
+        return .Count
+    }
+    if nm == "sum" { return .Sum }
+    if nm == "avg" { return .Avg }
+    if nm == "min" { return .Min }
+    if nm == "max" { return .Max }
+    .First
+}
+
+priv fn compute_window_col(cat: bd.types.Catalog, cols: [bd.types.Column], inrows: u64, f: bd.plan.WindowCall, outer: [bd.types.Value]) -> bd.types.Column needs { std.sys.Fs } fails { bd.types.DbError } {
+    let nm = lower_ascii(f.name)
+    let res: Vec<bd.types.Value> = Vec.with_capacity(inrows)
+    for _ in 0..inrows {
+        res.push(bd.types.Value.Null)
+    }
+    let empty: Vec<bd.types.Column> = Vec.new()
+    let empty_ref: [bd.types.Column] = empty.view_of()
+    let off_val: i64 = 1
+    let def_val: bd.types.Value = bd.types.Value.Null
+    if nm == "lag" || nm == "lead" {
+        if f.args.len() >= 2 {
+            let v = eval(cat, outer, f.args[1].clone(), empty_ref, 0)?
+            match v.as_i64() {
+                .Some(x) => { off_val = x },
+                .None => fail bd.types.DbError.new(.InvalidInput, "offset argument must be an integer")
+            }
+        }
+        if f.args.len() >= 3 {
+            def_val = eval(cat, outer, f.args[2].clone(), empty_ref, 0)?
+        }
+    }
+    let ntile_n: i64 = 1
+    if nm == "ntile" {
+        let v = eval(cat, outer, f.args[0].clone(), empty_ref, 0)?
+        match v.as_i64() {
+            .Some(x) => {
+                if x <= 0 { fail bd.types.DbError.new(.InvalidInput, "Argument to ntile must be greater than 0") }
+                ntile_n = x
+            }
+            .None => fail bd.types.DbError.new(.InvalidInput, "Argument to ntile must be an integer")
+        }
+    }
+    let pmap: Map<str, u64> = Map.new()
+    let parts: Vec<Vec<u64>> = Vec.new()
+    for r in 0..inrows {
+        let key = ""
+        for i in 0..f.partition_by.len() {
+            let pv = eval(cat, outer, f.partition_by[i].clone(), cols, r)?
+            append_key(mut key, pv)
+        }
+        match pmap.lookup(key.clone()) {
+            .Some(id) => { parts[id].push(r) },
+            .None => {
+                let id = parts.len()
+                parts.push(Vec.new())
+                parts[id].push(r)
+                pmap.insert(move key, id)
+            }
+        }
+    }
+    for pi in 0..parts.len() {
+        let plist: Vec<u64> = parts[pi].clone()
+        let plen = plist.len()
+        let nkeys = f.order_by.len()
+        let kv: Vec<Vec<bd.types.Value>> = Vec.with_capacity(nkeys)
+        for k in 0..nkeys {
+            let col: Vec<bd.types.Value> = Vec.with_capacity(plen)
+            for p in 0..plen {
+                let v = eval(cat, outer, f.order_by[k].expr.clone(), cols, plist[p])?
+                col.push(v)
+            }
+            kv.push(move col)
+        }
+        let order_pos: Vec<u64> = Vec.with_capacity(plen)
+        for p in 0..plen {
+            order_pos.push(p)
+        }
+        if nkeys > 0 {
+            let kv_ref: [Vec<bd.types.Value>] = kv.view_of()
+            let ord_ref: [bd.plan.OrderKey] = f.order_by.view_of()
+            order_pos.sort_by { a, b => cmp_order_row(kv_ref, ord_ref, a, b) }
+        }
+        let srow: Vec<u64> = Vec.with_capacity(plen)
+        for p in 0..plen {
+            srow.push(plist[order_pos[p]])
+        }
+        let skv: Vec<Vec<bd.types.Value>> = Vec.with_capacity(nkeys)
+        for k in 0..nkeys {
+            let col: Vec<bd.types.Value> = Vec.with_capacity(plen)
+            for p in 0..plen {
+                col.push(kv[k][order_pos[p]].clone())
+            }
+            skv.push(move col)
+        }
+        let skv_ref: [Vec<bd.types.Value>] = skv.view_of()
+        if nm == "row_number" {
+            for pos in 0..plen {
+                let row = srow[pos]
+                res[row] = bd.types.Value.Int((pos + 1).to_i64())
+            }
+        } else if nm == "rank" || nm == "dense_rank" {
+            let cur_rank: i64 = 0
+            let cur_dense: i64 = 0
+            for pos in 0..plen {
+                let newgrp = pos == 0 || !win_peer_eq(skv_ref, pos - 1, pos)
+                if newgrp {
+                    cur_rank = (pos + 1).to_i64()
+                    cur_dense += 1
+                }
+                let rv = if nm == "rank" { cur_rank } else { cur_dense }
+                let row = srow[pos]
+                res[row] = bd.types.Value.Int(rv)
+            }
+        } else if nm == "ntile" {
+            let n = ntile_n.to_u64()
+            let base = plen / n
+            let rem = plen % n
+            let big = base + 1
+            let firstpart = rem * big
+            for pos in 0..plen {
+                let bucket: u64 = if pos < firstpart { pos / big + 1 } else { rem + (pos - firstpart) / base + 1 }
+                let row = srow[pos]
+                res[row] = bd.types.Value.Int(bucket.to_i64())
+            }
+        } else if nm == "lag" || nm == "lead" {
+            for pos in 0..plen {
+                let row = srow[pos]
+                let p_i = pos.to_i64()
+                let t: i64 = if nm == "lag" { p_i - off_val } else { p_i + off_val }
+                if t >= 0 && t < plen.to_i64() {
+                    let trow = srow[t.to_u64()]
+                    let v = eval(cat, outer, f.args[0].clone(), cols, trow)?
+                    res[row] = v
+                } else {
+                    res[row] = def_val.clone()
+                }
+            }
+        } else {
+            let fr = win_compute_frames(cat, outer, f.clone(), skv_ref, plen)?
+            let fstart = fr.0
+            let fend = fr.1
+            let fempty = fr.2
+            if nm == "first_value" {
+                for pos in 0..plen {
+                    let row = srow[pos]
+                    if fempty[pos] {
+                        res[row] = bd.types.Value.Null
+                    } else {
+                        let trow = srow[fstart[pos]]
+                        let v = eval(cat, outer, f.args[0].clone(), cols, trow)?
+                        res[row] = v
+                    }
+                }
+            } else if nm == "last_value" {
+                for pos in 0..plen {
+                    let row = srow[pos]
+                    if fempty[pos] {
+                        res[row] = bd.types.Value.Null
+                    } else {
+                        let trow = srow[fend[pos]]
+                        let v = eval(cat, outer, f.args[0].clone(), cols, trow)?
+                        res[row] = v
+                    }
+                }
+            } else {
+                let kind = win_agg_kind(nm, f.star)
+                let arg_ty: bd.types.LogicalType = if f.args.len() > 0 { f.args[0].ty } else { .BigInt }
+                for pos in 0..plen {
+                    let st = bd.functions.AggState.new(kind, arg_ty)
+                    let row = srow[pos]
+                    if !fempty[pos] {
+                        let s = fstart[pos]
+                        let e = fend[pos]
+                        for j in s..=e {
+                            let trow = srow[j]
+                            let v: bd.types.Value = if f.args.len() > 0 {
+                                eval(cat, outer, f.args[0].clone(), cols, trow)?
+                            } else {
+                                bd.types.Value.Null
+                            }
+                            st.step(v)?
+                        }
+                    }
+                    let outv = st.finish()?
+                    res[row] = outv
+                }
+            }
+        }
+    }
+    let out = bd.types.Column.new(f.ty)
+    for r in 0..inrows {
+        push_typed(mut out, res[r].clone())?
+    }
+    out
+}
+
+priv fn run_window(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd.plan.Rel>, funcs: Vec<bd.plan.WindowCall>, outer: [bd.types.Value]) -> (Vec<bd.types.Column>, u64) needs { std.sys.Fs } fails { bd.types.DbError } {
+    let (icols, inrows) = run_rel_o(cat, input.view(), outer)?
+    let icols_ref: [bd.types.Column] = icols.view_of()
+    let out: Vec<bd.types.Column> = Vec.with_capacity(schema.len())
+    for j in 0..icols.len() {
+        out.push(icols[j].clone())
+    }
+    for fi in 0..funcs.len() {
+        let rc = compute_window_col(cat, icols_ref, inrows, funcs[fi].clone(), outer)?
+        out.push(rc)
+    }
+    (out, inrows)
+}
+
 priv fn run_order(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd.plan.Rel>, keys: Vec<bd.plan.OrderKey>, outer: [bd.types.Value]) -> (Vec<bd.types.Column>, u64) needs { std.sys.Fs } fails { bd.types.DbError } {
     let (icols, inrows) = run_rel_o(cat, input.view(), outer)?
     let icols_ref: [bd.types.Column] = icols.view_of()
@@ -1877,6 +2288,7 @@ priv fn run_rel_o(cat: bd.types.Catalog, rel: bd.plan.Rel, outer: [bd.types.Valu
         .Limit { input, limit, offset } => run_limit(cat, input, limit, offset, outer)?,
         .Distinct { input } => run_distinct(cat, schema, input, outer)?,
         .SetOp { left, right, kind } => run_setop(cat, schema, left, right, kind, outer)?,
+        .Window { input, funcs } => run_window(cat, schema, input, funcs, outer)?,
         .Empty => {
             let out = new_cols(schema)
             (out, 0)

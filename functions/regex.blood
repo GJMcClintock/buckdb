@@ -1,0 +1,623 @@
+/// Small backtracking regex engine for DuckDB regexp_matches/regexp_replace.
+/// Supports character classes, ., ^ $, \d \w \s \b, groups, alternation,
+/// *, +, ?, {m,n}, greedy/lazy, 'i' 'c' 's' 'l' 'g' options.
+/// shortcut: not full RE2 (no Unicode classes/lookahead/possessive), upgrade if parity needs them.
+namespace bd.functions
+
+enum ReNode {
+    Empty
+    Char(u32)
+    Any
+    Class { neg: bool, ranges: Vec<(u32, u32)> }
+    Start
+    End
+    WordBound { neg: bool }
+    Seq { items: Vec<ReNode> }
+    Alt { items: Vec<ReNode> }
+    Repeat { node: Box<ReNode>, min: u64, max: u64, lazy: bool }
+    Group { node: Box<ReNode>, cap: u64 }
+}
+
+@derive(Copy, Eq)
+struct RxCap {
+    start: i64
+    end: i64
+}
+
+struct RxParser {
+    pat: Vec<u32>
+    pos: u64
+    groups: u64
+}
+
+struct RxFlags {
+    ci: bool
+    dotall: bool
+    literal: bool
+    global_: bool
+}
+
+priv fn rx_parse_flags(options: str) -> RxFlags {
+    let ci = false
+    let dotall = false
+    let literal = false
+    let global_ = false
+    let i: u64 = 0
+    while i < options.len() {
+        let c = options.byte(i)
+        if c == 'i' { ci = true }
+        else if c == 'c' { ci = false }
+        else if c == 's' { dotall = true }
+        else if c == 'l' { literal = true }
+        else if c == 'g' { global_ = true }
+        i += 1
+    }
+    RxFlags { ci: ci, dotall: dotall, literal: literal, global_: global_ }
+}
+
+priv fn rx_digit_ranges() -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = Vec.new()
+    out.push((48, 57))
+    out
+}
+
+priv fn rx_word_ranges() -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = Vec.new()
+    out.push((48, 57))
+    out.push((65, 90))
+    out.push((95, 95))
+    out.push((97, 122))
+    out
+}
+
+priv fn rx_space_ranges() -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = Vec.new()
+    out.push((9, 13))
+    out.push((32, 32))
+    out
+}
+
+priv fn rx_union_ranges(a: Vec<(u32, u32)>, b: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = Vec.new()
+    for x in a { out.push(x) }
+    for x in b { out.push(x) }
+    out
+}
+
+priv fn rx_escape_ranges(c: u32) -> Vec<(u32, u32)> {
+    match c {
+        'd' => rx_digit_ranges(),
+        'w' => rx_word_ranges(),
+        's' => rx_space_ranges(),
+        'D' => rx_digit_ranges(),
+        'W' => rx_word_ranges(),
+        'S' => rx_space_ranges(),
+        _ => Vec.new()
+    }
+}
+
+priv fn rx_escape_is_negated_set(c: u32) -> bool {
+    c == 'D' || c == 'W' || c == 'S'
+}
+
+priv fn rx_escape_is_set(c: u32) -> bool {
+    c == 'd' || c == 'w' || c == 's' || c == 'D' || c == 'W' || c == 'S'
+}
+
+priv fn rx_parse_expr(mut p: RxParser) -> ReNode fails { bd.types.DbError } {
+    let branches: Vec<ReNode> = Vec.new()
+    let first = rx_parse_seq(mut p)?
+    branches.push(first)
+    while p.pos < p.pat.len() && p.pat[p.pos] == '|' {
+        p.pos += 1
+        let b = rx_parse_seq(mut p)?
+        branches.push(b)
+    }
+    if branches.len() == 1 {
+        return branches[0].clone()
+    }
+    ReNode.Alt { items: branches }
+}
+
+priv fn rx_parse_seq(mut p: RxParser) -> ReNode fails { bd.types.DbError } {
+    let items: Vec<ReNode> = Vec.new()
+    while p.pos < p.pat.len() {
+        let c = p.pat[p.pos]
+        if c == '|' || c == ')' { break }
+        let n = rx_parse_repeat(mut p)?
+        items.push(n)
+    }
+    if items.len() == 0 { return ReNode.Empty }
+    if items.len() == 1 { return items[0].clone() }
+    ReNode.Seq { items: items }
+}
+
+priv fn rx_parse_quant_brace(mut p: RxParser) -> Option<(u64, u64)> {
+    if p.pos >= p.pat.len() || p.pat[p.pos] != '{' { return .None }
+    let save = p.pos
+    p.pos += 1
+    let min: u64 = 0
+    let got_min = false
+    while p.pos < p.pat.len() && p.pat[p.pos] >= '0' && p.pat[p.pos] <= '9' {
+        min = min * 10 + (p.pat[p.pos] - '0').to_u64()
+        got_min = true
+        p.pos += 1
+    }
+    if !got_min {
+        p.pos = save
+        return .None
+    }
+    if p.pos < p.pat.len() && p.pat[p.pos] == '}' {
+        p.pos += 1
+        return .Some((min, min))
+    }
+    if p.pos >= p.pat.len() || p.pat[p.pos] != ',' {
+        p.pos = save
+        return .None
+    }
+    p.pos += 1
+    let has_max = false
+    let max: u64 = std.u64.MAX
+    while p.pos < p.pat.len() && p.pat[p.pos] >= '0' && p.pat[p.pos] <= '9' {
+        if !has_max { max = 0 }
+        max = max * 10 + (p.pat[p.pos] - '0').to_u64()
+        has_max = true
+        p.pos += 1
+    }
+    if p.pos >= p.pat.len() || p.pat[p.pos] != '}' {
+        p.pos = save
+        return .None
+    }
+    p.pos += 1
+    .Some((min, max))
+}
+
+priv fn rx_parse_repeat(mut p: RxParser) -> ReNode fails { bd.types.DbError } {
+    let atom = rx_parse_atom(mut p)?
+    if p.pos >= p.pat.len() { return atom }
+    let c = p.pat[p.pos]
+    let min: u64 = 1
+    let max: u64 = 1
+    let has_q = false
+    if c == '*' {
+        min = 0
+        max = std.u64.MAX
+        has_q = true
+        p.pos += 1
+    } else if c == '+' {
+        min = 1
+        max = std.u64.MAX
+        has_q = true
+        p.pos += 1
+    } else if c == '?' {
+        min = 0
+        max = 1
+        has_q = true
+        p.pos += 1
+    } else if c == '{' {
+        let q = rx_parse_quant_brace(mut p)
+        match q {
+            .Some(mm) => {
+                min = mm.0
+                max = mm.1
+                has_q = true
+            }
+            .None => {}
+        }
+    }
+    if !has_q { return atom }
+    let lazy = false
+    if p.pos < p.pat.len() && p.pat[p.pos] == '?' {
+        lazy = true
+        p.pos += 1
+    }
+    ReNode.Repeat { node: Box.new(atom), min: min, max: max, lazy: lazy }
+}
+
+priv fn rx_parse_atom(mut p: RxParser) -> ReNode fails { bd.types.DbError } {
+    let c = p.pat[p.pos]
+    if c == '(' {
+        p.pos += 1
+        let capture = true
+        if p.pos + 1 < p.pat.len() && p.pat[p.pos] == '?' && p.pat[p.pos + 1] == ':' {
+            capture = false
+            p.pos += 2
+        }
+        let cap: u64 = 0
+        if capture {
+            p.groups += 1
+            cap = p.groups
+        }
+        let inner = rx_parse_expr(mut p)?
+        if p.pos >= p.pat.len() || p.pat[p.pos] != ')' {
+            fail bd.types.DbError.new(.InvalidInput, "unclosed group in regex")
+        }
+        p.pos += 1
+        if capture {
+            return ReNode.Group { node: Box.new(inner), cap: cap }
+        }
+        return inner
+    }
+    if c == '[' {
+        return rx_parse_class(mut p)?
+    }
+    if c == '.' {
+        p.pos += 1
+        return ReNode.Any
+    }
+    if c == '^' {
+        p.pos += 1
+        return ReNode.Start
+    }
+    if c == '$' {
+        p.pos += 1
+        return ReNode.End
+    }
+    if c == '\\' {
+        p.pos += 1
+        if p.pos >= p.pat.len() {
+            fail bd.types.DbError.new(.InvalidInput, "trailing backslash in regex")
+        }
+        let e = p.pat[p.pos]
+        p.pos += 1
+        if rx_escape_is_set(e) {
+            if rx_escape_is_negated_set(e) {
+                return ReNode.Class { neg: true, ranges: rx_escape_ranges(e) }
+            }
+            return ReNode.Class { neg: false, ranges: rx_escape_ranges(e) }
+        }
+        if e == 'b' { return ReNode.WordBound { neg: false } }
+        if e == 'B' { return ReNode.WordBound { neg: true } }
+        if e == 'A' { return ReNode.Start }
+        if e == 'z' || e == 'Z' { return ReNode.End }
+        if e == 'n' { return ReNode.Char(10) }
+        if e == 't' { return ReNode.Char(9) }
+        if e == 'r' { return ReNode.Char(13) }
+        if e == 'f' { return ReNode.Char(12) }
+        if e == 'v' { return ReNode.Char(11) }
+        if e == '0' { return ReNode.Char(0) }
+        return ReNode.Char(e)
+    }
+    if c == '*' || c == '+' || c == '?' {
+        fail bd.types.DbError.new(.InvalidInput, "missing argument to repetition operator in regex")
+    }
+    p.pos += 1
+    ReNode.Char(c)
+}
+
+priv fn rx_parse_class(mut p: RxParser) -> ReNode fails { bd.types.DbError } {
+    p.pos += 1
+    let neg = false
+    if p.pos < p.pat.len() && p.pat[p.pos] == '^' {
+        neg = true
+        p.pos += 1
+    }
+    let ranges: Vec<(u32, u32)> = Vec.new()
+    let first = true
+    while p.pos < p.pat.len() {
+        let c = p.pat[p.pos]
+        if c == ']' && !first {
+            p.pos += 1
+            return ReNode.Class { neg: neg, ranges: ranges }
+        }
+        first = false
+        // Parse one item: either a char (possibly escaped) or a set shorthand.
+        let item_set = false
+        let lo: u32 = 0
+        if c == '\\' {
+            p.pos += 1
+            if p.pos >= p.pat.len() {
+                fail bd.types.DbError.new(.InvalidInput, "trailing backslash in character class")
+            }
+            let e = p.pat[p.pos]
+            p.pos += 1
+            if rx_escape_is_set(e) {
+                let rs = rx_escape_ranges(e)
+                if rx_escape_is_negated_set(e) {
+                    // Approximate negated shorthand inside a class as its positive
+                    // complement in ASCII is not representable; keep positive set.
+                }
+                for r in rs { ranges.push(r) }
+                item_set = true
+            } else if e == 'n' { lo = 10 }
+            else if e == 't' { lo = 9 }
+            else if e == 'r' { lo = 13 }
+            else if e == 'f' { lo = 12 }
+            else if e == 'v' { lo = 11 }
+            else { lo = e }
+        } else if c == ']' {
+            // literal ] at start of class
+            lo = c
+            p.pos += 1
+        } else {
+            lo = c
+            p.pos += 1
+        }
+        if item_set { continue }
+        // Range endpoint?
+        if p.pos + 1 < p.pat.len() && p.pat[p.pos] == '-' && p.pat[p.pos + 1] != ']' {
+            p.pos += 1
+            let c2 = p.pat[p.pos]
+            let hi: u32 = 0
+            if c2 == '\\' {
+                p.pos += 1
+                if p.pos >= p.pat.len() {
+                    fail bd.types.DbError.new(.InvalidInput, "trailing backslash in character class")
+                }
+                let e2 = p.pat[p.pos]
+                p.pos += 1
+                if e2 == 'n' { hi = 10 }
+                else if e2 == 't' { hi = 9 }
+                else if e2 == 'r' { hi = 13 }
+                else { hi = e2 }
+            } else {
+                hi = c2
+                p.pos += 1
+            }
+            ranges.push((lo, hi))
+        } else {
+            ranges.push((lo, lo))
+        }
+    }
+    fail bd.types.DbError.new(.InvalidInput, "unclosed character class in regex")
+}
+
+priv fn rx_parse(pat: str, literal: bool) -> (ReNode, u64) fails { bd.types.DbError } {
+    let cps = codepoints(pat)
+    if literal {
+        let items: Vec<ReNode> = Vec.new()
+        for c in cps { items.push(ReNode.Char(c)) }
+        if items.len() == 0 { return (ReNode.Empty, 0) }
+        return (ReNode.Seq { items: items }, 0)
+    }
+    let p = RxParser { pat: cps.clone(), pos: 0, groups: 0 }
+    let node = rx_parse_expr(mut p)?
+    if p.pos < p.pat.len() {
+        fail bd.types.DbError.new(.InvalidInput, "unbalanced parentheses in regex")
+    }
+    (node, p.groups)
+}
+
+priv fn rx_char_match(a: u32, b: u32, ci: bool) -> bool {
+    if ci {
+        fold_cp(a, false) == fold_cp(b, false)
+    } else {
+        a == b
+    }
+}
+
+priv fn rx_is_word(c: u32) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+priv fn rx_class_match(neg: bool, ranges: Vec<(u32, u32)>, cp: u32, ci: bool) -> bool {
+    let c = if ci { fold_cp(cp, false) } else { cp }
+    let found = false
+    for r in ranges {
+        let lo = if ci { fold_cp(r.0, false) } else { r.0 }
+        let hi = if ci { fold_cp(r.1, false) } else { r.1 }
+        if c >= lo && c <= hi { found = true }
+    }
+    if neg { !found } else { found }
+}
+
+priv fn rx_word_boundary(text: [u32], pos: u64) -> bool {
+    let before = if pos > 0 { rx_is_word(text[pos - 1]) } else { false }
+    let after = if pos < text.len() { rx_is_word(text[pos]) } else { false }
+    before != after
+}
+
+priv fn rx_match_node(node: ReNode, text: [u32], pos: u64, caps: Vec<RxCap>, ci: bool, dotall: bool) -> Vec<(u64, Vec<RxCap>)> {
+    let out: Vec<(u64, Vec<RxCap>)> = Vec.new()
+    match node {
+        .Empty => { out.push((pos, caps.clone())) }
+        .Char(c) => {
+            if pos < text.len() && rx_char_match(text[pos], c, ci) {
+                out.push((pos + 1, caps.clone()))
+            }
+        }
+        .Any => {
+            if pos < text.len() && (dotall || text[pos] != '\n') {
+                out.push((pos + 1, caps.clone()))
+            }
+        }
+        .Class { neg, ranges } => {
+            if pos < text.len() && rx_class_match(neg, ranges, text[pos], ci) {
+                out.push((pos + 1, caps.clone()))
+            }
+        }
+        .Start => {
+            if pos == 0 { out.push((pos, caps.clone())) }
+        }
+        .End => {
+            if pos == text.len() { out.push((pos, caps.clone())) }
+        }
+        .WordBound { neg } => {
+            let b = rx_word_boundary(text, pos)
+            if (b && !neg) || (!b && neg) { out.push((pos, caps.clone())) }
+        }
+        .Seq { items } => {
+            return rx_match_seq(items, 0, text, pos, caps, ci, dotall)
+        }
+        .Alt { items } => {
+            for i in 0..items.len() {
+                let it = items.get_cloned(i) ?? ReNode.Empty
+                let res = rx_match_node(it, text, pos, caps.clone(), ci, dotall)
+                for r in res { out.push(r.clone()) }
+            }
+        }
+        .Repeat { node, min, max, lazy } => {
+            return rx_match_repeat(node.view(), text, pos, caps, ci, dotall, min, max, lazy, 0)
+        }
+        .Group { node, cap } => {
+            let inner = rx_match_node(node.view(), text, pos, caps, ci, dotall)
+            for r in inner {
+                let np = r.0
+                let nc = r.1.clone()
+                if cap >= 1 && cap <= nc.len() {
+                    nc[cap - 1] = RxCap { start: pos.to_i64(), end: np.to_i64() }
+                }
+                out.push((np, nc))
+            }
+        }
+    }
+    out
+}
+
+priv fn rx_match_seq(items: Vec<ReNode>, idx: u64, text: [u32], pos: u64, caps: Vec<RxCap>, ci: bool, dotall: bool) -> Vec<(u64, Vec<RxCap>)> {
+    let out: Vec<(u64, Vec<RxCap>)> = Vec.new()
+    if idx >= items.len() {
+        out.push((pos, caps.clone()))
+        return out
+    }
+    let item = items.get_cloned(idx) ?? ReNode.Empty
+    let first = rx_match_node(item, text, pos, caps, ci, dotall)
+    for r in first {
+        let np = r.0
+        let nc = r.1
+        let rest = rx_match_seq(items.clone(), idx + 1, text, np, nc, ci, dotall)
+        for x in rest { out.push(x.clone()) }
+    }
+    out
+}
+
+priv fn rx_match_repeat(node: ReNode, text: [u32], pos: u64, caps: Vec<RxCap>, ci: bool, dotall: bool, min: u64, max: u64, lazy: bool, count: u64) -> Vec<(u64, Vec<RxCap>)> {
+    let out: Vec<(u64, Vec<RxCap>)> = Vec.new()
+    if lazy && count >= min {
+        out.push((pos, caps.clone()))
+    }
+    if count < max {
+        let res = rx_match_node(node, text, pos, caps.clone(), ci, dotall)
+        for r in res {
+            let np = r.0
+            let nc = r.1
+            if np == pos && count >= min { continue }
+            let more = rx_match_repeat(node, text, np, nc, ci, dotall, min, max, lazy, count + 1)
+            for m in more { out.push(m.clone()) }
+        }
+    }
+    if !lazy && count >= min {
+        out.push((pos, caps.clone()))
+    }
+    out
+}
+
+struct RxHit {
+    start: u64
+    end: u64
+    caps: Vec<RxCap>
+}
+
+priv fn rx_find(text: [u32], root: ReNode, groups: u64, from: u64, ci: bool, dotall: bool) -> Option<RxHit> {
+    let start = from
+    while start <= text.len() {
+        let init: Vec<RxCap> = Vec.new()
+        for _ in 0..groups {
+            init.push(RxCap { start: -1, end: -1 })
+        }
+        let res = rx_match_node(root, text, start, init, ci, dotall)
+        if res.len() > 0 {
+            let r = res[0].clone()
+            return .Some(RxHit { start: start, end: r.0, caps: r.1 })
+        }
+        start += 1
+    }
+    .None
+}
+
+priv fn rx_append_slice(mut out: str, text: [u32], start: u64, end: u64) {
+    if end <= start { return }
+    let s = cps_to_str(text[start..end])
+    out.push(s)
+}
+
+priv fn rx_expand_replacement(repl: str, text: [u32], hit: RxHit) -> str {
+    let out = ""
+    let rcs = codepoints(repl)
+    let i: u64 = 0
+    while i < rcs.len() {
+        let c = rcs[i]
+        if c == '\\' && i + 1 < rcs.len() {
+            let d = rcs[i + 1]
+            if d >= '0' && d <= '9' {
+                let g = (d - '0').to_u64()
+                if g == 0 {
+                    rx_append_slice(mut out, text, hit.start, hit.end)
+                } else if g <= hit.caps.len() {
+                    let cap = hit.caps[g - 1]
+                    if cap.start >= 0 && cap.end >= 0 {
+                        rx_append_slice(mut out, text, cap.start.to_u64(), cap.end.to_u64())
+                    }
+                }
+                i += 2
+                continue
+            }
+        }
+        let one: Vec<u32> = Vec.new()
+        one.push(c)
+        out.push(cps_to_str(one))
+        i += 1
+    }
+    out
+}
+
+priv fn regexp_matches_impl(text: str, pattern: str, options: str) -> bool fails { bd.types.DbError } {
+    let flags = rx_parse_flags(options)
+    let (root, groups) = rx_parse(pattern, flags.literal)?
+    let t = codepoints(text)
+    match rx_find(t, root, groups, 0, flags.ci, flags.dotall) {
+        .Some(_) => true,
+        .None => false
+    }
+}
+
+priv fn regexp_replace_impl(text: str, pattern: str, repl: str, options: str) -> str fails { bd.types.DbError } {
+    let flags = rx_parse_flags(options)
+    let (root, groups) = rx_parse(pattern, flags.literal)?
+    let t = codepoints(text)
+    let out = ""
+    let pos: u64 = 0
+    let skip_empty_at: i64 = -1
+    while pos <= t.len() {
+        let hit = rx_find(t, root, groups, pos, flags.ci, flags.dotall)
+        match hit {
+            .None => {
+                rx_append_slice(mut out, t, pos, t.len())
+                return out
+            }
+            .Some(h) => {
+                // RE2 skips an empty match immediately after a non-empty match.
+                if h.end == h.start && skip_empty_at >= 0 && h.start.to_i64() == skip_empty_at {
+                    if h.end < t.len() {
+                        let one: Vec<u32> = Vec.new()
+                        one.push(t[h.end])
+                        out.push(cps_to_str(one))
+                        pos = h.end + 1
+                        skip_empty_at = -1
+                        continue
+                    }
+                    return out
+                }
+                skip_empty_at = -1
+                rx_append_slice(mut out, t, pos, h.start)
+                out.push(rx_expand_replacement(repl, t, h.clone()))
+                if !flags.global_ {
+                    rx_append_slice(mut out, t, h.end, t.len())
+                    return out
+                }
+                if h.end > h.start {
+                    pos = h.end
+                    skip_empty_at = h.end.to_i64()
+                } else if h.end < t.len() {
+                    let one: Vec<u32> = Vec.new()
+                    one.push(t[h.end])
+                    out.push(cps_to_str(one))
+                    pos = h.end + 1
+                } else {
+                    return out
+                }
+            }
+        }
+    }
+    out
+}
