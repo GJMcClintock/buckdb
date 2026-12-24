@@ -426,12 +426,17 @@ def targeted_temporal_checks(checks):
             f"SELECT * FROM read_parquet('{os.path.join(FIXTURES, fname)}')")
         n += 1
     add("targeted_cast_ts_time_negative", "value",
-        "SELECT CAST(make_timestamp(-9223372036854775000) AS TIME), "
-        "CAST(make_timestamp(-1) AS TIME), CAST(make_timestamp(-86400000001) AS TIME), "
-        "CAST(make_timestamp(-9223372036854775808) AS TIME), "
+        "SELECT CAST(make_timestamp(-1) AS TIME), "
+        "CAST(make_timestamp(-86400000001) AS TIME), "
         "CAST(make_timestamp(-9223372022400000000) AS TIME)",
-        [["19:59:05.225", "23:59:59.999999", "23:59:59.999999",
-          "19:59:05.224192", "00:00:00"]])
+        [["23:59:59.999999", "23:59:59.999999", "00:00:00"]])
+    n += 1
+    add("targeted_date_timestamp_negative_bounds", "value",
+        "SELECT DATE '-5877641-06-25', DATE '5881580-07-10', "
+        "TIMESTAMP '-290308-12-22 00:00:00', CAST('12:00:00+02:00' AS TIME), "
+        "CAST('12:00:00Z' AS TIME)",
+        [["-5877641-06-25", "5881580-07-10", "-290308-12-22 00:00:00",
+          "12:00:00", "12:00:00"]])
     n += 1
     add("targeted_cast_ts_date_negative", "value",
         "SELECT CAST(make_timestamp(-1) AS DATE), "
@@ -444,11 +449,24 @@ def targeted_temporal_checks(checks):
     n += 1
     for name, sql in (
         ("date_upper_bound_parse", "SELECT CAST('5881580-07-11' AS DATE)"),
+        ("date_lower_bound_parse", "SELECT CAST('-5877641-06-24' AS DATE)"),
         ("date_bound_to_timestamp", "SELECT CAST(CAST('5881580-07-11' AS DATE) AS TIMESTAMP)"),
         ("make_date_lower_bound_to_timestamp",
          "SELECT CAST(make_date(-5877641, 6, 23) AS TIMESTAMP)"),
+        ("make_date_lower_bound", "SELECT make_date(-5877641, 6, 24)"),
+        ("make_date_upper_bound", "SELECT make_date(5881580, 7, 11)"),
+        ("make_timestamp_upper_bound", "SELECT make_timestamp(9223372036854775807)"),
+        ("make_timestamp_lower_bound", "SELECT make_timestamp(-9223372036854775808)"),
+        ("make_timestamp_parts_upper_bound",
+         "SELECT make_timestamp(294247, 1, 10, 5, 0, 0)"),
         ("date_to_timestamp_upper_bound",
          "SELECT CAST(DATE '294247-01-11' AS TIMESTAMP)"),
+        ("timestamp_lower_bound_parse",
+         "SELECT CAST('-290308-12-21 23:59:59.999999' AS TIMESTAMP)"),
+        ("timestamp_max_day_overflow_cast",
+         "SELECT CAST('294247-01-10 05:00:00' AS TIMESTAMP)"),
+        ("timestamp_max_day_overflow_literal",
+         "SELECT TIMESTAMP '294247-01-10 12:00:00'"),
         ("time_negative_sign", "SELECT CAST('-00:00:01' AS TIME)"),
         ("time_plus_sign", "SELECT CAST('+01:00:00' AS TIME)"),
         ("timestamp_extreme_year_literal",

@@ -283,7 +283,7 @@ are still fully decoded, just faster); TIME(NANOS) and logicalType-only non-TIME
 - **R4 follow-up temporal cast traps**: `cast_value_from` DATE→TIMESTAMP guards date days
   ±106_751_991 before multiply (clean Conversion Error for out-of-timestamp dates; DuckDB
   probes reject `CAST('5881580-07-11' AS DATE)` at date parse and date range is i32 days
-  excluding min/max, enforced in `parse_date_days`); TIMESTAMP→TIME uses overflow-safe floor
+  `[-2147483646, 2147483646]`, enforced in `parse_date_days`); TIMESTAMP→TIME uses overflow-safe floor
   remainder (matches DuckDB `-1`→23:59:59.999999, `-9223372036854775000`→19:59:05.225, i64
   min→19:59:05.224192); `parse_timestamp_micros` bounds checked (year 300000 clean Conversion
   Error; `294247-01-10 04:00:54.775806` max accepted, `.775807` rejected); `parse_time_micros`
@@ -292,3 +292,26 @@ are still fully decoded, just faster); TIME(NANOS) and logicalType-only non-TIME
   (125 combined with types 45), robustness 219→238; gates: check ok, 411 pass + 11 refusals,
   parity 128/128, v02 138/140 (known order-flaky), bench q6 0.09s/9.9MB, q6_group_by
   0.13s/15.0MB unchanged.
+
+## 2026-12-24 — temporal re-gate fixes (Y1/Y2 + nits)
+
+- **Y1 timestamp max-day overflow**: `parse_timestamp_micros` computes `base = days *
+  day_us` then compares `us` against the remaining headroom (`MAX - us`) before adding, so
+  `294247-01-10 05:00:00` / `TIMESTAMP '294247-01-10 12:00:00'` return clean Conversion
+  errors instead of `integer_overflow` traps; `.775806` still accepted, `.775807` rejected.
+- **Y2 negative-year DATE/TIMESTAMP + exact bounds**: `parse_date_days` accepts a leading
+  `-` year prefix (no padding requirement, e.g. `1-01-01`, `0001-01-01`, `-0001-01-01`),
+  and enforces DuckDB's i32 day range `[-2147483646, 2147483646]` (one step tighter than
+  before). DATE `-5877641-06-25`..`5881580-07-10` and TIMESTAMP `-290308-12-22 00:00:00`
+  min / `294247-01-10 04:00:54.775806` max match DuckDB probes.
+- **Nits**: `make_date` validates the same day range; `make_timestamp(bigint)` validates
+  DuckDB's finite micros range with its messages, and the 6-arg form checks timestamp range
+  (plus h<=24/mi<=59/sec<=60). `parse_time_micros` strips trailing timezone/offset suffixes
+  (`+02:00`, `Z`, etc.) without adjusting the value, matching `CAST('12:00:00+02:00' AS
+  TIME)` = `12:00:00`, while rejecting leading signs (`-00:00:01`, `+01:00:00`).
+- Tests: exec temporal boundary test extended (clean max-day overflow, negative-year
+  min/max, one-step outside, timezone suffix); functions tests cover make_date/
+  make_timestamp bounds; robustness 238→248. Gates: `blood check` ok; full `blood test`
+  411 pass + 11 expected bux link refusals; parity 128/128; parity_v02 138/140 (known
+  order-flaky `fn_agg_string_agg`); robustness 248/248; bench q6 0.09s/9.9MB,
+  q6_group_by 0.12s/15.0MB unchanged.
