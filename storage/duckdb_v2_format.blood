@@ -1,0 +1,451 @@
+/// DuckDB v2 (.duckdb storage version 69, main header 999) format primitives:
+/// identity gate, 2.0.1 checksum, header struct, metadata-slot stream and wire pointers.
+namespace bd.storage
+
+priv const DCK2_BLOCK_START: u64 = 12288
+priv const DCK2_BLOCK_HEADER: u64 = 8
+priv const DCK2_FILE_HEADER_SIZE: u64 = 4096
+priv const DCK2_TERMINATOR: u64 = 65535
+priv const DCK2_U64_MAX: u64 = 18446744073709551615
+priv const DCK2_BLOCK_MASK: u64 = 72057594037927935
+priv const DCK2_MIN_BLOCK_ALLOC: u64 = 16384
+priv const DCK2_MAX_BLOCK_ALLOC: u64 = 262144
+priv const DCK2_DEFAULT_BLOCK_ALLOC: u64 = 262144
+priv const DCK2_DEFAULT_VECTOR_SIZE: u64 = 2048
+priv const DCK2_MAIN_VERSION: u64 = 999
+priv const DCK2_STORAGE_VERSION: u64 = 69
+
+priv fn dck2_err(msg: str) -> bd.types.DbError {
+    bd.types.DbError.new(.Conversion, "DuckDB v2: $msg")
+}
+
+priv fn dck2_unimpl(msg: str) -> bd.types.DbError {
+    bd.types.DbError.new(.NotImplemented, "DuckDB v2: $msg")
+}
+
+// ---------------------------------------------------------------------------
+// Checksum (src/common/checksum.cpp at v2.0.1): 5381 seed, xor-multiply per LE
+// u64 word, Murmur2-64 tail for 1..7 bytes. Wrapping operations are intentional.
+
+@overflow(wrap)
+pub fn dck2_checksum(data: [u8]) -> u64 {
+    let len: u64 = data.len()
+    let words: u64 = len / 8
+    let result: u64 = 5381
+    for i in 0..words {
+        let w: u64 = std.bytes.load_u64_le(data, i * 8)
+        result = result ^ (w * 0xbf58476d1ce4e5b9)
+    }
+    let rem: u64 = len - words * 8
+    if rem != 0 {
+        result = result ^ dck2_checksum_tail(data, words * 8, rem)
+    }
+    result
+}
+
+@overflow(wrap)
+priv fn dck2_checksum_tail(data: [u8], at: u64, n: u64) -> u64 {
+    let m: u64 = 0xc6a4a7935bd1e995
+    let r: u64 = 47
+    let seed: u64 = 0xe17a1465
+    let h: u64 = seed ^ (n * m)
+    let k: u64 = 0
+    for i in 0..n {
+        k = k | (data[at + i].to_u64() << (i * 8))
+    }
+    h = h ^ k
+    h = h * m
+    h = h ^ (h >> r)
+    h = h * m
+    h = h ^ (h >> r)
+    h
+}
+
+// ---------------------------------------------------------------------------
+// Header structs and open gate.
+
+@derive(Copy)
+pub struct Dck2MainHeader {
+    pub checksum: u64
+    pub version: u64
+    pub flags0: u64
+}
+
+@derive(Copy)
+pub struct Dck2DbHeader {
+    pub checksum: u64
+    pub iteration: u64
+    pub meta_block: u64
+    pub free_list: u64
+    pub block_count: u64
+    pub alloc: u64
+    pub vector_size: u64
+    pub storage_compat: u64
+}
+
+pub struct Dck2File {
+    pub main: Dck2MainHeader
+    pub db: Dck2DbHeader
+    pub active_copy: u64
+    pub metadata_block_size: u64
+    pub library_version: str
+    pub source_id: str
+}
+
+priv fn dck2_fixed_str(buf: [u8], off: u64, max: u64) -> str {
+    let n: u64 = 0
+    while n < max && buf[off + n] != 0 {
+        n += 1
+    }
+    let chunk: [u8] = buf[off..off + n]
+    std.text.from_utf8_lossy(chunk)
+}
+
+/// Re-validate public Dck2File geometry against the actual buffer; returns max
+/// blocks present. Public struct fields may be inconsistent with what open saw.
+priv fn dck2_check_geom(data: [u8], f: Dck2File) -> u64 fails { bd.types.DbError } {
+    if data.len() < DCK2_BLOCK_START {
+        fail dck2_err("file too small to be a DuckDB database (${data.len()} bytes)")
+    }
+    let alloc: u64 = f.db.alloc
+    if alloc < DCK2_MIN_BLOCK_ALLOC || alloc > DCK2_MAX_BLOCK_ALLOC {
+        fail dck2_err("invalid block_alloc_size $alloc (must be in [16384, 262144])")
+    }
+    if (alloc & (alloc - 1)) != 0 {
+        fail dck2_err("invalid block_alloc_size $alloc (must be a power of two)")
+    }
+    if f.db.vector_size != DCK2_DEFAULT_VECTOR_SIZE {
+        fail dck2_err("unsupported vector_size ${f.db.vector_size} (expected 2048)")
+    }
+    let mslot: u64 = (((alloc - DCK2_BLOCK_HEADER) / 64) / 8) * 8
+    if f.metadata_block_size != mslot {
+        fail dck2_err("invalid metadata block size ${f.metadata_block_size} (expected $mslot)")
+    }
+    let have: u64 = data.len() - DCK2_BLOCK_START
+    let max_blocks: u64 = have / alloc
+    if f.db.block_count > max_blocks {
+        fail dck2_err("file truncated: block_count ${f.db.block_count} needs more than $max_blocks available blocks")
+    }
+    max_blocks
+}
+
+priv fn dck2_read_db_header(data: [u8], base: u64) -> Dck2DbHeader fails { bd.types.DbError } {
+    let checksum: u64 = std.bytes.load_u64_le(data, base)
+    let calc: u64 = dck2_checksum(data[base + DCK2_BLOCK_HEADER..base + DCK2_FILE_HEADER_SIZE])
+    if checksum != calc {
+        fail dck2_err("database header checksum mismatch at offset $base (stored $checksum, computed $calc)")
+    }
+    Dck2DbHeader {
+        checksum: checksum
+        iteration: std.bytes.load_u64_le(data, base + 8)
+        meta_block: std.bytes.load_u64_le(data, base + 16)
+        free_list: std.bytes.load_u64_le(data, base + 24)
+        block_count: std.bytes.load_u64_le(data, base + 32)
+        alloc: std.bytes.load_u64_le(data, base + 40)
+        vector_size: std.bytes.load_u64_le(data, base + 48)
+        storage_compat: std.bytes.load_u64_le(data, base + 56)
+    }
+}
+
+pub fn dck2_open(data: [u8]) -> Dck2File fails { bd.types.DbError } {
+    if data.len() < DCK2_BLOCK_START {
+        fail dck2_err("file too small to be a DuckDB database (${data.len()} bytes)")
+    }
+    if data[8] != 68 || data[9] != 85 || data[10] != 67 || data[11] != 75 {
+        fail dck2_err("not a DuckDB database file (missing DUCK magic)")
+    }
+    let version: u64 = std.bytes.load_u64_le(data, 12)
+    if version != DCK2_MAIN_VERSION {
+        fail dck2_err("main header version $version is not v2 (expected 999)")
+    }
+    let flags0: u64 = std.bytes.load_u64_le(data, 20)
+    if (flags0 & 1) != 0 {
+        fail dck2_unimpl("encrypted DuckDB databases are not supported")
+    }
+    let main_checksum: u64 = std.bytes.load_u64_le(data, 0)
+    let main_calc: u64 = dck2_checksum(data[8..DCK2_FILE_HEADER_SIZE])
+    if main_checksum != main_calc {
+        fail dck2_err("main header checksum mismatch (stored $main_checksum, computed $main_calc)")
+    }
+    let h1: Dck2DbHeader = dck2_read_db_header(data, DCK2_FILE_HEADER_SIZE)?
+    let h2: Dck2DbHeader = dck2_read_db_header(data, DCK2_FILE_HEADER_SIZE * 2)?
+    let active_copy: u64 = if h1.iteration > h2.iteration { 1 } else { 2 }
+    let active: Dck2DbHeader = if active_copy == 1 { h1 } else { h2 }
+    if active.storage_compat > DCK2_STORAGE_VERSION {
+        fail dck2_err("storage version ${active.storage_compat} is newer than supported (69)")
+    }
+    if active.storage_compat != DCK2_STORAGE_VERSION {
+        fail dck2_err("unsupported storage version ${active.storage_compat} (expected 69)")
+    }
+    let alloc: u64 = if active.alloc == 0 { DCK2_DEFAULT_BLOCK_ALLOC } else { active.alloc }
+    if alloc < DCK2_MIN_BLOCK_ALLOC || alloc > DCK2_MAX_BLOCK_ALLOC {
+        fail dck2_err("invalid block_alloc_size $alloc (must be in [16384, 262144])")
+    }
+    if (alloc & (alloc - 1)) != 0 {
+        fail dck2_err("invalid block_alloc_size $alloc (must be a power of two)")
+    }
+    let vector_size: u64 = if active.vector_size == 0 { DCK2_DEFAULT_VECTOR_SIZE } else { active.vector_size }
+    if vector_size != DCK2_DEFAULT_VECTOR_SIZE {
+        fail dck2_err("unsupported vector_size $vector_size (expected 2048)")
+    }
+    let mslot: u64 = (((alloc - DCK2_BLOCK_HEADER) / 64) / 8) * 8
+    if mslot <= DCK2_BLOCK_HEADER || mslot > alloc {
+        fail dck2_err("invalid metadata block size $mslot")
+    }
+    let have: u64 = data.len() - DCK2_BLOCK_START
+    let max_blocks: u64 = have / alloc
+    if active.block_count > max_blocks {
+        fail dck2_err("file truncated: block_count ${active.block_count} needs more than $max_blocks available blocks")
+    }
+    let library_version: str = dck2_fixed_str(data, 52, 32)
+    let source_id: str = dck2_fixed_str(data, 84, 32)
+    Dck2File {
+        main: Dck2MainHeader { checksum: main_checksum, version: version, flags0: flags0 }
+        db: Dck2DbHeader {
+            checksum: active.checksum
+            iteration: active.iteration
+            meta_block: active.meta_block
+            free_list: active.free_list
+            block_count: active.block_count
+            alloc: alloc
+            vector_size: vector_size
+            storage_compat: active.storage_compat
+        }
+        active_copy: active_copy
+        metadata_block_size: mslot
+        library_version: library_version
+        source_id: source_id
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Blocks and metadata slot chains.
+
+priv fn dck2_block_span(data: [u8], f: Dck2File, block_id: u64) -> (u64, u64) fails { bd.types.DbError } {
+    if data.len() < DCK2_BLOCK_START {
+        fail dck2_err("file too small to be a DuckDB database")
+    }
+    if block_id >= f.db.block_count {
+        fail dck2_err("block $block_id out of range (block_count ${f.db.block_count})")
+    }
+    if f.db.alloc <= DCK2_BLOCK_HEADER {
+        fail dck2_err("invalid block_alloc_size ${f.db.alloc}")
+    }
+    let have: u64 = data.len() - DCK2_BLOCK_START
+    let max_blocks: u64 = have / f.db.alloc
+    if block_id >= max_blocks {
+        fail dck2_err("block $block_id truncated or out of file range")
+    }
+    let base: u64 = DCK2_BLOCK_START + block_id * f.db.alloc
+    (base + DCK2_BLOCK_HEADER, base + f.db.alloc)
+}
+
+/// Verify a block's stored checksum over its full payload; returns the stored checksum.
+pub fn dck2_verify_block_checksum(data: [u8], f: Dck2File, block_id: u64) -> u64 fails { bd.types.DbError } {
+    let _ = dck2_check_geom(data, f)?
+    let (start, end) = dck2_block_span(data, f, block_id)?
+    let base: u64 = start - DCK2_BLOCK_HEADER
+    let stored: u64 = std.bytes.load_u64_le(data, base)
+    let calc: u64 = dck2_checksum(data[start..end])
+    if stored != calc {
+        fail dck2_err("block $block_id checksum mismatch (stored $stored, computed $calc)")
+    }
+    stored
+}
+
+/// Verify every block in `0..block_count`; returns the count verified.
+pub fn dck2_verify_all_blocks(data: [u8], f: Dck2File) -> u64 fails { bd.types.DbError } {
+    let _ = dck2_check_geom(data, f)?
+    let i: u64 = 0
+    while i < f.db.block_count {
+        let _ = dck2_verify_block_checksum(data, f, i)?
+        i += 1
+    }
+    i
+}
+
+/// Materialize a logical metadata stream addressed by a packed MetaBlockPointer
+/// (`block_id | slot << 56`) and starting offset (clamped to >= 8 for the first slot).
+pub fn dck2_meta_stream(data: [u8], f: Dck2File, block_pointer: u64, offset: u64) -> Vec<u8> fails { bd.types.DbError } {
+    let max_blocks: u64 = dck2_check_geom(data, f)?
+    let mslot: u64 = f.metadata_block_size
+    let out: Vec<u8> = Vec.new()
+    let block: u64 = block_pointer & DCK2_BLOCK_MASK
+    let slot: u64 = (block_pointer >> 56) & 255
+    let off: u64 = if offset < DCK2_BLOCK_HEADER { DCK2_BLOCK_HEADER } else { offset }
+    if slot >= 64 {
+        fail dck2_err("invalid metadata slot $slot")
+    }
+    if off > mslot {
+        fail dck2_err("metadata offset $offset out of slot")
+    }
+    // Bound is derived from actual file slots, never multiplied by public block_count.
+    let slots_per_block: u64 = (f.db.alloc - DCK2_BLOCK_HEADER) / mslot
+    let max_hops: u64 = std.u64.saturating_add(std.u64.saturating_mul(max_blocks, slots_per_block), 1)
+    let hops: u64 = 0
+    loop {
+        if hops >= max_hops {
+            fail dck2_err("metadata slot chain cycle or exceeds block count")
+        }
+        hops += 1
+        let _ = dck2_verify_block_checksum(data, f, block)?
+        let (bstart, bend) = dck2_block_span(data, f, block)?
+        if slot >= 64 {
+            fail dck2_err("invalid metadata slot $slot")
+        }
+        let slots_fit: u64 = (bend - bstart) / mslot
+        if slot >= slots_fit {
+            fail dck2_err("metadata slot $slot out of block bounds")
+        }
+        let slot_base: u64 = bstart + slot * mslot
+        if off < DCK2_BLOCK_HEADER {
+            off = DCK2_BLOCK_HEADER
+        }
+        if off > mslot {
+            fail dck2_err("metadata offset out of slot")
+        }
+        if off < mslot {
+            let s0: u64 = slot_base + off
+            let s1: u64 = slot_base + mslot
+            let chunk: [u8] = data[s0..s1]
+            out.push_bytes(chunk)
+        }
+        let nxt: u64 = std.bytes.load_u64_le(data, slot_base)
+        if nxt == DCK2_U64_MAX {
+            return out
+        }
+        block = nxt & DCK2_BLOCK_MASK
+        slot = (nxt >> 56) & 255
+        off = DCK2_BLOCK_HEADER
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Bounds-checked cursor + MetaBlockPointer / BlockPointer wire objects.
+
+@derive(Copy)
+pub struct Dck2Cur {
+    pub p: u64
+}
+
+@derive(Copy)
+pub struct Dck2MetaPtr {
+    pub block_pointer: u64
+    pub offset: u64
+}
+
+@derive(Copy)
+pub struct Dck2BlockPtr {
+    pub block_id: i64
+    pub offset: u64
+}
+
+priv fn dck2_need(buf: [u8], c: Dck2Cur, n: u64) fails { bd.types.DbError } {
+    if c.p > buf.len() || n > buf.len() - c.p {
+        fail dck2_err("truncated metadata (need $n bytes at ${c.p})")
+    }
+}
+
+pub fn dck2_u8(buf: [u8], mut c: Dck2Cur) -> u64 fails { bd.types.DbError } {
+    if c.p >= buf.len() {
+        fail dck2_err("truncated metadata")
+    }
+    let b: u8 = buf[c.p]
+    c.p += 1
+    b.to_u64()
+}
+
+pub fn dck2_u16(buf: [u8], mut c: Dck2Cur) -> u64 fails { bd.types.DbError } {
+    dck2_need(buf, c, 2)?
+    let v: u64 = std.bytes.load_u16_le(buf, c.p).to_u64()
+    c.p += 2
+    v
+}
+
+pub fn dck2_u32(buf: [u8], mut c: Dck2Cur) -> u64 fails { bd.types.DbError } {
+    dck2_need(buf, c, 4)?
+    let v: u64 = std.bytes.load_u32_le(buf, c.p).to_u64()
+    c.p += 4
+    v
+}
+
+pub fn dck2_u64(buf: [u8], mut c: Dck2Cur) -> u64 fails { bd.types.DbError } {
+    dck2_need(buf, c, 8)?
+    let v: u64 = std.bytes.load_u64_le(buf, c.p)
+    c.p += 8
+    v
+}
+
+pub fn dck2_var(buf: [u8], mut c: Dck2Cur) -> u64 fails { bd.types.DbError } {
+    let out: u64 = 0
+    let sh: u64 = 0
+    loop {
+        if sh >= 64 {
+            fail dck2_err("varint too long")
+        }
+        let b: u64 = dck2_u8(buf, mut c)?
+        out = out | ((b & 127) << sh)
+        if (b & 128) == 0 {
+            return out
+        }
+        sh += 7
+    }
+}
+
+pub fn dck2_svar(buf: [u8], mut c: Dck2Cur) -> i64 fails { bd.types.DbError } {
+    let out: u64 = 0
+    let sh: u64 = 0
+    loop {
+        if sh >= 64 {
+            fail dck2_err("signed varint too long")
+        }
+        let b: u64 = dck2_u8(buf, mut c)?
+        out = out | ((b & 127) << sh)
+        sh += 7
+        if (b & 128) == 0 {
+            if (b & 64) != 0 {
+                if sh < 64 {
+                    out = out | (std.u64.MAX << sh)
+                }
+            }
+            return out.to_i64()
+        }
+    }
+}
+
+pub fn dck2_parse_meta_ptr(buf: [u8], mut c: Dck2Cur) -> Dck2MetaPtr fails { bd.types.DbError } {
+    let bp: u64 = 0
+    let off: u64 = 0
+    loop {
+        let f: u64 = dck2_u16(buf, mut c)?
+        if f == DCK2_TERMINATOR {
+            return Dck2MetaPtr { block_pointer: bp, offset: off }
+        }
+        if f == 100 {
+            bp = dck2_var(buf, mut c)?
+        } else if f == 101 {
+            off = dck2_var(buf, mut c)?
+        } else {
+            fail dck2_err("MetaBlockPointer: unexpected field $f")
+        }
+    }
+}
+
+pub fn dck2_parse_block_ptr(buf: [u8], mut c: Dck2Cur) -> Dck2BlockPtr fails { bd.types.DbError } {
+    let bid: i64 = -1
+    let off: u64 = 0
+    loop {
+        let f: u64 = dck2_u16(buf, mut c)?
+        if f == DCK2_TERMINATOR {
+            return Dck2BlockPtr { block_id: bid, offset: off }
+        }
+        if f == 100 {
+            bid = dck2_svar(buf, mut c)?
+        } else if f == 101 {
+            off = dck2_var(buf, mut c)?
+        } else {
+            fail dck2_err("BlockPointer: unexpected field $f")
+        }
+    }
+}
