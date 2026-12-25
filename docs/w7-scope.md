@@ -1,9 +1,12 @@
 # W7 scope — table functions + metadata/introspection + pragma (140 names)
 
-Status: **scope/probe complete; 140 names stay deferred behind shared hooks.**
+Status: **W7 table-function dispatch hook + in-memory catalog metadata/pragma subset implemented.**
 W7-owned files touched: `docs/w7-scope.md`, `functions/w7_registry.blood`,
-`functions/w7_ext.blood`, `functions/functions_w7_tests.blood`, `tests/cases_w7.py`.
-No shared files edited; no commit/push.
+`functions/w7_ext.blood`, `functions/w7_tables.blood`, `functions/functions_w7_tests.blood`,
+`functions/functions_w7_tables_tests.blood`, `tests/cases_w7.py`, plus the owned shared
+hooks in `planner/bind.blood`, `planner/plan.blood` (no new node fields needed — reused
+`Node.TableFunction`) and `exec/exec.blood`. No parser/storage/other-wave files edited;
+no commit/push.
 
 Oracle: DuckDB **2.0.1** (`/home/garrett/.venvs/duckdb-2.0/bin/python`,
 `duckdb.__version__ == "2.0.1"`). Cross-check queries: live `duckdb_functions()`
@@ -391,3 +394,230 @@ existing STRUCT/LIST/MAP renderer where present.
 | `python3 tests/parity_v02.py` | `862/862 passed` |
 | `python3 tests/robustness.py` | `270/270 checks passed` (37 finding, 181 mutated-file, 51 malformed-SQL) |
 | hostile W7 sweep (140 names × scalar/FROM/PRAGMA/CALL + malformed args) | 596 probes, all exit 1 (`Error:`), **0 traps, rc=101 count 0** |
+
+## 8. W7 table-function dispatch + catalog metadata implementation (this lane)
+
+### 8.1 Hooks landed
+
+- **Planner (`planner/bind.blood`)**: `bind_table_ref` now dispatches recognized W7
+  table functions through `bd.functions.w7_table_exists` / `w7_table_schema` /
+  `w7_table_params` / `w7_table_param_index`. Arguments are bound by `bind_w7_args`
+  (positional and `name => value` named arguments mapped onto parameter slots; missing
+  named slots become NULL); table aliases, column alias lists, and `WITH ORDINALITY`
+  work. `Stmt.Show` and `Stmt.Pragma` now plan table queries for the supported
+  metadata/pragma names (other pragmas/assignments return `NotImplemented`).
+- **Plan (`planner/plan.blood`)**: unchanged — the existing
+  `Node.TableFunction { name, args, inclusive }` node carries W7 table functions, so
+  no new node kind/fields were needed and `bux_backend`/planner tests keep compiling.
+- **Executor (`exec/exec.blood`)**: the `.TableFunction` arm intercepts W7 names and
+  emits in-memory `Column` vectors from `w7_table_run(cat, name, args)` (catalog data
+  and static rows) before the generate_series/range path.
+- **Implementation (`functions/w7_tables.blood`)**: converts the runtime
+  `bd.types.Catalog` into a P2 `CatCatalog` snapshot to reuse
+  `CatCatalog.rows_duckdb_*`; static rows for types/settings/keywords/functions;
+  `pragma_*` rows from catalog schemas.
+
+### 8.2 Implemented names (18 table functions + 9 pragma commands + SHOW)
+
+- **Metadata tables (12)**: `duckdb_tables`, `duckdb_columns`, `duckdb_schemas`,
+  `duckdb_views`, `duckdb_sequences`, `duckdb_constraints`, `duckdb_indexes`,
+  `duckdb_databases`, `duckdb_types`, `duckdb_settings`, `duckdb_keywords`,
+  `duckdb_functions`.
+- **Pragma table wrappers (6)**: `pragma_version`, `pragma_platform`,
+  `pragma_user_agent`, `pragma_database_size`, `pragma_table_info`, `pragma_show`.
+- **Pragma statements (9)**: `show_tables`, `show_databases`, `table_info`, `show`,
+  `version`, `platform`, `user_agent`, `database_size`, `functions` (plus
+  `SHOW TABLES` / `SHOW DATABASES` / `SHOW SCHEMAS` targets). Other pragma names and
+  `PRAGMA x = y` assignments return honest `NotImplemented`. `PRAGMA functions` has
+  its own 6-column schema (`name, type, parameters, varargs, return_type,
+  side_effects`), not `duckdb_functions()`; `PRAGMA show(...)`/`PRAGMA pragma_*` are
+  rejected like oracle (see §9).
+- **Still deferred**: all 54 table functions in §4 (file/parquet/json readers, glob,
+  query/query_table, system/admin, test fixtures, etc.), the remaining metadata tables
+  (subsystem/empty-schema tables, dependencies, variables, secrets, extensions,
+  memory/optimizers/temp files, pragma_collations/metadata_info/storage_info, table
+  macros), and the remaining pragma commands (collations, metadata_info, storage_info,
+  copy/import/export, toggles, verify_*, etc.).
+
+### 8.3 Honest scope limits (shortcuts)
+
+- Runtime table/view OIDs are synthesized (`CatCatalog.alloc_oid`), not DuckDB's exact
+  allocator values; parity cases select/compare non-OID columns.
+- `duckdb_schemas` OIDs: the stable seeds match oracle (`memory.main` 20744,
+  `system.main` 20000, `temp.main` 22529); `system.information_schema` and
+  `system.pg_catalog` are allocator-dependent in DuckDB (22531/22532 on a fresh
+  2.0.1 DB, 22539/22540 after `CREATE TABLE t`, 22545/22546 after adding a view)
+  while buckdb synthesizes 22585/22586, so those two OIDs are documented as
+  non-deterministic and excluded from parity (`duckdb_schemas` cases omit `oid`).
+- `duckdb_columns` materializes user-created table/view columns only
+  (`internal = false`); DuckDB 2.0.1 also exposes 536 internal
+  information_schema/pg_catalog/system-view columns (`internal = true`), so a fresh
+  DB returns 0 rows in buckdb vs 536 in oracle. Parity filters `WHERE NOT internal`
+  / `WHERE table_name = 't'` and docs agree; the golden `w7_duckdb_columns_user_only`
+  checks the user-column count.
+- `duckdb_views` materializes user views only (DuckDB's 47 internal system/catalog
+  views are not reproduced), stores the engine-rendered view SQL verbatim (quoted
+  identifiers), and reports `column_count = 0`; parity filters `WHERE NOT internal`
+  and selects non-SQL/count columns.
+- `pragma_database_size` returns `'0 bytes'` for `memory_limit`; DuckDB reports the
+  host memory limit (`'15.1 GiB'` on the probe host), which is host-dependent.
+  Parity omits `memory_limit` (`w7_pragma_database_size_table_fn`).
+- `pragma_table_info`/`pragma_show` resolve base tables only (view schemas are not
+  materialized in the runtime catalog).
+- `duckdb_types` implements a curated 21-row builtin subset (`int`, `integer`,
+  `bigint`, `bool`, `boolean`, `double`, `date`, `blob`, `varchar`/`text` variants,
+  `timestamp` variants, `timestamp with time zone`, `list`, `map`, `struct`, system
+  `JSON`) rather than all 317 DuckDB rows.
+- `duckdb_settings` implements 10 deterministic base settings plus the 41 probed
+  `debug => true` settings (host-dependent `threads`/`memory_limit` omitted).
+  `deprecated => true` and `include_all => true` are accepted and validated
+  (`include_all => true` combined with `debug`/`deprecated` raises DuckDB's
+  "Cannot combine include_all := true with the debug or deprecated filters") but
+  return the implemented subset; `typed_value` is JSON-encoded VARIANT text so
+  string settings render as their value (`Etc/UTC`, `automatic`, `NULLS_LAST`,
+  `ASCENDING`, `""`).
+- `duckdb_keywords` implements a curated 30-keyword subset; `duckdb_functions`
+  implements 3 probed rows for `version` (scalar + pragma) and `lower` (scalar).
+- `SHOW TABLES` emits tables then views in insertion order (no ORDER BY); parity cases
+  use one table/view setup in matching order.
+
+### 8.4 Oracle probe evidence (DuckDB 2.0.1)
+
+Probed with `/home/garrett/.venvs/duckdb-2.0/bin/python` (`duckdb.__version__ ==
+"2.0.1"`); outputs saved under `~/.hermes/cache/scratch/w7_probe2.out`,
+`w7_probe4.out`, `w7_probe6.py` output, `w7_probe8.py` output, `w7_types.json`.
+Key probes: `pragma_version() = ('v2.0.1','8d78114e90','Cyanoptera')`;
+`pragma_platform() = linux_amd64`; `pragma_user_agent() =
+duckdb/v2.0.1(linux_amd64) python/3.14`; fresh `duckdb_databases()` = memory(20746),
+system(0), temp(22528); `duckdb_schemas()` = 5 seeded rows; `duckdb_tables()` after
+`CREATE TABLE t(a INTEGER, b VARCHAR)` = 1 row with sql `CREATE TABLE t(a INTEGER, b
+VARCHAR);`; `duckdb_columns()` column_index 1-based, int data_type_id 13 / varchar 25,
+precision/radix/scale 32/2/0; `SHOW TABLES` cols `name`, `SHOW DATABASES` cols
+`database_name`, `SHOW SCHEMAS` cols `database_name,schema_name,current`;
+`pragma_table_info('t')` cid 0-based; `pragma_show('t')` YES/null/null;
+`duckdb_types()` 317 rows (3 db copies of builtins), `duckdb_keywords()` 508 rows,
+`duckdb_settings()` 167 rows, `duckdb_functions()` 3327 rows.
+
+### 8.5 Gate evidence (snapshot `~/.hermes/cache/scratch/w7t-snap`)
+
+| Gate | Result |
+|---|---|
+| `blood check` | `ok: check` (rc 0) |
+| `BLOOD_NO_VERDICT_CACHE=1 blood test functions` | `picked=276 executed=276 passed=276 failed=0` (includes 5 new W7 table tests) |
+| `blood test planner` | `picked=73 executed=73 passed=73 failed=0` |
+| `blood test exec` | `picked=82 executed=82 passed=82 failed=0` |
+| `blood build cli -o bloodduck-bin` | `ok: built bd.cli.main -> bloodduck-bin` |
+| `python3 tests/parity.py` | `138/139 passed, 1 known xfail` |
+| `python3 tests/parity_v02.py --check-duckdb` | `1124/1124 cases valid on duckdb` |
+| `python3 tests/parity_v02.py --summary-only` | `1124/1124 passed` (W7 scoped: 33/33) |
+| `python3 tests/robustness.py` | `270/270 checks passed` (37 finding, 181 mutated-file, 51 malformed-SQL) |
+| W7 hostile sweep (`w7_hostile.py`, 596 probes) | `rc=1: 570, rc=0: 26, traps: 0, rc101: 0` |
+
+### 8.6 Gate evidence after review fixes (snapshot `~/.hermes/cache/scratch/w7t-fix-snap`)
+
+| Gate | Result |
+|---|---|
+| `blood check` | `ok: check` (rc 0) |
+| `BLOOD_NO_VERDICT_CACHE=1 blood test functions` | `picked=279 executed=279 passed=279 failed=0` (8 W7 table tests, +3 for review fixes) |
+| `blood test planner` | `picked=73 executed=73 passed=73 failed=0` |
+| `blood test exec` | `picked=82 executed=82 passed=82 failed=0` |
+| `blood build cli -o bloodduck-bin` | `ok: built bd.cli.main -> bloodduck-bin` |
+| `python3 tests/parity.py` | `138/139 passed, 1 known xfail` |
+| `python3 tests/parity_v02.py --check-duckdb` | `1149/1149 cases valid on duckdb` (58 W7 cases) |
+| `python3 tests/parity_v02.py --summary-only` | `1149/1149 passed` (W7 scoped: 58/58) |
+| `python3 tests/robustness.py` | `270/270 checks passed` (37 finding, 181 mutated-file, 51 malformed-SQL) |
+| W7 hostile sweep (`w7_hostile_fix.py`, 596 probes) | `rc=1: 574, rc=0: 22, traps: 0, rc101: 0` |
+
+## 9. Review-fix pass (PRAGMA functions, arg validation, typed_value, metadata docs)
+
+All probes re-run against DuckDB 2.0.1 (`/home/garrett/.venvs/duckdb-2.0/bin/python`).
+
+### 9.1 `PRAGMA functions` — own 6-column schema
+
+- Oracle: `PRAGMA functions` returns 6 columns `name VARCHAR, type VARCHAR,
+  parameters VARCHAR[], varargs VARCHAR, return_type VARCHAR, side_effects BOOLEAN`
+  with **2958 rows** (`SCALAR` 1781 + `AGGREGATE` 1177; no `TABLE`/`WINDOW` rows).
+  There is **no** `pragma_functions()` table function (`Catalog Error: Table
+  Function with name pragma_functions does not exist!`); `PRAGMA functions()` is a
+  Parser Error and `PRAGMA functions('x')` is `Binder Error: No function matches the
+  given name and argument types 'functions(STRING_LITERAL)'... Candidate functions:
+  PRAGMA "functions"`.
+- buckdb: `PRAGMA functions` maps to an internal `__w7_pragma_functions__` table node
+  (not exposed as a SQL table function) with the same 6-column schema and **37
+  probed rows** covering implemented scalar/aggregate functions (`bool_and, concat,
+  count, count_if, current_setting, histogram, length, list, list_value, lower, max,
+  md5, min, regexp_matches, repeat, reverse, sha256, starts_with, string_agg, trim,
+  typeof, upper, version`); rows are oracle-identical signatures. Shortcut documented
+  in `functions/w7_tables.blood` (`shortcut: subset ... upgrade when the function
+  catalog is enumerable at runtime`).
+- Coverage: unit test `w7 tables: pragma functions schema and probed rows` asserts
+  schema names + 37 rows + sample rows; golden `w7_pragma_functions_arg_error` is
+  oracle-valid. A full `PRAGMA functions` parity case cannot pass because the row
+  sets differ (2958 vs 37) and `PRAGMA` statements cannot be filtered in SQL.
+
+### 9.2 Table-function argument validation (`planner/bind.blood` `bind_w7_args`)
+
+Validation is central and driven by `w7_table_params` / `w7_table_named_ok` /
+`w7_table_required` / `w7_table_max` / `w7_table_pos_names` /
+`w7_table_param_type_ok` / `w7_table_candidate` / `w7_pragma_candidate`:
+
+| Probe | DuckDB 2.0.1 (matched) |
+|---|---|
+| `pragma_version('x')` | Binder Error: `No function matches the given name and argument types 'pragma_version(STRING_LITERAL)'... Candidate functions:\n\tpragma_version()` |
+| `pragma_version(1,2)` | same with `pragma_version(INTEGER_LITERAL, INTEGER_LITERAL)` |
+| `duckdb_tables(1)` | `duckdb_tables(INTEGER_LITERAL)` → candidate `duckdb_tables()` |
+| `pragma_table_info('t','x')` | `pragma_table_info(STRING_LITERAL, STRING_LITERAL)` → candidate `pragma_table_info(table_name VARCHAR, /)` |
+| `pragma_table_info(123)` / `pragma_table_info()` | `pragma_table_info(INTEGER_LITERAL)` / `pragma_table_info()` (VARCHAR required, arity 1) |
+| `duckdb_settings(1,2,3,4)` | `duckdb_settings(INTEGER_LITERAL x4)` → candidate `duckdb_settings(**"options" ANY)` |
+| `duckdb_settings(true, debug => false)` | `duckdb_settings(BOOLEAN, "debug" := BOOLEAN)` |
+| `duckdb_settings(debug => 'x')` | Invalid Input Error: `Could not cast value 'x' to named parameter "debug" of type BOOLEAN: Could not convert string 'x' to BOOL` |
+| `duckdb_settings(debug => NULL)` | Invalid Input Error: `Cannot use NULL as argument for debug` |
+| `duckdb_settings(debug => true, debug => false)` | Binder Error: `Duplicate named argument "debug" for function duckdb_settings` |
+| `duckdb_settings(foo => true)` | Binder Error: `Invalid named parameter "foo" for function duckdb_settings` |
+| `pragma_table_info(table_name => 't')` / `pragma_show(table_name => 't')` | Binder Error: `Invalid named parameter "table_name" for function pragma_table_info` + `Function does not accept any named parameters.` |
+| `PRAGMA version('x')` / `PRAGMA table_info('t','x')` | candidate `PRAGMA "version"` / `PRAGMA table_info(table_name VARCHAR, /)` |
+
+Argument labels follow DuckDB literal labels (`STRING_LITERAL`, `INTEGER_LITERAL`,
+`BOOLEAN`, `"NULL"`, bound types otherwise, e.g. `DECIMAL(2,1)`, `VARCHAR`).
+Named BOOLEAN options cast `true/false/t/f/yes/no/y/n/1/0`, non-zero ints/floats and
+non-zero decimals as true; `'x'`, `'on'`, `'off'` fail with the cast message above.
+`include_all => true` combined with a `debug`/`deprecated` named slot raises
+`Invalid Input Error: Cannot combine include_all := true with the debug or deprecated filters`
+even when the filter value is `false` (oracle probe: `include_all => true, debug =>
+false` errors; `debug => true, include_all => false` succeeds).
+
+### 9.3 `duckdb_settings` typed_value + debug rows
+
+- VARIANT `typed_value` is JSON-encoded text: string settings store `"Etc/UTC"`,
+  `"automatic"`, `"NULLS_LAST"`, `"ASCENDING"`, `""` so they render as their value
+  (previously empty/NULL); booleans store bools; `enable_profiling` is NULL.
+- `debug => true` returns the 41 probed `debug_*` rows (names, values, descriptions,
+  input_type, scope, aliases, typed_value including `debug_checkpoint_sleep_ms`
+  `0`/UBIGINT, `debug_checkpoint_abort` `"NONE"`, aliased `enable_caching_operators` /
+  `force_bitpacking_mode` / `force_*_shredding`, and the `__delta_only_*` row).
+  `debug => false`/omitted returns the 10 base rows. `deprecated`/`include_all`
+  filters accept named values but return the implemented subset (see §8.3).
+
+### 9.4 Metadata gaps documented (see §8.3)
+
+- `duckdb_columns()` fresh DB: buckdb 0 rows (user columns only) vs oracle 536
+  internal information_schema/pg_catalog/system-view columns; golden
+  `w7_duckdb_columns_user_only` checks `WHERE NOT internal` = 2 after `CREATE TABLE t`.
+- `duckdb_schemas` OIDs: `memory.main`/`system.main`/`temp.main` match oracle;
+  `system.information_schema`/`system.pg_catalog` are allocator-dependent in DuckDB
+  (fresh 22531/22532, +1 table 22539/22540, +1 view 22545/22546) vs buckdb
+  synthesized 22585/22586 → documented, parity excludes `oid`.
+- `pragma_database_size.memory_limit`: buckdb `'0 bytes'` vs oracle host-dependent
+  `'15.1 GiB'` on the probe host; parity excludes `memory_limit` and docs agree.
+
+### 9.5 PRAGMA statement over-acceptance fixed
+
+- `PRAGMA show('t')` → `Parser Error: syntax error at or near "show"` (oracle parser
+  rejects the `show` keyword; echoed with requested case, e.g. `SHOW`). Shortcut:
+  quoted `PRAGMA "show"(...)` is indistinguishable in the AST and also rejected.
+- `PRAGMA pragma_show('t')` (and `PRAGMA pragma_version`, `pragma_table_info`,
+  `pragma_platform`, `pragma_user_agent`, `pragma_database_size`) → `Catalog Error:
+  Pragma Function with name "pragma_show" does not exist, but a table function with
+  the same name exists, try \`CALL "pragma_show"(...)\``.
+- Zero-arg PRAGMA names now validate args (`PRAGMA version('x')`, `PRAGMA
+  functions('x')`, `PRAGMA show_tables(1)`).
