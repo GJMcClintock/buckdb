@@ -1,10 +1,2624 @@
-/// Wave W5 scalar implementations. Owned by the W5 lane.
+/// Wave W5 scalar implementations: JSON functions (DuckDB 2.0.1 semantics).
+/// Self-contained JSON parser/tree/path engine; JSON is a text-backed alias.
+/// shortcut: parser/serializer recursion capped at W5_MAX_DEPTH; documents
+/// deeper than that take the iterative text paths below (oracle parity per
+/// docs §11: valid/type/pretty/json must survive 100k nesting).
+/// shortcut: deep-document fallback supports only the root path ($/empty);
+/// other paths on documents deeper than W5_MAX_DEPTH fail cleanly. Upgrade when
+/// the JSON tree builder becomes iterative (this also lifts json_pretty's cap).
+/// shortcut: json_pretty returns an Out of Memory error beyond
+/// W5_PRETTY_MAX_DEPTH (10000), matching the oracle's OOM at 100k depth.
 namespace bd.functions
 
-/// Evaluate a scalar name claimed by w5_scalar_exists.
+const W5_MAX_DEPTH: u64 = 3000
+const W5_PRETTY_MAX_DEPTH: u64 = 10000
+
+enum W5J {
+    W5JNull
+    W5JBool(bool)
+    W5JNum(str)
+    W5JStr(str)
+    W5JArr(Vec<W5J>)
+    W5JObj(Vec<(str, W5J)>)
+}
+
+enum W5Step {
+    W5SKey(str)
+    W5SIndex(i64)
+    W5SWildAll
+    W5SWildObj
+    W5SDescend(str)
+    W5SDescendAll
+    W5SDescendBrkt(i64)
+    W5SDescendBrktAll
+}
+
+struct W5Path {
+    steps: Vec<W5Step>
+    multi: bool
+}
+
+struct W5Cur {
+    s: str
+    i: u64
+    depth: u64
+}
+
+enum W5St {
+    W5SLeaf(str)
+    W5SArr(Box<W5St>)
+    W5SObj(Vec<(str, W5St)>)
+}
+
+// ------------------------------------------------------------------ helpers
+
+priv fn w5_hex_digit(n: u8) -> str {
+    match n {
+        0 => "0",
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        5 => "5",
+        6 => "6",
+        7 => "7",
+        8 => "8",
+        9 => "9",
+        10 => "a",
+        11 => "b",
+        12 => "c",
+        13 => "d",
+        14 => "e",
+        _ => "f"
+    }
+}
+
+priv fn w5_hex_val(b: u8) -> i64 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i64() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_i64() + 10 }
+    if b >= 'A' && b <= 'F' { return (b - 'A').to_i64() + 10 }
+    -1
+}
+
+priv fn w5_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b - 'A' + 'a' } else { b }
+}
+
+priv fn w5_byte_str(b: u8) -> str {
+    let v: Vec<u8> = Vec.new()
+    v.push(b)
+    std.text.from_utf8(v) ?? ""
+}
+
+priv fn w5_cp_str(cp: u32) -> str {
+    let v: Vec<u8> = Vec.new()
+    if cp < 0x80 {
+        v.push(cp.to_u8())
+    } else if cp < 0x800 {
+        v.push((0xC0u32 + (cp >> 6)).to_u8())
+        v.push((0x80u32 + (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        v.push((0xE0u32 + (cp >> 12)).to_u8())
+        v.push((0x80u32 + ((cp >> 6) & 0x3F)).to_u8())
+        v.push((0x80u32 + (cp & 0x3F)).to_u8())
+    } else {
+        v.push((0xF0u32 + (cp >> 18)).to_u8())
+        v.push((0x80u32 + ((cp >> 12) & 0x3F)).to_u8())
+        v.push((0x80u32 + ((cp >> 6) & 0x3F)).to_u8())
+        v.push((0x80u32 + (cp & 0x3F)).to_u8())
+    }
+    std.text.from_utf8(v) ?? ""
+}
+
+/// Escape a string as a JSON string literal (with surrounding quotes).
+priv fn w5_char_len(b: u8) -> u64 {
+    if b >= 0xF0u8 { 4 } else if b >= 0xE0u8 { 3 } else if b >= 0xC0u8 { 2 } else { 1 }
+}
+
+priv fn w5_esc(s: str) -> str {
+    let out = "\""
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= 0x80u8 {
+            let end = std.num.min(i + w5_char_len(c), s.len())
+            out.push(s[i..end])
+            i = end
+            continue
+        }
+        if c == '"' {
+            out.push("\\\"")
+        } else if c == '\\' {
+            out.push("\\\\")
+        } else if c == 0x08u8 {
+            out.push("\\b")
+        } else if c == 0x0cu8 {
+            out.push("\\f")
+        } else if c == 0x0au8 {
+            out.push("\\n")
+        } else if c == 0x0du8 {
+            out.push("\\r")
+        } else if c == 0x09u8 {
+            out.push("\\t")
+        } else if c < 0x20u8 {
+            out.push("\\u00")
+            out.push(w5_hex_digit(c >> 4))
+            out.push(w5_hex_digit(c & 15))
+        } else {
+            out.push(s[i..i + 1])
+        }
+        i += 1
+    }
+    out.push("\"")
+    out
+}
+
+/// DuckDB JSON double text: shortest repr, fixed for 1e-6 <= |x| < 1e21,
+/// scientific otherwise (no '+' sign, no leading exponent zero).
+priv fn w5_json_double(x: f64) -> str {
+    if std.f64.is_nan(x) { return "NaN".clone() }
+    if std.f64.is_infinite(x) {
+        if x < 0.0 { return "-Infinity".clone() }
+        return "Infinity".clone()
+    }
+    let s = std.text.show(x)
+    let ei: i64 = -1
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 'e' || c == 'E' { ei = i.to_i64(); break }
+    }
+    if ei < 0 { return s }
+    let e = ei.to_u64()
+    let mant = s[0..e].clone()
+    let exptxt = s[e + 1..].clone()
+    let exp: i64 = bd.types.parse_i64_cast_text(exptxt) ?? 0
+    if exp >= -6 && exp <= 20 {
+        let neg = mant.len() > 0 && mant.byte(0) == '-'
+        let body = if neg { mant[1..].clone() } else { mant.clone() }
+        // integer digits before the decimal point in the mantissa
+        let ip: u64 = body.len()
+        for k in 0..body.len() {
+            if body.byte(k) == '.' { ip = k; break }
+        }
+        let digits = ""
+        for k in 0..body.len() {
+            if body.byte(k) != '.' { digits.push(body[k..k + 1]) }
+        }
+        let nd = digits.len().to_i64()
+        let shift = exp - (nd - ip.to_i64())
+        let out = if neg { "-".clone() } else { "".clone() }
+        if shift >= 0 {
+            out.push(digits.clone())
+            for _ in 0..shift.to_u64() { out.push("0") }
+            out.push(".0")
+        } else {
+            let z = (-shift).to_u64()
+            if z >= nd.to_u64() {
+                out.push("0.")
+                for _ in 0..(z - nd.to_u64()) { out.push("0") }
+                out.push(digits.clone())
+            } else {
+                let cut = nd.to_u64() - z
+                out.push(digits[0..cut])
+                out.push(".")
+                out.push(digits[cut..])
+            }
+        }
+        return out
+    }
+    let out = mant.clone()
+    // strip a trailing ".0" from an integral mantissa
+    if out.len() >= 2 && out[out.len() - 2..out.len()] == ".0" {
+        out = out[0..out.len() - 2].clone()
+    }
+    out.push("e")
+    out.push(std.text.show(exp))
+    out
+}
+
+priv fn w5_canon_num(txt: str) -> str {
+    match bd.types.parse_f64_text(txt.clone()) {
+        .Some(x) => {
+            if std.f64.is_nan(x) || std.f64.is_infinite(x) { return txt.clone() }
+            w5_json_double(x)
+        }
+        .None => txt.clone()
+    }
+}
+
+// ------------------------------------------------------------------ JSON parser
+
+priv fn w5_json_err(s: str, pos: u64, reason: str, kind: bd.types.ErrorKind) -> bd.types.DbError {
+    bd.types.DbError.new(kind, "Malformed JSON at byte ${pos} of input: ${reason}.  Input: \"${s}\"")
+}
+
+priv fn w5_p_ws(mut p: W5Cur) {
+    while p.i < p.s.len() {
+        let b = p.s.byte(p.i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { p.i += 1 } else { break }
+    }
+}
+
+priv fn w5_p_string(mut p: W5Cur, kind: bd.types.ErrorKind) -> str fails { bd.types.DbError } {
+    p.i += 1
+    let out = ""
+    while p.i < p.s.len() {
+        let b = p.s.byte(p.i)
+        if b == '"' {
+            p.i += 1
+            return out
+        }
+        if b < 0x20u8 {
+            fail w5_json_err(p.s.clone(), p.i, "unexpected control character in string", kind)
+        }
+        if b == '\\' {
+            let esc_pos = p.i
+            p.i += 1
+            if p.i >= p.s.len() {
+                fail w5_json_err(p.s.clone(), p.s.len(), "unexpected end of data", kind)
+            }
+            let e = p.s.byte(p.i)
+            if e == '"' { out.push("\""); p.i += 1 }
+            else if e == '\\' { out.push("\\"); p.i += 1 }
+            else if e == '/' { out.push("/"); p.i += 1 }
+            else if e == 'b' { out.push(w5_byte_str(8u8)); p.i += 1 }
+            else if e == 'f' { out.push(w5_byte_str(12u8)); p.i += 1 }
+            else if e == 'n' { out.push(w5_byte_str(10u8)); p.i += 1 }
+            else if e == 'r' { out.push(w5_byte_str(13u8)); p.i += 1 }
+            else if e == 't' { out.push(w5_byte_str(9u8)); p.i += 1 }
+            else if e == 'u' {
+                if p.i + 5 > p.s.len() {
+                    fail w5_json_err(p.s.clone(), esc_pos, "invalid escaped sequence in string", kind)
+                }
+                let cp: u32 = 0
+                let ok = true
+                for k in 1..5 {
+                    let h = w5_hex_val(p.s.byte(p.i + k))
+                    if h < 0 { ok = false } else { cp = cp * 16 + h.to_u32() }
+                }
+                if !ok {
+                    fail w5_json_err(p.s.clone(), esc_pos, "invalid escaped sequence in string", kind)
+                }
+                p.i += 5
+                if cp >= 0xD800u32 && cp <= 0xDBFFu32 {
+                    if p.i + 6 <= p.s.len() && p.s.byte(p.i) == '\\' && p.s.byte(p.i + 1) == 'u' {
+                        let lo: u32 = 0
+                        for k in 2..6 {
+                            let h = w5_hex_val(p.s.byte(p.i + k))
+                            if h < 0 { lo = 0; break }
+                            lo = lo * 16 + h.to_u32()
+                        }
+                        if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                            let full = 0x10000u32 + ((cp - 0xD800u32) << 10u32) + (lo - 0xDC00u32)
+                            out.push(w5_cp_str(full))
+                            p.i += 6
+                        } else {
+                            fail w5_json_err(p.s.clone(), p.i, "invalid low surrogate in string", kind)
+                        }
+                    } else {
+                        fail w5_json_err(p.s.clone(), p.i, "no low surrogate in string", kind)
+                    }
+                } else if cp >= 0xDC00u32 && cp <= 0xDFFFu32 {
+                    fail w5_json_err(p.s.clone(), esc_pos, "invalid high surrogate in string", kind)
+                } else {
+                    out.push(w5_cp_str(cp))
+                }
+            } else {
+                fail w5_json_err(p.s.clone(), esc_pos, "invalid escaped character in string", kind)
+            }
+        } else {
+            if b >= 0x80u8 {
+                let end = std.num.min(p.i + w5_char_len(b), p.s.len())
+                out.push(p.s[p.i..end])
+                p.i = end
+            } else {
+                out.push(p.s[p.i..p.i + 1])
+                p.i += 1
+            }
+        }
+    }
+    fail w5_json_err(p.s.clone(), p.s.len(), "unexpected end of data", kind)
+}
+
+priv fn w5_p_number(mut p: W5Cur, kind: bd.types.ErrorKind) -> str fails { bd.types.DbError } {
+    let start = p.i
+    if p.s.byte(p.i) == '-' { p.i += 1 }
+    if p.i >= p.s.len() {
+        fail w5_json_err(p.s.clone(), p.s.len(), "unexpected end of data", kind)
+    }
+    let b = p.s.byte(p.i)
+    if b == '0' {
+        p.i += 1
+        if p.i < p.s.len() && p.s.byte(p.i) >= '0' && p.s.byte(p.i) <= '9' {
+            fail w5_json_err(p.s.clone(), start, "number with leading zero is not allowed", kind)
+        }
+    } else if b >= '1' && b <= '9' {
+        while p.i < p.s.len() && p.s.byte(p.i) >= '0' && p.s.byte(p.i) <= '9' { p.i += 1 }
+    } else {
+        fail w5_json_err(p.s.clone(), p.i, "unexpected character", kind)
+    }
+    let is_float = false
+    if p.i < p.s.len() && p.s.byte(p.i) == '.' {
+        is_float = true
+        p.i += 1
+        if p.i >= p.s.len() {
+            fail w5_json_err(p.s.clone(), p.s.len(), "unexpected end of data", kind)
+        }
+        if !(p.s.byte(p.i) >= '0' && p.s.byte(p.i) <= '9') {
+            fail w5_json_err(p.s.clone(), p.i, "unexpected character", kind)
+        }
+        while p.i < p.s.len() && p.s.byte(p.i) >= '0' && p.s.byte(p.i) <= '9' { p.i += 1 }
+    }
+    if p.i < p.s.len() && (p.s.byte(p.i) == 'e' || p.s.byte(p.i) == 'E') {
+        is_float = true
+        p.i += 1
+        if p.i < p.s.len() && (p.s.byte(p.i) == '+' || p.s.byte(p.i) == '-') { p.i += 1 }
+        if p.i >= p.s.len() {
+            fail w5_json_err(p.s.clone(), p.s.len(), "unexpected end of data", kind)
+        }
+        if !(p.s.byte(p.i) >= '0' && p.s.byte(p.i) <= '9') {
+            fail w5_json_err(p.s.clone(), p.i, "unexpected character", kind)
+        }
+        while p.i < p.s.len() && p.s.byte(p.i) >= '0' && p.s.byte(p.i) <= '9' { p.i += 1 }
+    }
+    let txt = p.s[start..p.i].clone()
+    if !is_float {
+        if txt == "-0" { return "0".clone() }
+        return txt
+    }
+    // NaN/Infinity literals never reach here; overflow keeps the source text.
+    w5_canon_num(txt)
+}
+
+priv fn w5_p_word(mut p: W5Cur, word: str, kind: bd.types.ErrorKind) fails { bd.types.DbError } {
+    let start = p.i
+    let n = word.len()
+    let k: u64 = 0
+    while k < n {
+        if p.i + k >= p.s.len() {
+            fail w5_json_err(p.s.clone(), p.s.len(), "unexpected end of data", kind)
+        }
+        if p.s.byte(p.i + k) != word.byte(k) {
+            fail w5_json_err(p.s.clone(), start, "invalid literal", kind)
+        }
+        k += 1
+    }
+    p.i += n
+}
+
+priv fn w5_p_special(mut p: W5Cur) -> Option<str> {
+    let start = p.i
+    let j = p.i
+    if p.s.byte(j) == '-' { j += 1 }
+    if j >= p.s.len() { return .None }
+    let cands = ["infinity", "inf", "nan"]
+    for cand in cands {
+        let n = cand.len()
+        if j + n <= p.s.len() {
+            let ok = true
+            for k in 0..n {
+                if w5_lower_byte(p.s.byte(j + k)) != cand.byte(k) { ok = false }
+            }
+            if ok {
+                let end = j + n
+                let boundary = end >= p.s.len() || {
+                    let e = p.s.byte(end)
+                    !((e >= 'a' && e <= 'z') || (e >= 'A' && e <= 'Z'))
+                }
+                if boundary {
+                    p.i = end
+                    return .Some(p.s[start..p.i].clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn w5_p_value(mut p: W5Cur, kind: bd.types.ErrorKind) -> W5J fails { bd.types.DbError } {
+    w5_p_ws(mut p)
+    if p.i >= p.s.len() {
+        fail w5_json_err(p.s.clone(), p.s.len(), "unexpected end of data", kind)
+    }
+    let b = p.s.byte(p.i)
+    if b == '{' {
+        if p.depth >= W5_MAX_DEPTH {
+            fail w5_json_err(p.s.clone(), p.i, "maximum nesting depth exceeded", kind)
+        }
+        p.depth += 1
+        let v = w5_p_object(mut p, kind)?
+        p.depth -= 1
+        return v
+    }
+    if b == '[' {
+        if p.depth >= W5_MAX_DEPTH {
+            fail w5_json_err(p.s.clone(), p.i, "maximum nesting depth exceeded", kind)
+        }
+        p.depth += 1
+        let v = w5_p_array(mut p, kind)?
+        p.depth -= 1
+        return v
+    }
+    if b == '"' {
+        let s = w5_p_string(mut p, kind)?
+        return W5J.W5JStr(s)
+    }
+    if b == 't' {
+        w5_p_word(mut p, "true", kind)?
+        return W5J.W5JBool(true)
+    }
+    if b == 'f' {
+        w5_p_word(mut p, "false", kind)?
+        return W5J.W5JBool(false)
+    }
+    if b == 'n' {
+        if p.i + 1 < p.s.len() && p.s.byte(p.i + 1) == 'u' {
+            w5_p_word(mut p, "null", kind)?
+            return W5J.W5JNull
+        }
+        match w5_p_special(mut p) {
+            .Some(t) => return W5J.W5JNum(t),
+            .None => fail w5_json_err(p.s.clone(), p.i, "invalid literal", kind)
+        }
+    }
+    if b == 'N' || b == 'I' || b == 'i' {
+        match w5_p_special(mut p) {
+            .Some(t) => return W5J.W5JNum(t),
+            .None => fail w5_json_err(p.s.clone(), p.i, "invalid literal", kind)
+        }
+    }
+    if b == '-' {
+        if p.i + 1 < p.s.len() && p.s.byte(p.i + 1) >= '0' && p.s.byte(p.i + 1) <= '9' {
+            let t = w5_p_number(mut p, kind)?
+            return W5J.W5JNum(t)
+        }
+        match w5_p_special(mut p) {
+            .Some(t) => return W5J.W5JNum(t),
+            .None => fail w5_json_err(p.s.clone(), p.i + 1, "unexpected end of data", kind)
+        }
+    }
+    if b >= '0' && b <= '9' {
+        let t = w5_p_number(mut p, kind)?
+        return W5J.W5JNum(t)
+    }
+    fail w5_json_err(p.s.clone(), p.i, "unexpected character", kind)
+}
+
+priv fn w5_p_object(mut p: W5Cur, kind: bd.types.ErrorKind) -> W5J fails { bd.types.DbError } {
+    p.i += 1
+    let entries: Vec<(str, W5J)> = Vec.new()
+    w5_p_ws(mut p)
+    if p.i < p.s.len() && p.s.byte(p.i) == '}' {
+        p.i += 1
+        return W5J.W5JObj(entries)
+    }
+    loop {
+        w5_p_ws(mut p)
+        if p.i >= p.s.len() {
+            fail w5_json_err(p.s.clone(), p.s.len(), "unexpected end of data", kind)
+        }
+        if p.s.byte(p.i) != '"' {
+            fail w5_json_err(p.s.clone(), p.i, "unexpected character", kind)
+        }
+        let k = w5_p_string(mut p, kind)?
+        w5_p_ws(mut p)
+        if p.i >= p.s.len() {
+            fail w5_json_err(p.s.clone(), p.s.len(), "unexpected end of data", kind)
+        }
+        if p.s.byte(p.i) != ':' {
+            fail w5_json_err(p.s.clone(), p.i, "unexpected character", kind)
+        }
+        p.i += 1
+        let v = w5_p_value(mut p, kind)?
+        entries.push((k, v))
+        w5_p_ws(mut p)
+        if p.i >= p.s.len() {
+            fail w5_json_err(p.s.clone(), p.s.len(), "unexpected end of data", kind)
+        }
+        let c = p.s.byte(p.i)
+        if c == ',' {
+            p.i += 1
+            w5_p_ws(mut p)
+            if p.i < p.s.len() && p.s.byte(p.i) == '}' {
+                p.i += 1
+                return W5J.W5JObj(entries)
+            }
+            continue
+        }
+        if c == '}' {
+            p.i += 1
+            return W5J.W5JObj(entries)
+        }
+        fail w5_json_err(p.s.clone(), p.i, "unexpected character", kind)
+    }
+    W5J.W5JObj(entries)
+}
+
+priv fn w5_p_array(mut p: W5Cur, kind: bd.types.ErrorKind) -> W5J fails { bd.types.DbError } {
+    p.i += 1
+    let items: Vec<W5J> = Vec.new()
+    w5_p_ws(mut p)
+    if p.i < p.s.len() && p.s.byte(p.i) == ']' {
+        p.i += 1
+        return W5J.W5JArr(items)
+    }
+    loop {
+        let v = w5_p_value(mut p, kind)?
+        items.push(v)
+        w5_p_ws(mut p)
+        if p.i >= p.s.len() {
+            fail w5_json_err(p.s.clone(), p.s.len(), "unexpected end of data", kind)
+        }
+        let c = p.s.byte(p.i)
+        if c == ',' {
+            p.i += 1
+            w5_p_ws(mut p)
+            if p.i < p.s.len() && p.s.byte(p.i) == ']' {
+                p.i += 1
+                return W5J.W5JArr(items)
+            }
+            continue
+        }
+        if c == ']' {
+            p.i += 1
+            return W5J.W5JArr(items)
+        }
+        fail w5_json_err(p.s.clone(), p.i, "unexpected character", kind)
+    }
+    W5J.W5JArr(items)
+}
+
+pub fn w5_parse_text(s: str, kind: bd.types.ErrorKind) -> W5J fails { bd.types.DbError } {
+    if s.len() == 0 {
+        fail w5_json_err(s.clone(), 0, "input length is 0", kind)
+    }
+    let c = W5Cur { s: s.clone(), i: 0, depth: 0 }
+    let mut_c = c
+    w5_p_ws(mut mut_c)
+    if mut_c.i >= s.len() {
+        fail w5_json_err(s.clone(), 0, "input data is empty", kind)
+    }
+    let v = w5_p_value(mut mut_c, kind)?
+    w5_p_ws(mut mut_c)
+    if mut_c.i != s.len() {
+        fail w5_json_err(s.clone(), mut_c.i, "unexpected content after document", kind)
+    }
+    v
+}
+
+// ------------------------------------------------------- deep documents (iterative)
+//
+// Documents nested deeper than W5_MAX_DEPTH skip the recursive W5J tree and are
+// handled with explicit-stack text passes, so 100k-level nesting works like the
+// oracle (json_valid / json_type / json() / json_pretty / root extraction).
+
+priv fn w5_is_depth_err(e: bd.types.DbError) -> bool {
+    e.format().contains("maximum nesting depth exceeded")
+}
+
+const W5D_ARR_FIRST: u8 = 1
+const W5D_ARR_NEXT: u8 = 2
+const W5D_OBJ_FIRST: u8 = 3
+const W5D_OBJ_COLON: u8 = 4
+const W5D_OBJ_NEXT: u8 = 5
+
+/// One canonical JSON scalar token at the cursor; returns its JSON text.
+priv fn w5_deep_scalar(mut c: W5Cur, kind: bd.types.ErrorKind) -> str fails { bd.types.DbError } {
+    w5_p_ws(mut c)
+    if c.i >= c.s.len() {
+        fail w5_json_err(c.s.clone(), c.s.len(), "unexpected end of data", kind)
+    }
+    let b = c.s.byte(c.i)
+    if b == '"' {
+        let raw = w5_p_string(mut c, kind)?
+        return w5_esc(raw)
+    }
+    if b == 't' {
+        w5_p_word(mut c, "true", kind)?
+        return "true".clone()
+    }
+    if b == 'f' {
+        w5_p_word(mut c, "false", kind)?
+        return "false".clone()
+    }
+    if b == 'n' {
+        if c.i + 1 < c.s.len() && c.s.byte(c.i + 1) == 'u' {
+            w5_p_word(mut c, "null", kind)?
+            return "null".clone()
+        }
+        match w5_p_special(mut c) {
+            .Some(t) => return t,
+            .None => fail w5_json_err(c.s.clone(), c.i, "invalid literal", kind)
+        }
+    }
+    if b == 'N' || b == 'I' || b == 'i' {
+        match w5_p_special(mut c) {
+            .Some(t) => return t,
+            .None => fail w5_json_err(c.s.clone(), c.i, "invalid literal", kind)
+        }
+    }
+    if b == '-' {
+        if c.i + 1 < c.s.len() && c.s.byte(c.i + 1) >= '0' && c.s.byte(c.i + 1) <= '9' {
+            return w5_p_number(mut c, kind)?
+        }
+        match w5_p_special(mut c) {
+            .Some(t) => return t,
+            .None => fail w5_json_err(c.s.clone(), c.i + 1, "unexpected end of data", kind)
+        }
+    }
+    if b >= '0' && b <= '9' {
+        return w5_p_number(mut c, kind)?
+    }
+    fail w5_json_err(c.s.clone(), c.i, "unexpected character", kind)
+}
+
+/// Iterative canonicalization (compact) of JSON text, for documents deeper
+/// than the tree cap. Same output as parse + w5_ser.
+priv fn w5_deep_canon(s: str, kind: bd.types.ErrorKind) -> str fails { bd.types.DbError } {
+    if s.len() == 0 {
+        fail w5_json_err(s.clone(), 0, "input length is 0", kind)
+    }
+    let c = W5Cur { s: s.clone(), i: 0, depth: 0 }
+    let stack: Vec<u8> = Vec.new()
+    let out = ""
+    let want_value = true
+    let completed = false
+    let root_done = false
+    while !root_done {
+        if want_value {
+            w5_p_ws(mut c)
+            if c.i >= s.len() {
+                fail w5_json_err(s.clone(), s.len(), "unexpected end of data", kind)
+            }
+            let b = s.byte(c.i)
+            if b == '{' {
+                c.i += 1
+                out.push("{")
+                stack.push(W5D_OBJ_FIRST)
+                want_value = false
+            } else if b == '[' {
+                c.i += 1
+                out.push("[")
+                stack.push(W5D_ARR_FIRST)
+                want_value = false
+            } else {
+                out.push(w5_deep_scalar(mut c, kind)?)
+                completed = true
+                want_value = false
+            }
+        } else if completed {
+            if stack.len() == 0 {
+                root_done = true
+            } else {
+                let top = stack[stack.len() - 1]
+                if top == W5D_ARR_FIRST {
+                    stack[stack.len() - 1] = W5D_ARR_NEXT
+                } else if top == W5D_OBJ_COLON {
+                    stack[stack.len() - 1] = W5D_OBJ_NEXT
+                }
+                completed = false
+            }
+        } else if stack.len() > 0 {
+            let top = stack[stack.len() - 1]
+            if top == W5D_ARR_FIRST {
+                w5_p_ws(mut c)
+                if c.i >= s.len() {
+                    fail w5_json_err(s.clone(), s.len(), "unexpected end of data", kind)
+                }
+                if s.byte(c.i) == ']' {
+                    c.i += 1
+                    out.push("]")
+                    try { stack.pop()? } catch { NotFound { .. } => 0u8 }
+                    completed = true
+                } else {
+                    want_value = true
+                }
+            } else if top == W5D_ARR_NEXT {
+                w5_p_ws(mut c)
+                if c.i >= s.len() {
+                    fail w5_json_err(s.clone(), s.len(), "unexpected end of data", kind)
+                }
+                let ch = s.byte(c.i)
+                if ch == ',' {
+                    c.i += 1
+                    out.push(",")
+                    stack[stack.len() - 1] = W5D_ARR_FIRST
+                } else if ch == ']' {
+                    c.i += 1
+                    out.push("]")
+                    try { stack.pop()? } catch { NotFound { .. } => 0u8 }
+                    completed = true
+                } else {
+                    fail w5_json_err(s.clone(), c.i, "unexpected character", kind)
+                }
+            } else if top == W5D_OBJ_FIRST {
+                w5_p_ws(mut c)
+                if c.i >= s.len() {
+                    fail w5_json_err(s.clone(), s.len(), "unexpected end of data", kind)
+                }
+                let ch = s.byte(c.i)
+                if ch == '}' {
+                    c.i += 1
+                    out.push("}")
+                    try { stack.pop()? } catch { NotFound { .. } => 0u8 }
+                    completed = true
+                } else if ch == '"' {
+                    let raw = w5_p_string(mut c, kind)?
+                    out.push(w5_esc(raw))
+                    w5_p_ws(mut c)
+                    if c.i >= s.len() {
+                        fail w5_json_err(s.clone(), s.len(), "unexpected end of data", kind)
+                    }
+                    if s.byte(c.i) != ':' {
+                        fail w5_json_err(s.clone(), c.i, "unexpected character", kind)
+                    }
+                    c.i += 1
+                    out.push(":")
+                    stack[stack.len() - 1] = W5D_OBJ_COLON
+                    want_value = true
+                } else {
+                    fail w5_json_err(s.clone(), c.i, "unexpected character", kind)
+                }
+            } else if top == W5D_OBJ_COLON {
+                want_value = true
+            } else {
+                // W5D_OBJ_NEXT
+                w5_p_ws(mut c)
+                if c.i >= s.len() {
+                    fail w5_json_err(s.clone(), s.len(), "unexpected end of data", kind)
+                }
+                let ch = s.byte(c.i)
+                if ch == ',' {
+                    c.i += 1
+                    out.push(",")
+                    stack[stack.len() - 1] = W5D_OBJ_FIRST
+                } else if ch == '}' {
+                    c.i += 1
+                    out.push("}")
+                    try { stack.pop()? } catch { NotFound { .. } => 0u8 }
+                    completed = true
+                } else {
+                    fail w5_json_err(s.clone(), c.i, "unexpected character", kind)
+                }
+            }
+        }
+    }
+    w5_p_ws(mut c)
+    if c.i != s.len() {
+        fail w5_json_err(s.clone(), c.i, "unexpected content after document", kind)
+    }
+    out
+}
+
+priv struct W5PF {
+    obj: bool
+    level: u64
+    n: u64
+}
+
+priv fn w5_dspaces(mut out: str, n: u64) {
+    for _ in 0..n { out.push(" ") }
+}
+
+/// Iterative json_pretty for documents deeper than the tree cap. Same layout
+/// as w5_ser_pretty; refuses to build outputs beyond ~256 MB (the oracle
+/// itself fails with Out of Memory on such inputs).
+priv fn w5_deep_pretty(s: str, kind: bd.types.ErrorKind) -> str fails { bd.types.DbError } {
+    if s.len() == 0 {
+        fail w5_json_err(s.clone(), 0, "input length is 0", kind)
+    }
+    let c = W5Cur { s: s.clone(), i: 0, depth: 0 }
+    let stack: Vec<u8> = Vec.new()
+    let frames: Vec<W5PF> = Vec.new()
+    let out = ""
+    let want_value = true
+    let completed = false
+    let root_done = false
+    while !root_done {
+        if completed {
+            if stack.len() == 0 {
+                root_done = true
+            } else {
+                let top = stack[stack.len() - 1]
+                if top == W5D_ARR_FIRST {
+                    stack[stack.len() - 1] = W5D_ARR_NEXT
+                    frames[frames.len() - 1].n += 1
+                } else if top == W5D_OBJ_COLON {
+                    stack[stack.len() - 1] = W5D_OBJ_NEXT
+                    frames[frames.len() - 1].n += 1
+                }
+                completed = false
+            }
+        } else if want_value {
+            w5_p_ws(mut c)
+            if c.i >= s.len() {
+                fail w5_json_err(s.clone(), s.len(), "unexpected end of data", kind)
+            }
+            let slot: u8 = if stack.len() == 0 { 0u8 } else { stack[stack.len() - 1] }
+            let b = s.byte(c.i)
+            let mut_value_now = false
+            if slot == W5D_ARR_FIRST && b == ']' {
+                c.i += 1
+                out.push("]")
+                try { stack.pop()? } catch { NotFound { .. } => 0u8 }
+                try { frames.pop()? } catch { NotFound { .. } => W5PF { obj: false, level: 0, n: 0 } }
+                completed = true
+            } else if slot == W5D_OBJ_FIRST && b == '}' {
+                c.i += 1
+                out.push("}")
+                try { stack.pop()? } catch { NotFound { .. } => 0u8 }
+                try { frames.pop()? } catch { NotFound { .. } => W5PF { obj: false, level: 0, n: 0 } }
+                completed = true
+            } else if slot == W5D_ARR_FIRST {
+                let f = frames[frames.len() - 1].clone()
+                if f.n > 0 { out.push(",\n") }
+                w5_dspaces(mut out, (f.level + 1) * 4)
+                mut_value_now = true
+            } else if slot == W5D_OBJ_FIRST {
+                if b != '"' {
+                    fail w5_json_err(s.clone(), c.i, "unexpected character", kind)
+                }
+                let f = frames[frames.len() - 1].clone()
+                if f.n > 0 { out.push(",\n") }
+                w5_dspaces(mut out, (f.level + 1) * 4)
+                let raw = w5_p_string(mut c, kind)?
+                out.push(w5_esc(raw))
+                w5_p_ws(mut c)
+                if c.i >= s.len() {
+                    fail w5_json_err(s.clone(), s.len(), "unexpected end of data", kind)
+                }
+                if s.byte(c.i) != ':' {
+                    fail w5_json_err(s.clone(), c.i, "unexpected character", kind)
+                }
+                c.i += 1
+                out.push(": ")
+                stack[stack.len() - 1] = W5D_OBJ_COLON
+                mut_value_now = true
+            } else {
+                // root value or object value right after ": "
+                mut_value_now = true
+            }
+            if mut_value_now {
+                w5_p_ws(mut c)
+                if c.i >= s.len() {
+                    fail w5_json_err(s.clone(), s.len(), "unexpected end of data", kind)
+                }
+                let b2 = s.byte(c.i)
+                if b2 == '{' || b2 == '[' {
+                    let obj = b2 == '{'
+                    c.i += 1
+                    w5_p_ws(mut c)
+                    let closer = if obj { '}' } else { ']' }
+                    if c.i < s.len() && s.byte(c.i) == closer {
+                        c.i += 1
+                        out.push(if obj { "{}" } else { "[]" })
+                        completed = true
+                    } else {
+                        if frames.len() >= W5_PRETTY_MAX_DEPTH || out.len() > 268435456u64 {
+                            fail bd.types.DbError.new(.Execution, "Out of Memory Error: JSON pretty-print output too large")
+                        }
+                        out.push(if obj { "{\n" } else { "[\n" })
+                        let level = if frames.len() == 0 { 0u64 } else { frames[frames.len() - 1].level + 1 }
+                        frames.push(W5PF { obj: obj, level: level, n: 0 })
+                        stack.push(if obj { W5D_OBJ_FIRST } else { W5D_ARR_FIRST })
+                    }
+                    want_value = false
+                } else if b2 == '"' {
+                    let raw = w5_p_string(mut c, kind)?
+                    out.push(w5_esc(raw))
+                    completed = true
+                    want_value = false
+                } else {
+                    out.push(w5_deep_scalar(mut c, kind)?)
+                    completed = true
+                    want_value = false
+                }
+            }
+            if out.len() > 268435456u64 {
+                fail bd.types.DbError.new(.Execution, "Out of Memory Error: JSON pretty-print output too large")
+            }
+        } else if stack.len() > 0 {
+            let top = stack[stack.len() - 1]
+            let f = frames[frames.len() - 1].clone()
+            if top == W5D_ARR_NEXT || top == W5D_OBJ_NEXT {
+                w5_p_ws(mut c)
+                if c.i >= s.len() {
+                    fail w5_json_err(s.clone(), s.len(), "unexpected end of data", kind)
+                }
+                let ch = s.byte(c.i)
+                let comma = if top == W5D_ARR_NEXT { ',' } else { ',' }
+                let closer = if top == W5D_ARR_NEXT { ']' } else { '}' }
+                if ch == comma {
+                    c.i += 1
+                    stack[stack.len() - 1] = if top == W5D_ARR_NEXT { W5D_ARR_FIRST } else { W5D_OBJ_FIRST }
+                    want_value = true
+                } else if ch == closer {
+                    c.i += 1
+                    if f.n > 0 {
+                        out.push("\n")
+                        w5_dspaces(mut out, f.level * 4)
+                    }
+                    out.push(if top == W5D_ARR_NEXT { "]" } else { "}" })
+                    try { stack.pop()? } catch { NotFound { .. } => 0u8 }
+                    try { frames.pop()? } catch { NotFound { .. } => W5PF { obj: false, level: 0, n: 0 } }
+                    completed = true
+                    want_value = false
+                } else {
+                    fail w5_json_err(s.clone(), c.i, "unexpected character", kind)
+                }
+            } else if top == W5D_ARR_FIRST || top == W5D_OBJ_FIRST || top == W5D_OBJ_COLON {
+                want_value = true
+            }
+        }
+    }
+    w5_p_ws(mut c)
+    if c.i != s.len() {
+        fail w5_json_err(s.clone(), c.i, "unexpected content after document", kind)
+    }
+    out
+}
+
+/// Root-level JSON type of a (deep) document, classified without a tree.
+priv fn w5_deep_root_type(s: str) -> str fails { bd.types.DbError } {
+    let c = W5Cur { s: s.clone(), i: 0, depth: 0 }
+    w5_p_ws(mut c)
+    if c.i >= c.s.len() { return "NULL".clone() }
+    let b = c.s.byte(c.i)
+    if b == '{' { return "OBJECT".clone() }
+    if b == '[' { return "ARRAY".clone() }
+    if b == '"' { return "VARCHAR".clone() }
+    if b == 't' || b == 'f' { return "BOOLEAN".clone() }
+    if b == 'n' {
+        if c.i + 1 < c.s.len() && c.s.byte(c.i + 1) == 'u' { return "NULL".clone() }
+        return "DOUBLE".clone()
+    }
+    let txt = w5_deep_scalar(mut c, .InvalidInput)?
+    w5_jtype(W5J.W5JNum(txt))
+}
+
+// ------------------------------------------------------------------ serializer
+
+priv fn w5_ser(j: W5J) -> str {
+    match j {
+        W5J.W5JNull => "null",
+        W5J.W5JBool(b) => if b { "true" } else { "false" },
+        W5J.W5JNum(t) => t.clone(),
+        W5J.W5JStr(s) => w5_esc(s),
+        W5J.W5JArr(items) => {
+            let out = "["
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                out.push(w5_ser(items[i].clone()))
+            }
+            out.push("]")
+            out
+        }
+        W5J.W5JObj(entries) => {
+            let out = "{"
+            for i in 0..entries.len() {
+                if i > 0 { out.push(",") }
+                out.push(w5_esc(entries[i].0.clone()))
+                out.push(":")
+                out.push(w5_ser(entries[i].1.clone()))
+            }
+            out.push("}")
+            out
+        }
+    }
+}
+
+priv fn w5_spaces(mut out: str, n: u64) {
+    for _ in 0..n { out.push(" ") }
+}
+
+priv fn w5_ser_pretty(j: W5J, level: u64) -> str {
+    match j {
+        W5J.W5JNull => "null",
+        W5J.W5JBool(b) => if b { "true" } else { "false" },
+        W5J.W5JNum(t) => t.clone(),
+        W5J.W5JStr(s) => w5_esc(s),
+        W5J.W5JArr(items) => {
+            if items.len() == 0 { return "[]" }
+            let out = "[\n"
+            for i in 0..items.len() {
+                if i > 0 { out.push(",\n") }
+                w5_spaces(mut out, (level + 1) * 4)
+                out.push(w5_ser_pretty(items[i].clone(), level + 1))
+            }
+            out.push("\n")
+            w5_spaces(mut out, level * 4)
+            out.push("]")
+            out
+        }
+        W5J.W5JObj(entries) => {
+            if entries.len() == 0 { return "{}" }
+            let out = "{\n"
+            for i in 0..entries.len() {
+                if i > 0 { out.push(",\n") }
+                w5_spaces(mut out, (level + 1) * 4)
+                out.push(w5_esc(entries[i].0.clone()))
+                out.push(": ")
+                out.push(w5_ser_pretty(entries[i].1.clone(), level + 1))
+            }
+            out.push("\n")
+            w5_spaces(mut out, level * 4)
+            out.push("}")
+            out
+        }
+    }
+}
+
+priv fn w5_ser_sorted(j: W5J) -> str {
+    match j {
+        W5J.W5JNull => "null",
+        W5J.W5JBool(b) => if b { "true" } else { "false" },
+        W5J.W5JNum(t) => t.clone(),
+        W5J.W5JStr(s) => w5_esc(s),
+        W5J.W5JArr(items) => {
+            let out = "["
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                out.push(w5_ser_sorted(items[i].clone()))
+            }
+            out.push("]")
+            out
+        }
+        W5J.W5JObj(entries) => {
+            let sorted = entries.clone()
+            sorted.sort_by { a, b => std.text.cmp(a.0, b.0) }
+            let out = "{"
+            for i in 0..sorted.len() {
+                if i > 0 { out.push(",") }
+                out.push(w5_esc(sorted[i].0.clone()))
+                out.push(":")
+                out.push(w5_ser_sorted(sorted[i].1.clone()))
+            }
+            out.push("}")
+            out
+        }
+    }
+}
+
+// ------------------------------------------------------------------ paths
+
+priv fn w5_path_quoted(path: str, quote_at: u64, err_start: u64) -> (str, u64) fails { bd.types.DbError } {
+    let i = quote_at + 1
+    let out = ""
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == '"' {
+            if out.is_empty() {
+                fail bd.types.DbError.new(.Binder, "JSON path error near '${path[err_start..]}'")
+            }
+            return (out, i + 1)
+        }
+        if b == '\\' {
+            i += 1
+            if i >= path.len() {
+                fail bd.types.DbError.new(.Binder, "JSON path error near '${path[err_start..]}'")
+            }
+            let e = path.byte(i)
+            if e == '"' { out.push("\"") }
+            else if e == '\\' { out.push("\\") }
+            else if e == '/' { out.push("/") }
+            else if e == 'b' { out.push(w5_byte_str(8u8)) }
+            else if e == 'f' { out.push(w5_byte_str(12u8)) }
+            else if e == 'n' { out.push(w5_byte_str(10u8)) }
+            else if e == 'r' { out.push(w5_byte_str(13u8)) }
+            else if e == 't' { out.push(w5_byte_str(9u8)) }
+            else if e == 'u' {
+                if i + 4 >= path.len() {
+                    fail bd.types.DbError.new(.Binder, "JSON path error near '${path[err_start..]}'")
+                }
+                let cp: u32 = 0
+                for k in 1..5 {
+                    let h = w5_hex_val(path.byte(i + k))
+                    if h < 0 {
+                        fail bd.types.DbError.new(.Binder, "JSON path error near '${path[err_start..]}'")
+                    }
+                    cp = cp * 16 + h.to_u32()
+                }
+                out.push(w5_cp_str(cp))
+                i += 4
+            } else {
+                out.push(path[i..i + 1])
+            }
+            i += 1
+            continue
+        }
+        out.push(path[i..i + w5_char_len(b)])
+        i += w5_char_len(b)
+    }
+    fail bd.types.DbError.new(.Binder, "JSON path error near '${path[err_start..]}'")
+}
+
+priv fn w5_path_parse(path: str) -> W5Path fails { bd.types.DbError } {
+    let steps: Vec<W5Step> = Vec.new()
+    let multi = false
+    if path.is_empty() {
+        return W5Path { steps: steps, multi: multi }
+    }
+    if path.byte(0) != '$' {
+        steps.push(W5Step.W5SKey(path.clone()))
+        return W5Path { steps: steps, multi: multi }
+    }
+    let i: u64 = 1
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == '.' {
+            if i + 1 < path.len() && path.byte(i + 1) == '.' {
+                let dot_start = i
+                i += 2
+                if i >= path.len() || path.byte(i) == '.' {
+                    fail bd.types.DbError.new(.Binder, "JSON path error near '${path[dot_start..]}'")
+                }
+                if path.byte(i) == '*' {
+                    i += 1
+                    if i < path.len() && path.byte(i) != '.' && path.byte(i) != '[' {
+                        fail bd.types.DbError.new(.Binder, "JSON path error near '${path[i..]}'")
+                    }
+                    steps.push(W5Step.W5SDescendAll)
+                    multi = true
+                    continue
+                }
+                if path.byte(i) == '[' {
+                    let br_start = i
+                    i += 1
+                    if i >= path.len() {
+                        fail bd.types.DbError.new(.Binder, "JSON path error near '${path[br_start..]}'")
+                    }
+                    let c = path.byte(i)
+                    if c == '*' {
+                        let star_pos = i
+                        i += 1
+                        if i >= path.len() || path.byte(i) != ']' {
+                            fail bd.types.DbError.new(.Binder, "JSON path error near '${path[star_pos..]}'")
+                        }
+                        i += 1
+                        steps.push(W5Step.W5SDescendBrktAll)
+                        multi = true
+                        continue
+                    }
+                    let neg = false
+                    if c == '-' {
+                        neg = true
+                        i += 1
+                    }
+                    let dstart = i
+                    while i < path.len() && path.byte(i) >= '0' && path.byte(i) <= '9' { i += 1 }
+                    if i == dstart || i >= path.len() || path.byte(i) != ']' {
+                        fail bd.types.DbError.new(.Binder, "JSON path error near '${path[br_start..]}'")
+                    }
+                    let digits = path[dstart..i].clone()
+                    let v: u64 = 0
+                    let ovf = false
+                    for k in 0..digits.len() {
+                        let d = (digits.byte(k) - '0').to_u64()
+                        if v > (18446744073709551615u64 - d) / 10u64 { ovf = true }
+                        else if !ovf { v = v * 10 + d }
+                    }
+                    if ovf {
+                        fail bd.types.DbError.new(.Binder, "JSON path error near '${path[br_start..]}'")
+                    }
+                    let idx: i64 = if neg {
+                        if v > 9223372036854775808u64 {
+                            fail bd.types.DbError.new(.Binder, "JSON path error near '${path[br_start..]}'")
+                        }
+                        if v == 9223372036854775808u64 { -9223372036854775807i64 - 1i64 } else { -(v.to_i64()) }
+                    } else {
+                        if v > 9223372036854775807u64 { 9223372036854775807i64 } else { v.to_i64() }
+                    }
+                    i += 1
+                    steps.push(W5Step.W5SDescendBrkt(idx))
+                    multi = true
+                    continue
+                }
+                if path.byte(i) == '"' {
+                    let (k, ni) = w5_path_quoted(path, i, dot_start)?
+                    i = ni
+                    steps.push(W5Step.W5SDescend(k))
+                    multi = true
+                } else {
+                    let start = i
+                    while i < path.len() && path.byte(i) != '.' && path.byte(i) != '[' { i += 1 }
+                    let k = path[start..i].clone()
+                    if k.is_empty() {
+                        fail bd.types.DbError.new(.Binder, "JSON path error near '${path[dot_start..]}'")
+                    }
+                    steps.push(W5Step.W5SDescend(k))
+                    multi = true
+                }
+                continue
+            }
+            let dot_start = i
+            i += 1
+            if i >= path.len() {
+                fail bd.types.DbError.new(.Binder, "JSON path error near '${path[dot_start..]}'")
+            }
+            if path.byte(i) == '*' {
+                i += 1
+                if i < path.len() && path.byte(i) != '.' && path.byte(i) != '[' {
+                    fail bd.types.DbError.new(.Binder, "JSON path error near '${path[i..]}'")
+                }
+                steps.push(W5Step.W5SWildObj)
+                multi = true
+                continue
+            }
+            if path.byte(i) == '"' {
+                let (k, ni) = w5_path_quoted(path, i, dot_start)?
+                i = ni
+                steps.push(W5Step.W5SKey(k))
+                continue
+            }
+            let start = i
+            while i < path.len() && path.byte(i) != '.' && path.byte(i) != '[' { i += 1 }
+            let k = path[start..i].clone()
+            if k.is_empty() {
+                fail bd.types.DbError.new(.Binder, "JSON path error near '${path[dot_start..]}'")
+            }
+            steps.push(W5Step.W5SKey(k))
+        } else if b == '[' {
+            let br_start = i
+            i += 1
+            if i >= path.len() {
+                fail bd.types.DbError.new(.Binder, "JSON path error near '${path[br_start..]}'")
+            }
+            let c = path.byte(i)
+            if c == '*' {
+                let star_pos = i
+                i += 1
+                if i >= path.len() || path.byte(i) != ']' {
+                    fail bd.types.DbError.new(.Binder, "JSON path error near '${path[star_pos..]}'")
+                }
+                i += 1
+                steps.push(W5Step.W5SWildAll)
+                multi = true
+                continue
+            }
+            let neg = false
+            if c == '-' {
+                neg = true
+                i += 1
+            }
+            let dstart = i
+            while i < path.len() && path.byte(i) >= '0' && path.byte(i) <= '9' { i += 1 }
+            if i == dstart || i >= path.len() || path.byte(i) != ']' {
+                fail bd.types.DbError.new(.Binder, "JSON path error near '${path[br_start..]}'")
+            }
+            let digits = path[dstart..i].clone()
+            let v: u64 = 0
+            let ovf = false
+            for k in 0..digits.len() {
+                let d = (digits.byte(k) - '0').to_u64()
+                if v > (18446744073709551615u64 - d) / 10u64 { ovf = true }
+                else if !ovf { v = v * 10 + d }
+            }
+            if ovf {
+                fail bd.types.DbError.new(.Binder, "JSON path error near '${path[br_start..]}'")
+            }
+            let idx: i64 = if neg {
+                if v > 9223372036854775808u64 {
+                    fail bd.types.DbError.new(.Binder, "JSON path error near '${path[br_start..]}'")
+                }
+                if v == 9223372036854775808u64 { -9223372036854775807i64 - 1i64 } else { -(v.to_i64()) }
+            } else {
+                if v > 9223372036854775807u64 { 9223372036854775807i64 } else { v.to_i64() }
+            }
+            i += 1
+            steps.push(W5Step.W5SIndex(idx))
+        } else {
+            fail bd.types.DbError.new(.Binder, "JSON path error near '${path[i..]}'")
+        }
+    }
+    W5Path { steps: steps, multi: multi }
+}
+
+/// Recursive descent for a key, breadth-first like DuckDB 2.0.1 (`$..k`).
+priv fn w5_descend(node: W5J, key: str, out_in: Vec<W5J>) -> Vec<W5J> {
+    let out = out_in.clone()
+    let queue: Vec<W5J> = Vec.new()
+    queue.push(node.clone())
+    let qh: u64 = 0
+    while qh < queue.len() {
+        let cur = queue[qh].clone()
+        qh += 1
+        match cur {
+            W5J.W5JObj(entries) => {
+                let found = false
+                for i in 0..entries.len() {
+                    if !found && entries[i].0 == key {
+                        out.push(entries[i].1.clone())
+                        found = true
+                    }
+                }
+                for i in 0..entries.len() {
+                    queue.push(entries[i].1.clone())
+                }
+            }
+            W5J.W5JArr(items) => {
+                for i in 0..items.len() {
+                    queue.push(items[i].clone())
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// All descendants of `node`, breadth-first, excluding the node itself.
+priv fn w5_descend_all(node: W5J, out_in: Vec<W5J>) -> Vec<W5J> {
+    let out = out_in.clone()
+    let queue: Vec<W5J> = Vec.new()
+    queue.push(node.clone())
+    let qh: u64 = 0
+    while qh < queue.len() {
+        let cur = queue[qh].clone()
+        qh += 1
+        match cur {
+            W5J.W5JObj(entries) => {
+                for i in 0..entries.len() {
+                    out.push(entries[i].1.clone())
+                    queue.push(entries[i].1.clone())
+                }
+            }
+            W5J.W5JArr(items) => {
+                for i in 0..items.len() {
+                    out.push(items[i].clone())
+                    queue.push(items[i].clone())
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Elements selected by `[*]`/`[i]` over every array found breadth-first
+/// (`$..[*]` / `$..[i]` semantics).
+priv fn w5_descend_brkt(node: W5J, idx: i64, wild: bool, out_in: Vec<W5J>) -> Vec<W5J> {
+    let out = out_in.clone()
+    let queue: Vec<W5J> = Vec.new()
+    queue.push(node.clone())
+    let qh: u64 = 0
+    while qh < queue.len() {
+        let cur = queue[qh].clone()
+        qh += 1
+        match cur.clone() {
+            W5J.W5JArr(items) => {
+                if wild {
+                    for i in 0..items.len() { out.push(items[i].clone()) }
+                } else {
+                    let len = items.len().to_i64()
+                    let at = if idx < 0 { len + idx } else { idx }
+                    if at >= 0 && at < len { out.push(items[at.to_u64()].clone()) }
+                }
+                for i in 0..items.len() { queue.push(items[i].clone()) }
+            }
+            W5J.W5JObj(entries) => {
+                for i in 0..entries.len() { queue.push(entries[i].1.clone()) }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn w5_apply_single(root: W5J, steps: Vec<W5Step>) -> Option<W5J> {
+    let cur = root.clone()
+    for si in 0..steps.len() {
+        match steps[si].clone() {
+            W5Step.W5SKey(k) => {
+                match cur.clone() {
+                    W5J.W5JObj(entries) => {
+                        let found = false
+                        for j in 0..entries.len() {
+                            if !found && entries[j].0 == k {
+                                cur = entries[j].1.clone()
+                                found = true
+                            }
+                        }
+                        if !found { return .None }
+                    }
+                    _ => return .None
+                }
+            }
+            W5Step.W5SIndex(n) => {
+                match cur.clone() {
+                    W5J.W5JArr(items) => {
+                        let len = items.len().to_i64()
+                        let idx = if n < 0 { len + n } else { n }
+                        if idx < 0 || idx >= len { return .None }
+                        cur = items[idx.to_u64()].clone()
+                    }
+                    _ => return .None
+                }
+            }
+            _ => return .None
+        }
+    }
+    .Some(cur)
+}
+
+priv fn w5_apply_multi(root: W5J, steps: Vec<W5Step>) -> Vec<W5J> {
+    let cur: Vec<W5J> = Vec.new()
+    cur.push(root.clone())
+    for si in 0..steps.len() {
+        let nxt: Vec<W5J> = Vec.new()
+        match steps[si].clone() {
+            W5Step.W5SKey(k) => {
+                for i in 0..cur.len() {
+                    match cur[i].clone() {
+                        W5J.W5JObj(entries) => {
+                            let found = false
+                            for j in 0..entries.len() {
+                                if !found && entries[j].0 == k {
+                                    nxt.push(entries[j].1.clone())
+                                    found = true
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            W5Step.W5SIndex(n) => {
+                for i in 0..cur.len() {
+                    match cur[i].clone() {
+                        W5J.W5JArr(items) => {
+                            let len = items.len().to_i64()
+                            let idx = if n < 0 { len + n } else { n }
+                            if idx >= 0 && idx < len {
+                                nxt.push(items[idx.to_u64()].clone())
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            W5Step.W5SWildAll => {
+                for i in 0..cur.len() {
+                    match cur[i].clone() {
+                        W5J.W5JArr(items) => {
+                            for j in 0..items.len() { nxt.push(items[j].clone()) }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            W5Step.W5SWildObj => {
+                for i in 0..cur.len() {
+                    match cur[i].clone() {
+                        W5J.W5JObj(entries) => {
+                            for j in 0..entries.len() { nxt.push(entries[j].1.clone()) }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            W5Step.W5SDescend(k) => {
+                for i in 0..cur.len() {
+                    nxt = w5_descend(cur[i].clone(), k.clone(), nxt)
+                }
+            }
+            W5Step.W5SDescendAll => {
+                for i in 0..cur.len() {
+                    nxt = w5_descend_all(cur[i].clone(), nxt)
+                }
+            }
+            W5Step.W5SDescendBrktAll => {
+                for i in 0..cur.len() {
+                    nxt = w5_descend_brkt(cur[i].clone(), 0, true, nxt)
+                }
+            }
+            W5Step.W5SDescendBrkt(n) => {
+                for i in 0..cur.len() {
+                    nxt = w5_descend_brkt(cur[i].clone(), n, false, nxt)
+                }
+            }
+        }
+        cur = nxt
+    }
+    cur
+}
+
+// ------------------------------------------------------------------ node helpers
+
+priv fn w5_jtype(node: W5J) -> str {
+    match node {
+        W5J.W5JNull => "NULL",
+        W5J.W5JBool(_) => "BOOLEAN",
+        W5J.W5JStr(_) => "VARCHAR",
+        W5J.W5JArr(_) => "ARRAY",
+        W5J.W5JObj(_) => "OBJECT",
+        W5J.W5JNum(t) => {
+            let is_float = false
+            for i in 0..t.len() {
+                let c = t.byte(i)
+                if c == '.' || c == 'e' || c == 'E' { is_float = true }
+            }
+            if is_float {
+                "DOUBLE"
+            } else if t.len() > 0 && t.byte(0) == '-' {
+                if bd.types.parse_i64_text(t.clone()) is .Some(_) { "BIGINT" } else { "DOUBLE" }
+            } else {
+                if bd.types.parse_u64_text(t.clone()) is .Some(_) { "UBIGINT" } else { "DOUBLE" }
+            }
+        }
+    }
+}
+
+priv fn w5_node_value_text(node: W5J) -> Option<str> {
+    match node {
+        W5J.W5JNull => .None,
+        W5J.W5JStr(s) => .Some(s.clone()),
+        W5J.W5JNum(t) => .Some(t.clone()),
+        W5J.W5JBool(b) => .Some(if b { "true".clone() } else { "false".clone() }),
+        _ => .Some(w5_ser(node))
+    }
+}
+
+priv fn w5_node_json_text(node: W5J) -> bd.types.Value {
+    .Text(w5_ser(node))
+}
+
+priv fn w5_node_extract_string(node: W5J) -> bd.types.Value {
+    match w5_node_value_text(node) {
+        .Some(t) => .Text(t),
+        .None => .Null
+    }
+}
+
+priv fn w5_node_value(node: W5J) -> bd.types.Value {
+    match node {
+        W5J.W5JStr(s) => .Text(w5_esc(s)),
+        W5J.W5JNum(t) => .Text(t.clone()),
+        W5J.W5JBool(b) => .Text(if b { "true".clone() } else { "false".clone() }),
+        _ => .Null
+    }
+}
+
+priv fn w5_node_keys(node: W5J) -> bd.types.Value {
+    let out: Vec<bd.types.Value> = Vec.new()
+    match node {
+        W5J.W5JObj(entries) => {
+            for i in 0..entries.len() { out.push(.Text(entries[i].0.clone())) }
+        }
+        _ => {}
+    }
+    .List(out)
+}
+
+priv fn w5_node_len(node: W5J) -> bd.types.Value {
+    match node {
+        W5J.W5JArr(items) => .UInt(items.len()),
+        _ => .UInt(0u64)
+    }
+}
+
+// ------------------------------------------------------------------ merge / modify / structure
+
+priv fn w5_find_idx(entries: Vec<(str, W5J)>, key: str) -> i64 {
+    for i in 0..entries.len() {
+        if entries[i].0 == key { return i.to_i64() }
+    }
+    -1
+}
+
+priv fn w5_merge_patch(a: W5J, b: W5J) -> W5J {
+    match b {
+        W5J.W5JObj(bentries) => {
+            let aentries: Vec<(str, W5J)> = match a {
+                W5J.W5JObj(es) => es.clone(),
+                _ => Vec.new()
+            }
+            let out: Vec<(str, W5J)> = Vec.new()
+            for i in 0..aentries.len() {
+                if w5_find_idx(bentries.clone(), aentries[i].0.clone()) < 0 {
+                    out.push((aentries[i].0.clone(), aentries[i].1.clone()))
+                }
+            }
+            for i in 0..bentries.len() {
+                let k = bentries[i].0.clone()
+                let bv = bentries[i].1.clone()
+                if bv is .W5JNull { continue }
+                let ai = w5_find_idx(aentries.clone(), k.clone())
+                if ai >= 0 {
+                    out.push((k, w5_merge_patch(aentries[ai.to_u64()].1.clone(), bv)))
+                } else {
+                    out.push((k, w5_merge_patch(W5J.W5JNull, bv)))
+                }
+            }
+            W5J.W5JObj(out)
+        }
+        _ => b.clone()
+    }
+}
+
+priv fn w5_deep_merge(a: W5J, b: W5J) -> W5J {
+    match b {
+        W5J.W5JNull => a.clone(),
+        W5J.W5JObj(bentries) => {
+            match a {
+                W5J.W5JObj(aentries) => {
+                    let out: Vec<(str, W5J)> = Vec.new()
+                    for i in 0..aentries.len() {
+                        if w5_find_idx(bentries.clone(), aentries[i].0.clone()) < 0 {
+                            out.push((aentries[i].0.clone(), aentries[i].1.clone()))
+                        }
+                    }
+                    for i in 0..bentries.len() {
+                        let k = bentries[i].0.clone()
+                        let bv = bentries[i].1.clone()
+                        let ai = w5_find_idx(aentries.clone(), k.clone())
+                        if ai >= 0 {
+                            let av = aentries[ai.to_u64()].1.clone()
+                            if bv is .W5JNull {
+                                out.push((k, av))
+                            } else if av is .W5JObj(_) && bv is .W5JObj(_) {
+                                out.push((k, w5_deep_merge(av, bv)))
+                            } else {
+                                out.push((k, bv))
+                            }
+                        } else {
+                            if bv is .W5JNull { continue }
+                            out.push((k, bv))
+                        }
+                    }
+                    W5J.W5JObj(out)
+                }
+                _ => {
+                    let out: Vec<(str, W5J)> = Vec.new()
+                    for i in 0..bentries.len() {
+                        if bentries[i].1 is .W5JNull { continue }
+                        out.push((bentries[i].0.clone(), bentries[i].1.clone()))
+                    }
+                    W5J.W5JObj(out)
+                }
+            }
+        }
+        _ => b.clone()
+    }
+}
+
+/// Left-fold a variadic merge (`json_merge_patch` / `json_deep_merge` accept
+/// 2+ args like 2.0.1); None = SQL NULL result (a trailing NULL argument).
+priv fn w5_merge_fold(args: Vec<bd.types.Value>, patch: bool) -> Option<W5J> fails { bd.types.DbError } {
+    let av = vget(args.clone(), 0)
+    let st = if av is .Null { W5J.W5JNull } else { w5_parse_text(w5_arg_jsonish(av), .Conversion)? }
+    let last_null = false
+    let i: u64 = 1
+    while i < args.len() {
+        let bv = vget(args.clone(), i)
+        if bv is .Null {
+            st = W5J.W5JNull
+            last_null = true
+        } else {
+            let b = w5_parse_text(w5_arg_jsonish(bv), .Conversion)?
+            st = if patch { w5_merge_patch(st, b) } else { w5_deep_merge(st, b) }
+            last_null = false
+        }
+        i += 1
+    }
+    if last_null { return .None }
+    .Some(st)
+}
+
+priv fn w5_mpdiff_doc(a: W5J, b: W5J) -> W5J {
+    let both_obj = a is .W5JObj(_) && b is .W5JObj(_)
+    if both_obj { return w5_mpdiff_obj(a, b) }
+    // equal non-objects diff to the right-hand value; only equal objects -> {}
+    b.clone()
+}
+
+priv fn w5_mpdiff_obj(a: W5J, b: W5J) -> W5J {
+    // No whole-object equality short-circuit: objects with duplicate keys can
+    // be textually equal yet diff non-empty ({"a":1,"a":2} -> {"a":2}).
+    let aentries: Vec<(str, W5J)> = match a {
+        W5J.W5JObj(es) => es,
+        _ => Vec.new()
+    }
+    let bentries: Vec<(str, W5J)> = match b {
+        W5J.W5JObj(es) => es,
+        _ => Vec.new()
+    }
+    let out: Vec<(str, W5J)> = Vec.new()
+    for i in 0..aentries.len() {
+        if w5_find_idx(bentries.clone(), aentries[i].0.clone()) < 0 {
+            out.push((aentries[i].0.clone(), W5J.W5JNull))
+        }
+    }
+    for i in 0..bentries.len() {
+        let k = bentries[i].0.clone()
+        let bv = bentries[i].1.clone()
+        let ai = w5_find_idx(aentries.clone(), k.clone())
+        if ai >= 0 {
+            let av = aentries[ai.to_u64()].1.clone()
+            // Equal non-objects collapse to no diff; equal objects must still
+            // recurse so duplicate-key objects diff to their effective value.
+            let both_obj = av is .W5JObj(_) && bv is .W5JObj(_)
+            if !both_obj && w5_jeq(av.clone(), bv.clone()) { continue }
+            let d = w5_mpdiff_doc(av, bv)
+            match d.clone() {
+                W5J.W5JObj(es) => {
+                    if es.len() == 0 { continue }
+                    out.push((k.clone(), W5J.W5JObj(es.clone())))
+                }
+                _ => out.push((k.clone(), d.clone()))
+            }
+        } else {
+            out.push((k.clone(), bv.clone()))
+        }
+    }
+    W5J.W5JObj(out)
+}
+
+priv fn w5_jeq(a: W5J, b: W5J) -> bool {
+    match (a, b) {
+        (W5J.W5JNull, W5J.W5JNull) => true,
+        (W5J.W5JBool(x), W5J.W5JBool(y)) => x == y,
+        (W5J.W5JNum(x), W5J.W5JNum(y)) => x == y,
+        (W5J.W5JStr(x), W5J.W5JStr(y)) => x == y,
+        (W5J.W5JArr(xs), W5J.W5JArr(ys)) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if !w5_jeq(xs[i].clone(), ys[i].clone()) { return false }
+            }
+            true
+        }
+        (W5J.W5JObj(xs), W5J.W5JObj(ys)) => {
+            if xs.len() != ys.len() { return false }
+            // duplicate keys make object equality order-sensitive (probe: 2.0.1)
+            if w5_obj_has_dup(xs.clone()) || w5_obj_has_dup(ys.clone()) {
+                for i in 0..xs.len() {
+                    if xs[i].0 != ys[i].0 { return false }
+                    if !w5_jeq(xs[i].1.clone(), ys[i].1.clone()) { return false }
+                }
+                return true
+            }
+            for i in 0..xs.len() {
+                let j = w5_find_idx(ys.clone(), xs[i].0.clone())
+                if j < 0 { return false }
+                if !w5_jeq(xs[i].1.clone(), ys[j.to_u64()].1.clone()) { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn w5_obj_has_dup(entries: Vec<(str, W5J)>) -> bool {
+    let seen: Vec<str> = Vec.new()
+    for i in 0..entries.len() {
+        let k = entries[i].0.clone()
+        for j in 0..seen.len() {
+            if seen[j] == k { return true }
+        }
+        seen.push(k)
+    }
+    false
+}
+
+pub fn w5_contains(h: W5J, n: W5J) -> bool {
+    if w5_jeq(h.clone(), n.clone()) { return true }
+    match h {
+        W5J.W5JArr(items) => {
+            match n.clone() {
+                W5J.W5JArr(nitems) => {
+                    for i in 0..nitems.len() {
+                        let found = false
+                        for j in 0..items.len() {
+                            if w5_contains(items[j].clone(), nitems[i].clone()) {
+                                found = true
+                                break
+                            }
+                        }
+                        if !found { return false }
+                    }
+                    true
+                }
+                _ => {
+                    for j in 0..items.len() {
+                        if w5_contains(items[j].clone(), n.clone()) { return true }
+                    }
+                    false
+                }
+            }
+        }
+        W5J.W5JObj(entries) => {
+            match n.clone() {
+                W5J.W5JObj(nentries) => {
+                    if nentries.len() == 0 { return true }
+                    let direct = true
+                    for i in 0..nentries.len() {
+                        let j = w5_find_idx(entries.clone(), nentries[i].0.clone())
+                        if j < 0 {
+                            direct = false
+                        } else if !w5_contains(entries[j.to_u64()].1.clone(), nentries[i].1.clone()) {
+                            direct = false
+                        }
+                        if !direct { break }
+                    }
+                    if direct { return true }
+                    for i in 0..entries.len() {
+                        if w5_contains(entries[i].1.clone(), n.clone()) { return true }
+                    }
+                    false
+                }
+                _ => {
+                    for i in 0..entries.len() {
+                        if w5_contains(entries[i].1.clone(), n.clone()) { return true }
+                    }
+                    false
+                }
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn w5_strip_nulls(j: W5J) -> W5J {
+    match j {
+        W5J.W5JObj(entries) => {
+            let out: Vec<(str, W5J)> = Vec.new()
+            for i in 0..entries.len() {
+                let v = entries[i].1.clone()
+                if v is .W5JNull { continue }
+                out.push((entries[i].0.clone(), w5_strip_nulls(v)))
+            }
+            W5J.W5JObj(out)
+        }
+        W5J.W5JArr(items) => {
+            let out: Vec<W5J> = Vec.new()
+            for i in 0..items.len() {
+                let v = items[i].clone()
+                if v is .W5JNull { out.push(W5J.W5JNull) }
+                else { out.push(w5_strip_nulls(v)) }
+            }
+            W5J.W5JArr(out)
+        }
+        _ => j
+    }
+}
+
+// ------------------------------------------------------------------ modify
+
+priv fn w5_build_nested(steps: Vec<W5Step>, at: u64, val: W5J, mode: i64) -> W5J {
+    let v = val.clone()
+    if at >= steps.len() { return v }
+    let st = steps[at].clone()
+    match st {
+        W5Step.W5SKey(k) => {
+            let child_steps: Vec<W5Step> = Vec.new()
+            for i in at + 1..steps.len() { child_steps.push(steps[i].clone()) }
+            let child = w5_build_nested(child_steps, 0, v.clone(), mode)
+            let entries: Vec<(str, W5J)> = Vec.new()
+            entries.push((k.clone(), child.clone()))
+            W5J.W5JObj(entries)
+        }
+        W5Step.W5SIndex(n) => {
+            let child_steps: Vec<W5Step> = Vec.new()
+            for i in at + 1..steps.len() { child_steps.push(steps[i].clone()) }
+            let child = w5_build_nested(child_steps, 0, v.clone(), mode)
+            let items: Vec<W5J> = Vec.new()
+            if n == 0 { items.push(child.clone()) }
+            W5J.W5JArr(items)
+        }
+        _ => W5J.W5JNull
+    }
+}
+
+/// mode: 0 insert, 1 replace, 2 set, 3 remove
+priv fn w5_mod(j: W5J, steps: Vec<W5Step>, at: u64, val: W5J, mode: i64) -> W5J {
+    if at >= steps.len() {
+        if mode == 0 { return j.clone() }
+        return val.clone()
+    }
+    let last = at + 1 >= steps.len()
+    match steps[at].clone() {
+        W5Step.W5SKey(k) => {
+            match j {
+                W5J.W5JObj(entries) => {
+                    let idx = w5_find_idx(entries.clone(), k.clone())
+                    let out: Vec<(str, W5J)> = Vec.new()
+                    for i in 0..entries.len() {
+                        out.push((entries[i].0.clone(), entries[i].1.clone()))
+                    }
+                    if last {
+                        if mode == 0 {
+                            if idx < 0 { out.push((k.clone(), val.clone())) }
+                        } else if mode == 1 {
+                            // replace: collapse duplicate keys into the first slot
+                            if idx >= 0 {
+                                let rep: Vec<(str, W5J)> = Vec.new()
+                                for i in 0..out.len() {
+                                    if i.to_i64() == idx {
+                                        rep.push((k.clone(), val.clone()))
+                                    } else if out[i].0 != k {
+                                        rep.push((out[i].0.clone(), out[i].1.clone()))
+                                    }
+                                }
+                                return W5J.W5JObj(rep)
+                            }
+                        } else if mode == 2 {
+                            if idx >= 0 {
+                                let rep: Vec<(str, W5J)> = Vec.new()
+                                for i in 0..out.len() {
+                                    if i.to_i64() == idx {
+                                        rep.push((k.clone(), val.clone()))
+                                    } else if out[i].0 != k {
+                                        rep.push((out[i].0.clone(), out[i].1.clone()))
+                                    }
+                                }
+                                return W5J.W5JObj(rep)
+                            }
+                            out.push((k.clone(), val.clone()))
+                        } else if mode == 3 {
+                            // remove: drop every entry with this key
+                            if idx >= 0 {
+                                let removed: Vec<(str, W5J)> = Vec.new()
+                                for i in 0..out.len() {
+                                    if out[i].0 != k { removed.push((out[i].0.clone(), out[i].1.clone())) }
+                                }
+                                return W5J.W5JObj(removed)
+                            }
+                        }
+                        return W5J.W5JObj(out)
+                    }
+                    if idx >= 0 {
+                        let child = out[idx.to_u64()].1.clone()
+                        let nv = w5_mod(child, steps.clone(), at + 1, val.clone(), mode)
+                        out[idx.to_u64()] = (k.clone(), nv)
+                        return W5J.W5JObj(out)
+                    }
+                    if mode == 0 || mode == 2 {
+                        let built = w5_build_nested(steps.clone(), at, val.clone(), mode)
+                        let built_entries: Vec<(str, W5J)> = match built.clone() {
+                            W5J.W5JObj(es) => es.clone(),
+                            _ => Vec.new()
+                        }
+                        if built_entries.len() > 0 {
+                            out.push((built_entries[0].0.clone(), built_entries[0].1.clone()))
+                        }
+                    }
+                    W5J.W5JObj(out)
+                }
+                _ => j.clone()
+            }
+        }
+        W5Step.W5SIndex(n) => {
+            match j {
+                W5J.W5JArr(items) => {
+                    let len = items.len().to_i64()
+                    let idx = if n < 0 { len + n } else { n }
+                    let out: Vec<W5J> = Vec.new()
+                    for i in 0..items.len() { out.push(items[i].clone()) }
+                    if last {
+                        if mode == 0 {
+                            if idx == len { out.push(val.clone()) }
+                        } else if mode == 1 {
+                            if idx >= 0 && idx < len { out[idx.to_u64()] = val.clone() }
+                        } else if mode == 2 {
+                            if idx == len { out.push(val.clone()) }
+                            else if idx >= 0 && idx < len { out[idx.to_u64()] = val.clone() }
+                        } else if mode == 3 {
+                            if idx >= 0 && idx < len {
+                                let removed: Vec<W5J> = Vec.new()
+                                for i in 0..out.len() {
+                                    if i.to_i64() != idx { removed.push(out[i].clone()) }
+                                }
+                                return W5J.W5JArr(removed)
+                            }
+                        }
+                        return W5J.W5JArr(out)
+                    }
+                    if idx >= 0 && idx < len {
+                        let child = out[idx.to_u64()].clone()
+                        out[idx.to_u64()] = w5_mod(child, steps.clone(), at + 1, val.clone(), mode)
+                        return W5J.W5JArr(out)
+                    }
+                    if (mode == 0 || mode == 2) && idx == len {
+                        let built = w5_build_nested(steps.clone(), at, val.clone(), mode)
+                        match built {
+                            W5J.W5JArr(bs) => {
+                                for i in 0..bs.len() { out.push(bs[i].clone()) }
+                            }
+                            _ => {}
+                        }
+                    }
+                    W5J.W5JArr(out)
+                }
+                _ => j.clone()
+            }
+        }
+        _ => j.clone()
+    }
+}
+
+// ------------------------------------------------------------------ structure
+
+priv fn w5_st_of(j: W5J) -> W5St {
+    match j {
+        W5J.W5JNull => W5St.W5SLeaf("NULL"),
+        W5J.W5JBool(_) => W5St.W5SLeaf("BOOLEAN"),
+        W5J.W5JStr(_) => W5St.W5SLeaf("VARCHAR"),
+        W5J.W5JNum(_) => W5St.W5SLeaf(w5_jtype(j)),
+        W5J.W5JArr(items) => {
+            if items.len() == 0 { return W5St.W5SArr(Box.new(W5St.W5SLeaf("NULL"))) }
+            let acc = w5_st_of(items[0].clone())
+            for i in 1..items.len() {
+                acc = w5_st_unify(acc, w5_st_of(items[i].clone()))
+            }
+            W5St.W5SArr(Box.new(acc))
+        }
+        W5J.W5JObj(entries) => {
+            if entries.len() == 0 { return W5St.W5SLeaf("JSON") }
+            let out: Vec<(str, W5St)> = Vec.new()
+            for i in 0..entries.len() {
+                let k = entries[i].0.clone()
+                let st = w5_st_of(entries[i].1.clone())
+                let existing: i64 = -1
+                for j in 0..out.len() {
+                    if out[j].0 == k { existing = j.to_i64(); break }
+                }
+                if existing >= 0 {
+                    let old = out[existing.to_u64()].1.clone()
+                    out[existing.to_u64()].1 = w5_st_unify(old, st)
+                } else {
+                    out.push((k, st))
+                }
+            }
+            W5St.W5SObj(out)
+        }
+    }
+}
+
+priv fn w5_st_num_rank(s: str) -> i64 {
+    if s == "NULL" { return 0 }
+    if s == "UBIGINT" { return 1 }
+    if s == "BIGINT" { return 2 }
+    if s == "HUGEINT" { return 3 }
+    if s == "DOUBLE" { return 4 }
+    -1
+}
+
+priv fn w5_st_leaf_unify(x: str, y: str) -> str {
+    if x == y { return x.clone() }
+    if x == "NULL" { return y.clone() }
+    if y == "NULL" { return x.clone() }
+    let rx = w5_st_num_rank(x.clone())
+    let ry = w5_st_num_rank(y.clone())
+    if rx > 0 && ry > 0 {
+        if rx == 4 || ry == 4 { return "DOUBLE".clone() }
+        if rx == 3 || ry == 3 { return "HUGEINT".clone() }
+        if (rx == 1 && ry == 2) || (rx == 2 && ry == 1) { return "HUGEINT".clone() }
+        return if rx > ry { x.clone() } else { y.clone() }
+    }
+    "JSON".clone()
+}
+
+priv fn w5_st_unify(a: W5St, b: W5St) -> W5St {
+    match (a, b) {
+        (W5St.W5SLeaf(x), W5St.W5SLeaf(y)) => W5St.W5SLeaf(w5_st_leaf_unify(x, y)),
+        (W5St.W5SArr(x), W5St.W5SArr(y)) => W5St.W5SArr(Box.new(w5_st_unify(x.get(), y.get()))),
+        (W5St.W5SObj(xs), W5St.W5SObj(ys)) => {
+            let out: Vec<(str, W5St)> = Vec.new()
+            for i in 0..xs.len() {
+                out.push((xs[i].0.clone(), xs[i].1.clone()))
+            }
+            for i in 0..ys.len() {
+                let k = ys[i].0.clone()
+                let mut_found: i64 = -1
+                for j in 0..out.len() {
+                    if out[j].0 == k { mut_found = j.to_i64(); break }
+                }
+                if mut_found >= 0 {
+                    let old = out[mut_found.to_u64()].1.clone()
+                    out[mut_found.to_u64()].1 = w5_st_unify(old, ys[i].1.clone())
+                } else {
+                    out.push((k, ys[i].1.clone()))
+                }
+            }
+            W5St.W5SObj(out)
+        }
+        _ => W5St.W5SLeaf("JSON".clone())
+    }
+}
+
+priv fn w5_st_ser(j: W5St) -> str {
+    match j {
+        W5St.W5SLeaf(t) => w5_esc(t),
+        W5St.W5SArr(x) => {
+            let out = "["
+            out.push(w5_st_ser(x.get()))
+            out.push("]")
+            out
+        }
+        W5St.W5SObj(entries) => {
+            let out = "{"
+            for i in 0..entries.len() {
+                if i > 0 { out.push(",") }
+                out.push(w5_esc(entries[i].0.clone()))
+                out.push(":")
+                out.push(w5_st_ser(entries[i].1.clone()))
+            }
+            out.push("}")
+            out
+        }
+    }
+}
+
+// ------------------------------------------------------------------ value -> JSON
+
+priv fn w5_val_json(v: bd.types.Value, ty: bd.types.LogicalType) -> str {
+    match v {
+        .Null => "null",
+        .Bool(b) => if b { "true".clone() } else { "false".clone() },
+        .Text(s) => {
+            if ty is .Json { s.clone() }
+            else { w5_esc(s) }
+        }
+        .Blob(b) => w5_esc(std.text.from_utf8(b.clone()) ?? format_blob_local(b)),
+        .Int(x) => {
+            match ty {
+                .Date | .Time | .TimeNs | .TimeTz | .Timestamp | .TimestampS | .TimestampMs
+                | .TimestampNs | .TimestampTz | .TimestampTzNs | .Enum { .. } => {
+                    w5_esc(v.format(ty))
+                }
+                _ => std.text.show(x)
+            }
+        }
+        .UInt(x) => std.text.show(x),
+        .Double(x) => w5_json_double(x),
+        .Decimal(d) => w5_json_double(bd.types.Decimal128.to_f64(d)),
+        .HugeInt { hi, lo } => bd.types.format_hugeint(hi, lo),
+        .UHugeInt(u) => bd.types.U128.format(u),
+        .BigNum(b) => bd.types.Bignum.format(b),
+        .Interval { months, days, micros } => w5_esc(bd.types.format_interval(months, days, micros)),
+        .List(items) => {
+            let elem = match ty {
+                .List(e) => e.get(),
+                .Array(e, _) => e.get(),
+                _ => bd.types.LogicalType.Null
+            }
+            let out = "["
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                out.push(w5_val_json(items[i].clone(), elem.clone()))
+            }
+            out.push("]")
+            out
+        }
+        .Tuple(items) => {
+            let tys: Vec<bd.types.LogicalType> = match ty {
+                .Tuple(ts) => ts.clone(),
+                _ => Vec.new()
+            }
+            let out = "["
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                let et = tys.get_cloned(i) ?? bd.types.LogicalType.Null
+                out.push(w5_val_json(items[i].clone(), et))
+            }
+            out.push("]")
+            out
+        }
+        .Struct(items) => {
+            let fields: Vec<bd.types.Field> = match ty {
+                .Struct(fs) => fs.clone(),
+                _ => Vec.new()
+            }
+            let out = "{"
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                let name = if i < fields.len() { fields[i].name.clone() } else { "f${i}".clone() }
+                let ft = if i < fields.len() { fields[i].ty.clone() } else { bd.types.LogicalType.Null }
+                out.push(w5_esc(name))
+                out.push(":")
+                out.push(w5_val_json(items[i].clone(), ft))
+            }
+            out.push("}")
+            out
+        }
+        .Map(pairs) => {
+            let vt = match ty {
+                .Map(_, v) => v.get(),
+                _ => bd.types.LogicalType.Null
+            }
+            let out = "{"
+            for i in 0..pairs.len() {
+                if i > 0 { out.push(",") }
+                let k = pairs[i].0.clone()
+                let ktext = match k.clone() {
+                    .Text(s) => s.clone(),
+                    _ => k.format(.Varchar)
+                }
+                out.push(w5_esc(ktext))
+                out.push(":")
+                out.push(w5_val_json(pairs[i].1.clone(), vt.clone()))
+            }
+            out.push("}")
+            out
+        }
+        .Union { value, .. } => w5_val_json(value.get().clone(), ty)
+    }
+}
+
+priv fn format_blob_local(b: Vec<u8>) -> str {
+    let out = ""
+    for i in 0..b.len() {
+        out.push(w5_byte_str(b[i]))
+    }
+    out
+}
+
+// ------------------------------------------------------------------ function helpers
+
+priv fn w5_arg_text(s: str, kind: bd.types.ErrorKind) -> W5J fails { bd.types.DbError } {
+    w5_parse_text(s, kind)?
+}
+
+priv fn w5_arg_jsonish(v: bd.types.Value) -> str {
+    text_of(v)
+}
+
+/// mode 0: JSON extract, 1: extract_string, 2: json_value
+priv fn w5_path_eval_single_mode(root: W5J, pathstr: str, mode: i64, allow_multi: bool) -> bd.types.Value fails { bd.types.DbError } {
+    let p = w5_path_parse(pathstr)?
+    if p.multi {
+        if !allow_multi {
+            fail bd.types.DbError.new(.InvalidInput, "JSON path cannot contain wildcards if the path is not a constant parameter")
+        }
+        let nodes = w5_apply_multi(root, p.steps)
+        let out: Vec<bd.types.Value> = Vec.new()
+        for i in 0..nodes.len() {
+            out.push(w5_node_mode(nodes[i].clone(), mode))
+        }
+        return .List(out)
+    }
+    match w5_apply_single(root, p.steps) {
+        .Some(node) => w5_node_mode(node, mode),
+        .None => .Null
+    }
+}
+
+priv fn w5_node_mode(node: W5J, mode: i64) -> bd.types.Value {
+    if mode == 0 { return w5_node_json_text(node) }
+    if mode == 1 { return w5_node_extract_string(node) }
+    w5_node_value(node)
+}
+
+priv fn w5_extract_dispatch(args: Vec<bd.types.Value>, mode: i64, allow_multi: bool) -> bd.types.Value fails { bd.types.DbError } {
+    let s = w5_arg_jsonish(args[0].clone())
+    let root = match try w5_parse_text(s.clone(), .InvalidInput) {
+        .Ok(v) => v,
+        .Err(e) => {
+            if !w5_is_depth_err(e) { fail e }
+            // deep document: only the root path is supported without a tree
+            let pv = vget(args.clone(), 1)
+            let pathstr = match pv {
+                .Text(p) => p.clone(),
+                _ => fail e
+            }
+            if !(pathstr == "$" || pathstr.is_empty()) { fail e }
+            let canon = w5_deep_canon(s, .InvalidInput)?
+            if mode == 2 { return .Null }
+            return .Text(canon)
+        }
+    }
+    let pv = vget(args.clone(), 1)
+    match pv {
+        .Text(pathstr) => w5_path_eval_single_mode(root, pathstr, mode, allow_multi)?,
+        .Int(n) => {
+            let steps: Vec<W5Step> = Vec.new()
+            steps.push(W5Step.W5SIndex(n))
+            match w5_apply_single(root, steps) {
+                .Some(node) => w5_node_mode(node, mode),
+                .None => .Null
+            }
+        }
+        .List(items) => {
+            let out: Vec<bd.types.Value> = Vec.new()
+            for i in 0..items.len() {
+                let pathstr = text_of(items[i].clone())
+                let p = w5_path_parse(pathstr)?
+                if p.multi {
+                    fail bd.types.DbError.new(.Binder, "Cannot have wildcards in JSON path when supplying multiple paths")
+                }
+                match w5_apply_single(root.clone(), p.steps) {
+                    .Some(node) => out.push(w5_node_mode(node, mode)),
+                    .None => out.push(.Null)
+                }
+            }
+            .List(out)
+        }
+        _ => .Null
+    }
+}
+
+/// kind: 0 type, 1 keys, 2 array_length, 3 exists
+priv fn w5_meta_dispatch(args: Vec<bd.types.Value>, kind: i64, allow_multi: bool) -> bd.types.Value fails { bd.types.DbError } {
+    let s = w5_arg_jsonish(args[0].clone())
+    let root = match try w5_parse_text(s.clone(), .InvalidInput) {
+        .Ok(v) => v,
+        .Err(e) => {
+            if !w5_is_depth_err(e) { fail e }
+            // deep document: root-level type / exists only (no tree built)
+            if args.len() >= 2 {
+                let pv = vget(args.clone(), 1)
+                let pathstr = match pv {
+                    .Text(p) => p.clone(),
+                    _ => fail e
+                }
+                if !(pathstr == "$" || pathstr.is_empty()) { fail e }
+            }
+            if bd.types.json_error_pos(s.clone()) is .Some(_) {
+                fail bd.types.DbError.new(.InvalidInput, "Malformed JSON")
+            }
+            if kind == 0 { return .Text(w5_deep_root_type(s)?) }
+            if kind == 3 { return .Bool(true) }
+            fail e
+        }
+    }
+    if args.len() == 1 {
+        return w5_meta_single(root, kind)
+    }
+    let pv = vget(args.clone(), 1)
+    match pv {
+        .List(items) => {
+            let out: Vec<bd.types.Value> = Vec.new()
+            for i in 0..items.len() {
+                let pathstr = text_of(items[i].clone())
+                let p = w5_path_parse(pathstr)?
+                if p.multi {
+                    fail bd.types.DbError.new(.Binder, "Cannot have wildcards in JSON path when supplying multiple paths")
+                }
+                match w5_apply_single(root.clone(), p.steps) {
+                    .Some(node) => out.push(w5_meta_node(node, kind)),
+                    .None => {
+                        if kind == 3 { out.push(.Bool(false)) } else { out.push(.Null) }
+                    }
+                }
+            }
+            .List(out)
+        }
+        .Text(pathstr) => {
+            let p = w5_path_parse(pathstr)?
+            if p.multi {
+                if !allow_multi {
+                    fail bd.types.DbError.new(.InvalidInput, "JSON path cannot contain wildcards if the path is not a constant parameter")
+                }
+                let nodes = w5_apply_multi(root, p.steps)
+                let out: Vec<bd.types.Value> = Vec.new()
+                for i in 0..nodes.len() {
+                    if kind == 3 { out.push(.Bool(true)) }
+                    else { out.push(w5_meta_node(nodes[i].clone(), kind)) }
+                }
+                return .List(out)
+            }
+            match w5_apply_single(root, p.steps) {
+                .Some(node) => w5_meta_node(node, kind),
+                .None => {
+                    if kind == 3 { .Bool(false) } else { .Null }
+                }
+            }
+        }
+        _ => .Null
+    }
+}
+
+priv fn w5_meta_single(root: W5J, kind: i64) -> bd.types.Value {
+    w5_meta_node(root, kind)
+}
+
+priv fn w5_meta_node(node: W5J, kind: i64) -> bd.types.Value {
+    if kind == 0 { return .Text(w5_jtype(node)) }
+    if kind == 1 { return w5_node_keys(node) }
+    if kind == 2 { return w5_node_len(node) }
+    .Bool(true)
+}
+
+/// True when a wildcard/recursive path is allowed at eval time: the bound
+/// result type already reflects a literal wildcard path (a LIST), or the type
+/// is unknown (direct unit-test eval). A non-constant path binds a scalar type,
+/// so a wildcard seen at runtime must raise DuckDB's constant-parameter error.
+priv fn w5_multi_allowed(nm: str, ret_ty: bd.types.LogicalType) -> bool {
+    if ret_ty is .Null { return true }
+    match nm {
+        "json_keys" => match ret_ty {
+            .List(e) => e.get() is .List(_),
+            _ => false
+        },
+        "json_extract" | "json_extract_path" | "json_extract_string"
+        | "json_extract_path_text" | "json_value" | "json_type"
+        | "json_array_length" | "json_exists" => ret_ty is .List(_),
+        _ => true
+    }
+}
+
 pub fn w5_ext_eval(nm: str, args: Vec<bd.types.Value>, arg_types: Vec<bd.types.LogicalType>, ret_ty: bd.types.LogicalType) -> bd.types.Value needs { std.sys.Fs } fails { bd.types.DbError } {
-    let _ = args
-    let _ = arg_types
-    let _ = ret_ty
-    fail bd.types.DbError.new(.Catalog, "Scalar Function with name \"$nm\" does not exist!")
+    let allow_multi = w5_multi_allowed(nm, ret_ty.clone())
+    let a0ty = arg_types.get_cloned(0) ?? bd.types.LogicalType.Null
+    let _ = a0ty
+    match nm {
+        "json_extract" => w5_extract_dispatch(args, 0, allow_multi)?,
+        "json_extract_path" => w5_extract_dispatch(args, 0, allow_multi)?,
+        "json_extract_string" => w5_extract_dispatch(args, 1, allow_multi)?,
+        "json_extract_path_text" => w5_extract_dispatch(args, 1, allow_multi)?,
+        "json_value" => w5_extract_dispatch(args, 2, allow_multi)?,
+        "json_type" => w5_meta_dispatch(args, 0, allow_multi)?,
+        "json_keys" => w5_meta_dispatch(args, 1, allow_multi)?,
+        "json_array_length" => w5_meta_dispatch(args, 2, allow_multi)?,
+        "json_exists" => w5_meta_dispatch(args, 3, allow_multi)?,
+        "json_valid" => {
+            let s = w5_arg_jsonish(args[0].clone())
+            let ok = match try w5_parse_text(s.clone(), .InvalidInput) {
+                .Ok(_) => true,
+                .Err(e) => {
+                    if w5_is_depth_err(e) {
+                        bd.types.json_error_pos(s.clone()) is .None
+                    } else {
+                        false
+                    }
+                }
+            }
+            .Bool(ok)
+        }
+        "json" => {
+            let s = w5_arg_jsonish(args[0].clone())
+            match try w5_parse_text(s.clone(), .InvalidInput) {
+                .Ok(j) => .Text(w5_ser(j)),
+                .Err(e) => {
+                    if !w5_is_depth_err(e) { fail e }
+                    .Text(w5_deep_canon(s, .InvalidInput)?)
+                }
+            }
+        }
+        "json_pretty" => {
+            let s = w5_arg_jsonish(args[0].clone())
+            match try w5_parse_text(s.clone(), .Conversion) {
+                .Ok(j) => .Text(w5_ser_pretty(j, 0)),
+                .Err(e) => {
+                    if !w5_is_depth_err(e) { fail e }
+                    .Text(w5_deep_pretty(s, .Conversion)?)
+                }
+            }
+        }
+        "json_normalize" => {
+            let j = w5_parse_text(w5_arg_jsonish(args[0].clone()), .Conversion)?
+            .Text(w5_ser_sorted(j))
+        }
+        "json_strip_nulls" => {
+            let j = w5_parse_text(w5_arg_jsonish(args[0].clone()), .Conversion)?
+            .Text(w5_ser(w5_strip_nulls(j)))
+        }
+        "json_structure" => {
+            let j = w5_parse_text(w5_arg_jsonish(args[0].clone()), .InvalidInput)?
+            .Text(w5_st_ser(w5_st_of(j)))
+        }
+        "json_contains" => {
+            let h = w5_parse_text(w5_arg_jsonish(args[0].clone()), .InvalidInput)?
+            let n = w5_parse_text(w5_arg_jsonish(args[1].clone()), .InvalidInput)?
+            .Bool(w5_contains(h, n))
+        }
+        "json_merge_patch" => {
+            match w5_merge_fold(args, true)? {
+                .Some(j) => .Text(w5_ser(j)),
+                .None => .Null
+            }
+        }
+        "json_deep_merge" => {
+            match w5_merge_fold(args, false)? {
+                .Some(j) => .Text(w5_ser(j)),
+                .None => .Null
+            }
+        }
+        "json_merge_patch_diff" => {
+            let bv = vget(args.clone(), 1)
+            if bv is .Null { return .Null }
+            let av = vget(args.clone(), 0)
+            let a = if av is .Null { W5J.W5JNull } else { w5_parse_text(w5_arg_jsonish(av), .Conversion)? }
+            let b = w5_parse_text(w5_arg_jsonish(bv), .Conversion)?
+            .Text(w5_ser(w5_mpdiff_doc(a, b)))
+        }
+        "json_insert" | "json_replace" | "json_set" | "json_remove" => {
+            let root = w5_parse_text(w5_arg_jsonish(args[0].clone()), .Conversion)?
+            let pathstr = w5_arg_jsonish(args[1].clone())
+            let parsed = w5_path_parse(pathstr)?
+            if parsed.multi {
+                fail bd.types.DbError.new(.InvalidInput, "JSON path wildcards are not supported in JSON modification functions")
+            }
+            let steps = parsed.steps
+            let mode: i64 = if nm == "json_insert" { 0 } else if nm == "json_replace" { 1 } else if nm == "json_set" { 2 } else { 3 }
+            if nm == "json_remove" && steps.len() == 0 { return .Null }
+            let val = if nm == "json_remove" {
+                W5J.W5JNull
+            } else {
+                let vty = arg_types.get_cloned(2) ?? bd.types.LogicalType.Null
+                if vty is .Json || vty is .Varchar || vty is .Null {
+                    w5_parse_text(w5_arg_jsonish(args[2].clone()), .Conversion)?
+                } else {
+                    w5_parse_text(w5_val_json(args[2].clone(), vty.clone()), .Conversion)?
+                }
+            }
+            let out = w5_mod(root, steps, 0, val, mode)
+            .Text(w5_ser(out))
+        }
+        "json_array" => {
+            let out = "["
+            for i in 0..args.len() {
+                if i > 0 { out.push(",") }
+                let ty = arg_types.get_cloned(i) ?? bd.types.LogicalType.Null
+                out.push(w5_val_json(args[i].clone(), ty))
+            }
+            out.push("]")
+            .Text(out)
+        }
+        "json_object" => {
+            let out = "{"
+            let i: u64 = 0
+            while i + 1 < args.len() {
+                if i > 0 { out.push(",") }
+                let kv = args[i].clone()
+                if kv is .Null {
+                    fail bd.types.DbError.new(.InvalidInput, "JSON key cannot be NULL")
+                }
+                out.push(w5_esc(text_of(kv)))
+                out.push(":")
+                let ty = arg_types.get_cloned(i + 1) ?? bd.types.LogicalType.Null
+                out.push(w5_val_json(args[i + 1].clone(), ty))
+                i += 2
+            }
+            out.push("}")
+            .Text(out)
+        }
+        "json_quote" => {
+            let v = args[0].clone()
+            let ty = a0ty
+            if ty is .Json {
+                let j = w5_parse_text(w5_arg_jsonish(v), .Conversion)?
+                .Text(w5_ser(j))
+            } else if ty is .Varchar || ty is .Uuid || ty is .Bit || ty is .Null {
+                .Text(w5_esc(text_of(v)))
+            } else {
+                .Text(w5_val_json(v, ty))
+            }
+        }
+        "to_json" => {
+            let v = args[0].clone()
+            if a0ty is .Json {
+                let j = w5_parse_text(w5_arg_jsonish(v), .Conversion)?
+                .Text(w5_ser(j))
+            } else {
+                .Text(w5_val_json(v, a0ty))
+            }
+        }
+        "array_to_json" => {
+            let v = args[0].clone()
+            .Text(w5_val_json(v, a0ty))
+        }
+        "row_to_json" => {
+            let v = args[0].clone()
+            .Text(w5_val_json(v, a0ty))
+        }
+        "json_copy_strftime_if_date" => {
+            if a0ty is .Date {
+                // NULL input or NULL format -> SQL NULL; non-DATE passes through
+                if args[0] is .Null || args[1] is .Null { return .Null }
+                .Text(strftime_impl(args[0].clone(), a0ty, text_arg(args.clone(), 1))?)
+            } else {
+                args[0].clone()
+            }
+        }
+        "json_copy_strftime_if_timestamp" => {
+            if a0ty is .Date || a0ty is .Timestamp || a0ty is .TimestampS || a0ty is .TimestampMs
+                || a0ty is .TimestampNs || a0ty is .TimestampTz || a0ty is .TimestampTzNs {
+                if args[0] is .Null || args[1] is .Null { return .Null }
+                .Text(strftime_impl(args[0].clone(), a0ty, text_arg(args.clone(), 1))?)
+            } else {
+                args[0].clone()
+            }
+        }
+        _ => fail bd.types.DbError.new(.Catalog, "Scalar Function with name \"$nm\" does not exist!")
+    }
 }
