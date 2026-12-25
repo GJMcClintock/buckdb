@@ -40,6 +40,62 @@ Implemented in `cli/` against the DuckDB **2.0.1** native CLI (`duckdb -no-agent
 - `column`: minimum/negative widths, header + `-` rule, two-space gutters, CJK display width 2.
 - `quote`, `tcl`, `html`, `trash`: `quote`/`tcl` best-effort; `html` emits `<th>` only when headers are on (otherwise `td` rows only); `trash` suppresses output.
 
+## SQL statement grammar (P2/P8 parser slice, DuckDB 2.0.1)
+
+Parser + AST only (`parser/ast.blood`, `parser/parse_stmt.blood`) with statement rendering
+(`planner/render.blood: render_stmt`); binder/exec dispatch for the new nodes is still a
+handoff (`planner/bind.blood` `plan_stmt_raw` has no Set/Reset/Describe arm and only
+Tables/Databases/Schemas Show targets; `Set LOCAL`/`Reset LOCAL`/`SET GLOBAL schema` are
+oracle parse-OK/bind-error forms, not rejected by the parser).
+
+Probed against 2.0.1 (`extract_statements` + execution):
+
+- `SET [SESSION|GLOBAL|LOCAL] name =|TO value` — requires `=` or `TO` and exactly one value
+  (`SET threads 4` is a syntax error near `4`; `SET threads = 4, 5` is Parser Error
+  `SET can only contain a single value`); a single trailing comma is accepted (`SET threads = 4,`,
+  `SET VARIABLE x = 1,`). Bare `SET variable = 1` / `SET VARIABLE = 1` / `SET variable TO 1` is the
+  ordinary setting named `variable`, not `SET VARIABLE`. Names are words or quoted identifiers;
+  reserved keywords are rejected unless quoted (`SET all = 1` errors near `all`, while
+  `SET RESET = 1` and `SET tables = 1` are accepted). Scope is stored lowercased.
+- `SET VARIABLE name =|TO expr` — no scope prefix (`SET SESSION VARIABLE x = 1` errors near
+  `x`); name must be a word or quoted identifier (`'x'` is rejected, reserved words error unless
+  quoted). `SET VARIABLE` and `SET VARIABLE x` are syntax errors.
+- `SET schema 'name'` — string literal only (`main`/`"main"`/`1` rejected); with `=`/`TO`
+  (`SET schema = main`) it is the ordinary `schema` setting. `SET [scope] TIME ZONE` takes no `=`
+  (`SET time zone = 'UTC'` errors near `=`) and accepts only DuckDB literal forms: string literal
+  (`'UTC'`), numeric literal (`1`, `1.5`), keyword `LOCAL`/`DEFAULT`, bare/quoted identifier
+  (`UTC`, `"UTC"`), or `INTERVAL '...'` literal. Expressions (`-1`, `+1`, `TRUE`, `'a' || 'b'`,
+  `(1+2)`, `DATE '...'`, `TIME '...'`, `CAST(...)`) are Parser Errors near the offending token.
+  `SET schema 'x'`, `SET TIME ZONE`, `SET VARIABLE`, `SET GLOBAL` missing pieces all error.
+- `RESET [SESSION|GLOBAL|LOCAL] name`; `RESET ALL` is Parser Error
+  `syntax error at or near "ALL"`; `RESET VARIABLE name` clears a variable (no scope, and
+  `RESET VARIABLE` alone is the unknown setting `variable`; reserved names error unless quoted,
+  e.g. `RESET VARIABLE all` near `all`); `RESET TIME ZONE`/`RESET SCHEMA`
+  parse as setting resets (`timezone`/`schema`).
+- `SHOW name` (dotted qualified names accepted: `SHOW main.t`, `SHOW memory.main.t`, quoted
+  schema/table; setting or table column-describe fallback in the binder; reserved keywords error
+  unless quoted, so `SHOW LIKE` is a Parser Error near `LIKE`),
+  `SHOW ALL`/bare `SHOW` (catalog objects, same contract as `SHOW ALL TABLES`),
+  `SHOW ALL TABLES`, `SHOW TABLES [FROM schema]` (dotted FROM name accepted),
+  `SHOW TABLE name [ORDER BY ... LIMIT ... OFFSET ... FETCH FIRST ...]` (query tail is valid),
+  `SHOW DATABASES`, `SHOW SCHEMAS`, `SHOW VARIABLES`. Oracle rejects `SHOW TABLES IN db`,
+  `SHOW DATABASE LIST`, `SHOW ALL TABLES FROM db`, `SHOW CREATE TABLE t`, and trailing tokens.
+- `DESCRIBE`/`DESC`: `DESCRIBE TABLE name [ORDER BY ... LIMIT ... OFFSET ...]`,
+  `DESCRIBE name`, `DESCRIBE SELECT/WITH/VALUES/(query)/FROM ...`, and SHOW synonyms
+  `DESCRIBE [ALL [TABLES]|TABLES [FROM x]|DATABASES|SCHEMAS|VARIABLES]` (parsed as `Stmt.Show`;
+  bare `DESCRIBE` = `SHOW ALL`). Bare `DESCRIBE t` with a complete ORDER BY/LIMIT/OFFSET/FETCH
+  clause (`ORDER BY a`, `LIMIT 1`, `OFFSET 1`, `FETCH FIRST 1 ROWS ONLY`) is Parser Error
+  `DESCRIBE with ORDER BY not allowed - wrap the statement in a subquery instead`; incomplete
+  tails (`ORDER`, `ORDER BY`, `LIMIT`, `FETCH`, `OFFSET`, `FETCH FIRST 1 ROWS`) are generic syntax
+  errors at/near the token (also for `DESCRIBE TABLE t`). Reserved names error unless quoted.
+  `DESCRIBE TABLE t ORDER BY a` is accepted and binds the key against table `t` in the oracle.
+- `CREATE [OR REPLACE] [TEMP|TEMPORARY] [SECURE] [RECURSIVE] VIEW [IF NOT EXISTS] name [(cols)] AS query`
+  — oracle token order is `CREATE RECURSIVE VIEW`; `CREATE VIEW RECURSIVE ...` is a syntax error
+  near the view name; `CREATE RECURSIVE VIEW v AS ...` is Parser Error
+  `CREATE RECURSIVE VIEW requires a column list`; `CREATE RECURSIVE SECURE VIEW` / `CREATE
+  RECURSIVE TEMP VIEW` are rejected, `TEMP SECURE RECURSIVE` is accepted.
+- Known parser gap outside this slice: `SUMMARIZE` / `DESCRIBE SUMMARIZE ...` is not parsed yet.
+
 ## Compatibility / deliberate limits
 
 - Legacy `--csv` keeps the earlier RFC4180 output (LF, empty NULL, ASCII-only quoting) and is unaffected; legacy `-c SQL` and positional SQL keep the earlier `format_box` output byte-for-byte, which counts non-ASCII values by Unicode codepoint (width 1, e.g. `汉` renders a 3-dash cell `┌───┐`), not the CJK display width 2 used by the dot-state output modes; the TTY REPL prompt `D ` keeps working.

@@ -342,11 +342,10 @@ eagerly, so an outer LIMIT over an unbounded recursive CTE does not short-circui
 (shortcut: eager recursive working table, add demand-driven iteration if outer LIMIT
 over non-terminating recursion becomes required).
 
-`CREATE RECURSIVE VIEW` binder support is present (stores an equivalent `WITH
+`CREATE RECURSIVE VIEW` is accepted in oracle token order (`CREATE [OR REPLACE]
+RECURSIVE VIEW rv(a) AS ...`); binder support stores an equivalent `WITH
 RECURSIVE "<name>" (<cols>) AS (<body>) SELECT <cols> FROM "<name>"` view SQL for
-lazy rebinding). Parser note: the current parser accepts `CREATE VIEW RECURSIVE name`
-(non-oracle syntax); it does not yet accept oracle's `CREATE RECURSIVE VIEW` token
-order (P2 ST-26 parser-lane file, outside P7-C owned files).
+lazy rebinding.
 
 ### 4.4 Transactions + DML CTE atomicity (P7-08/09)
 
@@ -411,8 +410,12 @@ item. F/G/H can interleave with P3 as long as `exec` arm boundaries are respecte
 
 ## 6. Unverified / open items
 
-1. **MERGE multiple-match behavior** (same target row matching >1 source row): not
-   probed; DuckDB may error. Probe before implementing P7-03.
+1. **MERGE multiple-match behavior** (same target row matching >1 source row):
+   resolved by probes — 2.0.1 does not error; Count counts every target×source pair,
+   UPDATE/INSERT RETURNING emit per pair, matched DELETE RETURNING collapses duplicate
+   pairs to one row per (target row, fired DELETE clause), and multi-target
+   duplicate-source UPDATE final rows are internal-order-dependent (declared residual in
+   §8.5; bloodduck keeps the first source match).
 2. **UPDATE FROM first-match** (§2.1.11): probes with both source insertion orders stored
    the first inserted matching source row; goldens cover both orders (still avoid relying
    on arbitrary join order beyond these deterministic inputs). Count row = joined matches.
@@ -595,13 +598,11 @@ outside the slice-owned list but required for full `blood check`). Unit tests ad
 `planner/planner_tests.blood` and `exec/exec_tests.blood`; 53 oracle-valid `p7_rec_*`
 goldens added to `tests/cases_p7.py` (39 result cases + 14 error cases).
 
-Known gap / deferred: `CREATE RECURSIVE VIEW` parser token order is still the P2
-parser-lane's `CREATE VIEW RECURSIVE` syntax; binder/exec support is implemented and
-tested via that current syntax plus hand-checked wrapper SQL, and works unchanged once
-P2 accepts oracle token order (a recursive-view oracle golden cannot land from P7-C
-files alone). SEARCH/CYCLE and outer-LIMIT lazy streaming deferred as above. Forward
-references in an unused earlier CTE fail eagerly at bind time (oracle is lazy and only
-errors when the forward-referencing CTE is actually used).
+Known gap / deferred: SEARCH/CYCLE and outer-LIMIT lazy streaming deferred as above.
+Forward references in an unused earlier CTE fail eagerly at bind time (oracle is lazy
+and only errors when the forward-referencing CTE is actually used). `CREATE RECURSIVE
+VIEW` uses oracle token order (`CREATE [OR REPLACE] RECURSIVE VIEW rv(a) AS ...`);
+recursive-view unit tests and binder/exec support cover that syntax.
 
 Isolated snapshot validation (`HEAD a155457` + owned files + `tests/fixtures/out.csv` +
 the mechanical `bux_backend/backend.blood` renderer arms; sibling cli/storage/gen/Git
@@ -622,3 +623,234 @@ worktree edits excluded):
   probe queries (`n+1` with no predicate; self-join `a.n<3`; EXISTS self-subquery;
   outer-LIMIT over IN self-subquery) are not count-terminating in bloodduck: the first
   three also run forever in 2.0.1, the last exposes the documented eager outer-LIMIT gap.
+
+### 8.5 Slice F: MERGE execution (P7-03)
+
+Status: **landed** in `planner/plan.blood` (`MergeKind`, `MergeClause`,
+`Statement.Merge`), `planner/bind.blood` (`bind_merge`), `exec/exec.blood`
+(`run_merge`, `merge_insert_vals*`), planner/exec unit tests and `tests/cases_p7.py`.
+Parser `Stmt.Merge`/`MergeClause` and `parse_merge` were already present at HEAD.
+
+Oracle probe matrix (DuckDB 2.0.1, scripts `/home/garrett/.hermes/cache/scratch/
+probe_merge{,2,3,4}.py` plus `probe_merge_extra{,2,3}.py`, outputs
+`probe_merge*_out.txt`):
+
+| Probe | 2.0.1 behavior |
+|---|---|
+| Matched / unmatched clauses | `WHEN MATCHED [AND cond] THEN UPDATE SET .../DELETE/INSERT`; `WHEN NOT MATCHED [BY TARGET] [AND cond] THEN ...` (INSERT only; UPDATE/DELETE parser error `WHEN NOT MATCHED (BY TARGET) cannot be combined with UPDATE or DELETE actions - as there is no corresponding row in the target to update or delete.`); `WHEN NOT MATCHED BY SOURCE [AND cond] THEN UPDATE/DELETE/INSERT` |
+| Clause priority | Per joined row, clauses evaluated in written order, first true condition fires; conditions may be FALSE/NULL (skip) or non-boolean casts (`AND 1` true, `AND 0` false, `ON 1` true, `ON NULL` false) |
+| Duplicate unconditional clauses | Parser Error `Unconditional WHEN MATCHED clause was already defined - any following WHEN MATCHED clause would be unreachable` (same wording for `WHEN NOT MATCHED` and `WHEN NOT MATCHED BY SOURCE`); conditional clauses before are fine; any clause after an unconditional one errors |
+| Scopes | ON and matched clauses see target + source (`t.a`, `s.b`, unqualified unique cols; ambiguous unqualified is Binder Error `Ambiguous reference to column name "a"`); NOT MATCHED (BY TARGET) condition/INSERT VALUES see source only (`Referenced table "t" not found!`); NOT MATCHED BY SOURCE condition/UPDATE/INSERT see target only (`Referenced table "s" not found!`); RETURNING sees target alias/name only plus `merge_action` |
+| Aliasing | `MERGE INTO t AS tt USING s AS ss` / without AS; alias replaces original name in every scope and diagnostics; qualified `SET` LHS is Parser Error `Qualified column names in UPDATE .. SET not supported` |
+| USING shapes | table, view, derived table (alias required for unqualified refs), `(VALUES ...) s(x,y)`, JOIN, same table with alias; `WITH ... MERGE` and `USING` table CTE work in 2.0.1 but `WITH` prefix is a parser AST gap here |
+| INSERT forms | `INSERT [(cols)] VALUES (...)` (one row only; multiple rows parser error), column subset leaves omitted cols NULL, `DEFAULT` cell → NULL; bare `INSERT` inserts the source row positionally, including on `WHEN MATCHED`; bare `INSERT` on `WHEN NOT MATCHED BY SOURCE` is rejected by 2.0.1 because it expands the USING source columns outside the clause scope (source width == target width: Binder Error `Referenced table "memory.main.s" not found!`, or the source alias e.g. `"ss"`; source width != target width: width error first) — explicit `INSERT VALUES (...)` by source remains valid; width errors `Column name/value mismatch for insert on "t": expected N columns but M values were supplied` (with cols) / `table "t" has W columns but M values were supplied` (without) |
+| UPDATE forms | SET expressions evaluate against old target row + source; tuple SET incl. single-value broadcast; `SET DEFAULT` → NULL; duplicate SET column Binder Error; unknown SET column uses UPDATE wording (`Referenced update column z not found in table!`) |
+| ON NULL | `t.a = s.a` does not match NULL keys; `IS NOT DISTINCT FROM` matches NULL keys; NULL source row can be inserted as NULL target row |
+| Empty inputs | empty source runs BY SOURCE clauses over every target row; empty target inserts every source row; both empty → Count 0; no RETURNING → `Count` BIGINT = number of fired clause actions |
+| Duplicate source matches | **No error** in 2.0.1 (no "Merge error"); Count counts every fired target×source pair; matched UPDATE and INSERT RETURNING emit one row per pair; matched DELETE RETURNING collapses to one row per (target row, fired DELETE clause), e.g. 1 target × 2 source DELETE RETURNING = 1 row while Count = 2, 2 targets = 2 rows while Count = 4; two distinct DELETE clauses each fire = 2 rows; any DELETE removes the row; repeated inserts append per pair. Final row for duplicate-source single-clause UPDATE: a single target row keeps the first source match (stable: 1t×2s/3s → 10); with multiple target rows 2.0.1's final row is internal-order-dependent (2t×2s and 3t×2s → last source 20; 2t×3s and 2t×4s → first source 10; 3t×3s → last 30; reversing source insert order flips 2t×2s to 10) — bloodduck deterministically keeps the first source match, a declared residual (see Design) |
+| Key columns | PK/UNIQUE updates validate against final rows (key swaps succeed); conflicts use `Constraint Error: Duplicate key "a: 2" violates primary key constraint.` / `... unique constraint.`; multiple new/same-key rows use `PRIMARY KEY or UNIQUE constraint violation: duplicate key "5"`; composite formatting `"a: 1, b: 2"` |
+| RETURNING | `RETURNING *`, `RETURNING merge_action, *`, `merge_action` is VARCHAR (`UPDATE`/`INSERT`/`DELETE`), usable in expressions/aliases; DELETE returns old target row, UPDATE/INSERT new row; zero actions returns schema with 0 rows; failed expression rolls back (atomic); source columns rejected. Multiplicity: UPDATE/INSERT one row per fired action pair; matched DELETE one row per (target row, fired DELETE clause); BY SOURCE actions one row per target row |
+| Errors | target view `Can only merge into base tables!`; missing target/source `Table with name ... does not exist!`; unknown INSERT col `Table "t" does not have a column with name "z"`; RETURNING unknown col reference error; `WHEN NOT MATCHED` target ref, `BY SOURCE` source ref errors as above |
+
+Design taken:
+- `Statement.Merge { table, source, on, clauses, returning }`; `MergeClause` carries
+  matched/by_source/kind, condition, assignments (target column + bound expr) and
+  `insert_exprs` (one expression per target column, target order, defaults filled).
+  Expressions are bound in the local scope of their clause class: matched =
+  target++source (source offset = target width), by-source = target only, by-target =
+  source only. RETURNING is bound against target scope plus a synthetic `merge_action`
+  VARCHAR column at index target_width (so star expansion still yields target columns
+  only, and `merge_action` works in arbitrary expressions).
+- `run_merge`: nested target×source join using `eval_join_cond` (same pattern as
+  UPDATE FROM/DELETE USING; `shortcut: nested loop MERGE join, use hash join if large
+  source tables demand it`), evaluates clauses in order per pair, increments the
+  per-pair action count for every fired clause, and collects RETURNING rows: one per
+  fired UPDATE/INSERT action pair, one per (target row, fired DELETE clause) because
+  2.0.1 collapses duplicate matched DELETE pairs, and one per target row for BY SOURCE
+  actions. Applies matched updates/deletes/inserts and by-source actions, then by-target
+  inserts for source-only rows. Final state: any delete removes the target row; among
+  multiple matched updates the highest clause index wins, ties keep the first source
+  match. Declared residual: 2.0.1's final row for duplicate-source matched UPDATE with
+  multiple target rows is internal-order-dependent (2t×2s/3t×2s → last source,
+  2t×3s/2t×4s → first source, 3t×3s → last; reversing source insert order changes the
+  result), while bloodduck deterministically keeps the first source match. Goldens
+  cover only the stable single-target-row first-match case and avoid asserting that
+  ambiguous multi-target final state. Key validation reuses `check_table_keys` on final
+  rows with `is_new`/`modified` flags; RETURNING evaluates before commit so a failing
+  expression leaves the table unchanged.
+- Parser gaps left as-is (parser not owned by slice F, honest deferral):
+  `MERGE ... INSERT DEFAULT VALUES` is parsed as leftover tokens (2.0.1 accepts it;
+  `INSERT VALUES (DEFAULT, ...)` works); `WITH ... MERGE` has no CTE slot in
+  `Stmt.Merge` (2.0.1 accepts); `WHEN MATCHED THEN INSERT` and bare `INSERT` are
+  accepted and implemented for matched/not-matched clauses, while bare `INSERT` on
+  `WHEN NOT MATCHED BY SOURCE` is rejected at bind time with 2.0.1's `Referenced table
+  "memory.main.s" not found!` (source alias or width-error wording as probed); explicit
+  `INSERT VALUES (...)` by source remains supported. Unknown source column wording
+  differs slightly (`Referenced column "z" not found in FROM clause!` vs 2.0.1
+  `Table "s" does not have a column named "z"`). `INSERT DEFAULT VALUES` / CTE MERGE
+  remain parser-lane follow-ups.
+
+Gates (isolated snapshot `HEAD fb38a25` + owned files `planner/{plan,bind,
+planner_tests}.blood`, `exec/{exec,exec_tests}.blood`, `tests/cases_p7.py`,
+`docs/p7-dml-sql-design.md`, `tests/fixtures/out.csv`, plus the parser-lane
+`parser/*` oracle `CREATE RECURSIVE VIEW` token-order edit required by the updated
+recursive-view tests; other sibling cli/render/storage/types/gen/.git/.blood edits
+excluded):
+- `blood check` → ok
+- `blood test parser` → 140/140 passed (with parser-lane worktree edit; HEAD parser 137/137)
+- `blood test planner` → 79/79 passed
+- `blood test exec` → 89/89 passed
+- `blood build cli -o bloodduck-bin` → ok
+- `python3 tests/parity.py` → 139 cases, exit 0 (138 passed + 1 known 2.0.1 XFAIL)
+- `python3 tests/parity_v02.py --check-duckdb` → 1775/1775 cases valid on 2.0.1
+- `python3 tests/parity_v02.py` → 1775/1775 passed, exit 0 (109 `p7_merge_*` cases;
+  6 new goldens for DELETE RETURNING multiplicity and BY SOURCE bare INSERT rejection)
+- `python3 tests/robustness.py` → 270/270 checks passed
+- Hostile MERGE sweep (97 malformed/edge queries against snapshot binary) → 97/97
+  clean, 0 traps/timeouts/crashes
+
+### 8.6 Parser-only slice #2: MERGE DEFAULT VALUES, WITH ... MERGE, DML CTE bodies
+
+Status: parser slice #2 in `parser/{ast,parse_query,parse_stmt,parser_tests}.blood`,
+`planner/{render,render_tests}.blood`, plus the review fixes below in
+`parser/parse_stmt.blood`, `parser/parser_tests.blood`, `planner/bind.blood`,
+`planner/planner_tests.blood`, `tests/cases_p7.py` and this doc (no plan/exec edits).
+
+AST additions:
+- `Stmt.With { ctes: Vec<Cte>, recursive: bool, stmt: Box<Stmt> }` — wrapper for
+  `WITH ... INSERT/UPDATE/DELETE/MERGE` and for top-level `WITH ... SELECT`
+  statements containing a DML CTE body. `plan_stmt` falls into its generic
+  `_ => NotImplemented` arm (handoff below). Plain `WITH ... SELECT` without DML
+  bodies still parses to `Stmt.Query(q)` with `q.ctes` unchanged.
+- `Cte.dml: Option<Box<Stmt>> = .None` — DML CTE body (`INSERT`/`UPDATE`/`DELETE`/
+  `COPY TO`). Existing `Cte.query` is kept as an empty placeholder when `dml` is
+  `Some` so HEAD's binder still compiles; new binders must check `ct.dml` first.
+- `MergeClause.default_values: bool = false` — `WHEN ... THEN INSERT DEFAULT VALUES`.
+
+Oracle probes (DuckDB 2.0.1, `/home/garrett/.hermes/cache/scratch/probe_p7_parser2.py`
+and `probe_p7_parser2b.py`):
+
+| Probe | 2.0.1 behavior |
+|---|---|
+| `MERGE ... WHEN [NOT MATCHED [BY TARGET|BY SOURCE] / MATCHED] THEN INSERT DEFAULT VALUES` | Accepted in every clause class and with `AND cond`; inserts target column defaults (no defaults → NULL), **not** the USING source row; `INSERT (a) DEFAULT VALUES` is Parser Error near `DEFAULT`; trailing `VALUES`/`SELECT` after `DEFAULT VALUES` is Parser Error near that keyword |
+| `WITH ... MERGE` | Accepted incl. unused CTE, `WITH RECURSIVE`, DML CTE bodies, and `USING` a CTE / CTE-derived subquery; `WITH ... MERGE` missing `USING` is Parser Error near `ON` |
+| `WITH ... INSERT/UPDATE/DELETE` | Accepted: `INSERT ... SELECT`, `INSERT ... VALUES`, `INSERT ... DEFAULT VALUES`, `BY NAME`, `RETURNING`; `UPDATE` with CTE in `FROM` or subquery; `DELETE` with CTE in `USING` or subquery; unused CTEs allowed; `WITH RECURSIVE` prefix works for all three |
+| DML CTE bodies | `WITH d AS (DELETE/INSERT/UPDATE ... [RETURNING ...]) SELECT ...` (RETURNING optional, column lists/materialization hints accepted); CTE body `COPY ... TO` accepted; two DML CTEs in one WITH accepted; DML CTE inside a subquery → Binder Error `WITH clause containing a data-modifying statement must be at the top level`; nested `WITH ... DELETE` as a CTE body accepted; DML CTE in `CREATE VIEW` → Binder Error `DML statements (INSERT/UPDATE/DELETE) are not allowed as CTE bodies inside a VIEW` (nesting it one level deeper inside a view query gives the top-level wording on both) |
+| `WITH ... COPY` | Every form (`COPY t TO`, `COPY t FROM`, `COPY (query) TO/FROM`, `WITH RECURSIVE ... COPY`, DML-CTE prefix ... COPY) → Parser Error `syntax error at or near "COPY"`; `WITH c AS (COPY t TO ...) SELECT` (COPY as a CTE body) remains accepted |
+| CTE body SHOW/DESCRIBE/SUMMARIZE | 2.0.1 accepts `WITH c AS (SHOW TABLES) SELECT ...`, `WITH c AS (DESCRIBE t) SELECT ...` / `DESC` / `DESCRIBE TABLE`, and `WITH c AS (SUMMARIZE t) SELECT ...` (usable via `SELECT * FROM c`, also inside a subquery); `WITH c AS (PRAGMA ...) SELECT` → Parser Error `A CTE body must be a SELECT, INSERT, UPDATE, DELETE, or COPY TO statement` |
+| CTE/prefix invalid wording | `WITH c AS (MERGE/CREATE/SET ...) SELECT` → Parser Error `A CTE body must be a SELECT, INSERT, UPDATE, DELETE, or COPY TO statement`; `WITH RECURSIVE d AS (DELETE ...)` → Parser Error `Recursive CTEs with DML statements are not supported`; `WITH c AS (COPY t FROM ...)` → Parser Error `COPY FROM cannot be used as a CTE body`; `WITH c AS (...) CREATE/SET/EXPLAIN/TRUNCATE` → Parser Error near the keyword (`near 'create'`, etc.) |
+
+Parser implementation notes:
+- `parse_cte_prefix` is shared by `parse_query` (`allow_dml = false`; a DML body
+  raises the top-level Binder error after parsing the body) and `parse_with_stmt`
+  (`allow_dml = true`). `parse_with_stmt` dispatches INSERT/UPDATE/DELETE/MERGE
+  to the existing statement parsers and wraps them in `Stmt.With`; SELECT/VALUES/
+  parenthesized queries remain `Stmt.Query` unless a CTE body is DML (then wrapped,
+  with the inner query's `ctes` cleared so rendering emits the prefix once). `COPY`
+  after the prefix is not dispatched: it falls through to the generic syntax error
+  near `copy` (matching 2.0.1, which rejects all `WITH ... COPY` forms).
+- `parse_merge` accepts `INSERT DEFAULT VALUES` after `INSERT` (no column list) and
+  records `default_values`; bare `INSERT`, `INSERT VALUES`, and `INSERT (cols) VALUES`
+  remain distinct. Render canonicalizes `BY TARGET` to `NOT MATCHED`.
+- Renderer: `render_stmt` now supports INSERT/INSERT-SELECT/UPDATE/DELETE/MERGE/COPY/
+  WITH and reuses `render_ctes` (which renders `ct.dml` when present);
+  `render_tests.blood` covers all new round-trips.
+- Residual: 2.0.1 accepts `TRUNCATE t` / `PIVOT t ...` as CTE bodies (probed), and
+  `WITH c AS (FROM t SELECT ...)` / `TABLE t` query bodies; our CTE body parser
+  rejects TRUNCATE/PIVOT with the CTE-body Parser error and does not add FROM-first/
+  TABLE CTE-body support (honest deferral, not P7-09 forms). Backlog: 2.0.1 also
+  accepts `SHOW TABLES` / `DESCRIBE t` / `DESC` / `DESCRIBE TABLE` / `SUMMARIZE t`
+  as CTE bodies; our parser still rejects them (`is_cte_body_unsupported` for
+  SHOW/DESCRIBE/DESC, syntax error for SUMMARIZE) — allow them when the binder/exec
+  can evaluate those statements as CTE relations.
+
+Binder handoff list (slice #2 originally left bind untouched; items 1–2 remain open, 3–4 handled by the review fixes below):
+1. `plan_stmt` must handle `Stmt.With { ctes, recursive, stmt }`: bind the CTE prefix
+   (including `Cte.dml` as materialized RETURNING relations per P7-09) and bind the
+   inner DML statement with CTE visibility (`INSERT ... SELECT FROM c`, `UPDATE ... FROM c`,
+   `DELETE ... USING c`, `MERGE ... USING c`). Currently hits the generic
+   `this statement is not implemented yet` NotImplemented.
+2. `bind_ctes`/`bind_one_cte` must check `ct.dml` before `ct.query`; `ct.query` is a
+   placeholder when `dml` is `Some`. Execute DML CTE bodies (COPY body may raise
+   NotImplemented) and cache RETURNING rows as the CTE relation.
+3. **Done in review fixes:** `bind_merge` honors `MergeClause.default_values` by
+   keeping `default_plan_expr` per target column for matched, not-matched (by target),
+   and not-matched-by-source `INSERT` clauses without evaluating the USING source row.
+   `INSERT (a) DEFAULT VALUES` is already a parser error.
+4. **Corrected:** the DML-CTE-outside-top-level error is parse-time `.Binder` (matches
+   2.0.1 text). `CREATE VIEW ... AS WITH d AS (DELETE/INSERT/UPDATE ...) SELECT ...`
+   is ALSO rejected at parse time (via `parse_query`, `allow_dml = false`) and raises
+   the same top-level wording `WITH clause containing a data-modifying statement must
+   be at the top level`; 2.0.1 instead reports `DML statements (INSERT/UPDATE/DELETE)
+   are not allowed as CTE bodies inside a VIEW` (and `COPY statements are not allowed
+   as CTE bodies inside a VIEW` for a COPY body). A DML CTE nested one level deeper in
+   a view query gets the top-level wording on both engines. This same-wording gap is
+   declared, not binder-owned; the binder never sees the statement.
+
+Gates (isolated snapshot `HEAD b1eb306` + owned parser files, `planner/render.blood`,
+`planner/render_tests.blood`, this doc, `tests/fixtures/out.csv`; sibling
+`planner/{bind,plan,planner_tests}.blood`, `exec/*`, `tests/cases_p7.py`, `storage/*`,
+`types/secrets*`, `gen/MANIFEST`, `.git`, `.blood` excluded):
+- `blood check` → ok
+- `blood test parser` → 143/143 passed (3 new parser tests)
+- `blood test planner` → 81/82 passed (1 stale HEAD test `p7 recursive cte bind`
+  still calls the pre-slice-1 `create view recursive` syntax; the worktree
+  `planner/planner_tests.blood` has the paired oracle-syntax update and passes 83/83)
+- `blood build cli -o bloodduck-bin` → ok
+- `python3 tests/parity.py` → 138/139 passed + 1 known XFAIL, exit 0
+- `python3 tests/parity_v02.py --check-duckdb` → 1666/1666 cases valid on 2.0.1
+- `python3 tests/parity_v02.py` → 1666/1666 passed, exit 0
+- `python3 tests/robustness.py` → 270/270 checks passed
+
+#### Slice #2 review fixes (combined-commit gate)
+
+Oracle probes (`/home/garrett/.hermes/cache/scratch/probe_merge_defaults.py`,
+`probe_slice2_misc.py`, DuckDB 2.0.1):
+- `MERGE ... INSERT DEFAULT VALUES` is accepted in every clause class (`WHEN MATCHED`,
+  `WHEN NOT MATCHED [BY TARGET]`, `WHEN NOT MATCHED BY SOURCE`, `AND cond`, aliases)
+  and inserts target defaults (no defaults → NULL), not the USING source row:
+  matched appends a NULL row beside the matched row; not-matched/by-target inserts
+  NULL per unmatched source row; by-source inserts NULL per target row unmatched by
+  the source (including empty source), returns `merge_action = 'INSERT'`, and does
+  not resolve the out-of-scope source (`INSERT VALUES (s.x)` still raises
+  `Referenced table "s" not found!`; bare `INSERT` still raises
+  `Referenced table "memory.main.s" not found!`). Declared residual: declared
+  `CREATE TABLE ... DEFAULT` values are not stored by this catalog yet, so
+  `default_plan_expr` still emits NULL.
+- Every `WITH ... COPY` form (table/query, TO/FROM, `WITH RECURSIVE`, DML-CTE prefix)
+  is Parser Error `syntax error at or near "COPY"`.
+- `WITH c AS (SHOW TABLES) SELECT ...`, `DESCRIBE t` / `DESC` / `DESCRIBE TABLE`,
+  and `SUMMARIZE t` are accepted CTE bodies by 2.0.1 (usable via `SELECT * FROM c`);
+  ours still rejects SHOW/DESCRIBE/DESC with the CTE-body Parser error and SUMMARIZE
+  with `syntax error near 'summarize'` — declared backlog (see Residual above).
+- `CREATE VIEW ... AS WITH d AS (DELETE ...) SELECT ...` is rejected at parse time by
+  buckdb with the top-level wording; 2.0.1's distinct view wording is the declared
+  gap in handoff #4.
+
+Changes:
+- `planner/bind.blood` `bind_merge`: when `cl.default_values`, the pre-filled
+  `default_plan_expr` per target column is kept and the source-row/parse-error
+  branches are skipped uniformly for matched/by-target/by-source inserts.
+- `parser/parse_stmt.blood`: removed the `WITH ... COPY` dispatch arm; COPY falls
+  through to the generic syntax error near `copy`.
+- `parser/parser_tests.blood`: 5 `WITH ... COPY` rejection assertions added to the
+  existing slice-2 test.
+- `planner/planner_tests.blood`: default-values bind assertions for matched,
+  not-matched-by-target, and not-matched-by-source clause classes.
+- `tests/cases_p7.py`: 6 goldens (`p7_merge_default_values_{not_matched,
+  not_matched_by_target,matched,by_source,by_source_returning,all_clause_classes}`).
+
+Gates (isolated snapshot `HEAD b1eb306` + `parser/*`, `planner/render.blood`,
+`planner/render_tests.blood`, `planner/bind.blood`, `planner/plan.blood`,
+`planner/planner_tests.blood`, `exec/exec.blood`, `exec/exec_tests.blood`,
+`tests/cases_p7.py`, this doc, `tests/fixtures/out.csv`; `storage/*`, `types/secrets*`,
+`types/logging*`, `gen/MANIFEST`, `.git`, `.blood` excluded):
+- `blood check` → ok
+- `blood test parser` → 143/143 passed
+- `blood test planner` → 83/83 passed
+- `blood test exec` → 89/89 passed
+- `blood build cli -o bloodduck-bin` → ok
+- `python3 tests/parity.py` → 138/139 passed + 1 known XFAIL, exit 0
+- `python3 tests/parity_v02.py --check-duckdb` → 1781/1781 cases valid on 2.0.1
+- `python3 tests/parity_v02.py` → 1781/1781 passed, exit 0
+- `python3 tests/robustness.py` → 270/270 checks passed

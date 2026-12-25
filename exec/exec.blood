@@ -5134,6 +5134,264 @@ priv fn run_insert_with_keys(mut cat: bd.types.Catalog, idx: u64, scols: Vec<bd.
     ret
 }
 
+priv fn merge_insert_vals(cat: bd.types.Catalog, outer: [bd.types.Value], exprs: [bd.plan.Expr], cols: [bd.types.Column], row: u64, tw: u64) -> Vec<bd.types.Value> needs { std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let out: Vec<bd.types.Value> = Vec.with_capacity(tw)
+    for j in 0..tw {
+        out.push(eval(cat, outer, exprs[j], cols, row)?)
+    }
+    out
+}
+
+priv fn merge_insert_vals_join(cat: bd.types.Catalog, outer: [bd.types.Value], exprs: [bd.plan.Expr], lcols: [bd.types.Column], lrow: u64, rcols: [bd.types.Column], rrow: u64, tw: u64) -> Vec<bd.types.Value> needs { std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let out: Vec<bd.types.Value> = Vec.with_capacity(tw)
+    for j in 0..tw {
+        out.push(eval_join_cond(cat, outer, exprs[j], lcols, lrow, rcols, rrow)?)
+    }
+    out
+}
+
+/// MERGE execution: matched pairs (target x source ON true) evaluate matched
+/// clauses in order (first firing wins per pair); target-only rows evaluate
+/// BY SOURCE clauses; source-only rows evaluate NOT MATCHED clauses. Count is
+/// one per fired clause action; RETURNING emits one row per fired UPDATE/INSERT
+/// action pair and one per (target row, fired DELETE clause) — 2.0.1 collapses
+/// duplicate source matches for matched DELETE RETURNING. Final update state
+/// picks the highest-clause-index update (tie: first source match) and any
+/// DELETE removes the target row. Atomic: keys/RETURNING validate before commit.
+priv fn run_merge(mut cat: bd.types.Catalog, table: str, source: bd.plan.Rel, on: bd.plan.Expr, clauses: Vec<bd.plan.MergeClause>, returning: Vec<bd.plan.ReturnItem>) -> bd.types.Outcome needs { std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let nm = table.clone()
+    let idx = match cat.find(nm) {
+        .Some(i) => i,
+        .None => fail bd.types.DbError.new(.Catalog, "Table with name $nm does not exist!")
+    }
+    let tsc = cat.tables[idx].schema.clone()
+    let tw = tsc.len()
+    let keys = table_keys_of(cat, nm.clone())
+    let oldcols: Vec<bd.types.Column> = Vec.new()
+    for j in 0..cat.tables[idx].batch.columns.len() {
+        oldcols.push(cat.tables[idx].batch.columns[j].clone())
+    }
+    let oldref: [bd.types.Column] = oldcols.view_of()
+    let n = cat.tables[idx].batch.len()
+    let orig_rows: Vec<Vec<bd.types.Value>> = Vec.with_capacity(n)
+    for r in 0..n { orig_rows.push(row_vals(oldref, r)) }
+    let rows: Vec<Vec<bd.types.Value>> = []
+    for r in 0..n { rows.push(orig_rows[r].clone()) }
+    let deleted: Vec<bool> = []
+    let modified: Vec<bool> = []
+    for _ in 0..n { deleted.push(false); modified.push(false) }
+    let inserted: Vec<Vec<bd.types.Value>> = []
+    let ret_rows: Vec<Vec<bd.types.Value>> = []
+    let action_n: u64 = 0
+    let (srccols, sn) = run_rel(cat, source)?
+    let srcref: [bd.types.Column] = srccols.view_of()
+    let src_matched: Vec<bool> = []
+    for _ in 0..sn { src_matched.push(false) }
+    let eo: Vec<bd.types.Value> = Vec.new()
+    let eo_ref: [bd.types.Value] = eo.view_of()
+    // Matched + BY SOURCE clauses over target rows.
+    for i in 0..n {
+        let nmatch: u64 = 0
+        let has_delete = false
+        let best_clause: i64 = -1
+        let best_row: Vec<bd.types.Value> = Vec.new()
+        let best_touched = false
+        let del_ret: Vec<bool> = []
+        for _ in 0..clauses.len() { del_ret.push(false) }
+        for s in 0..sn {
+            let ok = match value_truth(eval_join_cond(cat, eo_ref, on.clone(), oldref, i, srcref, s)?) {
+                .Some(true) => true,
+                _ => false
+            }
+            if ok {
+                src_matched[s] = true
+                nmatch += 1
+                for ci in 0..clauses.len() {
+                    let cl = clauses[ci].clone()
+                    if !cl.matched || cl.by_source { continue }
+                    let fire = match cl.condition.clone() {
+                        .Some(ce) => match value_truth(eval_join_cond(cat, eo_ref, ce, oldref, i, srcref, s)?) {
+                            .Some(true) => true,
+                            _ => false
+                        },
+                        .None => true
+                    }
+                    if fire {
+                        match cl.kind {
+                            .Update => {
+                                let newrow = orig_rows[i].clone()
+                                let touched = false
+                                for a in 0..cl.assignments.len() {
+                                    let v = eval_join_cond(cat, eo_ref, cl.assignments[a].expr.clone(), oldref, i, srcref, s)?
+                                    newrow[cl.assignments[a].col] = v
+                                    if col_in_table_keys(keys.clone(), cl.assignments[a].col) { touched = true }
+                                }
+                                let ci_i = ci.to_i64()
+                                if ci_i > best_clause {
+                                    best_clause = ci_i
+                                    best_row = newrow.clone()
+                                    best_touched = touched
+                                }
+                                let rr = newrow.clone()
+                                rr.push(bd.types.Value.Text("UPDATE".clone()))
+                                ret_rows.push(rr)
+                                action_n += 1
+                            },
+                            .Delete => {
+                                has_delete = true
+                                action_n += 1
+                                if !del_ret[ci] {
+                                    del_ret[ci] = true
+                                    let rr = orig_rows[i].clone()
+                                    rr.push(bd.types.Value.Text("DELETE".clone()))
+                                    ret_rows.push(rr)
+                                }
+                            },
+                            .Insert => {
+                                let newrow = merge_insert_vals_join(cat, eo_ref, cl.insert_exprs.view_of(), oldref, i, srcref, s, tw)?
+                                inserted.push(newrow.clone())
+                                let rr = newrow.clone()
+                                rr.push(bd.types.Value.Text("INSERT".clone()))
+                                ret_rows.push(rr)
+                                action_n += 1
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+        }
+        if nmatch > 0 {
+            if has_delete {
+                deleted[i] = true
+            } else if best_clause >= 0 {
+                rows[i] = best_row.clone()
+                if best_touched { modified[i] = true }
+            }
+        } else {
+            for ci in 0..clauses.len() {
+                let cl = clauses[ci].clone()
+                if cl.matched || !cl.by_source { continue }
+                let fire = match cl.condition.clone() {
+                    .Some(ce) => match value_truth(eval(cat, eo_ref, ce, oldref, i)?) {
+                        .Some(true) => true,
+                        _ => false
+                    },
+                    .None => true
+                }
+                if fire {
+                    match cl.kind {
+                        .Update => {
+                            let newrow = orig_rows[i].clone()
+                            let touched = false
+                            for a in 0..cl.assignments.len() {
+                                let v = eval(cat, eo_ref, cl.assignments[a].expr.clone(), oldref, i)?
+                                newrow[cl.assignments[a].col] = v
+                                if col_in_table_keys(keys.clone(), cl.assignments[a].col) { touched = true }
+                            }
+                            rows[i] = newrow.clone()
+                            if touched { modified[i] = true }
+                            let rr = newrow.clone()
+                            rr.push(bd.types.Value.Text("UPDATE".clone()))
+                            ret_rows.push(rr)
+                            action_n += 1
+                        },
+                        .Delete => {
+                            deleted[i] = true
+                            let rr = orig_rows[i].clone()
+                            rr.push(bd.types.Value.Text("DELETE".clone()))
+                            ret_rows.push(rr)
+                            action_n += 1
+                        },
+                        .Insert => {
+                            let newrow = merge_insert_vals(cat, eo_ref, cl.insert_exprs.view_of(), oldref, i, tw)?
+                            inserted.push(newrow.clone())
+                            let rr = newrow.clone()
+                            rr.push(bd.types.Value.Text("INSERT".clone()))
+                            ret_rows.push(rr)
+                            action_n += 1
+                        }
+                    }
+                    break
+                }
+            }
+        }
+    }
+    // Source-only rows: NOT MATCHED (BY TARGET) clauses.
+    for s in 0..sn {
+        if src_matched[s] { continue }
+        for ci in 0..clauses.len() {
+            let cl = clauses[ci].clone()
+            if cl.matched || cl.by_source { continue }
+            let fire = match cl.condition.clone() {
+                .Some(ce) => match value_truth(eval(cat, eo_ref, ce, srcref, s)?) {
+                    .Some(true) => true,
+                    _ => false
+                },
+                .None => true
+            }
+            if fire {
+                match cl.kind {
+                    .Insert => {
+                        let newrow = merge_insert_vals(cat, eo_ref, cl.insert_exprs.view_of(), srcref, s, tw)?
+                        inserted.push(newrow.clone())
+                        let rr = newrow.clone()
+                        rr.push(bd.types.Value.Text("INSERT".clone()))
+                        ret_rows.push(rr)
+                        action_n += 1
+                    },
+                    _ => fail bd.types.DbError.new(.Parser, "WHEN NOT MATCHED (BY TARGET) cannot be combined with UPDATE or DELETE actions - as there is no corresponding row in the target to update or delete.")
+                }
+                break
+            }
+        }
+    }
+    // Final rows + key validation.
+    let final_rows: Vec<Vec<bd.types.Value>> = []
+    let is_new: Vec<bool> = []
+    let modified_f: Vec<bool> = []
+    for i in 0..n {
+        if !deleted[i] {
+            final_rows.push(rows[i].clone())
+            is_new.push(false)
+            modified_f.push(modified[i])
+        }
+    }
+    for r in 0..inserted.len() {
+        final_rows.push(inserted[r].clone())
+        is_new.push(true)
+        modified_f.push(false)
+    }
+    if keys.len() > 0 {
+        check_table_keys(tsc.clone(), final_rows.clone(), keys.clone(), is_new.clone(), modified_f.clone())?
+    }
+    let ext_fields: Vec<bd.types.Field> = []
+    for j in 0..tw { ext_fields.push(tsc.fields[j].clone()) }
+    ext_fields.push(bd.types.Field.new("merge_action".clone(), .Varchar))
+    // RETURNING source = target row + merge_action VARCHAR. Count uses the
+    // per-pair action_n because DELETE RETURNING collapses duplicate pairs.
+    let ret_cols = new_cols(bd.types.Schema { fields: ext_fields })
+    for r in 0..ret_rows.len() {
+        for j in 0..tw + 1 {
+            ret_cols[j].push_value(ret_rows[r][j].clone())?
+        }
+    }
+    let ret = if returning.len() == 0 {
+        count_outcome(cat, action_n)?
+    } else {
+        let ridx = range_idxs(ret_rows.len())
+        returning_outcome(cat, returning.view_of(), ret_cols.view_of(), ridx.view_of())?
+    }
+    let out = new_cols(tsc.clone())
+    for r in 0..final_rows.len() {
+        for j in 0..tw {
+            out[j].push_value(final_rows[r][j].clone())?
+        }
+    }
+    cat.tables[idx].batch = make_batch(move out)
+    ret
+}
+
 priv fn returning_outcome(cat: bd.types.Catalog, items: [bd.plan.ReturnItem], src: [bd.types.Column], idxs: [u64]) -> bd.types.Outcome needs { std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
     if items.len() == 0 { return count_outcome(cat, idxs.len())? }
     let fs: Vec<bd.types.Field> = Vec.with_capacity(items.len())
@@ -5455,6 +5713,9 @@ pub fn execute(mut catalog: bd.types.Catalog, stmt: bd.plan.Statement) -> bd.typ
             let ret = returning_outcome(catalog, returning.view_of(), deleted.view_of(), idxs.view_of())?
             catalog.tables[idx].batch = make_batch(move kept)
             ret
+        }
+        .Merge { table, source, on, clauses, returning } => {
+            run_merge(mut catalog, table, source, on, clauses, returning)?
         }
         .Truncate { table } => {
             let nm = table.clone()

@@ -565,7 +565,9 @@ priv fn plan_stmt_raw(stmt: bd.parser.Stmt, catalog: bd.types.Catalog) -> Statem
                 .None => fail bd.types.DbError.new(.NotImplemented, "this pragma is not implemented yet")
             }
         }
-        .Merge { .. } => fail bd.types.DbError.new(.NotImplemented, "MERGE is not implemented yet"),
+        .Merge { target, alias, using, on, clauses, returning } => {
+            bind_merge(target, alias, using, on, clauses, returning, catalog, ctx)?
+        }
         .Pivot { .. } => fail bd.types.DbError.new(.NotImplemented, "PIVOT/UNPIVOT statements are not implemented yet"),
         _ => fail bd.types.DbError.new(.NotImplemented, "this statement is not implemented yet")
     }
@@ -1095,6 +1097,254 @@ priv fn bind_dml_rhs(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog,
             to_cast(be, ty)
         }
     }
+}
+
+/// Name DuckDB reports when bare INSERT in a BY SOURCE clause tries to resolve
+/// the USING source columns outside the clause scope: alias if present, else
+/// catalog-qualified table/view name (`memory.<schema>.<name>`).
+priv fn merge_using_name(r: bd.parser.TableRef) -> str {
+    match r {
+        .Table { name, alias, .. } => match alias {
+            .Some(a) => a.clone(),
+            .None => {
+                let nm = name.clone()
+                if nm.contains(".") {
+                    if lower_ascii(nm.clone()).starts_with("memory.") { nm }
+                    else { "memory.${nm}" }
+                } else {
+                    "memory.main.${nm}"
+                }
+            }
+        },
+        .Subquery { alias, .. } => match alias {
+            .Some(a) => a.clone(),
+            .None => "unnamed_subquery".clone()
+        },
+        .TableFunction { name, alias, .. } => match alias {
+            .Some(a) => a.clone(),
+            .None => name.clone()
+        },
+        .Join { left, .. } => merge_using_name(left.view())
+    }
+}
+
+/// Bind MERGE INTO ... USING ... ON ... WHEN ...
+priv fn bind_merge(target: str, alias: Option<str>, using: bd.parser.TableRef, on: bd.parser.Expr, clauses: Vec<bd.parser.MergeClause>, returning: Vec<bd.parser.SelectItem>, catalog: bd.types.Catalog, ctx: Ctx) -> bd.plan.Statement needs { std.sys.Fs } fails { bd.types.DbError } {
+    let tup = dml_table(target.clone(), catalog.clone(), "Can only merge into base tables!")?
+    let canon = tup.0.clone()
+    let sch = tup.1.clone()
+    let tw = sch.len()
+    let al: str = match alias {
+        .Some(a) => a.clone(),
+        .None => canon.clone()
+    }
+    let tscope = single_scope(al.clone(), sch.clone())
+    let using_name = merge_using_name(using.clone())
+    let src = bind_table_ref(using, catalog.clone(), ctx.clone())?
+    let sw = src.rel.schema.fields.len()
+    let mscope = combine_scopes(tscope.clone(), src.scope.clone(), tw)
+    let eg: Vec<Group> = []
+    let sink: Vec<bd.plan.AggCall> = []
+    let onb = bind_expr_in(on, mscope.clone(), catalog.clone(), ctx.clone(), "ON", false, eg, mut sink, .None)?
+    let onb = to_cast(onb, .Boolean)
+    let usugg = column_suggestions(sch.clone())
+    let seen_m = false
+    let seen_nm = false
+    let seen_bs = false
+    let out_clauses: Vec<bd.plan.MergeClause> = []
+    for ci in 0..clauses.len() {
+        let cv = clauses.get_view(ci)
+        if cv is .Some(cv0) {
+            let cl = cv0.clone()
+            let label: str = if cl.matched { "WHEN MATCHED".clone() }
+                else if cl.by_source { "WHEN NOT MATCHED BY SOURCE".clone() }
+                else { "WHEN NOT MATCHED".clone() }
+            let already = if cl.matched { seen_m }
+                else if cl.by_source { seen_bs }
+                else { seen_nm }
+            if already {
+                fail bd.types.DbError.new(.Parser, "Unconditional ${label} clause was already defined - any following ${label} clause would be unreachable")
+            }
+            if cl.condition is .None {
+                if cl.matched { seen_m = true }
+                else if cl.by_source { seen_bs = true }
+                else { seen_nm = true }
+            }
+            let cscope: Scope = if cl.matched { mscope.clone() }
+                else if cl.by_source { tscope.clone() }
+                else { src.scope.clone() }
+            // condition
+            let cond_b: Option<bd.plan.Expr> = .None
+            match cl.condition.clone() {
+                .Some(ce) => {
+                    let eg2: Vec<Group> = []
+                    let sink2: Vec<bd.plan.AggCall> = []
+                    let cb = bind_expr_in(ce, cscope.clone(), catalog.clone(), ctx.clone(), "WHERE", false, eg2, mut sink2, .None)?
+                    cond_b = .Some(to_cast(cb, .Boolean))
+                },
+                .None => {}
+            }
+            // assignments (Update clauses)
+            let assigns: Vec<bd.plan.Assignment> = []
+            let used: Vec<u64> = []
+            for ai in 0..cl.assignments.len() {
+                let av = cl.assignments.get_view(ai)
+                if av is .Some(pair) {
+                    let colname = pair.0.clone()
+                    match find_column(sch.clone(), colname.clone()) {
+                        .None => fail bd.types.DbError.new(.Binder, "Referenced update column ${colname} not found in table!\n\nDid you mean: ${usugg}"),
+                        .Some(c) => {
+                            if used.contains(c) {
+                                fail bd.types.DbError.new(.Binder, "Multiple assignments to same column \"${colname}\"")
+                            }
+                            used.push(c)
+                            let fty = sch.fields[c].ty.clone()
+                            let be = bind_dml_rhs(pair.1.clone(), cscope.clone(), catalog.clone(), ctx.clone(), "UPDATE", fty)?
+                            assigns.push(bd.plan.Assignment { col: c, expr: be })
+                        }
+                    }
+                }
+            }
+            for ti in 0..cl.tuple_sets.len() {
+                let tv = cl.tuple_sets.get_view(ti)
+                if tv is .Some(pair) {
+                    let cols = pair.0.clone()
+                    let rhs = pair.1.clone()
+                    let cidx: Vec<u64> = []
+                    for k in 0..cols.len() {
+                        let colname = cols[k].clone()
+                        match find_column(sch.clone(), colname.clone()) {
+                            .None => fail bd.types.DbError.new(.Binder, "Referenced update column ${colname} not found in table!\n\nDid you mean: ${usugg}"),
+                            .Some(c) => {
+                                if used.contains(c) {
+                                    fail bd.types.DbError.new(.Binder, "Multiple assignments to same column \"${colname}\"")
+                                }
+                                used.push(c)
+                                cidx.push(c)
+                            }
+                        }
+                    }
+                    match rhs.clone() {
+                        .Tuple(items) => {
+                            if items.len() == 1 {
+                                for k in 0..cidx.len() {
+                                    let fty = sch.fields[cidx[k]].ty.clone()
+                                    let be = bind_dml_rhs(items[0].clone(), cscope.clone(), catalog.clone(), ctx.clone(), "UPDATE", fty)?
+                                    assigns.push(bd.plan.Assignment { col: cidx[k], expr: be })
+                                }
+                            } else {
+                                if items.len() != cidx.len() {
+                                    fail bd.types.DbError.new(.Parser, "Could not perform assignment, expected ${cidx.len()} values, got ${items.len()}")
+                                }
+                                for k in 0..cidx.len() {
+                                    let fty = sch.fields[cidx[k]].ty.clone()
+                                    let be = bind_dml_rhs(items[k].clone(), cscope.clone(), catalog.clone(), ctx.clone(), "UPDATE", fty)?
+                                    assigns.push(bd.plan.Assignment { col: cidx[k], expr: be })
+                                }
+                            }
+                        },
+                        other => {
+                            for k in 0..cidx.len() {
+                                let fty = sch.fields[cidx[k]].ty.clone()
+                                let be = bind_dml_rhs(other.clone(), cscope.clone(), catalog.clone(), ctx.clone(), "UPDATE", fty)?
+                                assigns.push(bd.plan.Assignment { col: cidx[k], expr: be })
+                            }
+                        }
+                    }
+                }
+            }
+            // insert row mapping (only meaningful for Insert clauses)
+            let iexprs: Vec<bd.plan.Expr> = []
+            for j in 0..tw {
+                iexprs.push(default_plan_expr(sch.fields[j].ty.clone()))
+            }
+            if cl.kind == "insert" {
+                let iscope: Scope = if cl.matched { mscope.clone() }
+                    else if cl.by_source { tscope.clone() }
+                    else { src.scope.clone() }
+                if cl.default_values {
+                    // iexprs already carry default_plan_expr per target column;
+                    // no USING source row is evaluated in any clause class.
+                } else if cl.insert_rows.len() > 1 {
+                    fail bd.types.DbError.new(.Parser, "syntax error at or near \",\"")
+                } else if cl.insert_rows.len() == 1 {
+                    let row = cl.insert_rows[0].clone()
+                    if cl.insert_columns.len() > 0 {
+                        let assigned: Vec<Option<u64>> = []
+                        for _ in 0..tw { assigned.push(.None) }
+                        for p in 0..cl.insert_columns.len() {
+                            let cn = cl.insert_columns[p].clone()
+                            match find_column(sch.clone(), cn.clone()) {
+                                .Some(tc) => {
+                                    if assigned[tc].is_some() {
+                                        fail bd.types.DbError.new(.Binder, "Duplicate column name \"${cn}\" in INSERT")
+                                    }
+                                    assigned[tc] = .Some(p)
+                                },
+                                .None => fail bd.types.DbError.new(.Binder, "Table \"${canon}\" does not have a column with name \"${cn}\"\n\nDid you mean: ${usugg}")
+                            }
+                        }
+                        if row.len() != cl.insert_columns.len() {
+                            fail bd.types.DbError.new(.Binder, "Column name/value mismatch for insert on \"${canon}\": expected ${cl.insert_columns.len()} columns but ${row.len()} values were supplied")
+                        }
+                        for j in 0..tw {
+                            match assigned[j] {
+                                .Some(p) => {
+                                    let be = bind_dml_rhs(row[p].clone(), iscope.clone(), catalog.clone(), ctx.clone(), "INSERT", sch.fields[j].ty.clone())?
+                                    iexprs[j] = be
+                                },
+                                .None => {}
+                            }
+                        }
+                    } else {
+                        if row.len() != tw {
+                            fail bd.types.DbError.new(.Binder, "table \"${canon}\" has ${tw} columns but ${row.len()} values were supplied")
+                        }
+                        for j in 0..tw {
+                            let be = bind_dml_rhs(row[j].clone(), iscope.clone(), catalog.clone(), ctx.clone(), "INSERT", sch.fields[j].ty.clone())?
+                            iexprs[j] = be
+                        }
+                    }
+                } else if cl.insert_columns.len() > 0 {
+                    fail bd.types.DbError.new(.Parser, "syntax error at or near \")\"")
+                } else if cl.by_source {
+                    // 2.0.1 bare INSERT expands the USING source columns even in a
+                    // BY SOURCE clause, where the source is out of scope.
+                    if sw != tw {
+                        fail bd.types.DbError.new(.Binder, "table \"${canon}\" has ${tw} columns but ${sw} values were supplied")
+                    }
+                    fail bd.types.DbError.new(.Binder, "Referenced table \"${using_name}\" not found!")
+                } else {
+                    // Bare INSERT: source row positionally.
+                    if sw != tw {
+                        fail bd.types.DbError.new(.Binder, "table \"${canon}\" has ${tw} columns but ${sw} values were supplied")
+                    }
+                    for j in 0..tw {
+                        let sty = src.rel.schema.fields[j].ty.clone()
+                        let idx = if cl.matched { tw + j } else { j }
+                        let col = bd.plan.Expr { kind: .Column(idx), ty: sty.clone() }
+                        iexprs[j] = to_cast(col, sch.fields[j].ty.clone())
+                    }
+                }
+            }
+            let mkind: bd.plan.MergeKind = if cl.kind == "update" { .Update }
+                else if cl.kind == "delete" { .Delete }
+                else { .Insert }
+            out_clauses.push(bd.plan.MergeClause {
+                matched: cl.matched,
+                by_source: cl.by_source,
+                kind: mkind,
+                condition: cond_b,
+                assignments: assigns,
+                insert_exprs: iexprs
+            })
+        }
+    }
+    let rscope = single_scope(al.clone(), sch.clone())
+    let mf: Vec<bd.types.Field> = [bd.types.Field.new("merge_action".clone(), .Varchar)]
+    let _ = rscope.add("merge_action".clone(), bd.types.Schema { fields: mf })
+    let ret = bind_returning(returning, sch.clone(), rscope, al.clone(), catalog, ctx)?
+    bd.plan.Statement.Merge { table: canon, source: src.rel, on: onb, clauses: out_clauses, returning: ret }
 }
 
 /// INSERT ... BY NAME: align source columns to target columns by name

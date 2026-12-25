@@ -17,44 +17,169 @@ priv fn empty_select() -> Select {
     }
 }
 
+/// Placeholder for a DML CTE body's `Cte.query` slot (existing binders read
+/// `ct.query`; new binders should check `ct.dml` first).
+priv fn placeholder_query() -> Query {
+    Query {
+        ctes: []
+        body: SetExpr.Select(empty_select())
+        order_by: []
+        order_by_all: .None
+        limit: .None
+        offset: .None
+        recursive: false
+    }
+}
+
+priv fn ctes_have_dml(ctes: Vec<Cte>) -> bool {
+    for i in 0..ctes.len() {
+        let cv = ctes.get_view(i)
+        if cv is .Some(ct) && ct.dml is .Some(_) { return true }
+    }
+    false
+}
+
+/// True when a COPY body's direction keyword is FROM (probed oracle wording).
+priv fn copy_is_from(p: Parser) -> bool {
+    let i = p.pos
+    let depth: u64 = 0
+    while i < p.toks.len() {
+        let tk = p.toks[i].kind
+        if tk is .Punct && p.toks[i].text == "(" {
+            depth += 1
+        } else if tk is .Punct && p.toks[i].text == ")" {
+            if depth > 0 {
+                depth -= 1
+            } else {
+                return false
+            }
+        } else if depth == 0 && tk is .Word {
+            let tx = p.toks[i].text
+            if tx == "from" { return true }
+            if tx == "to" { return false }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn is_cte_body_unsupported(p: Parser) -> bool {
+    if cur_kind(p, ) is .Word {
+        let w = p.toks[p.pos].text
+        // Query starters are handled by parse_query; the rest are statement
+        // keywords that 2.0.1 rejects as CTE bodies with one fixed message.
+        if w == "select" || w == "values" || w == "table" || w == "from" || w == "with" { return false }
+        if w == "merge" || w == "create" || w == "drop" || w == "alter" || w == "truncate"
+            || w == "set" || w == "reset" || w == "show" || w == "describe" || w == "desc"
+            || w == "pragma" || w == "call" || w == "explain" || w == "begin" || w == "start"
+            || w == "commit" || w == "end" || w == "rollback" || w == "abort"
+            || w == "checkpoint" || w == "force" || w == "vacuum" || w == "analyze" || w == "analyse"
+            || w == "load" || w == "install" || w == "attach" || w == "detach" || w == "use"
+            || w == "export" || w == "import" || w == "comment" || w == "prepare"
+            || w == "execute" || w == "deallocate" || w == "pivot" || w == "unpivot"
+            || w == "connect" || w == "disconnect" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_cte_dml_body(mut p: Parser) -> Stmt fails { bd.types.DbError } {
+    if at_word(p, "insert") { return parse_insert(mut p, )? }
+    if at_word(p, "update") { return parse_update(mut p, )? }
+    if at_word(p, "delete") { return parse_delete(mut p, )? }
+    if at_word(p, "copy") {
+        if copy_is_from(p) {
+            fail bd.types.DbError.new(.Parser, "COPY FROM cannot be used as a CTE body")
+        }
+        return parse_copy(mut p, )?
+    }
+    fail bd.types.DbError.new(.Parser, "A CTE body must be a SELECT, INSERT, UPDATE, DELETE, or COPY TO statement")
+}
+
+/// Parse `WITH [RECURSIVE] name [(cols)] AS [MATERIALIZED] ( body ) [, ...]`.
+/// DML bodies are only legal when `allow_dml` (top-level statement) and not
+/// recursive (oracle wording matched in both errors).
+priv fn parse_cte_prefix(mut p: Parser, allow_dml: bool) -> (Vec<Cte>, bool) fails { bd.types.DbError } {
+    let ctes: Vec<Cte> = []
+    let recursive = false
+    expect_word(mut p, "with")?
+    if at_word(p, "recursive") {
+        advance(mut p, )
+        recursive = true
+    }
+    loop {
+        let name = take_ident(mut p, )?
+        let columns: Vec<str> = []
+        if op_at(p, 0, "(") {
+            advance(mut p, )
+            columns = parse_name_list(mut p, )?
+            expect_op(mut p, ")")?
+        }
+        expect_word(mut p, "as")?
+        let materialized: Option<bool> = .None
+        if at_word(p, "materialized") {
+            advance(mut p, )
+            materialized = .Some(true)
+        } else if at_word(p, "not") && word_at(p, 1, "materialized") {
+            advance(mut p, )
+            advance(mut p, )
+            materialized = .Some(false)
+        }
+        expect_op(mut p, "(")?
+        let q = placeholder_query()
+        let dml: Option<Box<Stmt>> = .None
+        if at_word(p, "insert") || at_word(p, "update") || at_word(p, "delete") || at_word(p, "copy") {
+            if recursive {
+                fail bd.types.DbError.new(.Parser, "Recursive CTEs with DML statements are not supported")
+            }
+            let body = parse_cte_dml_body(mut p, )?
+            if !allow_dml {
+                fail bd.types.DbError.new(.Binder, "WITH clause containing a data-modifying statement must be at the top level")
+            }
+            dml = .Some(Box.new(move body))
+        } else if is_cte_body_unsupported(p) {
+            fail bd.types.DbError.new(.Parser, "A CTE body must be a SELECT, INSERT, UPDATE, DELETE, or COPY TO statement")
+        } else {
+            q = parse_query(mut p, )?
+        }
+        expect_op(mut p, ")")?
+        ctes.push(Cte { name: move name, query: move q, columns: move columns, materialized: materialized, dml: move dml })
+        if op_at(p, 0, ",") {
+            advance(mut p, )
+            continue
+        }
+        break
+    }
+    return (move ctes, recursive)
+}
+
+/// Finish a query whose CTE prefix was already consumed by parse_stmt.
+priv fn parse_query_after_ctes(mut p: Parser, ctes: Vec<Cte>, recursive: bool) -> Query fails { bd.types.DbError } {
+    enter(mut p, )?
+    let body = parse_set_expr(mut p, )?
+    let q = Query {
+        ctes: ctes.clone()
+        body: move body
+        order_by: []
+        order_by_all: .None
+        limit: .None
+        offset: .None
+        recursive: recursive
+    }
+    q = parse_query_tail(mut p, move q)?
+    leave(mut p, )
+    return q
+}
+
 priv fn parse_query(mut p: Parser) -> Query fails { bd.types.DbError } {
     enter(mut p, )?
     let ctes: Vec<Cte> = []
     let recursive = false
     if at_word(p, "with") {
-        advance(mut p, )
-        if at_word(p, "recursive") {
-            advance(mut p, )
-            recursive = true
-        }
-        loop {
-            let name = take_ident(mut p, )?
-            let columns: Vec<str> = []
-            if op_at(p, 0, "(") {
-                advance(mut p, )
-                columns = parse_name_list(mut p, )?
-                expect_op(mut p, ")")?
-            }
-            expect_word(mut p, "as")?
-            let materialized: Option<bool> = .None
-            if at_word(p, "materialized") {
-                advance(mut p, )
-                materialized = .Some(true)
-            } else if at_word(p, "not") && word_at(p, 1, "materialized") {
-                advance(mut p, )
-                advance(mut p, )
-                materialized = .Some(false)
-            }
-            expect_op(mut p, "(")?
-            let q = parse_query(mut p, )?
-            expect_op(mut p, ")")?
-            ctes.push(Cte { name: move name, query: move q, columns: move columns, materialized: materialized })
-            if op_at(p, 0, ",") {
-                advance(mut p, )
-                continue
-            }
-            break
-        }
+        let got = parse_cte_prefix(mut p, false)?
+        ctes = got.0
+        recursive = got.1
     }
     let body = parse_set_expr(mut p, )?
     let q = Query {
@@ -149,10 +274,15 @@ priv fn parse_query_tail(mut p: Parser, move q: Query) -> Query fails { bd.types
             advance(mut p, )
             if at_word(p, "first") || at_word(p, "next") {
                 advance(mut p, )
+            } else {
+                fail err(p, "expected 'first' or 'next'")
             }
             let count: Option<Expr> = .None
             if !(at_word(p, "row") || at_word(p, "rows")) {
                 count = .Some(parse_expr(mut p, )?)
+                if !(at_word(p, "row") || at_word(p, "rows")) {
+                    fail err(p, "expected ROW or ROWS")
+                }
             }
             if at_word(p, "row") || at_word(p, "rows") {
                 advance(mut p, )
@@ -160,8 +290,8 @@ priv fn parse_query_tail(mut p: Parser, move q: Query) -> Query fails { bd.types
             let with_ties = false
             if at_word(p, "only") {
                 advance(mut p, )
-            } else if at_word(p, "with") {
-                // 2.0.1 rejects WITH TIES at parse time (P7-23).
+            } else {
+                // 2.0.1 rejects WITH TIES at parse time (P7-23) as well.
                 fail err(p, "expected 'only'")
             }
             q.limit = .Fetch { count: move count, with_ties: with_ties }
