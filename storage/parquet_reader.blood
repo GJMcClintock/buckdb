@@ -45,6 +45,7 @@ priv const CT_INT_8: i64 = 15
 priv const CT_INT_16: i64 = 16
 priv const CT_INT_32: i64 = 17
 priv const CT_INT_64: i64 = 18
+priv const CT_JSON: i64 = 19
 
 // Packed temporal logical type code: low 2 bits kind (1 TIME, 2 TIMESTAMP),
 // bits 2-3 unit (1 MILLIS, 2 MICROS, 3 NANOS), bit 4 isAdjustedToUTC.
@@ -95,6 +96,9 @@ priv fn scan_logical_time_struct(f: [u8], mut c: TCur) -> u16 fails { bd.types.D
         } else if fh.wt == CT_STRUCT && fh.id == 8 {
             let u = scan_temporal_type_struct(f, mut c, 2)?
             if u != 0 { code = u }
+        } else if fh.wt == CT_STRUCT && fh.id == 11 {
+            code = code | 32
+            t_skip_struct(f, mut c, 2)?
         } else {
             t_skip_value(f, mut c, fh.wt, 2)?
         }
@@ -192,7 +196,9 @@ priv fn leaf_ty(leaf: parquet.LeafColumn, se: parquet.SchemaElement, tl: u16) ->
         }
         .Float => bd.types.LogicalType.Float
         .Double => bd.types.LogicalType.Double
-        .ByteArray => bd.types.LogicalType.Varchar
+        .ByteArray => {
+            if ct == CT_JSON || (tl / 32) % 2 == 1 { bd.types.LogicalType.Json } else { bd.types.LogicalType.Varchar }
+        }
         .Int96 => bd.types.LogicalType.Timestamp
         .FixedLenByteArray => {
             if leaf.type_length == 16 {
@@ -204,13 +210,133 @@ priv fn leaf_ty(leaf: parquet.LeafColumn, se: parquet.SchemaElement, tl: u16) ->
     }
 }
 
+priv fn geo_has_column(geo: str, name: str) -> bool {
+    let pat = "\"${name}\":"
+    geo.contains(pat)
+}
+
+priv fn geo_metadata(kvs: [parquet.KeyValue]) -> Option<str> {
+    for i in 0..kvs.len() {
+        let kv = kvs[i]
+        if kv.key == "geo" {
+            match kv.value {
+                .Some(v) => return .Some(v.clone()),
+                .None => {}
+            }
+        }
+    }
+    .None
+}
+
+/// Index just past the JSON object starting at `open` (0 when malformed/truncated).
+priv fn json_obj_close(s: str, open: u64) -> u64 {
+    if open >= s.len() || s.byte(open) != 123 { return 0 }
+    let depth: u64 = 0
+    let in_str = false
+    let esc = false
+    let i: u64 = open
+    while i < s.len() {
+        let b = s.byte(i)
+        if in_str {
+            if esc { esc = false }
+            else if b == 92 { esc = true }
+            else if b == 34 { in_str = false }
+        } else if b == 34 {
+            in_str = true
+        } else if b == 123 {
+            depth += 1
+        } else if b == 125 {
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        }
+        i += 1
+    }
+    0
+}
+
+/// CRS from a geo column's projjson `id` (e.g. EPSG:4326); default OGC:CRS84.
+priv fn geo_crs_for(geo: str, name: str) -> str {
+    let marker = "\"${name}\":"
+    let at = match try geo.find(marker) {
+        .Ok(v) => v,
+        .Err(_) => return "OGC:CRS84".clone()
+    }
+    let open = match try geo.find_from("{", at + marker.len()) {
+        .Ok(v) => v,
+        .Err(_) => return "OGC:CRS84".clone()
+    }
+    let close = json_obj_close(geo, open)
+    if close <= open { return "OGC:CRS84".clone() }
+    let obj = geo[open..close]
+    let crs_marker = "\"crs\":"
+    let cpos = match try obj.find(crs_marker) {
+        .Ok(v) => v,
+        .Err(_) => return "OGC:CRS84".clone()
+    }
+    let copen = match try obj.find_from("{", cpos + crs_marker.len()) {
+        .Ok(v) => v,
+        .Err(_) => return "OGC:CRS84".clone()
+    }
+    let cclose = json_obj_close(obj, copen)
+    if cclose <= copen { return "OGC:CRS84".clone() }
+    let crs = obj[copen..cclose]
+    let auth_marker = "\"authority\":\""
+    let pos: u64 = 0
+    let a_at: u64 = 0
+    let found = false
+    loop {
+        match try crs.find_from(auth_marker, pos) {
+            .Ok(v) => {
+                a_at = v
+                found = true
+                pos = v + auth_marker.len()
+            },
+            .Err(_) => break
+        }
+    }
+    if !found { return "OGC:CRS84".clone() }
+    let astart = a_at + auth_marker.len()
+    let aend = match try crs.find_from("\"", astart) {
+        .Ok(v) => v,
+        .Err(_) => return "OGC:CRS84".clone()
+    }
+    let auth = crs[astart..aend]
+    let code_marker = "\"code\":"
+    let c_at = match try crs.find_from(code_marker, aend) {
+        .Ok(v) => v,
+        .Err(_) => return "OGC:CRS84".clone()
+    }
+    let cp = c_at + code_marker.len()
+    let ce = cp
+    while ce < crs.len() {
+        let b = crs.byte(ce)
+        if (b >= 48 && b <= 57) || b == 45 { ce += 1 } else { break }
+    }
+    if ce == cp { return "OGC:CRS84".clone() }
+    "${auth}:${crs[cp..ce]}"
+}
+
 priv fn schema_of_meta(meta: parquet.FileMetaData, time_units: [u16]) -> bd.types.Schema fails { bd.types.DbError } {
     let fields: Vec<bd.types.Field> = Vec.new()
+    let geo: Option<str> = geo_metadata(meta.key_value_metadata)
     for i in 0..meta.leaves.len() {
         let leaf = meta.leaves[i]
         let se = meta.schema[i + 1]
         let tu: u16 = if i + 1 < time_units.len() { time_units[i + 1] } else { 0 }
-        fields.push(bd.types.Field.new(leaf.name.clone(), leaf_ty(leaf, se, tu)?))
+        let is_geo = match geo {
+            .Some(g) => geo_has_column(g, leaf.name),
+            .None => false
+        }
+        let ty = if is_geo {
+            let crs = match geo {
+                .Some(g) => geo_crs_for(g, leaf.name),
+                .None => "OGC:CRS84".clone()
+            }
+            bd.types.LogicalType.GeometryCrs(crs)
+        } else {
+            leaf_ty(leaf, se, tu)?
+        }
+        fields.push(bd.types.Field.new(leaf.name.clone(), ty))
     }
     bd.types.Schema { fields: move fields }
 }
@@ -233,8 +359,14 @@ priv fn read_at_checked(fd: std.os.Fd, at: u64, len: u64, path: str) -> Vec<u8> 
     } catch { std.sys.IoError { .. } => fail bd.types.DbError.new(.Io, "Cannot read file '$path'") }
 }
 
+priv struct MetaOpen {
+    meta: parquet.FileMetaData
+    nested: Option<NData>
+    time_units: Vec<u16>
+}
+
 /// Read and parse the Parquet footer without loading the whole file.
-priv fn parquet_meta_fd(fd: std.os.Fd, file_len: u64, path: str) -> (parquet.FileMetaData, Vec<u16>) needs { std.sys.Fs } fails { bd.types.DbError } {
+priv fn parquet_meta_fd(fd: std.os.Fd, file_len: u64, path: str) -> MetaOpen needs { std.sys.Fs } fails { bd.types.DbError } {
     if file_len < 12 {
         fail bd.types.DbError.new(.InvalidInput, "'$path' is not a valid Parquet file: truncated")
     }
@@ -250,6 +382,13 @@ priv fn parquet_meta_fd(fd: std.os.Fd, file_len: u64, path: str) -> (parquet.Fil
     synthetic.push_bytes(head.view_of())
     synthetic.push_bytes(footer.view_of())
     synthetic.push_bytes(tail.view_of())
+    let tr: Result<Vec<u16>, str> = try {
+        .Ok(scan_time_units(footer.view_of())?)
+    } catch { e => .Err(e.format()) }
+    let tus: Vec<u16> = match tr {
+        .Ok(v) => v,
+        .Err(_) => Vec.new()
+    }
     let r: Result<parquet.FileMetaData, str> = try {
         .Ok(parquet.read_metadata_slice(synthetic.view_of())?)
     } catch { e => .Err(std.text.show(e)) }
@@ -266,16 +405,33 @@ priv fn parquet_meta_fd(fd: std.os.Fd, file_len: u64, path: str) -> (parquet.Fil
             if total_rows != meta.num_rows.to_u64() {
                 fail bd.types.DbError.new(.InvalidInput, "'$path' is not a valid Parquet file: row count mismatch")
             }
-            let tr: Result<Vec<u16>, str> = try {
-                .Ok(scan_time_units(footer.view_of())?)
-            } catch { e => .Err(e.format()) }
-            let tus: Vec<u16> = match tr {
-                .Ok(v) => v,
-                .Err(_) => Vec.new()
-            }
-            (meta, tus)
+            MetaOpen { meta: meta, nested: .None, time_units: tus }
         },
-        .Err(msg) => fail bd.types.DbError.new(.InvalidInput, "'$path' is not a valid Parquet file: $msg"),
+        .Err(msg) => {
+            let maybe_nested = msg.contains("nested") || msg.contains("REPEATED")
+            if !maybe_nested {
+                fail bd.types.DbError.new(.InvalidInput, "'$path' is not a valid Parquet file: $msg")
+            }
+            let nr: Result<NData, str> = try {
+                let nm = n_file_metadata(footer.view_of())?
+                .Ok(build_nested_data(nm, tus.view_of(), geo_metadata(nm.kv))?)
+            } catch { e => .Err(e.format()) }
+            match nr {
+                .Ok(nd) => {
+                    let dummy = parquet.FileMetaData {
+                        version: 1
+                        schema: Vec.new()
+                        leaves: Vec.new()
+                        num_rows: nd.num_rows
+                        row_groups: Vec.new()
+                        key_value_metadata: Vec.new()
+                        created_by: .None
+                    }
+                    MetaOpen { meta: dummy, nested: .Some(nd), time_units: tus }
+                },
+                .Err(msg2) => fail bd.types.DbError.new(.InvalidInput, "'$path' is not a valid Parquet file: $msg2")
+            }
+        }
     }
 }
 
@@ -292,6 +448,14 @@ priv fn decode_column_range(fd: std.os.Fd, file_len: u64, meta: parquet.FileMeta
     let leaf = meta.leaves[ci]
     let se = meta.schema[ci + 1]
     let tu: u16 = if ci + 1 < time_units.len() { time_units[ci + 1] } else { 0 }
+    let geo = geo_metadata(meta.key_value_metadata)
+    let is_geo = match geo {
+        .Some(g) => geo_has_column(g, leaf.name),
+        .None => false
+    }
+    if is_geo {
+        return decode_geometry_range(fd, file_len, meta, ci, path, rg_from, rg_to, mask)?
+    }
     let ty = leaf_ty(leaf, se, tu)?
     let ct: i64 = match se.converted_type {
         .Some(c) => c.to_i64(),
@@ -374,6 +538,70 @@ priv fn decode_column(fd: std.os.Fd, file_len: u64, meta: parquet.FileMetaData, 
     decode_column_range(fd, file_len, meta, ci, path, 0, meta.row_groups.len(), time_units, nomask.view_of())?
 }
 
+/// Geometry columns are WKB BYTE_ARRAY values; decode raw bytes with the same
+/// level/chunk decoder the nested path uses so no UTF-8 validation touches WKB.
+priv fn decode_geometry_range(fd: std.os.Fd, file_len: u64, meta: parquet.FileMetaData, ci: u64, path: str, rg_from: u64, rg_to: u64, mask: [u8]) -> bd.types.Column needs { std.sys.Fs } fails { bd.types.DbError } {
+    let leaf = meta.leaves[ci]
+    let crs = match geo_metadata(meta.key_value_metadata) {
+        .Some(g) => geo_crs_for(g, leaf.name),
+        .None => "OGC:CRS84".clone()
+    }
+    let ty = bd.types.LogicalType.GeometryCrs(crs)
+    let max_def: u64 = if leaf.repetition == parquet.RepetitionType.Required { 0 } else { 1 }
+    let max_rep: u64 = if leaf.repetition == parquet.RepetitionType.Repeated { 1 } else { 0 }
+    if max_rep != 0 { fail page_unsupported("repeated geometry column not supported") }
+    let cap: u64 = 0
+    let cap_lim: u64 = alloc_cap(file_len)
+    for rg in rg_from..rg_to {
+        let nr: u64 = meta.row_groups[rg].num_rows.to_u64()
+        let add: u64 = if mask.len() > 0 {
+            let sel: u64 = 0
+            for i in 0..nr { if mask[i] == 2 { sel += 1 } }
+            sel
+        } else { nr }
+        if cap < cap_lim {
+            let room: u64 = cap_lim - cap
+            cap += if add < room { add } else { room }
+        }
+    }
+    let col = bd.types.Column.with_capacity(ty.clone(), cap)
+    let flba_len: u64 = if leaf.phys_type == parquet.PhysicalType.FixedLenByteArray && leaf.type_length > 0 { leaf.type_length.to_u64() } else { 0 }
+    let row_base: u64 = 0
+    for rg in rg_from..rg_to {
+        let chunk = meta.row_groups[rg].columns[ci]
+        let cm: parquet.ColumnMetaData = match chunk.meta_data {
+            .Some(m) => m,
+            .None => fail page_err("column chunk missing metadata"),
+        }
+        let nvals: u64 = cm.num_values.to_u64()
+        if nvals > parquet.MAX_RG_ROWS { fail page_err("column chunk num_values out of range") }
+        if mask.len() == 0 && nvals != meta.row_groups[rg].num_rows.to_u64() { fail page_err("column chunk num_values mismatch") }
+        let (start, clen) = chunk_span(cm, file_len)?
+        if clen != 0 {
+            let ch = read_at_checked(fd, start, clen, path)?
+            let lc = decode_leaf_chunk(ch.view_of(), cm.codec, nvals, leaf.phys_type, false, max_def, max_rep, flba_len, true)?
+            for i in 0..nvals {
+                if mask.len() > 0 && mask[row_base + i] != 2 { continue }
+                if max_def > 0 && lc.defs[i] == 0 {
+                    col.push_null()
+                } else {
+                    match lc.vals[i].clone() {
+                        .Blob(b) => col.push_blob(move b),
+                        .Null => col.push_null(),
+                        _ => fail page_err("unexpected geometry payload")
+                    }
+                }
+            }
+        } else if mask.len() > 0 {
+            for i in 0..meta.row_groups[rg].num_rows.to_u64() {
+                if mask[row_base + i] == 2 { col.push_null() }
+            }
+        }
+        row_base += meta.row_groups[rg].num_rows.to_u64()
+    }
+    col
+}
+
 /// Big-endian two's-complement bytes (1..8) to a signed i64.
 priv fn be_signed_i64(b: [u8], len: u64) -> i64 {
     let u: u64 = if (b[0] & 0x80) != 0 { std.u64.MAX } else { 0 }
@@ -452,7 +680,7 @@ priv fn decode_chunk(
             if dh.nv > parquet.MAX_PAGE_VALUES || dh.nv > nvals {
                 fail page_err("dictionary page num_values out of range")
             }
-            dict = load_dict_page(hdr, body, codec, pt, unsigned, flba_len)?
+            dict = load_dict_page(hdr, body, codec, pt, unsigned, flba_len, false)?
         } else if hdr.ptype == 0 || hdr.ptype == 3 {
             let pv: u64 = if hdr.ptype == 3 {
                 match hdr.v2 {
@@ -521,24 +749,30 @@ priv fn parquet_cols(path: str, want: [bool]) -> (bd.types.Schema, Vec<bd.types.
     let fd = open_input(path)?
     defer std.sys.Fs.close_quiet(move fd)
     let file_len = file_len_of(fd, path)?
-    let (meta, time_units) = parquet_meta_fd(fd, file_len, path)?
-    let schema = schema_of_meta(meta, time_units.view_of())?
-    let ncols: u64 = meta.leaves.len()
-    let nrows: u64 = meta.num_rows.to_u64()
-    let projected = want.len() == ncols
-    let cols: Vec<bd.types.Column> = Vec.with_capacity(if ncols < 64 { ncols } else { 64 })
-    for ci in 0..ncols {
-        if projected && !want[ci] {
-            cols.push(bd.types.Column.new(schema.fields[ci].ty.clone()))
-        } else {
-            let col = decode_column(fd, file_len, meta, ci, path, time_units.view_of())?
-            if col.len() != nrows {
-                fail page_err("column '${meta.leaves[ci].name}' decoded ${col.len()} values, expected ${meta.num_rows}")
+    let mo = parquet_meta_fd(fd, file_len, path)?
+    match mo.nested {
+        .Some(nd) => read_nested_all(fd, file_len, nd, path, want)?,
+        .None => {
+            let meta = mo.meta
+            let schema = schema_of_meta(meta, mo.time_units.view_of())?
+            let ncols: u64 = meta.leaves.len()
+            let nrows: u64 = meta.num_rows.to_u64()
+            let projected = want.len() == ncols
+            let cols: Vec<bd.types.Column> = Vec.with_capacity(if ncols < 64 { ncols } else { 64 })
+            for ci in 0..ncols {
+                if projected && !want[ci] {
+                    cols.push(bd.types.Column.new(schema.fields[ci].ty.clone()))
+                } else {
+                    let col = decode_column(fd, file_len, meta, ci, path, mo.time_units.view_of())?
+                    if col.len() != nrows {
+                        fail page_err("column '${meta.leaves[ci].name}' decoded ${col.len()} values, expected ${meta.num_rows}")
+                    }
+                    cols.push(move col)
+                }
             }
-            cols.push(move col)
+            (schema, move cols, nrows)
         }
     }
-    (schema, move cols, nrows)
 }
 
 priv fn parquet_table(path: str) -> bd.types.Table needs { std.sys.Fs } fails { bd.types.DbError } {
@@ -562,65 +796,1322 @@ pub struct ParquetSource {
     meta: parquet.FileMetaData
     schema: bd.types.Schema
     time_units: Vec<u16>
+    nested: Option<NData>
 }
 
 pub fn ParquetSource.open(path: str) -> ParquetSource needs { std.sys.Fs } fails { bd.types.DbError } {
     let fd = open_input(path)?
     defer std.sys.Fs.close_quiet(move fd)
     let file_len = file_len_of(fd, path)?
-    let (meta, time_units) = parquet_meta_fd(fd, file_len, path)?
-    let schema = schema_of_meta(meta, time_units.view_of())?
-    ParquetSource { path: path.clone(), file_len: file_len, meta: meta, schema: schema, time_units: time_units }
+    let mo = parquet_meta_fd(fd, file_len, path)?
+    match mo.nested {
+        .Some(nd) => {
+            let schema = nd.schema.clone()
+            ParquetSource {
+                path: path.clone()
+                file_len: file_len
+                meta: mo.meta
+                schema: schema
+                time_units: mo.time_units
+                nested: .Some(nd)
+            }
+        },
+        .None => {
+            let schema = schema_of_meta(mo.meta, mo.time_units.view_of())?
+            ParquetSource {
+                path: path.clone()
+                file_len: file_len
+                meta: mo.meta
+                schema: schema
+                time_units: mo.time_units
+                nested: .None
+            }
+        }
+    }
 }
 
 pub fn ParquetSource.num_row_groups(p: ParquetSource) -> u64 {
-    p.meta.row_groups.len()
+    match p.nested {
+        .Some(nd) => nd.groups.len(),
+        .None => p.meta.row_groups.len()
+    }
 }
 
 pub fn ParquetSource.num_rows_in(p: ParquetSource, rg: u64) -> u64 {
-    p.meta.row_groups[rg].num_rows.to_u64()
+    match p.nested {
+        .Some(nd) => nd.groups[rg].num_rows.to_u64(),
+        .None => p.meta.row_groups[rg].num_rows.to_u64()
+    }
 }
 
 pub fn ParquetSource.read_group(p: ParquetSource, rg: u64, want: [bool]) -> (Vec<bd.types.Column>, u64) needs { std.sys.Fs } fails { bd.types.DbError } {
     let fd = open_input(p.path)?
     defer std.sys.Fs.close_quiet(move fd)
-    let ncols: u64 = p.meta.leaves.len()
-    let nrows: u64 = p.meta.row_groups[rg].num_rows.to_u64()
-    let projected = want.len() == ncols
-    let cols: Vec<bd.types.Column> = Vec.with_capacity(if ncols < 64 { ncols } else { 64 })
-    for ci in 0..ncols {
-        if projected && !want[ci] {
-            cols.push(bd.types.Column.new(p.schema.fields[ci].ty.clone()))
-        } else {
-            let nomask: Vec<u8> = Vec.new()
-            let col = decode_column_range(fd, p.file_len, p.meta, ci, p.path, rg, rg + 1, p.time_units.view_of(), nomask.view_of())?
-            if col.len() != nrows {
-                fail page_err("column '${p.meta.leaves[ci].name}' decoded ${col.len()} values, expected ${nrows}")
+    match p.nested {
+        .Some(nd) => read_nested_row_group(fd, p.file_len, nd, rg, p.path, want)?,
+        .None => {
+            let ncols: u64 = p.meta.leaves.len()
+            let nrows: u64 = p.meta.row_groups[rg].num_rows.to_u64()
+            let projected = want.len() == ncols
+            let cols: Vec<bd.types.Column> = Vec.with_capacity(if ncols < 64 { ncols } else { 64 })
+            for ci in 0..ncols {
+                if projected && !want[ci] {
+                    cols.push(bd.types.Column.new(p.schema.fields[ci].ty.clone()))
+                } else {
+                    let nomask: Vec<u8> = Vec.new()
+                    let col = decode_column_range(fd, p.file_len, p.meta, ci, p.path, rg, rg + 1, p.time_units.view_of(), nomask.view_of())?
+                    if col.len() != nrows {
+                        fail page_err("column '${p.meta.leaves[ci].name}' decoded ${col.len()} values, expected ${nrows}")
+                    }
+                    cols.push(move col)
+                }
             }
-            cols.push(move col)
+            (cols, nrows)
         }
     }
-    (cols, nrows)
 }
 
 /// Decode one column of one row group, keeping only rows whose mask code is 2.
 pub fn ParquetSource.read_col_masked(p: ParquetSource, rg: u64, ci: u64, mask: [u8], sel: u64) -> bd.types.Column needs { std.sys.Fs } fails { bd.types.DbError } {
     let fd = open_input(p.path)?
     defer std.sys.Fs.close_quiet(move fd)
-    if ci >= p.meta.leaves.len() { fail page_err("column index out of range") }
-    let nrows: u64 = p.meta.row_groups[rg].num_rows.to_u64()
-    if mask.len() != nrows { fail page_err("row mask length mismatch") }
-    let col = decode_column_range(fd, p.file_len, p.meta, ci, p.path, rg, rg + 1, p.time_units.view_of(), mask)?
-    if col.len() != sel {
-        fail page_err("column '${p.meta.leaves[ci].name}' decoded ${col.len()} values, expected ${sel}")
+    match p.nested {
+        .Some(nd) => {
+            let ntop = nd.tops.len()
+            if ci >= ntop { fail page_err("column index out of range") }
+            let nrows: u64 = nd.groups[rg].num_rows.to_u64()
+            if mask.len() != nrows { fail page_err("row mask length mismatch") }
+            let want: Vec<bool> = Vec.with_capacity(ntop)
+            for i in 0..ntop {
+                if i == ci { want.push(true) } else { want.push(false) }
+            }
+            let (rcols, rn) = read_nested_row_group(fd, p.file_len, nd, rg, p.path, want.view_of())?
+            if rn != nrows { fail page_err("row group row count mismatch") }
+            let col = rcols[ci]
+            let out = bd.types.Column.with_capacity(col.ty(), sel)
+            for r in 0..nrows {
+                if mask[r] == 2 { out.push_value(col.get(r))? }
+            }
+            if out.len() != sel {
+                fail page_err("column '${nd.nodes[nd.tops[ci]].name}' decoded ${out.len()} values, expected ${sel}")
+            }
+            out
+        },
+        .None => {
+            if ci >= p.meta.leaves.len() { fail page_err("column index out of range") }
+            let nrows: u64 = p.meta.row_groups[rg].num_rows.to_u64()
+            if mask.len() != nrows { fail page_err("row mask length mismatch") }
+            let col = decode_column_range(fd, p.file_len, p.meta, ci, p.path, rg, rg + 1, p.time_units.view_of(), mask)?
+            if col.len() != sel {
+                fail page_err("column '${p.meta.leaves[ci].name}' decoded ${col.len()} values, expected ${sel}")
+            }
+            col
+        }
     }
-    col
 }
 
 priv fn parquet_schema_impl(path: str) -> bd.types.Schema needs { std.sys.Fs } fails { bd.types.DbError } {
     let fd = open_input(path)?
     defer std.sys.Fs.close_quiet(move fd)
     let file_len = file_len_of(fd, path)?
-    let (meta, time_units) = parquet_meta_fd(fd, file_len, path)?
-    schema_of_meta(meta, time_units.view_of())?
+    let mo = parquet_meta_fd(fd, file_len, path)?
+    match mo.nested {
+        .Some(nd) => nd.schema.clone(),
+        .None => schema_of_meta(mo.meta, mo.time_units.view_of())?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Nested Parquet support: own footer parser (the parquet package rejects
+// nested/repeated schemas), schema tree with def/rep levels, Dremel assembly.
+
+priv fn n_phys_from_i64(code: i64) -> parquet.PhysicalType fails { bd.types.DbError } {
+    if code == 0 { return .Boolean }
+    if code == 1 { return .Int32 }
+    if code == 2 { return .Int64 }
+    if code == 3 { return .Int96 }
+    if code == 4 { return .Float }
+    if code == 5 { return .Double }
+    if code == 6 { return .ByteArray }
+    if code == 7 { return .FixedLenByteArray }
+    fail thrift_err("unknown physical type code $code")
+}
+
+priv fn n_rep_from_i64(code: i64) -> parquet.RepetitionType fails { bd.types.DbError } {
+    if code == 0 { return .Required }
+    if code == 1 { return .Optional }
+    if code == 2 { return .Repeated }
+    fail thrift_err("unknown repetition type code $code")
+}
+
+priv fn n_codec_from_i64(code: i64) -> parquet.CompressionCodec fails { bd.types.DbError } {
+    if code == 0 { return .Uncompressed }
+    if code == 1 { return .Snappy }
+    if code == 2 { return .Gzip }
+    if code == 3 { return .Lzo }
+    if code == 4 { return .Brotli }
+    if code == 5 { return .Lz4 }
+    if code == 6 { return .Zstd }
+    if code == 7 { return .Lz4Raw }
+    fail thrift_err("unknown compression codec code $code")
+}
+
+priv fn t_list_header(f: [u8], mut c: TCur) -> (u64, u64) fails { bd.types.DbError } {
+    if c.p >= f.len() { fail thrift_err("truncated list header") }
+    let b: u8 = f[c.p]
+    c.p += 1
+    let size: u64 = (b >> 4).to_u64()
+    let et: u64 = (b & 0x0f).to_u64()
+    if size == 15 { size = t_varint(f, mut c)? }
+    (et, size)
+}
+
+priv fn t_str(f: [u8], mut c: TCur) -> str fails { bd.types.DbError } {
+    let n: u64 = t_varint(f, mut c)?
+    if n > f.len() - c.p { fail thrift_err("truncated string") }
+    let s = field_text(f[c.p..c.p + n])?
+    c.p += n
+    s
+}
+
+/// LogicalType flags: bit0 unsigned int, bit1 JSON, bit2 VARIANT, bit3 GEOMETRY,
+/// bit4 MAP, bit5 LIST.
+priv fn n_int_type_flags(f: [u8], mut c: TCur) -> u16 fails { bd.types.DbError } {
+    let is_signed = false
+    let last: i64 = 0
+    loop {
+        let fh = t_field(f, mut c, mut last)?
+        if fh.wt == CT_STOP { break }
+        if fh.id == 2 && (fh.wt == CT_BOOL_TRUE || fh.wt == CT_BOOL_FALSE) {
+            is_signed = fh.wt == CT_BOOL_TRUE
+        } else {
+            t_skip_value(f, mut c, fh.wt, 2)?
+        }
+    }
+    if is_signed { 0u16 } else { 1u16 }
+}
+
+priv fn n_logical_flags(f: [u8], mut c: TCur) -> u16 fails { bd.types.DbError } {
+    let out: u16 = 0
+    let last: i64 = 0
+    loop {
+        let fh = t_field(f, mut c, mut last)?
+        if fh.wt == CT_STOP { return out }
+        if fh.id == 9 && fh.wt == CT_STRUCT {
+            let u = n_int_type_flags(f, mut c)?
+            if (u & 1) != 0 { out = out | 1 }
+        } else if fh.id == 2 && fh.wt == CT_STRUCT {
+            out = out | 16
+            t_skip_struct(f, mut c, 2)?
+        } else if fh.id == 3 && fh.wt == CT_STRUCT {
+            out = out | 32
+            t_skip_struct(f, mut c, 2)?
+        } else if fh.id == 11 && fh.wt == CT_STRUCT {
+            out = out | 2
+            t_skip_struct(f, mut c, 2)?
+        } else if fh.id == 15 && fh.wt == CT_STRUCT {
+            out = out | 4
+            t_skip_struct(f, mut c, 2)?
+        } else if fh.id == 16 && fh.wt == CT_STRUCT {
+            out = out | 8
+            t_skip_struct(f, mut c, 2)?
+        } else {
+            t_skip_value(f, mut c, fh.wt, 2)?
+        }
+    }
+}
+
+priv fn n_schema_element(f: [u8], mut c: TCur) -> parquet.SchemaElement fails { bd.types.DbError } {
+    let phys_type: Option<parquet.PhysicalType> = .None
+    let type_length: Option<i32> = .None
+    let repetition: Option<parquet.RepetitionType> = .None
+    let name: str = ""
+    let has_name = false
+    let num_children: Option<i32> = .None
+    let converted_type: Option<i32> = .None
+    let scale: Option<i32> = .None
+    let precision: Option<i32> = .None
+    let field_id: Option<i32> = .None
+    let is_unsigned = false
+    let is_non_lex = false
+    let last: i64 = 0
+    loop {
+        let fh = t_field(f, mut c, mut last)?
+        if fh.wt == CT_STOP { break }
+        if fh.id == 1 && fh.wt == CT_I32 {
+            phys_type = .Some(n_phys_from_i64(t_i64(f, mut c)?)?)
+        } else if fh.id == 2 && fh.wt == CT_I32 {
+            let v = t_i64(f, mut c)?
+            if v < 0 || v > 2147483647 { fail thrift_err("invalid type_length") }
+            type_length = .Some(v.to_i32())
+        } else if fh.id == 3 && fh.wt == CT_I32 {
+            repetition = .Some(n_rep_from_i64(t_i64(f, mut c)?)?)
+        } else if fh.id == 4 && fh.wt == CT_BINARY {
+            name = t_str(f, mut c)?
+            has_name = true
+        } else if fh.id == 5 && fh.wt == CT_I32 {
+            let v = t_i64(f, mut c)?
+            if v < 0 || v > 2147483647 { fail thrift_err("invalid num_children") }
+            num_children = .Some(v.to_i32())
+        } else if fh.id == 6 && fh.wt == CT_I32 {
+            let v = t_i64(f, mut c)?
+            converted_type = .Some(v.to_i32())
+            if v >= 11 && v <= 14 { is_unsigned = true }
+            if v == 5 || v == 21 { is_non_lex = true }
+        } else if fh.id == 7 && fh.wt == CT_I32 {
+            let v = t_i64(f, mut c)?
+            scale = .Some(v.to_i32())
+        } else if fh.id == 8 && fh.wt == CT_I32 {
+            let v = t_i64(f, mut c)?
+            precision = .Some(v.to_i32())
+        } else if fh.id == 9 && fh.wt == CT_I32 {
+            let v = t_i64(f, mut c)?
+            field_id = .Some(v.to_i32())
+        } else if fh.id == 10 && fh.wt == CT_STRUCT {
+            let fl = n_logical_flags(f, mut c)?
+            if (fl & 1) != 0 { is_unsigned = true }
+            if (fl & 2) != 0 && converted_type is .None { converted_type = .Some(19) }
+            if (fl & 16) != 0 && converted_type is .None { converted_type = .Some(1) }
+            if (fl & 32) != 0 && converted_type is .None { converted_type = .Some(3) }
+        } else {
+            t_skip_value(f, mut c, fh.wt, 2)?
+        }
+    }
+    if !has_name { fail thrift_err("schema element missing name") }
+    parquet.SchemaElement {
+        phys_type: phys_type
+        type_length: type_length
+        repetition: repetition
+        name: move name
+        num_children: num_children
+        converted_type: converted_type
+        scale: scale
+        precision: precision
+        field_id: field_id
+        is_unsigned: is_unsigned
+        is_non_lex_bytes: is_non_lex
+    }
+}
+
+priv struct NColM {
+    phys: parquet.PhysicalType
+    codec: parquet.CompressionCodec
+    num_values: i64
+    total_compressed_size: i64
+    data_page_offset: i64
+    dict_offset: Option<i64>
+}
+
+priv fn n_col_meta(f: [u8], mut c: TCur) -> NColM fails { bd.types.DbError } {
+    let phys: parquet.PhysicalType = .Int32
+    let has_phys = false
+    let codec: parquet.CompressionCodec = .Uncompressed
+    let has_codec = false
+    let num_values: i64 = 0
+    let has_nv = false
+    let total_compressed: i64 = 0
+    let data_offset: i64 = 0
+    let has_data = false
+    let dict_offset: Option<i64> = .None
+    let last: i64 = 0
+    loop {
+        let fh = t_field(f, mut c, mut last)?
+        if fh.wt == CT_STOP { break }
+        if fh.id == 1 && fh.wt == CT_I32 {
+            phys = n_phys_from_i64(t_i64(f, mut c)?)?
+            has_phys = true
+        } else if fh.id == 4 && fh.wt == CT_I32 {
+            codec = n_codec_from_i64(t_i64(f, mut c)?)?
+            has_codec = true
+        } else if fh.id == 5 && fh.wt == CT_I64 {
+            num_values = t_i64(f, mut c)?
+            has_nv = true
+        } else if fh.id == 7 && fh.wt == CT_I64 {
+            total_compressed = t_i64(f, mut c)?
+        } else if fh.id == 9 && fh.wt == CT_I64 {
+            data_offset = t_i64(f, mut c)?
+            has_data = true
+        } else if fh.id == 11 && fh.wt == CT_I64 {
+            dict_offset = .Some(t_i64(f, mut c)?)
+        } else {
+            t_skip_value(f, mut c, fh.wt, 2)?
+        }
+    }
+    if !has_phys || !has_codec || !has_nv || !has_data { fail thrift_err("column metadata missing required field") }
+    if num_values < 0 || total_compressed < 0 || data_offset < 0 {
+        fail thrift_err("column metadata negative value")
+    }
+    if num_values.to_u64() > parquet.MAX_RG_ROWS { fail thrift_err("column num_values out of range") }
+    NColM {
+        phys: phys
+        codec: codec
+        num_values: num_values
+        total_compressed_size: total_compressed
+        data_page_offset: data_offset
+        dict_offset: dict_offset
+    }
+}
+
+priv struct NGroup {
+    num_rows: i64
+    cols: Vec<NColM>
+}
+
+priv fn n_column_chunk(f: [u8], mut c: TCur) -> NColM fails { bd.types.DbError } {
+    let meta: Option<NColM> = .None
+    let last: i64 = 0
+    loop {
+        let fh = t_field(f, mut c, mut last)?
+        if fh.wt == CT_STOP { break }
+        if fh.id == 3 && fh.wt == CT_STRUCT {
+            meta = .Some(n_col_meta(f, mut c)?)
+        } else {
+            t_skip_value(f, mut c, fh.wt, 2)?
+        }
+    }
+    match meta {
+        .Some(m) => m,
+        .None => fail thrift_err("column chunk missing metadata")
+    }
+}
+
+priv fn n_row_group(f: [u8], mut c: TCur) -> NGroup fails { bd.types.DbError } {
+    let cols: Vec<NColM> = Vec.new()
+    let num_rows: i64 = 0
+    let has_rows = false
+    let last: i64 = 0
+    loop {
+        let fh = t_field(f, mut c, mut last)?
+        if fh.wt == CT_STOP { break }
+        if fh.id == 1 && fh.wt == CT_LIST {
+            let (et, cnt) = t_list_header(f, mut c)?
+            if et != CT_STRUCT { fail thrift_err("unexpected row group columns list type") }
+            if cnt > 65536 { fail thrift_err("too many row group columns") }
+            for _ in 0..cnt {
+                cols.push(n_column_chunk(f, mut c)?)
+            }
+        } else if fh.id == 3 && fh.wt == CT_I64 {
+            num_rows = t_i64(f, mut c)?
+            has_rows = true
+        } else {
+            t_skip_value(f, mut c, fh.wt, 2)?
+        }
+    }
+    if !has_rows || num_rows < 0 { fail thrift_err("row group missing num_rows") }
+    if num_rows.to_u64() > parquet.MAX_RG_ROWS { fail thrift_err("row group num_rows out of range") }
+    NGroup { num_rows: num_rows, cols: move cols }
+}
+
+priv fn n_key_value(f: [u8], mut c: TCur) -> parquet.KeyValue fails { bd.types.DbError } {
+    let key: str = ""
+    let has_key = false
+    let value: Option<str> = .None
+    let last: i64 = 0
+    loop {
+        let fh = t_field(f, mut c, mut last)?
+        if fh.wt == CT_STOP { break }
+        if fh.id == 1 && fh.wt == CT_BINARY {
+            key = t_str(f, mut c)?
+            has_key = true
+        } else if fh.id == 2 && fh.wt == CT_BINARY {
+            value = .Some(t_str(f, mut c)?)
+        } else {
+            t_skip_value(f, mut c, fh.wt, 2)?
+        }
+    }
+    if !has_key { fail thrift_err("key_value missing key") }
+    parquet.KeyValue { key: move key, value: move value }
+}
+
+priv struct NMeta {
+    schema: Vec<parquet.SchemaElement>
+    num_rows: i64
+    row_groups: Vec<NGroup>
+    kv: Vec<parquet.KeyValue>
+}
+
+priv fn n_file_metadata(f: [u8]) -> NMeta fails { bd.types.DbError } {
+    let schema: Vec<parquet.SchemaElement> = Vec.new()
+    let has_schema = false
+    let num_rows: i64 = 0
+    let has_rows = false
+    let row_groups: Vec<NGroup> = Vec.new()
+    let kv: Vec<parquet.KeyValue> = Vec.new()
+    let c = TCur { p: 0 }
+    let last: i64 = 0
+    loop {
+        let fh = t_field(f, mut c, mut last)?
+        if fh.wt == CT_STOP { break }
+        if fh.id == 1 && fh.wt == CT_I32 {
+            let _ = t_i64(f, mut c)?
+        } else if fh.id == 2 && fh.wt == CT_LIST {
+            if has_schema { fail thrift_err("duplicate schema") }
+            has_schema = true
+            let (et, cnt) = t_list_header(f, mut c)?
+            if et != CT_STRUCT { fail thrift_err("unexpected schema list type") }
+            if cnt > 65536 { fail thrift_err("too many schema elements") }
+            for _ in 0..cnt {
+                schema.push(n_schema_element(f, mut c)?)
+            }
+        } else if fh.id == 3 && fh.wt == CT_I64 {
+            num_rows = t_i64(f, mut c)?
+            has_rows = true
+        } else if fh.id == 4 && fh.wt == CT_LIST {
+            let (et, cnt) = t_list_header(f, mut c)?
+            if et != CT_STRUCT { fail thrift_err("unexpected row groups list type") }
+            if cnt > 100000 { fail thrift_err("too many row groups") }
+            for _ in 0..cnt {
+                row_groups.push(n_row_group(f, mut c)?)
+            }
+        } else if fh.id == 5 && fh.wt == CT_LIST {
+            let (et, cnt) = t_list_header(f, mut c)?
+            if et != CT_STRUCT { fail thrift_err("unexpected kv list type") }
+            if cnt > 65536 { fail thrift_err("too many kv entries") }
+            for _ in 0..cnt {
+                kv.push(n_key_value(f, mut c)?)
+            }
+        } else if fh.id == 8 || fh.id == 9 {
+            fail bd.types.DbError.new(.NotImplemented, "parquet: encrypted Parquet files are not supported")
+        } else {
+            t_skip_value(f, mut c, fh.wt, 2)?
+        }
+    }
+    if !has_schema || !has_rows || num_rows < 0 { fail thrift_err("file metadata missing required field") }
+    NMeta { schema: move schema, num_rows: num_rows, row_groups: move row_groups, kv: move kv }
+}
+
+// ---- schema tree ---------------------------------------------------------
+
+priv struct LeafInfo {
+    leaf_idx: u64
+    phys: parquet.PhysicalType
+    ct: i64
+    is_unsigned: bool
+    type_len: i64
+    tu: u16
+    ty: bd.types.LogicalType
+    max_def: u64
+    max_rep: u64
+    raw_bytes: bool
+    dec_bytes: bool
+    uuid_col: bool
+    name: str
+}
+
+priv struct SNode {
+    name: str
+    rep: i64
+    is_leaf: bool
+    kind: u8
+    children: Vec<u64>
+    leaf_idx: i64
+    def_level: u64
+    rep_level: u64
+    first_leaf: u64
+    last_leaf: u64
+    ty: bd.types.LogicalType
+}
+
+priv struct NData {
+    schema: bd.types.Schema
+    nodes: Vec<SNode>
+    tops: Vec<u64>
+    leaves: Vec<LeafInfo>
+    groups: Vec<NGroup>
+    num_rows: i64
+}
+
+priv fn n_parse_node(
+    elems: [parquet.SchemaElement],
+    mut pos: u64,
+    parent_def: u64,
+    parent_rep: u64,
+    depth: u64,
+    in_variant: bool,
+    geo: Option<str>,
+    time_units: [u16],
+    mut nodes: Vec<SNode>,
+    mut leaves: Vec<LeafInfo>,
+) -> (u64, u64) fails { bd.types.DbError } {
+    if depth > 64 { fail thrift_err("schema nesting too deep") }
+    if pos >= elems.len() { fail thrift_err("truncated schema tree") }
+    let se_idx = pos
+    let se = elems[se_idx]
+    pos += 1
+    let rep: i64 = match se.repetition {
+        .Some(.Required) => 0,
+        .Some(.Optional) => 1,
+        .Some(.Repeated) => 2,
+        .None => 1
+    }
+    let def: u64 = parent_def + (if rep == 0 { 0 } else { 1 })
+    let rlev: u64 = parent_rep + (if rep == 2 { 1 } else { 0 })
+    let ct: i64 = match se.converted_type {
+        .Some(c) => c.to_i64(),
+        .None => -1
+    }
+    match se.phys_type {
+        .Some(pt) => {
+            let tu: u16 = if se_idx < time_units.len() { time_units[se_idx] } else { 0 }
+            let leaf_rep: parquet.RepetitionType = match se.repetition {
+                .Some(.Required) => .Required,
+                .Some(.Optional) => .Optional,
+                .Some(.Repeated) => .Repeated,
+                .None => .Optional
+            }
+            let type_len: i64 = match se.type_length {
+                .Some(v) => v.to_i64(),
+                .None => 0
+            }
+            let lc = parquet.LeafColumn {
+                col_index: leaves.len()
+                name: se.name.clone()
+                phys_type: pt
+                repetition: leaf_rep
+                type_length: type_len.to_i32()
+                is_unsigned: se.is_unsigned
+                is_non_lex_bytes: se.is_non_lex_bytes
+                has_type_defined_order: false
+            }
+            let ty: bd.types.LogicalType = leaf_ty(lc, se, tu)?
+            let raw_bytes = in_variant
+            if !raw_bytes && pt == parquet.PhysicalType.ByteArray {
+                match geo {
+                    .Some(g) => {
+                        if geo_has_column(g, se.name) {
+                            raw_bytes = true
+                            ty = if depth == 1 {
+                                bd.types.LogicalType.GeometryCrs(geo_crs_for(g, se.name))
+                            } else {
+                                bd.types.LogicalType.Blob
+                            }
+                        }
+                    },
+                    .None => {}
+                }
+            }
+            let dec_bytes = ty is .Decimal { .. } && (pt == parquet.PhysicalType.FixedLenByteArray || pt == parquet.PhysicalType.ByteArray)
+            let uuid_col = ty is .Uuid
+            let leaf_idx = leaves.len()
+            leaves.push(LeafInfo {
+                leaf_idx: leaf_idx
+                phys: pt
+                ct: ct
+                is_unsigned: se.is_unsigned
+                type_len: type_len
+                tu: tu
+                ty: ty.clone()
+                max_def: def
+                max_rep: rlev
+                raw_bytes: raw_bytes
+                dec_bytes: dec_bytes
+                uuid_col: uuid_col
+                name: se.name.clone()
+            })
+            let node_idx = nodes.len()
+            nodes.push(SNode {
+                name: se.name.clone()
+                rep: rep
+                is_leaf: true
+                kind: 0
+                children: Vec.new()
+                leaf_idx: leaf_idx.to_i64()
+                def_level: def
+                rep_level: rlev
+                first_leaf: leaf_idx
+                last_leaf: leaf_idx + 1
+                ty: ty
+            })
+            (pos, node_idx)
+        }
+        .None => {
+            let num_ch: u64 = match se.num_children {
+                .Some(n) => {
+                    if n < 0 { fail thrift_err("negative num_children") }
+                    n.to_u64()
+                }
+                .None => fail thrift_err("group schema element missing num_children")
+            }
+            let is_variant = false
+            if num_ch == 2 || num_ch == 3 {
+                if pos + num_ch <= elems.len() {
+                    let c0 = elems[pos]
+                    let c1 = elems[pos + 1]
+                    if c0.name == "metadata" && c1.name == "value" {
+                        if c0.phys_type is .Some(parquet.PhysicalType.ByteArray) && c1.phys_type is .Some(parquet.PhysicalType.ByteArray) {
+                            is_variant = true
+                        }
+                    }
+                }
+            }
+            if pos + num_ch > elems.len() { fail thrift_err("truncated schema children") }
+            let children: Vec<u64> = Vec.with_capacity(num_ch)
+            let child_in_variant = is_variant || in_variant
+            for _ in 0..num_ch {
+                let r = n_parse_node(elems, mut pos, def, rlev, depth + 1, child_in_variant, geo.clone(), time_units, mut nodes, mut leaves)?
+                children.push(r.1)
+            }
+            let first_leaf = nodes[children[0]].first_leaf
+            let last_leaf = nodes[children[children.len() - 1]].last_leaf
+            let kind: u8 = 0
+            let ty: bd.types.LogicalType = .Varchar
+            if is_variant {
+                kind = 3
+                ty = .Variant
+            } else {
+                let is_list = ct == 3 || (children.len() == 1 && nodes[children[0]].rep == 2 && (nodes[children[0]].is_leaf || nodes[children[0]].children.len() <= 1))
+                let is_map = ct == 1 || (children.len() == 1 && nodes[children[0]].rep == 2 && !nodes[children[0]].is_leaf && nodes[children[0]].children.len() == 2 && nodes[nodes[children[0]].children[0]].name == "key" && nodes[nodes[children[0]].children[1]].name == "value")
+                if is_list {
+                    let mid_idx = children[0]
+                    let mid = nodes[mid_idx]
+                    if mid.rep != 2 { fail page_unsupported("LIST group child is not repeated") }
+                    let elem_idx = if mid.is_leaf { mid_idx } else { mid.children[0] }
+                    kind = 1
+                    ty = .List(Box.new(nodes[elem_idx].ty.clone()))
+                } else if is_map {
+                    let mid_idx = children[0]
+                    let mid = nodes[mid_idx]
+                    if mid.rep != 2 || mid.is_leaf || mid.children.len() != 2 {
+                        fail page_unsupported("MAP group missing key_value children")
+                    }
+                    let key_idx = mid.children[0]
+                    let val_idx = mid.children[1]
+                    kind = 2
+                    ty = .Map(Box.new(nodes[key_idx].ty.clone()), Box.new(nodes[val_idx].ty.clone()))
+                } else {
+                    let fields: Vec<bd.types.Field> = Vec.with_capacity(children.len())
+                    for i in 0..children.len() {
+                        let ci = children[i]
+                        fields.push(bd.types.Field.new(nodes[ci].name.clone(), nodes[ci].ty.clone()))
+                    }
+                    ty = .Struct(move fields)
+                }
+            }
+            let node_idx = nodes.len()
+            nodes.push(SNode {
+                name: se.name.clone()
+                rep: rep
+                is_leaf: false
+                kind: kind
+                children: move children
+                leaf_idx: -1
+                def_level: def
+                rep_level: rlev
+                first_leaf: first_leaf
+                last_leaf: last_leaf
+                ty: ty
+            })
+            (pos, node_idx)
+        }
+    }
+}
+
+priv fn build_nested_data(meta: NMeta, time_units: [u16], geo: Option<str>) -> NData fails { bd.types.DbError } {
+    if meta.schema.len() == 0 { fail page_unsupported("empty schema") }
+    let root_children: u64 = match meta.schema[0].num_children {
+        .Some(n) => {
+            if n < 0 { fail thrift_err("negative root num_children") }
+            n.to_u64()
+        }
+        .None => fail page_unsupported("root schema element missing num_children")
+    }
+    let nodes: Vec<SNode> = Vec.new()
+    let leaves: Vec<LeafInfo> = Vec.new()
+    let tops: Vec<u64> = Vec.with_capacity(root_children)
+    let pos: u64 = 1
+    for _ in 0..root_children {
+        let r = n_parse_node(meta.schema.view_of(), mut pos, 0, 0, 1, false, geo.clone(), time_units, mut nodes, mut leaves)?
+        tops.push(r.1)
+    }
+    if pos != meta.schema.len() { fail thrift_err("schema tree size mismatch") }
+    let fields: Vec<bd.types.Field> = Vec.with_capacity(tops.len())
+    for i in 0..tops.len() {
+        let ti = tops[i]
+        fields.push(bd.types.Field.new(nodes[ti].name.clone(), nodes[ti].ty.clone()))
+    }
+    let total_rows: u64 = 0
+    for rg in 0..meta.row_groups.len() {
+        let nr = meta.row_groups[rg].num_rows.to_u64()
+        if nr > parquet.MAX_RG_ROWS { fail page_err("row group row count out of range") }
+        if meta.row_groups[rg].cols.len() != leaves.len() { fail page_err("row group column count mismatch") }
+        total_rows += nr
+    }
+    if total_rows != meta.num_rows.to_u64() { fail page_err("row count mismatch") }
+    NData {
+        schema: bd.types.Schema { fields: move fields }
+        nodes: move nodes
+        tops: move tops
+        leaves: move leaves
+        groups: meta.row_groups.clone()
+        num_rows: meta.num_rows
+    }
+}
+
+// ---- leaf value conversion ------------------------------------------------
+
+priv fn convert_leaf_value(move v: bd.types.Value, info: LeafInfo) -> bd.types.Value fails { bd.types.DbError } {
+    if v is .Null { return .Null }
+    if info.raw_bytes { return move v }
+    let ty = info.ty.clone()
+    let out: bd.types.Value = if ty is .Decimal { width, scale } {
+        let iv = match v {
+            .Decimal(d) => d.value,
+            .Int(x) => bd.types.I128.from_i64(x),
+            .UInt(x) => bd.types.I128.from_i64(x.to_i64()),
+            .Blob(b) => {
+                if b.is_empty() { fail page_err("empty decimal value") }
+                let bv: [u8] = b.view_of()
+                bd.types.I128.from_be_signed(bv)?
+            }
+            _ => fail page_err("unexpected decimal payload")
+        }
+        .Decimal(bd.types.Decimal128 { value: iv, width: width, scale: scale })
+    } else if ty is .Uuid {
+        match v {
+            .Blob(b) => {
+                if b.len() != 16 { fail page_err("UUID value must be 16 bytes") }
+                let bv: [u8] = b.view_of()
+                .Text(format_uuid(bv))
+            }
+            _ => v
+        }
+    } else { move v }
+    let tu = info.tu
+    let tkind: u16 = tu % 4
+    let tunit: u16 = (tu / 4) % 4
+    if ty is .TimeTz {
+        match out {
+            .Int(x) => {
+                let us = if tkind == 1 && tunit == 1 {
+                    if x == 86_400_000 { 86_400_000_000 } else { bd.types.floor_mod_i64(x, 86_400_000) * 1000 }
+                } else if tkind == 1 && tunit == 3 {
+                    if x == 86_400_000_000_000 { 86_400_000_000 } else { bd.types.floor_mod_i64(x, 86_400_000_000_000) / 1000 }
+                } else if x == 86_400_000_000 {
+                    86_400_000_000
+                } else {
+                    bd.types.floor_mod_i64(x, 86_400_000_000)
+                }
+                return .Int(bd.types.timetz_pack(us, 0))
+            }
+            _ => return out
+        }
+    }
+    if (ty is .Timestamp || ty is .TimestampTz) && (info.ct == CT_TS_MILLIS || (tkind == 2 && tunit == 1)) {
+        match out {
+            .Int(x) => return .Int(millis_to_micros(x)?),
+            _ => return out
+        }
+    }
+    if ty is .Time && (info.ct == CT_TIME_MILLIS || (tkind == 1 && tunit == 1)) {
+        match out {
+            .Int(x) => return .Int(millis_to_micros(x)?),
+            _ => return out
+        }
+    }
+    out
+}
+
+// ---- variant binary decoder (Parquet VariantEncoding spec) ----------------
+
+priv fn json_quote(s: str) -> str {
+    let out = "\""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34 { out.push("\\\"") }
+        else if b == 92 { out.push("\\\\") }
+        else if b == 10 { out.push("\\n") }
+        else if b == 13 { out.push("\\r") }
+        else if b == 9 { out.push("\\t") }
+        else if b < 0x20 {
+            out.push("\\u00")
+            let hi: u8 = b >> 4
+            let lo: u8 = b & 15
+            out.push(hex_nib(hi))
+            out.push(hex_nib(lo))
+        } else if b < 0x80 {
+            out.push(s[i..i + 1])
+        } else {
+            let d = std.text.decode_char(s, i)
+            out.push(s[i..i + d.len])
+            i += d.len - 1
+        }
+        i += 1
+    }
+    out.push("\"")
+    out
+}
+
+priv fn le_u(b: [u8], at: u64, w: u64) -> u64 fails { bd.types.DbError } {
+    if at > b.len() || w > b.len() - at || w > 8 { fail page_err("truncated variant integer") }
+    let out: u64 = 0
+    for i in 0..w {
+        out = out | (b[at + i].to_u64() << (i * 8))
+    }
+    out
+}
+
+priv fn le_s(b: [u8], at: u64, w: u64) -> i64 fails { bd.types.DbError } {
+    let u = le_u(b, at, w)?
+    if w < 8 {
+        let sign = (u >> (w * 8 - 1)) & 1
+        if sign == 1 { u = u | (std.u64.MAX << (w * 8)) }
+    }
+    u.to_i64()
+}
+
+priv fn variant_metadata_keys(md: [u8]) -> Vec<str> fails { bd.types.DbError } {
+    let keys: Vec<str> = Vec.new()
+    if md.is_empty() { fail page_err("empty variant metadata") }
+    let header = md[0]
+    let version = header & 0x0f
+    if version != 1 { fail page_unsupported("variant metadata version $version not supported") }
+    let off_size: u64 = ((header >> 6) & 3).to_u64() + 1
+    let dict_size: u64 = le_u(md, 1, off_size)?
+    if dict_size > 100000 { fail page_err("variant dictionary too large") }
+    let off_pos: u64 = 1 + off_size
+    if off_pos > md.len() || (dict_size + 1) > (md.len() - off_pos) / off_size {
+        fail page_err("truncated variant metadata offsets")
+    }
+    let bytes_pos: u64 = off_pos + (dict_size + 1) * off_size
+    if bytes_pos > md.len() { fail page_err("variant metadata bytes out of range") }
+    let bytes_len: u64 = md.len() - bytes_pos
+    for i in 0..dict_size {
+        let a = le_u(md, off_pos + i * off_size, off_size)?
+        let z = le_u(md, off_pos + (i + 1) * off_size, off_size)?
+        if a > z || z > bytes_len { fail page_err("invalid variant metadata offset") }
+        let s = field_text(md[bytes_pos + a..bytes_pos + z])?
+        keys.push(s)
+    }
+    keys
+}
+
+priv fn variant_value_json(b: [u8], keys: Vec<str>, depth: u64) -> str fails { bd.types.DbError } {
+    if depth > 64 { fail page_err("variant nesting too deep") }
+    if b.is_empty() { fail page_err("empty variant value") }
+    let b0 = b[0]
+    let basic = (b0 & 3).to_u64()
+    let vh: u64 = (b0 >> 2).to_u64()
+    if basic == 1 {
+        let len: u64 = vh
+        if 1 + len > b.len() { fail page_err("truncated variant short string") }
+        let s = field_text(b[1..1 + len])?
+        return json_quote(s)
+    }
+    if basic == 0 {
+        if vh == 0 { return "null" }
+        if vh == 1 { return "true" }
+        if vh == 2 { return "false" }
+        if vh == 3 { return std.text.show(le_s(b, 1, 1)?) }
+        if vh == 4 { return std.text.show(le_s(b, 1, 2)?) }
+        if vh == 5 { return std.text.show(le_s(b, 1, 4)?) }
+        if vh == 6 { return std.text.show(le_s(b, 1, 8)?) }
+        if vh == 7 {
+            if b.len() < 9 { fail page_err("truncated variant double") }
+            let x = std.f64.from_bits(le_u(b, 1, 8)?)
+            return std.text.show(x)
+        }
+        if vh == 14 {
+            if b.len() < 5 { fail page_err("truncated variant float") }
+            let x = std.f32.from_bits(le_u(b, 1, 4)?.to_u32())
+            return std.text.show(x.to_f64())
+        }
+        if vh == 11 {
+            let d = le_s(b, 1, 4)?
+            return json_quote(bd.types.Value.format(bd.types.Value.Int(d), .Date))
+        }
+        if vh == 12 || vh == 13 {
+            let x = le_s(b, 1, 8)?
+            let ty: bd.types.LogicalType = if vh == 12 { .TimestampTz } else { .Timestamp }
+            return json_quote(bd.types.Value.format(bd.types.Value.Int(x), ty))
+        }
+        if vh == 17 {
+            let x = le_s(b, 1, 8)?
+            return json_quote(bd.types.Value.format(bd.types.Value.Int(x), .Time))
+        }
+        if vh == 18 || vh == 19 {
+            let x = le_s(b, 1, 8)?
+            let ty: bd.types.LogicalType = if vh == 18 { .TimestampTzNs } else { .TimestampNs }
+            return json_quote(bd.types.Value.format(bd.types.Value.Int(x), ty))
+        }
+        if vh == 16 {
+            if b.len() < 5 { fail page_err("truncated variant string") }
+            let len = le_u(b, 1, 4)?
+            if 5 + len > b.len() { fail page_err("truncated variant string bytes") }
+            let s = field_text(b[5..5 + len])?
+            return json_quote(s)
+        }
+        if vh == 15 {
+            if b.len() < 5 { fail page_err("truncated variant binary") }
+            let len = le_u(b, 1, 4)?
+            if 5 + len > b.len() { fail page_err("truncated variant binary bytes") }
+            return json_quote(bd.types.Value.format(bd.types.Value.Blob(owned_copy(b[5..5 + len])), .Varchar))
+        }
+        if vh == 20 {
+            if b.len() < 17 { fail page_err("truncated variant uuid") }
+            return json_quote(format_uuid(b[1..17]))
+        }
+        fail page_unsupported("variant primitive type $vh not supported")
+    }
+    if basic == 2 {
+        let off_size: u64 = (vh & 3) + 1
+        let id_size: u64 = ((vh >> 2) & 3) + 1
+        let is_large: u64 = (vh >> 4) & 1
+        let nsize: u64 = if is_large == 1 { 4 } else { 1 }
+        let n: u64 = le_u(b, 1, nsize)?
+        if n > 100000 { fail page_err("variant object too large") }
+        let ids_pos: u64 = 1 + nsize
+        let offs_pos: u64 = ids_pos + n * id_size
+        let vals_pos: u64 = offs_pos + (n + 1) * off_size
+        if vals_pos > b.len() { fail page_err("truncated variant object header") }
+        let out = "{"
+        for i in 0..n {
+            if i > 0 { out.push(",") }
+            let id = le_u(b, ids_pos + i * id_size, id_size)?
+            if id >= keys.len() { fail page_err("variant field id out of range") }
+            let a = le_u(b, offs_pos + i * off_size, off_size)?
+            let z = le_u(b, offs_pos + (i + 1) * off_size, off_size)?
+            if a > z || vals_pos + z > b.len() { fail page_err("invalid variant object offset") }
+            let sub = b[vals_pos + a..vals_pos + z]
+            let vs = variant_value_json(sub, keys.clone(), depth + 1)?
+            out.push(json_quote(keys[id].clone()))
+            out.push(":")
+            out.push(vs)
+        }
+        out.push("}")
+        return out
+    }
+    // basic == 3 array
+    let off_size: u64 = (vh & 3) + 1
+    let is_large: u64 = (vh >> 2) & 1
+    let nsize: u64 = if is_large == 1 { 4 } else { 1 }
+    let n: u64 = le_u(b, 1, nsize)?
+    if n > 100000 { fail page_err("variant array too large") }
+    let offs_pos: u64 = 1 + nsize
+    let vals_pos: u64 = offs_pos + (n + 1) * off_size
+    if vals_pos > b.len() { fail page_err("truncated variant array header") }
+    let out = "["
+    for i in 0..n {
+        if i > 0 { out.push(",") }
+        let a = le_u(b, offs_pos + i * off_size, off_size)?
+        let z = le_u(b, offs_pos + (i + 1) * off_size, off_size)?
+        if a > z || vals_pos + z > b.len() { fail page_err("invalid variant array offset") }
+        let sub = b[vals_pos + a..vals_pos + z]
+        let vs = variant_value_json(sub, keys.clone(), depth + 1)?
+        out.push(vs)
+    }
+    out.push("]")
+    out
+}
+
+// ---- leaf decoding and Dremel assembly ------------------------------------
+
+priv fn n_chunk_span(cm: NColM, file_len: u64) -> (u64, u64) fails { bd.types.DbError } {
+    let no_data: bool = cm.num_values == 0 && cm.data_page_offset == 0
+    if no_data && cm.total_compressed_size == 0 { return (0, 0) }
+    let start_i: i64 = match cm.dict_offset {
+        .None => cm.data_page_offset,
+        .Some(0) => {
+            if no_data && cm.total_compressed_size == 0 { return (0, 0) }
+            cm.data_page_offset
+        }
+        .Some(d_off) => {
+            if d_off < 0 { fail page_err("negative dictionary page offset") }
+            if no_data || d_off < cm.data_page_offset { d_off } else { cm.data_page_offset }
+        }
+    }
+    if start_i < 4 || cm.total_compressed_size < 0 { fail page_err("invalid column chunk offset") }
+    let start: u64 = start_i.to_u64()
+    let clen: u64 = cm.total_compressed_size.to_u64()
+    if start > file_len || clen > file_len - start { fail page_err("column chunk out of file bounds") }
+    (start, clen)
+}
+
+priv struct NLeafStream {
+    reps: Vec<u32>
+    defs: Vec<u32>
+    vals: Vec<bd.types.Value>
+}
+
+priv fn decode_nested_leaf(fd: std.os.Fd, file_len: u64, grp: NGroup, li: u64, info: LeafInfo, path: str) -> NLeafStream needs { std.sys.Fs } fails { bd.types.DbError } {
+    let cm = grp.cols[li]
+    let nvals: u64 = cm.num_values.to_u64()
+    let (start, clen) = n_chunk_span(cm, file_len)?
+    if clen == 0 {
+        if nvals != 0 { fail page_err("empty nested column chunk with values") }
+        let empty = NLeafStream { reps: Vec.new(), defs: Vec.new(), vals: Vec.new() }
+        return empty
+    }
+    let ch = read_at_checked(fd, start, clen, path)?
+    let lc = decode_leaf_chunk(ch.view_of(), cm.codec, nvals, info.phys, info.is_unsigned, info.max_def, info.max_rep, if info.type_len > 0 { info.type_len.to_u64() } else { 0 }, info.raw_bytes)?
+    if lc.reps.len() != nvals || lc.defs.len() != nvals || lc.vals.len() != nvals {
+        fail page_err("nested leaf decoded length mismatch")
+    }
+    let vals: Vec<bd.types.Value> = Vec.with_capacity(lc.vals.len())
+    for i in 0..lc.vals.len() {
+        if lc.defs[i].to_u64() == info.max_def {
+            vals.push(convert_leaf_value(lc.vals[i].clone(), info.clone())?)
+        } else {
+            vals.push(.Null)
+        }
+    }
+    NLeafStream { reps: lc.reps, defs: lc.defs, vals: move vals }
+}
+
+priv struct NAsm {
+    nodes: Vec<SNode>
+    streams: Vec<NLeafStream>
+    cursors: Vec<u64>
+}
+
+priv fn asm_advance_subtree(mut a: NAsm, node_idx: u64) fails { bd.types.DbError } {
+    let n = a.nodes[node_idx]
+    for li in n.first_leaf..n.last_leaf {
+        let c = a.cursors[li]
+        if c >= a.streams[li].reps.len() { fail page_err("nested column ended early") }
+        a.cursors[li] = c + 1
+    }
+}
+
+/// Skip a NULL optional node. DuckDB writes one level entry per slot for a NULL
+/// fixed-size ARRAY, so consume trailing entries at deeper repetition levels too.
+priv fn asm_advance_null(mut a: NAsm, node_idx: u64) fails { bd.types.DbError } {
+    let n = a.nodes[node_idx]
+    let drv = n.first_leaf
+    loop {
+        for li in n.first_leaf..n.last_leaf {
+            let c = a.cursors[li]
+            if c >= a.streams[li].reps.len() { fail page_err("nested column ended early") }
+            a.cursors[li] = c + 1
+        }
+        let cc = a.cursors[drv]
+        if cc >= a.streams[drv].reps.len() { break }
+        if a.streams[drv].reps[cc].to_u64() <= n.rep_level { break }
+        if a.streams[drv].defs[cc].to_u64() >= n.def_level { break }
+    }
+}
+
+priv fn asm_node(mut a: NAsm, idx: u64, depth: u64) -> bd.types.Value fails { bd.types.DbError } {
+    if depth > 128 { fail page_err("nested value nesting too deep") }
+    let n = a.nodes[idx]
+    let li = n.first_leaf
+    let c = a.cursors[li]
+    if c >= a.streams[li].reps.len() { fail page_err("nested column ended early") }
+    if n.is_leaf {
+        if n.rep == 2 { fail page_unsupported("unannotated repeated column") }
+        if n.rep == 1 && a.streams[li].defs[c].to_u64() < n.def_level {
+            a.cursors[li] = c + 1
+            return .Null
+        }
+        let v = a.streams[li].vals[c].clone()
+        a.cursors[li] = c + 1
+        return v
+    }
+    if n.rep == 2 { fail page_unsupported("unannotated repeated group") }
+    if n.rep == 1 && a.streams[li].defs[c].to_u64() < n.def_level {
+        asm_advance_null(mut a, idx)?
+        return .Null
+    }
+    if n.kind == 3 { return asm_variant(mut a, idx, depth)? }
+    if n.kind == 1 { return asm_list(mut a, idx, depth)? }
+    if n.kind == 2 { return asm_map(mut a, idx, depth)? }
+    asm_struct(mut a, idx, depth)?
+}
+
+priv fn asm_struct(mut a: NAsm, idx: u64, depth: u64) -> bd.types.Value fails { bd.types.DbError } {
+    let n = a.nodes[idx]
+    let vals: Vec<bd.types.Value> = Vec.with_capacity(n.children.len())
+    for i in 0..n.children.len() {
+        let ci = n.children[i]
+        vals.push(asm_node(mut a, ci, depth + 1)?)
+    }
+    .Struct(move vals)
+}
+
+priv fn asm_list(mut a: NAsm, idx: u64, depth: u64) -> bd.types.Value fails { bd.types.DbError } {
+    let n = a.nodes[idx]
+    let mid_idx = n.children[0]
+    let mid = a.nodes[mid_idx]
+    if mid.rep != 2 { fail page_unsupported("LIST child is not repeated") }
+    let elem_idx = if mid.is_leaf { mid_idx } else { mid.children[0] }
+    let drv = mid.first_leaf
+    let c = a.cursors[drv]
+    if c >= a.streams[drv].reps.len() { fail page_err("nested column ended early") }
+    if a.streams[drv].defs[c].to_u64() < mid.def_level {
+        asm_advance_subtree(mut a, mid_idx)?
+        return .List(Vec.new())
+    }
+    let elems: Vec<bd.types.Value> = Vec.new()
+    loop {
+        let ev = asm_node(mut a, elem_idx, depth + 1)?
+        elems.push(move ev)
+        let cc = a.cursors[drv]
+        if cc >= a.streams[drv].reps.len() { break }
+        if a.streams[drv].reps[cc].to_u64() != mid.rep_level { break }
+    }
+    .List(move elems)
+}
+
+priv fn asm_map(mut a: NAsm, idx: u64, depth: u64) -> bd.types.Value fails { bd.types.DbError } {
+    let n = a.nodes[idx]
+    let mid_idx = n.children[0]
+    let mid = a.nodes[mid_idx]
+    if mid.rep != 2 || mid.is_leaf || mid.children.len() != 2 {
+        fail page_unsupported("MAP missing key_value children")
+    }
+    let key_idx = mid.children[0]
+    let val_idx = mid.children[1]
+    let drv = mid.first_leaf
+    let c = a.cursors[drv]
+    if c >= a.streams[drv].reps.len() { fail page_err("nested column ended early") }
+    if a.streams[drv].defs[c].to_u64() < mid.def_level {
+        asm_advance_subtree(mut a, mid_idx)?
+        return .Map(Vec.new())
+    }
+    let pairs: Vec<(bd.types.Value, bd.types.Value)> = Vec.new()
+    loop {
+        let kv = asm_node(mut a, key_idx, depth + 1)?
+        let vv = asm_node(mut a, val_idx, depth + 1)?
+        pairs.push((move kv, move vv))
+        let cc = a.cursors[drv]
+        if cc >= a.streams[drv].reps.len() { break }
+        if a.streams[drv].reps[cc].to_u64() != mid.rep_level { break }
+    }
+    .Map(move pairs)
+}
+
+priv fn variant_scalar_json(v: bd.types.Value) -> str fails { bd.types.DbError } {
+    match v {
+        .Int(x) => std.text.show(x),
+        .UInt(x) => std.text.show(x),
+        .Bool(b) => if b { "true".clone() } else { "false".clone() },
+        .Double(x) => std.text.show(x),
+        .Decimal(d) => bd.types.Decimal128.format(d),
+        .Text(s) => json_quote(s),
+        .Null => "null".clone(),
+        _ => fail page_err("unexpected variant typed_value")
+    }
+}
+
+priv fn asm_variant(mut a: NAsm, idx: u64, depth: u64) -> bd.types.Value fails { bd.types.DbError } {
+    let n = a.nodes[idx]
+    let meta_idx: i64 = -1
+    let val_idx: i64 = -1
+    let typed_idx: i64 = -1
+    for i in 0..n.children.len() {
+        let ci = n.children[i]
+        let nm = a.nodes[ci].name
+        if nm == "metadata" { meta_idx = ci.to_i64() }
+        else if nm == "value" { val_idx = ci.to_i64() }
+        else if nm == "typed_value" { typed_idx = ci.to_i64() }
+    }
+    if meta_idx < 0 || val_idx < 0 { fail page_err("variant group missing metadata/value") }
+    let mv = asm_node(mut a, meta_idx.to_u64(), depth + 1)?
+    let vv = asm_node(mut a, val_idx.to_u64(), depth + 1)?
+    let tv: bd.types.Value = if typed_idx >= 0 { asm_node(mut a, typed_idx.to_u64(), depth + 1)? } else { .Null }
+    if !(tv is .Null) {
+        return .Text(variant_scalar_json(tv)?)
+    }
+    if vv is .Blob {
+        let md: Vec<u8> = match mv {
+            .Blob(b) => b,
+            _ => fail page_err("variant metadata is not binary")
+        }
+        let vb: Vec<u8> = match vv {
+            .Blob(b) => b,
+            _ => fail page_err("variant value is not binary")
+        }
+        let keys = variant_metadata_keys(md.view_of())?
+        let js = variant_value_json(vb.view_of(), keys, 0)?
+        return .Text(js)
+    }
+    if vv is .Null { return .Text("null") }
+    fail page_err("variant has neither value nor typed_value")
+}
+
+priv fn read_nested_row_group(fd: std.os.Fd, file_len: u64, nd: NData, rg: u64, path: str, want: [bool]) -> (Vec<bd.types.Column>, u64) needs { std.sys.Fs } fails { bd.types.DbError } {
+    if rg >= nd.groups.len() { fail page_err("row group index out of range") }
+    let grp = nd.groups[rg]
+    let nrows = grp.num_rows.to_u64()
+    let ntop = nd.tops.len()
+    let projected = want.len() == ntop
+    let empty_streams: Vec<NLeafStream> = Vec.with_capacity(nd.leaves.len())
+    let streams: Vec<NLeafStream> = Vec.with_capacity(nd.leaves.len())
+    for _ in 0..nd.leaves.len() {
+        streams.push(NLeafStream { reps: Vec.new(), defs: Vec.new(), vals: Vec.new() })
+    }
+    let needed: Vec<bool> = Vec.with_capacity(nd.leaves.len())
+    for _ in 0..nd.leaves.len() { needed.push(false) }
+    for ti in 0..ntop {
+        if !projected || want[ti] {
+            let node = nd.nodes[nd.tops[ti]]
+            for li in node.first_leaf..node.last_leaf { needed[li] = true }
+        }
+    }
+    for li in 0..nd.leaves.len() {
+        if !needed[li] {
+            streams[li] = NLeafStream { reps: Vec.new(), defs: Vec.new(), vals: Vec.new() }
+        } else {
+            let s = decode_nested_leaf(fd, file_len, grp, li, nd.leaves[li].clone(), path)?
+            // every leaf stream must have one rep=0 entry per row
+            let recs: u64 = 0
+            for i in 0..s.reps.len() { if s.reps[i] == 0 { recs += 1 } }
+            if recs != nrows {
+                fail page_err("column '${nd.leaves[li].name}' decoded ${recs} records, expected ${nrows}")
+            }
+            streams[li] = move s
+        }
+    }
+    let _ = empty_streams
+    let cols: Vec<bd.types.Column> = Vec.with_capacity(ntop)
+    for ti in 0..ntop {
+        let top_idx = nd.tops[ti]
+        let node = nd.nodes[top_idx]
+        if projected && !want[ti] {
+            cols.push(bd.types.Column.new(node.ty.clone()))
+            continue
+        }
+        let a = NAsm {
+            nodes: nd.nodes.clone()
+            streams: streams.clone()
+            cursors: Vec.with_capacity(nd.leaves.len())
+        }
+        for _ in 0..nd.leaves.len() { a.cursors.push(0) }
+        let col = bd.types.Column.with_capacity(node.ty.clone(), nrows)
+        let mut_a = a
+        for _ in 0..nrows {
+            let v = asm_node(mut mut_a, top_idx, 1)?
+            col.push_value(v)?
+        }
+        for li in node.first_leaf..node.last_leaf {
+            if mut_a.cursors[li] != mut_a.streams[li].reps.len() {
+                fail page_err("nested column '${nd.leaves[li].name}' has trailing values")
+            }
+        }
+        if col.len() != nrows {
+            fail page_err("nested column '${nd.nodes[top_idx].name}' decoded ${col.len()} rows, expected ${nrows}")
+        }
+        cols.push(move col)
+    }
+    (cols, nrows)
+}
+
+priv fn read_nested_all(fd: std.os.Fd, file_len: u64, nd: NData, path: str, want: [bool]) -> (bd.types.Schema, Vec<bd.types.Column>, u64) needs { std.sys.Fs } fails { bd.types.DbError } {
+    let ntop = nd.tops.len()
+    let cols: Vec<bd.types.Column> = Vec.with_capacity(ntop)
+    for ti in 0..ntop {
+        cols.push(bd.types.Column.new(nd.schema.fields[ti].ty.clone()))
+    }
+    let total: u64 = 0
+    for rg in 0..nd.groups.len() {
+        let (rc, nr) = read_nested_row_group(fd, file_len, nd, rg, path, want)?
+        for ti in 0..ntop {
+            if rc[ti].len() == 0 { continue }
+            for r in 0..nr {
+                cols[ti].push_value(rc[ti].get(r))?
+            }
+        }
+        total += nr
+    }
+    (nd.schema.clone(), move cols, total)
 }

@@ -87,7 +87,9 @@ priv fn writer_type(ty: bd.types.LogicalType) -> ColTy fails { bd.types.DbError 
         .Varchar => ColTy { phys: 6, ct: .Some(0), scale: .None, precision: .None },
         .Uuid => ColTy { phys: 6, ct: .Some(0), scale: .None, precision: .None },
         .Blob => ColTy { phys: 6, ct: .None, scale: .None, precision: .None },
-        .Bit | .Json => ColTy { phys: 6, ct: .Some(0), scale: .None, precision: .None },
+        .Geometry | .GeometryCrs(_) => ColTy { phys: 6, ct: .None, scale: .None, precision: .None },
+        .Bit => ColTy { phys: 6, ct: .Some(0), scale: .None, precision: .None },
+        .Json => ColTy { phys: 6, ct: .Some(19), scale: .None, precision: .None },
         .Decimal { width, scale } => {
             if width > 18 {
                 ColTy { phys: 7, ct: .Some(5), scale: .Some(scale.to_i64()), precision: .Some(width.to_i64()) }
@@ -175,6 +177,45 @@ priv fn put_schema_element(
         b.push_byte(CT_STOP.to_u8())
     }
     b.push_byte(CT_STOP.to_u8())
+}
+
+priv fn geo_kv_json(schema: bd.types.Schema) -> Option<str> {
+    let cnt: u64 = 0
+    let first = ""
+    for i in 0..schema.fields.len() {
+        let f = schema.fields[i]
+        if f.ty is .Geometry || f.ty is .GeometryCrs(_) {
+            if cnt == 0 { first = f.name.clone() }
+            cnt += 1
+        }
+    }
+    if cnt == 0 { return .None }
+    let out = "{\"version\":\"1.0.0\",\"primary_column\":\"${first}\",\"columns\":{"
+    let k: u64 = 0
+    for i in 0..schema.fields.len() {
+        let f = schema.fields[i]
+        if f.ty is .Geometry || f.ty is .GeometryCrs(_) {
+            if k > 0 { out.push(",") }
+            out.push("\"${f.name}\":{\"encoding\":\"WKB\",\"geometry_types\":[]}")
+            k += 1
+        }
+    }
+    out.push("}}")
+    .Some(out)
+}
+
+priv fn put_geo_kv(mut out: std.bytes.Bytes, mut flid: i16, schema: bd.types.Schema) {
+    let gj = geo_kv_json(schema)
+    if gj is .Some(g) {
+        put_hdr(mut out, 5, mut flid, CT_LIST)
+        put_list_hdr(mut out, CT_STRUCT, 1)
+        let kvl: i16 = 0
+        put_hdr(mut out, 1, mut kvl, CT_BINARY)
+        put_str(mut out, "geo")
+        put_hdr(mut out, 2, mut kvl, CT_BINARY)
+        put_str(mut out, g)
+        out.push_byte(CT_STOP.to_u8())
+    }
 }
 
 priv fn push_i32_le(mut out: std.bytes.Bytes, x: i64) {
@@ -293,7 +334,7 @@ priv fn build_page_body(col: bd.types.Column, ty: bd.types.LogicalType, phys: i6
     } else if phys == 6 {
         for r in 0..nrows {
             if !col.is_valid(r) { continue }
-            if ty is .Blob {
+            if ty.is_blob() {
                 match col.get(r) {
                     .Blob(b) => {
                         body.push_u32_le(b.len().to_u32())
@@ -350,6 +391,10 @@ priv fn build_page_header(nrows: u64, body_len: u64) -> std.bytes.Bytes {
 }
 
 priv fn parquet_write(path: str, schema: bd.types.Schema, batch: bd.types.Batch) needs { std.sys.Fs } fails { bd.types.DbError } {
+    if schema_has_nested(schema) {
+        parquet_write_nested(path, schema, batch)?
+        return
+    }
     let ncols: u64 = schema.fields.len()
     let nrows: u64 = batch.len()
     if batch.width() < ncols {
@@ -473,6 +518,652 @@ priv fn parquet_write(path: str, schema: bd.types.Schema, batch: bd.types.Batch)
     } else {
         put_list_hdr(mut out, CT_STRUCT, 0)
     }
+    put_geo_kv(mut out, mut flid, schema)
+    put_hdr(mut out, 6, mut flid, CT_BINARY)
+    put_str(mut out, "bloodduck")
+    out.push_byte(CT_STOP.to_u8())
+    let footer_len: u32 = (out.len() - footer_start).to_u32()
+    out.push_u32_le(footer_len)
+    out.push_str("PAR1")
+    let raw = out.into_vec()
+    let wr: Result<(), str> = try {
+        .Ok(std.sys.Fs.write_atomic(path, raw.view_of())?)
+    } catch { e => .Err(std.text.show(e)) }
+    match wr {
+        .Ok(_) => {}
+        .Err(msg) => fail bd.types.DbError.new(.Io, "Cannot write file '$path': $msg"),
+    }
+}
+
+// ---- nested writer (LIST/ARRAY/STRUCT/TUPLE/MAP/DECIMAL128/TIME_NS/TIMESTAMP_NS) ----
+
+priv fn schema_has_nested(schema: bd.types.Schema) -> bool {
+    for i in 0..schema.fields.len() {
+        let ty = schema.fields[i].ty
+        if ty is .List(_) || ty is .Array(_, _) || ty is .Map(_, _) || ty is .Struct(_) || ty is .Tuple(_) || ty is .Variant || ty is .ParquetVariant {
+            return true
+        }
+    }
+    false
+}
+
+priv struct WLeafInfo {
+    path: Vec<str>
+    phys: i64
+    ct: Option<i64>
+    scale: Option<i64>
+    precision: Option<i64>
+    lcode: u16
+    tlen: Option<i64>
+    max_def: u64
+    max_rep: u64
+    ty: bd.types.LogicalType
+}
+
+priv struct WNode {
+    name: str
+    rep: i64
+    is_leaf: bool
+    kind: u8
+    phys: Option<i64>
+    ct: Option<i64>
+    scale: Option<i64>
+    precision: Option<i64>
+    lcode: u16
+    tlen: Option<i64>
+    children: Vec<u64>
+    leaf_idx: i64
+    def_level: u64
+    rep_level: u64
+    first_leaf: u64
+    last_leaf: u64
+    ty: bd.types.LogicalType
+}
+
+priv fn w_parse_type(
+    ty: bd.types.LogicalType,
+    name: str,
+    rep: i64,
+    path: Vec<str>,
+    parent_def: u64,
+    parent_rep: u64,
+    depth: u64,
+    mut nodes: Vec<WNode>,
+    mut leaves: Vec<WLeafInfo>,
+) -> u64 fails { bd.types.DbError } {
+    if depth > 64 { fail bd.types.DbError.new(.NotImplemented, "write_parquet: schema nesting too deep") }
+    let def: u64 = parent_def + (if rep == 0 { 0 } else { 1 })
+    let rlev: u64 = parent_rep + (if rep == 2 { 1 } else { 0 })
+    if ty is .List(_) || ty is .Array(_, _) {
+        let inner_ty: bd.types.LogicalType = match ty {
+            .List(inner) => inner.get().clone(),
+            .Array(inner, _) => inner.get().clone(),
+            _ => fail bd.types.DbError.new(.NotImplemented, "write_parquet: expected list")
+        }
+        let mid_def: u64 = def + 1
+        let mid_rep: u64 = rlev + 1
+        let epath: Vec<str> = path.clone()
+        epath.push("list")
+        epath.push("element")
+        let elem_idx = w_parse_type(inner_ty.clone(), "element", 1, epath, mid_def, mid_rep, depth + 1, mut nodes, mut leaves)?
+        let mid_idx = nodes.len()
+        nodes.push(WNode {
+            name: "list"
+            rep: 2
+            is_leaf: false
+            kind: 0
+            phys: .None
+            ct: .None
+            scale: .None
+            precision: .None
+            lcode: 0
+            tlen: .None
+            children: vec_of([elem_idx])
+            leaf_idx: -1
+            def_level: mid_def
+            rep_level: mid_rep
+            first_leaf: nodes[elem_idx].first_leaf
+            last_leaf: nodes[elem_idx].last_leaf
+            ty: inner_ty
+        })
+        let idx = nodes.len()
+        nodes.push(WNode {
+            name: name.clone()
+            rep: rep
+            is_leaf: false
+            kind: 1
+            phys: .None
+            ct: .Some(3)
+            scale: .None
+            precision: .None
+            lcode: 0
+            tlen: .None
+            children: vec_of([mid_idx])
+            leaf_idx: -1
+            def_level: def
+            rep_level: rlev
+            first_leaf: nodes[mid_idx].first_leaf
+            last_leaf: nodes[mid_idx].last_leaf
+            ty: ty.clone()
+        })
+        return idx
+    }
+    if ty is .Map(_, _) {
+        let kt: bd.types.LogicalType = match ty {
+            .Map(k, _) => k.get().clone(),
+            _ => fail bd.types.DbError.new(.NotImplemented, "write_parquet: expected map")
+        }
+        let vt: bd.types.LogicalType = match ty {
+            .Map(_, v) => v.get().clone(),
+            _ => fail bd.types.DbError.new(.NotImplemented, "write_parquet: expected map")
+        }
+        let mid_def: u64 = def + 1
+        let mid_rep: u64 = rlev + 1
+        let kpath: Vec<str> = path.clone()
+        kpath.push("key_value")
+        kpath.push("key")
+        let key_idx = w_parse_type(kt.clone(), "key", 0, kpath, mid_def, mid_rep, depth + 1, mut nodes, mut leaves)?
+        let vpath: Vec<str> = path.clone()
+        vpath.push("key_value")
+        vpath.push("value")
+        let val_idx = w_parse_type(vt.clone(), "value", 1, vpath, mid_def, mid_rep, depth + 1, mut nodes, mut leaves)?
+        let mid_idx = nodes.len()
+        nodes.push(WNode {
+            name: "key_value"
+            rep: 2
+            is_leaf: false
+            kind: 0
+            phys: .None
+            ct: .None
+            scale: .None
+            precision: .None
+            lcode: 0
+            tlen: .None
+            children: vec_of([key_idx, val_idx])
+            leaf_idx: -1
+            def_level: mid_def
+            rep_level: mid_rep
+            first_leaf: nodes[key_idx].first_leaf
+            last_leaf: nodes[val_idx].last_leaf
+            ty: .Varchar
+        })
+        let idx = nodes.len()
+        nodes.push(WNode {
+            name: name.clone()
+            rep: rep
+            is_leaf: false
+            kind: 2
+            phys: .None
+            ct: .Some(1)
+            scale: .None
+            precision: .None
+            lcode: 0
+            tlen: .None
+            children: vec_of([mid_idx])
+            leaf_idx: -1
+            def_level: def
+            rep_level: rlev
+            first_leaf: nodes[mid_idx].first_leaf
+            last_leaf: nodes[mid_idx].last_leaf
+            ty: ty.clone()
+        })
+        return idx
+    }
+    if ty is .Struct(_) || ty is .Tuple(_) {
+        let children: Vec<u64> = Vec.new()
+        if ty is .Struct(_) {
+            let fields: Vec<bd.types.Field> = match ty {
+                .Struct(f) => f,
+                _ => fail bd.types.DbError.new(.NotImplemented, "write_parquet: expected struct")
+            }
+            for i in 0..fields.len() {
+                let fld = fields[i]
+                let cpath: Vec<str> = path.clone()
+                cpath.push(fld.name.clone())
+                let ci = w_parse_type(fld.ty.clone(), fld.name.clone(), 1, cpath, def, rlev, depth + 1, mut nodes, mut leaves)?
+                children.push(ci)
+            }
+        } else {
+            let tys: Vec<bd.types.LogicalType> = match ty {
+                .Tuple(t) => t,
+                _ => fail bd.types.DbError.new(.NotImplemented, "write_parquet: expected tuple")
+            }
+            for i in 0..tys.len() {
+                let cname = "element${i + 1}"
+                let cpath: Vec<str> = path.clone()
+                cpath.push(cname.clone())
+                let ci = w_parse_type(tys[i].clone(), cname, 1, cpath, def, rlev, depth + 1, mut nodes, mut leaves)?
+                children.push(ci)
+            }
+        }
+        let first_leaf: u64 = if children.len() == 0 { leaves.len() } else { nodes[children[0]].first_leaf }
+        let last_leaf: u64 = if children.len() == 0 { leaves.len() } else { nodes[children[children.len() - 1]].last_leaf }
+        let idx = nodes.len()
+        nodes.push(WNode {
+            name: name.clone()
+            rep: rep
+            is_leaf: false
+            kind: 0
+            phys: .None
+            ct: .None
+            scale: .None
+            precision: .None
+            lcode: 0
+            tlen: .None
+            children: move children
+            leaf_idx: -1
+            def_level: def
+            rep_level: rlev
+            first_leaf: first_leaf
+            last_leaf: last_leaf
+            ty: ty.clone()
+        })
+        return idx
+    }
+    if ty is .Variant || ty is .ParquetVariant {
+        fail bd.types.DbError.new(.NotImplemented, "write_parquet: writing VARIANT columns is not implemented")
+    }
+    if ty is .Union(_) || ty is .Enum { .. } || ty is .Null || ty is .Interval || ty is .Type {
+        fail bd.types.DbError.new(.NotImplemented, "write_parquet: unsupported nested element type")
+    }
+    let ct = writer_type(ty)?
+    let tlen: Option<i64> = if ct.phys == 7 { .Some(16) } else { .None }
+    let leaf_idx = leaves.len()
+    leaves.push(WLeafInfo {
+        path: path.clone()
+        phys: ct.phys
+        ct: ct.ct
+        scale: ct.scale
+        precision: ct.precision
+        lcode: ct.lcode
+        tlen: tlen
+        max_def: def
+        max_rep: rlev
+        ty: ty.clone()
+    })
+    let idx = nodes.len()
+    nodes.push(WNode {
+        name: name.clone()
+        rep: rep
+        is_leaf: true
+        kind: 0
+        phys: .Some(ct.phys)
+        ct: ct.ct
+        scale: ct.scale
+        precision: ct.precision
+        lcode: ct.lcode
+        tlen: tlen
+        children: Vec.new()
+        leaf_idx: leaf_idx.to_i64()
+        def_level: def
+        rep_level: rlev
+        first_leaf: leaf_idx
+        last_leaf: leaf_idx + 1
+        ty: ty.clone()
+    })
+    idx
+}
+
+priv fn vec_of(xs: [u64]) -> Vec<u64> {
+    let v: Vec<u64> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() { v.push(xs[i]) }
+    v
+}
+
+priv struct WLeafStream {
+    reps: Vec<u32>
+    defs: Vec<u32>
+    vals: Vec<bd.types.Value>
+}
+
+priv struct WEnc {
+    nodes: Vec<WNode>
+    streams: Vec<WLeafStream>
+}
+
+priv fn w_emit_null(mut e: WEnc, idx: u64, in_def: u64, in_rep: u32) {
+    let n = e.nodes[idx]
+    for li in n.first_leaf..n.last_leaf {
+        e.streams[li].reps.push(in_rep)
+        e.streams[li].defs.push(in_def.to_u32())
+    }
+}
+
+priv fn w_encode_value(mut e: WEnc, idx: u64, v: bd.types.Value, in_def: u64, in_rep: u32) fails { bd.types.DbError } {
+    let n = e.nodes[idx]
+    if n.rep == 1 && v is .Null {
+        w_emit_null(mut e, idx, in_def, in_rep)
+        return
+    }
+    if n.rep == 2 { fail bd.types.DbError.new(.Internal, "write_parquet: unexpected repeated node") }
+    if n.is_leaf {
+        if v is .Null {
+            fail bd.types.DbError.new(.Conversion, "write_parquet: NULL in required column")
+        }
+        let li = n.leaf_idx.to_u64()
+        e.streams[li].reps.push(in_rep)
+        e.streams[li].defs.push(n.def_level.to_u32())
+        e.streams[li].vals.push(v.clone())
+        return
+    }
+    if n.kind == 1 {
+        let items: Vec<bd.types.Value> = match v {
+            .List(x) => x,
+            _ => fail bd.types.DbError.new(.Conversion, "write_parquet: expected LIST value")
+        }
+        let mid_idx = n.children[0]
+        let mid = e.nodes[mid_idx]
+        if items.len() == 0 {
+            w_emit_null(mut e, mid_idx, n.def_level, in_rep)
+        } else {
+            let elem_idx = mid.children[0]
+            for i in 0..items.len() {
+                let r: u32 = if i == 0 { in_rep } else { mid.rep_level.to_u32() }
+                w_encode_value(mut e, elem_idx, items[i].clone(), mid.def_level, r)?
+            }
+        }
+        return
+    }
+    if n.kind == 2 {
+        let pairs: Vec<(bd.types.Value, bd.types.Value)> = match v {
+            .Map(x) => x,
+            _ => fail bd.types.DbError.new(.Conversion, "write_parquet: expected MAP value")
+        }
+        let mid_idx = n.children[0]
+        let mid = e.nodes[mid_idx]
+        if pairs.len() == 0 {
+            w_emit_null(mut e, mid_idx, n.def_level, in_rep)
+        } else {
+            let key_idx = mid.children[0]
+            let val_idx = mid.children[1]
+            for i in 0..pairs.len() {
+                let r: u32 = if i == 0 { in_rep } else { mid.rep_level.to_u32() }
+                w_encode_value(mut e, key_idx, pairs[i].0.clone(), mid.def_level, r)?
+                w_encode_value(mut e, val_idx, pairs[i].1.clone(), mid.def_level, r)?
+            }
+        }
+        return
+    }
+    let items: Vec<bd.types.Value> = match v {
+        .Struct(x) => x,
+        .Tuple(x) => x,
+        _ => fail bd.types.DbError.new(.Conversion, "write_parquet: expected STRUCT value")
+    }
+    if items.len() != n.children.len() {
+        fail bd.types.DbError.new(.Conversion, "write_parquet: struct field count mismatch")
+    }
+    for i in 0..items.len() {
+        let ci = n.children[i]
+        w_encode_value(mut e, ci, items[i].clone(), n.def_level, in_rep)?
+    }
+}
+
+priv fn rle_encode_levels(levels: Vec<u32>, max_level: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    if max_level == 0 || levels.len() == 0 {
+        let out = b.into_vec()
+        return out
+    }
+    let bw: u64 = 0
+    let t: u64 = max_level
+    while t > 0 {
+        bw += 1
+        t >>= 1
+    }
+    let byte_w: u64 = (bw + 7) / 8
+    let i: u64 = 0
+    let n: u64 = levels.len()
+    while i < n {
+        let v = levels[i]
+        let run: u64 = 0
+        while i + run < n && levels[i + run] == v {
+            run += 1
+        }
+        push_uvarint(mut b, run << 1)
+        for k in 0..byte_w {
+            b.push_byte(((v.to_u64() >> (k * 8)) & 255).to_u8())
+        }
+        i = i + run
+    }
+    b.into_vec()
+}
+
+priv fn encode_writer_vals(mut body: std.bytes.Bytes, vals: Vec<bd.types.Value>, info: WLeafInfo) fails { bd.types.DbError } {
+    let n = vals.len()
+    if info.phys == 0 {
+        let cur: u8 = 0
+        let bit: u64 = 0
+        for i in 0..n {
+            let bv: bool = match vals[i] {
+                .Bool(x) => x,
+                _ => fail bd.types.DbError.new(.Conversion, "write_parquet: expected BOOLEAN value")
+            }
+            if bv { cur = cur | (1u8 << (bit % 8).to_u8()) }
+            bit += 1
+            if bit % 8 == 0 {
+                body.push_byte(cur)
+                cur = 0
+            }
+        }
+        if bit % 8 != 0 { body.push_byte(cur) }
+    } else if info.phys == 1 {
+        for i in 0..n {
+            let x = value_i64(vals[i].clone())?
+            push_i32_le(mut body, x)
+        }
+    } else if info.phys == 2 {
+        for i in 0..n {
+            let x0 = value_i64(vals[i].clone())?
+            let x = if info.ty is .TimestampS {
+                match try std.i64.checked_mul(x0, 1_000_000) {
+                    .Ok(v) => v,
+                    .Err(_) => fail bd.types.DbError.new(.OutOfRange, "write_parquet: timestamp out of range")
+                }
+            } else if info.ty is .TimeTz {
+                bd.types.timetz_unpack(x0).0
+            } else { x0 }
+            push_i64_le(mut body, x)
+        }
+    } else if info.phys == 4 {
+        for i in 0..n {
+            let x = value_f64(vals[i].clone())?
+            body.push_u32_le(std.f32.to_bits(x.to_f32()))
+        }
+    } else if info.phys == 5 {
+        for i in 0..n {
+            let x = value_f64(vals[i].clone())?
+            body.push_u64_le(std.f64.to_bits(x))
+        }
+    } else if info.phys == 6 {
+        for i in 0..n {
+            if info.ty.is_blob() {
+                match vals[i] {
+                    .Blob(b) => {
+                        body.push_u32_le(b.len().to_u32())
+                        let bv: [u8] = b.view_of()
+                        body.push_bytes(bv)
+                    }
+                    _ => fail bd.types.DbError.new(.Conversion, "write_parquet: expected BLOB value")
+                }
+            } else {
+                let s = bd.types.Value.format(vals[i].clone(), info.ty.clone())
+                body.push_u32_le(s.len().to_u32())
+                body.push_str(s)
+            }
+        }
+    } else if info.phys == 7 {
+        for i in 0..n {
+            let d = match vals[i] {
+                .Decimal(x) => x,
+                _ => fail bd.types.DbError.new(.Conversion, "write_parquet: expected DECIMAL value")
+            }
+            let bs = bd.types.I128.to_be_signed16(d.value)
+            let bv: [u8] = bs.view_of()
+            body.push_bytes(bv)
+        }
+    } else {
+        fail bd.types.DbError.new(.NotImplemented, "write_parquet: unsupported physical type code ${info.phys}")
+    }
+}
+
+priv struct WColMeta {
+    offset: i64
+    size: i64
+    nvals: i64
+}
+
+priv fn w_collect_preorder(nodes: Vec<WNode>, idx: u64, mut order: Vec<u64>) {
+    order.push(idx)
+    let n = nodes[idx]
+    for i in 0..n.children.len() {
+        w_collect_preorder(nodes, n.children[i], mut order)
+    }
+}
+
+priv fn parquet_write_nested(path: str, schema: bd.types.Schema, batch: bd.types.Batch) needs { std.sys.Fs } fails { bd.types.DbError } {
+    let ncols: u64 = schema.fields.len()
+    let nrows: u64 = batch.len()
+    if batch.width() < ncols { fail bd.types.DbError.new(.InvalidInput, "write_parquet: batch has fewer columns than schema") }
+    if ncols > 65536 { fail bd.types.DbError.new(.InvalidInput, "write_parquet: too many columns") }
+    let nodes: Vec<WNode> = Vec.new()
+    let leaves: Vec<WLeafInfo> = Vec.new()
+    let tops: Vec<u64> = Vec.with_capacity(ncols)
+    for ti in 0..ncols {
+        let f = schema.fields[ti]
+        let path: Vec<str> = Vec.with_capacity(1)
+        path.push(f.name.clone())
+        let idx = w_parse_type(f.ty.clone(), f.name.clone(), 1, path, 0, 0, 1, mut nodes, mut leaves)?
+        tops.push(idx)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("PAR1")
+    let metas: Vec<WColMeta> = Vec.with_capacity(leaves.len())
+    for li in 0..leaves.len() {
+        metas.push(WColMeta { offset: 0, size: 0, nvals: 0 })
+    }
+    if nrows > 0 {
+        let streams: Vec<WLeafStream> = Vec.with_capacity(leaves.len())
+        for _ in 0..leaves.len() {
+            streams.push(WLeafStream { reps: Vec.new(), defs: Vec.new(), vals: Vec.new() })
+        }
+        let e = WEnc { nodes: nodes.clone(), streams: streams }
+        let mut_e = e
+        for ti in 0..ncols {
+            let col = batch.column(ti)
+            if col.len() != nrows {
+                fail bd.types.DbError.new(.InvalidInput, "write_parquet: column '${schema.fields[ti].name}' length mismatch")
+            }
+            for r in 0..nrows {
+                w_encode_value(mut mut_e, tops[ti], col.get(r), 0, 0)?
+            }
+        }
+        for li in 0..leaves.len() {
+            let info = leaves[li]
+            let st = mut_e.streams[li]
+            let nvals: u64 = st.defs.len()
+            if st.reps.len() != nvals { fail bd.types.DbError.new(.Internal, "write_parquet: level stream mismatch") }
+            let present: u64 = 0
+            for i in 0..nvals {
+                if st.defs[i].to_u64() == info.max_def { present += 1 }
+            }
+            if present != st.vals.len() { fail bd.types.DbError.new(.Internal, "write_parquet: value count mismatch") }
+            let body = std.bytes.Bytes.new()
+            if info.max_rep > 0 {
+                let rb = rle_encode_levels(st.reps, info.max_rep)
+                body.push_u32_le(rb.len().to_u32())
+                let rv: [u8] = rb.view_of()
+                body.push_bytes(rv)
+            }
+            if info.max_def > 0 {
+                let db = rle_encode_levels(st.defs, info.max_def)
+                body.push_u32_le(db.len().to_u32())
+                let dv: [u8] = db.view_of()
+                body.push_bytes(dv)
+            }
+            encode_writer_vals(mut body, st.vals, info)?
+            let body_len: u64 = body.len()
+            let hdr = build_page_header(nvals, body_len)
+            let offset: i64 = out.len().to_i64()
+            out.push_bytes(hdr.view_of())
+            out.push_bytes(body.view_of())
+            let size: i64 = out.len().to_i64() - offset
+            metas[li] = WColMeta { offset: offset, size: size, nvals: nvals.to_i64() }
+        }
+    }
+    let footer_start: u64 = out.len()
+    let flid: i16 = 0
+    put_hdr(mut out, 1, mut flid, CT_I32)
+    put_i32(mut out, 1)
+    put_hdr(mut out, 2, mut flid, CT_LIST)
+    let order: Vec<u64> = Vec.new()
+    let mut_order = order
+    for ti in 0..tops.len() {
+        w_collect_preorder(nodes, tops[ti], mut mut_order)
+    }
+    put_list_hdr(mut out, CT_STRUCT, 1 + mut_order.len())
+    put_schema_element(mut out, "schema", .None, .None, .Some(ncols.to_i64()), .None, .None, .None, .None, 0)
+    for i in 0..mut_order.len() {
+        let nd = nodes[mut_order[i]]
+        put_schema_element(mut out, nd.name, nd.phys, .Some(nd.rep), if nd.is_leaf { .None } else { .Some(nd.children.len().to_i64()) }, nd.ct, nd.scale, nd.precision, nd.tlen, nd.lcode)
+    }
+    put_hdr(mut out, 3, mut flid, CT_I64)
+    put_i64(mut out, nrows.to_i64())
+    put_hdr(mut out, 4, mut flid, CT_LIST)
+    if nrows > 0 {
+        put_list_hdr(mut out, CT_STRUCT, 1)
+        let rgl: i16 = 0
+        put_hdr(mut out, 1, mut rgl, CT_LIST)
+        put_list_hdr(mut out, CT_STRUCT, leaves.len())
+        let total_size: i64 = 0
+        for li in 0..leaves.len() {
+            let info = leaves[li]
+            let m = metas[li]
+            total_size += m.size
+            let ccl: i16 = 0
+            put_hdr(mut out, 2, mut ccl, CT_I64)
+            put_i64(mut out, m.offset)
+            put_hdr(mut out, 3, mut ccl, CT_STRUCT)
+            let cml: i16 = 0
+            put_hdr(mut out, 1, mut cml, CT_I32)
+            put_i32(mut out, info.phys)
+            put_hdr(mut out, 2, mut cml, CT_LIST)
+            if info.max_def > 0 || info.max_rep > 0 {
+                put_list_hdr(mut out, CT_I32, 2)
+                put_i32(mut out, 0)
+                put_i32(mut out, 3)
+            } else {
+                put_list_hdr(mut out, CT_I32, 1)
+                put_i32(mut out, 0)
+            }
+            put_hdr(mut out, 3, mut cml, CT_LIST)
+            put_list_hdr(mut out, CT_BINARY, info.path.len())
+            for pi in 0..info.path.len() {
+                put_str(mut out, info.path[pi])
+            }
+            put_hdr(mut out, 4, mut cml, CT_I32)
+            put_i32(mut out, 0)
+            put_hdr(mut out, 5, mut cml, CT_I64)
+            put_i64(mut out, m.nvals)
+            put_hdr(mut out, 6, mut cml, CT_I64)
+            put_i64(mut out, m.size)
+            put_hdr(mut out, 7, mut cml, CT_I64)
+            put_i64(mut out, m.size)
+            put_hdr(mut out, 9, mut cml, CT_I64)
+            put_i64(mut out, m.offset)
+            out.push_byte(CT_STOP.to_u8())
+            out.push_byte(CT_STOP.to_u8())
+        }
+        put_hdr(mut out, 2, mut rgl, CT_I64)
+        put_i64(mut out, total_size)
+        put_hdr(mut out, 3, mut rgl, CT_I64)
+        put_i64(mut out, nrows.to_i64())
+        put_hdr(mut out, 6, mut rgl, CT_I64)
+        put_i64(mut out, total_size)
+        out.push_byte(CT_STOP.to_u8())
+    } else {
+        put_list_hdr(mut out, CT_STRUCT, 0)
+    }
+    put_geo_kv(mut out, mut flid, schema)
     put_hdr(mut out, 6, mut flid, CT_BINARY)
     put_str(mut out, "bloodduck")
     out.push_byte(CT_STOP.to_u8())

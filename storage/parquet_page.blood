@@ -175,9 +175,8 @@ priv fn read_le_val(src: [u8], pos: u64, byte_w: u64) -> u64 {
     }
 }
 
-/// Decode one raw LZ4 block (LZ4_RAW codec) into exactly `expected` bytes.
-priv fn lz4_block_decompress(src: [u8], expected: u64) -> Vec<u8> fails { bd.types.DbError } {
-    let out: Vec<u8> = Vec.new()
+/// Decode one raw LZ4 block (LZ4_RAW codec) appending into `out`, bounded by `expected`.
+priv fn lz4_block_into(src: [u8], mut out: Vec<u8>, expected: u64) fails { bd.types.DbError } {
     let pos: u64 = 0
     let n: u64 = src.len()
     while pos < n {
@@ -222,6 +221,34 @@ priv fn lz4_block_decompress(src: [u8], expected: u64) -> Vec<u8> fails { bd.typ
             out.push(b)
         }
     }
+}
+
+/// Decode one raw LZ4 block (LZ4_RAW codec) into exactly `expected` bytes.
+priv fn lz4_block_decompress(src: [u8], expected: u64) -> Vec<u8> fails { bd.types.DbError } {
+    let out: Vec<u8> = Vec.new()
+    lz4_block_into(src, mut out, expected)?
+    if out.len() != expected { fail page_err("lz4 decompressed length mismatch") }
+    out
+}
+
+/// Legacy LZ4 codec (Hadoop framing): BE32 block uncompressed size, then
+/// repeated BE32 compressed-chunk length + raw LZ4 block until the block fills.
+priv fn lz4_hadoop_decompress(src: [u8], expected: u64) -> Vec<u8> fails { bd.types.DbError } {
+    let out: Vec<u8> = Vec.new()
+    let pos: u64 = 0
+    if src.len() < 4 { fail page_err("truncated lz4 hadoop header") }
+    let block_uncomp: u64 = std.bytes.load_u32_be(src, 0).to_u64()
+    pos = 4
+    if block_uncomp > parquet.MAX_PAGE_BYTES { fail page_err("lz4 hadoop block too large") }
+    let target: u64 = if block_uncomp < expected { block_uncomp } else { expected }
+    while out.len() < target {
+        if pos + 4 > src.len() { fail page_err("truncated lz4 hadoop chunk header") }
+        let clen: u64 = std.bytes.load_u32_be(src, pos).to_u64()
+        pos += 4
+        if clen > src.len() - pos { fail page_err("truncated lz4 hadoop chunk") }
+        lz4_block_into(src[pos..pos + clen], mut out, target)?
+        pos += clen
+    }
     if out.len() != expected { fail page_err("lz4 decompressed length mismatch") }
     out
 }
@@ -231,6 +258,21 @@ priv fn decompress_page(codec: parquet.CompressionCodec, src: [u8], expected: u6
     if expected > parquet.MAX_PAGE_BYTES { fail page_err("page uncompressed size out of range") }
     match codec {
         .Lz4Raw => lz4_block_decompress(src, expected)?,
+        .Lz4 => lz4_hadoop_decompress(src, expected)?,
+        .Brotli => {
+            let r: Result<Vec<u8>, str> = try {
+                .Ok(brotli.decompress(src, expected)?)
+            } catch { e => .Err(std.text.show(e)) }
+            match r {
+                .Ok(v) => {
+                    if v.len() != expected {
+                        fail page_err("brotli length mismatch")
+                    }
+                    v
+                }
+                .Err(msg) => fail page_err("brotli: $msg")
+            }
+        }
         .Uncompressed => {
             if src.len() != expected {
                 fail page_err("page length mismatch")
@@ -293,7 +335,7 @@ priv fn int96_to_micros(nanos: u64, jd: i64) -> i64 fails { bd.types.DbError } {
 }
 
 /// Decode `count` non-null values from a PLAIN value stream.
-priv fn decode_plain(raw: [u8], pt: parquet.PhysicalType, unsigned: bool, count: u64, flba_len: u64) -> Vec<bd.types.Value> fails { bd.types.DbError } {
+priv fn decode_plain(raw: [u8], pt: parquet.PhysicalType, unsigned: bool, count: u64, flba_len: u64, raw_bytes: bool) -> Vec<bd.types.Value> fails { bd.types.DbError } {
     let out: Vec<bd.types.Value> = Vec.with_capacity(alloc_cap(count))
     match pt {
         .Boolean => {
@@ -357,7 +399,11 @@ priv fn decode_plain(raw: [u8], pt: parquet.PhysicalType, unsigned: bool, count:
                 if slen > raw.len() - pos {
                     fail page_err("truncated byte array value")
                 }
-                out.push(bd.types.Value.Text(field_text(raw[pos..pos + slen])?))
+                if raw_bytes {
+                    out.push(bd.types.Value.Blob(owned_copy(raw[pos..pos + slen])))
+                } else {
+                    out.push(bd.types.Value.Text(field_text(raw[pos..pos + slen])?))
+                }
                 pos += slen
             }
         }
@@ -390,7 +436,7 @@ priv fn decode_plain(raw: [u8], pt: parquet.PhysicalType, unsigned: bool, count:
 }
 
 /// Decode a dictionary page body (PLAIN values) into the column dictionary.
-priv fn load_dict_page(hdr: PageHdr, body: [u8], codec: parquet.CompressionCodec, pt: parquet.PhysicalType, unsigned: bool, flba_len: u64) -> PDict fails { bd.types.DbError } {
+priv fn load_dict_page(hdr: PageHdr, body: [u8], codec: parquet.CompressionCodec, pt: parquet.PhysicalType, unsigned: bool, flba_len: u64, raw_bytes: bool) -> PDict fails { bd.types.DbError } {
     let dh: PageDictH = match hdr.dict {
         .Some(d) => d,
         .None => fail page_err("dictionary page missing header"),
@@ -399,10 +445,10 @@ priv fn load_dict_page(hdr: PageHdr, body: [u8], codec: parquet.CompressionCodec
         fail page_unsupported("dictionary page encoding ${std.text.show(dh.enc)} not supported")
     }
     let vals: Vec<bd.types.Value> = if codec == parquet.CompressionCodec.Uncompressed {
-        decode_plain(body, pt, unsigned, dh.nv, flba_len)?
+        decode_plain(body, pt, unsigned, dh.nv, flba_len, raw_bytes)?
     } else {
         let raw = decompress_page(codec, body, hdr.uncomp)?
-        decode_plain(raw.view_of(), pt, unsigned, dh.nv, flba_len)?
+        decode_plain(raw.view_of(), pt, unsigned, dh.nv, flba_len, raw_bytes)?
     }
     let d = new_dict()
     for i in 0..vals.len() {
@@ -567,9 +613,9 @@ priv fn decode_byte_stream_split(raw: [u8], pt: parquet.PhysicalType, flba_len: 
 }
 
 /// Decode `count` non-null values in a data page value stream (after def levels).
-priv fn decode_values(raw_vals: [u8], enc: i64, pt: parquet.PhysicalType, unsigned: bool, count: u64, dict: PDict, flba_len: u64) -> Vec<bd.types.Value> fails { bd.types.DbError } {
+priv fn decode_values(raw_vals: [u8], enc: i64, pt: parquet.PhysicalType, unsigned: bool, count: u64, dict: PDict, flba_len: u64, raw_bytes: bool) -> Vec<bd.types.Value> fails { bd.types.DbError } {
     if enc == 0 {
-        return decode_plain(raw_vals, pt, unsigned, count, flba_len)?
+        return decode_plain(raw_vals, pt, unsigned, count, flba_len, raw_bytes)?
     }
     if count == 0 {
         return Vec.new()
@@ -1029,7 +1075,7 @@ priv fn append_page_values_full(
     }
     if enc == 0 {
         if pt == parquet.PhysicalType.FixedLenByteArray {
-            let dv = decode_plain(raw_vals, pt, unsigned, count, flba_len)?
+            let dv = decode_plain(raw_vals, pt, unsigned, count, flba_len, false)?
             append_decoded_into(move dv, max_def, defs, nv, dec_bytes, uuid_col, mut col)?
         } else {
             decode_plain_into(raw_vals, pt, unsigned, count, flba_len, max_def, defs, nv, mut col)?
@@ -1047,7 +1093,7 @@ priv fn append_page_values_full(
         decode_dict_into(raw_vals, count, dict, max_def, defs, nv, dec_bytes, uuid_col, mut col)?
         return
     }
-    let dv = decode_values(raw_vals, enc, pt, unsigned, count, dict, flba_len)?
+    let dv = decode_values(raw_vals, enc, pt, unsigned, count, dict, flba_len, false)?
     append_decoded_into(move dv, max_def, defs, nv, dec_bytes, uuid_col, mut col)?
 }
 
@@ -1484,11 +1530,13 @@ priv fn decode_dict_into(
                     if b.is_empty() {
                         fail page_err("empty decimal value")
                     }
-                    if b.len() > 8 {
-                        fail page_unsupported("decimal values wider than 64 bits are not supported")
-                    }
                     let bv: [u8] = b.view_of()
-                    col.push_int(be_signed_i64(bv, b.len()))
+                    let iv = bd.types.I128.from_be_signed(bv)?
+                    let (w, s): (u8, u8) = match col.ty {
+                        .Decimal { width, scale } => (width, scale),
+                        _ => (38u8, 0u8)
+                    }
+                    col.push_nested(.Decimal(bd.types.Decimal128 { value: iv, width: w, scale: s }))
                 } else if uuid_col {
                     if b.len() != 16 {
                         fail page_err("UUID value must be 16 bytes")
@@ -1504,4 +1552,196 @@ priv fn decode_dict_into(
     } else {
         fail page_err("dictionary used before dictionary page")
     }
+}
+
+// ---------------------------------------------------------------------------
+// Nested leaf decoding: rep/def levels (max_def/max_rep > 1) into an aligned
+// stream consumed by the schema-tree assembler in parquet_reader.blood.
+
+priv struct LeafChunk {
+    reps: Vec<u32>
+    defs: Vec<u32>
+    vals: Vec<bd.types.Value>
+}
+
+priv fn level_bit_width(max_level: u64) -> u64 {
+    if max_level == 0 { return 0 }
+    let bw: u64 = 0
+    let v: u64 = max_level
+    while v > 0 {
+        bw += 1
+        v >>= 1
+    }
+    bw
+}
+
+priv fn zero_levels(n: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(alloc_cap(n))
+    for _ in 0..n { out.push(0) }
+    out
+}
+
+priv fn check_level_range(levels: Vec<u32>, max_level: u64) -> () fails { bd.types.DbError } {
+    for i in 0..levels.len() {
+        if levels[i].to_u64() > max_level {
+            fail page_err("level value exceeds schema max level")
+        }
+    }
+}
+
+/// RLE level stream prefixed by a 4-byte little-endian length (V1 data pages).
+priv fn read_levels_prefixed(r: [u8], pos_in: u64, max_level: u64, nv: u64) -> (Vec<u32>, u64) fails { bd.types.DbError } {
+    let pos = pos_in
+    if max_level == 0 {
+        return (zero_levels(nv), pos)
+    }
+    if pos > r.len() || r.len() - pos < 4 {
+        fail page_err("truncated level stream length")
+    }
+    let dl: u64 = std.bytes.load_u32_le(r, pos).to_u64()
+    pos += 4
+    if dl > r.len() - pos {
+        fail page_err("level stream out of range")
+    }
+    let out = decode_rle(r[pos..pos + dl], level_bit_width(max_level), nv)?
+    check_level_range(out, max_level)?
+    (out, pos + dl)
+}
+
+/// Raw RLE level stream of `src_len` bytes (V2 data pages).
+priv fn read_levels_raw(r: [u8], src_len: u64, max_level: u64, nv: u64) -> Vec<u32> fails { bd.types.DbError } {
+    if max_level == 0 {
+        return zero_levels(nv)
+    }
+    if src_len > r.len() {
+        fail page_err("level stream out of range")
+    }
+    if src_len == 0 {
+        fail page_err("missing level stream")
+    }
+    let out = decode_rle(r[0..src_len], level_bit_width(max_level), nv)?
+    check_level_range(out, max_level)?
+    out
+}
+
+/// Decode every page of one column chunk into aligned (rep, def, value) entries.
+priv fn decode_leaf_chunk(
+    ch: [u8],
+    codec: parquet.CompressionCodec,
+    nvals: u64,
+    pt: parquet.PhysicalType,
+    unsigned: bool,
+    max_def: u64,
+    max_rep: u64,
+    flba_len: u64,
+    raw_bytes: bool,
+) -> LeafChunk fails { bd.types.DbError } {
+    if nvals > parquet.MAX_RG_ROWS { fail page_err("nested leaf num_values out of range") }
+    let dict = new_dict()
+    let reps: Vec<u32> = Vec.with_capacity(alloc_cap(nvals))
+    let defs: Vec<u32> = Vec.with_capacity(alloc_cap(nvals))
+    let vals: Vec<bd.types.Value> = Vec.with_capacity(alloc_cap(nvals))
+    let pos: u64 = 0
+    let got: u64 = 0
+    while got < nvals {
+        let (hdr, body_at) = parse_page_header(ch, pos)?
+        if hdr.comp > parquet.MAX_PAGE_BYTES || hdr.uncomp > parquet.MAX_PAGE_BYTES {
+            fail page_err("page size out of range")
+        }
+        if body_at > ch.len() || hdr.comp > ch.len() - body_at {
+            fail page_err("page body past chunk end")
+        }
+        let body: [u8] = ch[body_at..body_at + hdr.comp]
+        if hdr.ptype == 2 {
+            let dh = match hdr.dict {
+                .Some(d) => d,
+                .None => fail page_err("dictionary page missing header"),
+            }
+            if dh.nv > parquet.MAX_PAGE_VALUES || dh.nv > nvals {
+                fail page_err("dictionary page num_values out of range")
+            }
+            dict = load_dict_page(hdr, body, codec, pt, unsigned, flba_len, raw_bytes)?
+        } else if hdr.ptype == 0 || hdr.ptype == 3 {
+            let pv: u64 = 0
+            let enc: i64 = 0
+            let preps: Vec<u32> = Vec.new()
+            let pdefs: Vec<u32> = Vec.new()
+            let vbytes: [u8] = body
+            let vraw: Vec<u8> = Vec.new()
+            if hdr.ptype == 3 {
+                let h2: PageV2 = match hdr.v2 {
+                    .Some(x) => x,
+                    .None => fail page_err("v2 data page missing header"),
+                }
+                pv = h2.nv
+                enc = h2.enc
+                if h2.num_nulls > pv { fail page_err("v2 num_nulls exceeds num_values") }
+                if h2.nrows > pv { fail page_err("v2 num_rows exceeds num_values") }
+                if h2.rep_len > body.len() || h2.def_len > body.len() - h2.rep_len {
+                    fail page_err("v2 levels out of range")
+                }
+                if h2.rep_len > hdr.uncomp || h2.def_len > hdr.uncomp - h2.rep_len {
+                    fail page_err("v2 levels exceed uncompressed page size")
+                }
+                preps = read_levels_raw(body[0..body.len()], h2.rep_len, max_rep, pv)?
+                pdefs = read_levels_raw(body[h2.rep_len..body.len()], h2.def_len, max_def, pv)?
+                let lsum: u64 = h2.rep_len + h2.def_len
+                vbytes = body[lsum..body.len()]
+                if h2.is_compressed && codec != parquet.CompressionCodec.Uncompressed {
+                    vraw = decompress_page(codec, vbytes, hdr.uncomp - lsum)?
+                    vbytes = vraw.view_of()
+                }
+            } else {
+                let h1: PageV1 = match hdr.v1 {
+                    .Some(x) => x,
+                    .None => fail page_err("data page missing header"),
+                }
+                pv = h1.nv
+                enc = h1.enc
+                if h1.def_enc != 3 {
+                    fail page_unsupported("definition level encoding ${std.text.show(h1.def_enc)} not supported")
+                }
+                if pv > parquet.MAX_PAGE_VALUES { fail page_err("page num_values out of range") }
+                vraw = if codec == parquet.CompressionCodec.Uncompressed {
+                    owned_copy(body)
+                } else {
+                    decompress_page(codec, body, hdr.uncomp)?
+                }
+                let rr: [u8] = vraw.view_of()
+                let off: u64 = 0
+                let r1 = read_levels_prefixed(rr, off, max_rep, pv)?
+                preps = r1.0
+                off = r1.1
+                let r2 = read_levels_prefixed(rr, off, max_def, pv)?
+                pdefs = r2.0
+                off = r2.1
+                vbytes = rr[off..rr.len()]
+            }
+            if pv == 0 { fail page_err("data page has zero values") }
+            if pv > nvals - got { fail page_err("page num_values exceeds remaining chunk values") }
+            let nn: u64 = 0
+            for i in 0..pv {
+                if pdefs[i].to_u64() == max_def { nn += 1 }
+            }
+            let dv = decode_values(vbytes, enc, pt, unsigned, nn, dict, flba_len, raw_bytes)?
+            if dv.len() != nn { fail page_err("decoded value count mismatch") }
+            dv.reverse()
+            for i in 0..pv {
+                reps.push(preps[i])
+                defs.push(pdefs[i])
+                if pdefs[i].to_u64() == max_def {
+                    let x: bd.types.Value = dv.pop() ?? .Null
+                    vals.push(move x)
+                } else {
+                    vals.push(.Null)
+                }
+            }
+            let _ = vraw
+            got += pv
+        } else {
+            fail page_err("unexpected page type ${hdr.ptype}")
+        }
+        pos = body_at + hdr.comp
+    }
+    LeafChunk { reps: move reps, defs: move defs, vals: move vals }
 }
