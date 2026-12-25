@@ -323,6 +323,123 @@ ndjson_expected = verify_sql("sample.ndjson", ndjson_probe, ndjson_check)
 record("sample.ndjson", ["-- literal UTF-8 text, byte-exact:", NDJSON_TEXT], ndjson_probe,
        ndjson_expected, notes="NDJSON (one object per line) read via read_ndjson_auto.")
 
+# 6b. P6 JSON/NDJSON reader fixtures (storage/json_reader.blood) -------------
+P6_JSON_ARRAY = """[
+  {"id": 1, "name": "alpha", "ok": true, "val": 1, "f": 1.5, "big": 18446744073709551615, "d": "2024-01-02", "t": "12:34:56.123456", "ts": "2024-01-02 03:04:05", "tz": "2024-01-02T03:04:05+02:00", "u": "550e8400-e29b-41d4-a716-446655440000", "tags": ["x", null, "y"], "nested": {"a": 1, "b": {"c": 2}}, "objs": [{"k": 1}, {"k": 2}], "mixed": 1, "junk": null},
+  {"id": 2, "name": "béta", "ok": false, "val": 2.5, "f": null, "big": 7, "d": null, "t": null, "ts": null, "tz": null, "u": null, "tags": [], "nested": {"a": 3}, "objs": [], "mixed": "s", "extra": 9}
+]
+"""
+P6_JSON_NDJSON = """{"id": 1, "name": "alpha", "tags": ["a"]}
+
+{"id": 2, "name": "beta", "tags": []}
+"""
+P6_JSON_PRIMS = "[1, 2.5, \"x\"]\n"
+P6_JSON_BOOLS = "[true, false, null]\n"
+P6_JSON_SINGLE = "{\"key\": \"value\", \"n\": 42}\n"
+P6_JSON_MAP = "[{\"m\": {\"\": 1, \"a\": 2}}, {\"m\": {\"\": 3, \"a\": 4}}]\n"
+P6_JSON_RAW = """[
+  {"a": 1},
+  {"a": 2}
+]
+"""
+P6_JSON_TEXTS = [
+    ("p6_json_array.json", P6_JSON_ARRAY),
+    ("p6_json_ndjson.ndjson", P6_JSON_NDJSON),
+    ("p6_json_primitives.json", P6_JSON_PRIMS),
+    ("p6_json_bools.json", P6_JSON_BOOLS),
+    ("p6_json_single.json", P6_JSON_SINGLE),
+    ("p6_json_map.json", P6_JSON_MAP),
+    ("p6_json_objects_raw.json", P6_JSON_RAW),
+    ("p6_json_empty.json", ""),
+]
+for _p6j_name, _p6j_text in P6_JSON_TEXTS:
+    with open(os.path.join(ROOT, REL, _p6j_name), "w", encoding="utf-8", newline="\n") as _f:
+        _f.write(_p6j_text)
+
+p6ja_probe = (f"SELECT id, name, ok, val, f, big, d, CAST(t AS VARCHAR) AS t, "
+              f"CAST(ts AS VARCHAR) AS ts, CAST(tz AS VARCHAR) AS tz, "
+              f"CAST(u AS VARCHAR) AS u, tags, nested, objs, mixed, junk, extra, "
+              f"typeof(big) AS ty_big, typeof(tags) AS ty_tags, "
+              f"typeof(nested) AS ty_nested, typeof(objs) AS ty_objs, "
+              f"typeof(mixed) AS ty_mixed, typeof(junk) AS ty_junk "
+              f"FROM read_json_auto('{REL}/p6_json_array.json') ORDER BY id")
+p6ja_check = lambda r: (
+    assert_eq(r[0][5], 18446744073709551615)
+    or assert_eq(r[0][7:11], ["12:34:56.123456", "2024-01-02 03:04:05",
+                              "2024-01-02 01:04:05+00",
+                              "550e8400-e29b-41d4-a716-446655440000"])
+    or assert_eq(r[0][11:16], [["x", None, "y"], {"a": 1, "b": {"c": 2}},
+                               [{"k": 1}, {"k": 2}], "1", None])
+    or assert_eq(r[1][12:17], [{"a": 3, "b": None}, [], "\"s\"", None, 9])
+    or assert_eq([r[0][17], r[0][18], r[0][19], r[0][20], r[0][21], r[0][22]],
+                 ["HUGEINT", "VARCHAR[]", "STRUCT(a BIGINT, b STRUCT(c BIGINT))",
+                  "STRUCT(k BIGINT)[]", "JSON", "\"NULL\""]))
+p6ja_expected = verify_sql("p6_json_array.json", p6ja_probe, p6ja_check)
+record("p6_json_array.json", ["-- literal UTF-8 text, byte-exact:", P6_JSON_ARRAY],
+       p6ja_probe, p6ja_expected,
+       notes="P6 JSON array: BIGINT/DOUBLE/HUGEINT(u64 max)/BOOLEAN/DATE/TIME/"
+             "TIMESTAMP/TIMESTAMPTZ/UUID/VARCHAR[]/nested STRUCT/STRUCT[]/JSON/NULL, "
+             "missing key -> NULL, null list element.")
+
+p6jn_probe = (f"SELECT id, name, tags, typeof(tags) AS ty "
+              f"FROM read_json_auto('{REL}/p6_json_ndjson.ndjson') ORDER BY id")
+p6jn_check = lambda r: assert_eq(r[1], [2, "beta", [], "VARCHAR[]"])
+p6jn_expected = verify_sql("p6_json_ndjson.ndjson", p6jn_probe, p6jn_check)
+record("p6_json_ndjson.ndjson", ["-- literal UTF-8 text, byte-exact:", P6_JSON_NDJSON],
+       p6jn_probe, p6jn_expected,
+       notes="NDJSON with a blank line; empty array merges with VARCHAR[] as VARCHAR[].")
+
+p6jp_probe = f"SELECT json, typeof(json) AS ty FROM read_json_auto('{REL}/p6_json_primitives.json')"
+p6jp_check = lambda r: assert_eq([x[0] for x in r], ["1", "2.5", "\"x\""])
+p6jp_expected = verify_sql("p6_json_primitives.json", p6jp_probe, p6jp_check)
+record("p6_json_primitives.json", ["-- literal UTF-8 text, byte-exact:", P6_JSON_PRIMS],
+       p6jp_probe, p6jp_expected,
+       notes="Primitive array with mixed number/string kinds -> single `json` JSON column "
+             "with canonical text values.")
+
+p6jb_probe = f"SELECT json, typeof(json) AS ty FROM read_json_auto('{REL}/p6_json_bools.json')"
+p6jb_check = lambda r: assert_eq([x[0] for x in r], [True, False, None])
+p6jb_expected = verify_sql("p6_json_bools.json", p6jb_probe, p6jb_check)
+record("p6_json_bools.json", ["-- literal UTF-8 text, byte-exact:", P6_JSON_BOOLS],
+       p6jb_probe, p6jb_expected,
+       notes="Primitive boolean array (with null) -> `json` BOOLEAN column.")
+
+p6js_probe = f"SELECT key, n, typeof(n) AS ty FROM read_json_auto('{REL}/p6_json_single.json')"
+p6js_check = lambda r: assert_eq(r[0], ["value", 42, "BIGINT"])
+p6js_expected = verify_sql("p6_json_single.json", p6js_probe, p6js_check)
+record("p6_json_single.json", ["-- literal UTF-8 text, byte-exact:", P6_JSON_SINGLE],
+       p6js_probe, p6js_expected,
+       notes="Single top-level JSON object -> one row.")
+
+
+p6jm_probe = f"SELECT m, typeof(m) AS ty FROM read_json_auto('{REL}/p6_json_map.json')"
+p6jm_check = lambda r: (
+    assert_eq(r[0][1], "MAP(VARCHAR, BIGINT)")
+    or assert_eq(r[0][0], {"": 1, "a": 2})
+    or assert_eq(r[1][0], {"": 3, "a": 4}))
+p6jm_expected = verify_sql("p6_json_map.json", p6jm_probe, p6jm_check)
+record("p6_json_map.json", ["-- literal UTF-8 text, byte-exact:", P6_JSON_MAP],
+       p6jm_probe, p6jm_expected,
+       notes="Empty-key objects infer MAP(VARCHAR, BIGINT) in DuckDB 2.0.1.")
+
+p6jr_probe = f"SELECT json, typeof(json) AS ty FROM read_json_objects('{REL}/p6_json_objects_raw.json')"
+p6jr_check = lambda r: assert_eq([x[0] for x in r], ["{\"a\": 1}", "{\"a\": 2}"])
+p6jr_expected = verify_sql("p6_json_objects_raw.json", p6jr_probe, p6jr_check)
+record("p6_json_objects_raw.json", ["-- literal UTF-8 text, byte-exact:", P6_JSON_RAW],
+       p6jr_probe, p6jr_expected,
+       notes="read_json_objects emits raw object text (spacing preserved) in a JSON column.")
+
+p6jr_empty_con = connect()
+p6jr_empty_cur = p6jr_empty_con.execute(
+    f"SELECT * FROM read_json_auto('{REL}/p6_json_empty.json')")
+p6jr_empty_rows = p6jr_empty_cur.fetchall()
+p6jr_empty_schema = [[c[0], str(c[1])] for c in p6jr_empty_cur.description]
+p6jr_empty_con.close()
+assert p6jr_empty_rows == [] and p6jr_empty_schema == [["json", "JSON"]]
+record("p6_json_empty.json", ["-- literal UTF-8 text, byte-exact:", ""],
+       f"SELECT * FROM read_json_auto('{REL}/p6_json_empty.json')",
+       [], schema=p6jr_empty_schema,
+       notes="Empty file -> 0 rows, schema column `json` typed JSON.")
 
 # 7. Arrow IPC -------------------------------------------------------------
 def pyarrow_version(path):
@@ -701,6 +818,220 @@ wal_generate(
     "storage/duckdb_v2_wal_tests.blood and ROW_GROUP_DATA stays opaque for this slice.",
     ckpt_rows=1500000,
 )
+
+# 10. WAL overlay fixtures (P5 S6) -----------------------------------------
+# Each pair is a checkpointed .duckdb base plus a sibling .wal captured from a
+# second connection that exits via os._exit before checkpointing; the clean
+# fixture captures the WAL mid-CHECKPOINT (snapshot ends at the marker).
+WAL_OVERLAY_CONFIG = {"default_block_size": 16384}
+
+# 2.0.1 records the database alias ("fx") in catalog qnames, so the scratch DB
+# file must be named fx.duckdb to reproduce the committed WAL frames.
+WAL_OVERLAY_CHILD = r'''
+import json, os, sys, duckdb
+path = sys.argv[1]
+stmts = json.loads(sys.argv[2])
+con = duckdb.connect(path, config={"default_block_size": 16384})
+con.execute("SET TimeZone='UTC'")
+for s in stmts:
+    con.execute(s)
+os._exit(0)
+'''
+
+
+def overlay_connect(path):
+    con = duckdb.connect(path, config=WAL_OVERLAY_CONFIG)
+    con.execute("SET TimeZone='UTC'")
+    return con
+
+
+def wal_overlay_clean_snapshot(db, base_stmts, wal_stmts):
+    for _ in range(5):
+        for p in (db, db + ".wal"):
+            if os.path.exists(p):
+                os.remove(p)
+        con = overlay_connect(db)
+        for s in base_stmts:
+            con.execute(s)
+        con.close()
+        p = subprocess.Popen([sys.executable, "-c", WAL_OVERLAY_CHILD, db,
+                              json.dumps(wal_stmts)])
+        snap = None
+        while p.poll() is None:
+            try:
+                data = open(db + ".wal", "rb").read()
+            except FileNotFoundError:
+                data = b""
+            if data:
+                q = wal_header_end(data)
+                ents = []
+                while q + 16 <= len(data):
+                    size, _ = struct.unpack_from("<QQ", data, q)
+                    payload = data[q + 16:q + 16 + size]
+                    ents.append((q, payload[2] if len(payload) > 2 else -1))
+                    q += 16 + size
+                if [e[1] for e in ents] == [25, 26, 100, 99, 100]:
+                    # Trim the trailing flush to keep the marker at WAL end.
+                    snap = data[:ents[-1][0]]
+            time.sleep(0.0005)
+        p.wait()
+        if snap is not None:
+            return snap
+    raise AssertionError("failed to capture clean-checkpoint WAL snapshot")
+
+
+def wal_overlay_generate(name, base_stmts, wal_stmts, probe_query, notes, kind="normal"):
+    d = tempfile.mkdtemp(prefix="waloverlay-")
+    db = os.path.join(d, "fx.duckdb")
+    if kind == "clean":
+        snap = wal_overlay_clean_snapshot(db, base_stmts, wal_stmts)
+    else:
+        if kind == "only":
+            con = overlay_connect(db)
+            con.close()
+        else:
+            con = overlay_connect(db)
+            for s in base_stmts:
+                con.execute(s)
+            con.close()
+        subprocess.run([sys.executable, "-c", WAL_OVERLAY_CHILD, db,
+                        json.dumps(wal_stmts)], check=True)
+        snap = open(db + ".wal", "rb").read()
+    db_dest = os.path.join(ROOT, REL, name + ".duckdb")
+    wal_dest = db_dest + ".wal"
+    shutil.copy2(db, db_dest)
+    with open(wal_dest, "wb") as f:
+        f.write(snap)
+    expected, readback = wal_probe_pair(name, db_dest, probe_query)
+    assert expected == readback, f"{name}: fresh replay probes disagree"
+    pair = [
+        (f"{REL}/{name}.duckdb", f"{REL}/{name}.duckdb.wal", db_dest),
+        (f"{REL}/{name}.duckdb.wal", f"{REL}/{name}.duckdb", wal_dest),
+    ]
+    for fpath, companion, disk in pair:
+        fixtures.append({
+            "file": fpath,
+            "companion_file": companion,
+            "duckdb_version": VERSION,
+            "size_bytes": os.path.getsize(disk),
+            "base_generating_statements": base_stmts,
+            "wal_generating_statements": wal_stmts,
+            "generating_statements": base_stmts + wal_stmts,
+            "probe_query": probe_query,
+            "expected_output": expected,
+            "readback_rows": readback,
+            "readback_verified": True,
+            "notes": notes,
+        })
+    shutil.rmtree(d, ignore_errors=True)
+
+
+WAL_OVERLAY_FIXTURES = [
+    ("wal_overlay_dml", "normal", [
+        "CREATE TABLE t(a INTEGER, b VARCHAR)",
+        "INSERT INTO t VALUES (1,'one'),(2,'two'),(3,'three')",
+        "DELETE FROM t WHERE a = 2",
+        "CHECKPOINT",
+    ], [
+        "INSERT INTO t VALUES (4,'four')",
+        "DELETE FROM t WHERE a = 1",
+        "UPDATE t SET b = 'THREE' WHERE a = 3",
+        "UPDATE t SET b = 'FOUR' WHERE a = 4",
+        "INSERT INTO t VALUES (5,'five')",
+    ], "SELECT a, b FROM t ORDER BY a",
+     "Checkpointed base with a delete mask + 5 uncheckpointed DML transactions "
+     "in the sibling .wal (captured with os._exit). With default_block_size 16384 "
+     "the recipe reproduces this 45,056-byte base layout, the probe rows and "
+     "byte-identical WAL entry frames; only the random DB/WAL header bytes (db_id, "
+     "checksums, header length) vary per generation."),
+    ("wal_overlay_types", "normal", [
+        "CREATE TABLE t(a INTEGER, b VARCHAR, d DECIMAL(10,2))",
+        "INSERT INTO t VALUES (1,'x',12.34),(2,NULL,-5.50),(3,'z',NULL)",
+        "CHECKPOINT",
+    ], [
+        "UPDATE t SET b = NULL WHERE a = 1",
+        "UPDATE t SET b = 'y' WHERE a = 2",
+        "UPDATE t SET d = 99.99 WHERE a = 3",
+        "INSERT INTO t VALUES (4,'four',0.25)",
+    ], "SELECT a, b, CAST(d AS VARCHAR) FROM t ORDER BY a",
+     "VARCHAR NULL/non-NULL validity updates, DECIMAL update and INSERT over a "
+     "checkpointed base; captured with os._exit. With default_block_size 16384 "
+     "the recipe reproduces this 45,056-byte base layout, the probe rows and "
+     "byte-identical WAL entry frames; only the random DB/WAL header bytes "
+     "(db_id, checksums, header length) vary per generation."),
+    ("wal_overlay_cat", "normal", [
+        "CREATE SCHEMA s1",
+        "CREATE TABLE base_t(a INTEGER, b VARCHAR)",
+        "INSERT INTO base_t VALUES (1,'keep'),(2,'drop'),(3,'keep3')",
+        "CREATE TABLE s1.base_s(x BIGINT)",
+        "INSERT INTO s1.base_s VALUES (100)",
+        "CHECKPOINT",
+    ], [
+        "CREATE TABLE t2(x BIGINT)",
+        "INSERT INTO t2 VALUES (10),(20)",
+        "DROP SCHEMA s1 CASCADE",
+        "CREATE SCHEMA s1",
+        "CREATE TABLE s1.t3(y VARCHAR)",
+        "INSERT INTO s1.t3 VALUES ('a')",
+        "CREATE VIEW v1 AS SELECT a FROM base_t",
+        "CREATE SEQUENCE seq1 START 5",
+        "CREATE TYPE mood AS ENUM ('happy','sad')",
+        "CREATE MACRO add1(x) AS x+1",
+        "CREATE INDEX idx_a ON base_t(a)",
+        "DROP TABLE base_t",
+        "CREATE TABLE base_t(a INTEGER, b VARCHAR, c INTEGER)",
+        "INSERT INTO base_t VALUES (7,'seven',1)",
+    ], """SELECT 'base_t' AS tbl, CAST(a AS VARCHAR)||'/'||b||'/'||CAST(c AS VARCHAR) AS row FROM base_t
+UNION ALL SELECT 't2', CAST(x AS VARCHAR) FROM t2
+UNION ALL SELECT 't3', y FROM s1.t3
+ORDER BY tbl, row""",
+     "Catalog overlay over a checkpointed base: DROP SCHEMA CASCADE, recreated "
+     "schema/table, view/sequence/type/macro/index create + drop/recreate; "
+     "captured with os._exit. With default_block_size 16384 the recipe "
+     "reproduces this 45,056-byte base layout, the probe rows and byte-identical "
+     "WAL entry frames; only the random DB/WAL header bytes (db_id, checksums, "
+     "header length) vary per generation."),
+    ("wal_overlay_only", "only", [], [
+        "CREATE SCHEMA s1",
+        "CREATE TABLE t(a INTEGER, b VARCHAR)",
+        "INSERT INTO t VALUES (1,'one'),(2,'two'),(3,'three')",
+        "DELETE FROM t WHERE a = 2",
+        "UPDATE t SET b = 'ONE' WHERE a = 1",
+        "CREATE TABLE s1.t2(x BIGINT)",
+        "INSERT INTO s1.t2 VALUES (9)",
+        "CREATE VIEW v1 AS SELECT a FROM t",
+        "CREATE SEQUENCE seq1 START 5",
+        "CREATE TYPE mood AS ENUM ('happy','sad')",
+        "CREATE MACRO add1(x) AS x+1",
+        "CREATE INDEX idx_a ON t(a)",
+    ], """SELECT 't' AS tbl, CAST(a AS VARCHAR) AS k, b AS v FROM t
+UNION ALL SELECT 't2', CAST(x AS VARCHAR), NULL FROM s1.t2
+ORDER BY tbl, k""",
+     "WAL-only database: empty 12 KiB base image plus a .wal holding schema, "
+     "table, DML, view, sequence, type, macro and index creation; captured "
+     "with os._exit. With default_block_size 16384 the recipe reproduces the "
+     "12,288-byte base layout, the probe rows and byte-identical WAL entry "
+     "frames; only the random DB/WAL header bytes (db_id, checksums, header "
+     "length) vary per generation."),
+    ("wal_overlay_clean", "clean", [
+        "CREATE TABLE t(a INTEGER, b VARCHAR)",
+        "INSERT INTO t VALUES (1,'one'),(2,'two')",
+        "CHECKPOINT",
+    ], [
+        "INSERT INTO t VALUES (3,'three')",
+        "CHECKPOINT",
+    ], "SELECT a, b FROM t ORDER BY a",
+     "Clean-checkpoint WAL captured mid-CHECKPOINT of INSERT (3): base DB has "
+     "iteration 2 and already contains (3,'three'), WAL header carries "
+     "checkpoint_iteration 1 and ends with the CHECKPOINT marker. With "
+     "default_block_size 16384 the recipe reproduces this 61,440-byte base "
+     "layout, the probe rows and byte-identical WAL entry frames; only the "
+     "random DB/WAL header bytes (db_id, checksums, header length) vary per "
+     "generation."),
+]
+
+for _oname, _okind, _obase, _owal, _oprobe, _onotes in WAL_OVERLAY_FIXTURES:
+    wal_overlay_generate(_oname, _obase, _owal, _oprobe, _onotes, _okind)
 
 manifest = {
     "duckdb_version": VERSION,

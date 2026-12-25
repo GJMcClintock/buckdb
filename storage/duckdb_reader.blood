@@ -953,6 +953,229 @@ priv fn dck_decode_column(data: [u8], db: DckDb, pcd: DckPcd, ty: bd.types.Logic
 }
 
 // ---------------------------------------------------------------------------
+// v2 sibling WAL overlay (P5-S6).
+
+priv const DCK2_NO_META_BLOCK: u64 = 18446744073709551615
+
+priv fn dck_fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    let er: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(path)
+    match er {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+}
+
+// Plain open replays only the active .wal; oracle ignores a .wal.checkpoint sibling.
+priv fn dck_wal_candidates(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    let main: str = "${path}.wal"
+    if dck_fs_exists(main) {
+        out.push(main)
+    }
+    out
+}
+
+priv fn dck_read_wal_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { bd.types.DbError } {
+    let raw: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch { std.sys.IoError { .. } => Vec.new() }
+    if raw.is_empty() {
+        fail bd.types.DbError.new(.Io, "Cannot read WAL file '$path'")
+    }
+    raw
+}
+
+priv fn dck_base_catalog(data: [u8], f: Dck2File) -> Dck2Catalog fails { bd.types.DbError } {
+    // Empty / WAL-only DBs have no catalog root (meta_block -1, block_count 0).
+    if f.db.meta_block == DCK2_NO_META_BLOCK || f.db.block_count == 0 {
+        return Dck2Catalog { entries: Vec.new() }
+    }
+    dck2_parse_catalog(data, f)?
+}
+
+priv fn dck_wal_id_matches(wal: Dck2Wal, data: [u8]) -> bool {
+    let h: Dck2WalHeader = wal.header
+    if !h.has_db_id || h.db_id.len() != 16 || data.len() < 140 {
+        return false
+    }
+    for i in 0..16 {
+        if data[124 + i] != h.db_id[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// First committed entry to apply: after the CHECKPOINT marker for a clean
+/// checkpoint WAL (its earlier entries are already in the base DB), else 0.
+priv fn dck_wal_start_index(wal: Dck2Wal, data: [u8], f: Dck2File) -> u64 fails { bd.types.DbError } {
+    if dck2_wal_checkpoint_clean(wal.clone(), f.db.meta_block) {
+        // A completed checkpoint advances the DB iteration; accept the old header
+        // iteration (db_iteration or db_iteration-1) but still require the DB
+        // identifier to match.
+        let h: Dck2WalHeader = wal.header.clone()
+        if h.has_checkpoint_iteration {
+            let di: u64 = f.db.iteration
+            let wi: u64 = h.checkpoint_iteration
+            if wi > di || (di > 0 && wi + 1 < di) {
+                fail bd.types.DbError.new(.Io, "WAL checkpoint iteration does not match the database file (file $di, WAL $wi)")
+            }
+        }
+        if !dck_wal_id_matches(wal.clone(), data) {
+            fail bd.types.DbError.new(.Io, "WAL does not match database file")
+        }
+        let ckoff: u64 = match wal.checkpoint_offset {
+            .Some(o) => o,
+            .None => 0
+        }
+        let i: u64 = 0
+        while i < wal.entries.len() {
+            if wal.entries[i].offset > ckoff {
+                return i
+            }
+            i += 1
+        }
+        return wal.entries.len()
+    }
+    if !dck2_wal_matches_db(wal.clone(), data)? {
+        fail bd.types.DbError.new(.Io, "WAL does not match database file")
+    }
+    0
+}
+
+priv fn dck_path_suffix_eq(full: Vec<str>, suffix: Vec<str>) -> bool {
+    if suffix.len() > full.len() { return false }
+    let off: u64 = full.len() - suffix.len()
+    for i in 0..suffix.len() {
+        if full[off + i] != suffix[i] { return false }
+    }
+    true
+}
+
+priv fn dck_seed_table_wanted(name: str, qname: Vec<str>, used: Vec<Vec<str>>, target: str) -> bool {
+    if name == target { return true }
+    for i in 0..used.len() {
+        if dck_path_suffix_eq(qname.clone(), used[i].clone()) {
+            return true
+        }
+    }
+    false
+}
+
+/// Base rows placed at their physical row ids (deleted rows stay None holes) so
+/// WAL DELETE/UPDATE row ids line up; padded to next_row_id for WAL INSERT.
+priv fn dck_load_base_rows(data: [u8], f: Dck2File, ti: Dck2TableInfo) -> Vec<Option<Vec<bd.types.Value>>> fails { bd.types.DbError } {
+    let ncols: u64 = ti.columns.len()
+    let (_, cols) = dck2_read_table_columns(data, f, ti.clone())?
+    let meta: Dck2TableMeta = dck2_parse_table_meta(data, f, ti.clone())?
+    let rows: Vec<Option<Vec<bd.types.Value>>> = Vec.new()
+    let cur: Vec<u64> = Vec.with_capacity(ncols)
+    for _ in 0..ncols { cur.push(0) }
+    for gi in 0..meta.row_groups.len() {
+        let rg: Dck2RowGroupMeta = meta.row_groups[gi].clone()
+        let deleted: Vec<bool> = if rg.delete_pointers.len() == 0 {
+            Vec.new()
+        } else {
+            let dp: Dck2MetaPtr = rg.delete_pointers[0].clone()
+            let stream: Vec<u8> = dck2_meta_stream(data, f, dp.block_pointer, dp.offset)?
+            let sb: [u8] = stream.view_of()
+            dck2_parse_delete_stream(sb, rg.tuple_count)?
+        }
+        let has_del: bool = deleted.len() > 0
+        for r in 0..rg.tuple_count {
+            let rid: u64 = rg.row_start + r
+            while rows.len() <= rid { rows.push(.None) }
+            if has_del && deleted[r] {
+                continue
+            }
+            let row: Vec<bd.types.Value> = Vec.with_capacity(ncols)
+            for c in 0..ncols {
+                let k: u64 = cur[c]
+                if k >= cols[c].len() {
+                    fail dck_err("base table '${ti.name}' column $c is shorter than its row groups")
+                }
+                row.push(cols[c].get(k).clone())
+                cur[c] = k + 1
+            }
+            rows[rid] = .Some(row)
+        }
+    }
+    while rows.len() < ti.next_row_id { rows.push(.None) }
+    rows
+}
+
+priv fn dck_wal_overlay(path: str, data: [u8], f: Dck2File, load_rows: bool, target: str) -> Option<Dck2WalState> needs { std.sys.Fs } fails { bd.types.DbError } {
+    let candidates: Vec<str> = dck_wal_candidates(path)
+    if candidates.len() == 0 {
+        return .None
+    }
+    let wals: Vec<Dck2Wal> = Vec.new()
+    for i in 0..candidates.len() {
+        let raw: Vec<u8> = dck_read_wal_file(candidates[i].clone())?
+        let wb: [u8] = raw.view_of()
+        wals.push(dck2_wal_parse(wb)?)
+    }
+    let base_cat: Dck2Catalog = dck_base_catalog(data, f)?
+    let st: Dck2WalState = dck2_wal_state_from_catalog(base_cat.clone(), wals[0].clone())
+    if load_rows {
+        let used: Vec<Vec<str>> = Vec.new()
+        for wi in 0..wals.len() {
+            let w: Dck2Wal = wals[wi].clone()
+            for ei in 0..w.entries.len() {
+                match w.entries[ei].clone().info {
+                    .UseTable(q) => used.push(q),
+                    _ => {}
+                }
+            }
+        }
+        let ti_cursor: u64 = 0
+        for ei in 0..base_cat.entries.len() {
+            let e: Dck2Entry = base_cat.entries[ei].clone()
+            if e.catalog_type == 1 {
+                match e.info {
+                    .Table(ti) => {
+                        if dck_seed_table_wanted(ti.name.clone(), e.qname.path.clone(), used.clone(), target.clone()) {
+                            let rows: Vec<Option<Vec<bd.types.Value>>> = dck_load_base_rows(data, f, ti)?
+                            st.tables[ti_cursor].rows = rows
+                        }
+                        ti_cursor += 1
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    for wi in 0..wals.len() {
+        let wal: Dck2Wal = wals[wi].clone()
+        let start: u64 = dck_wal_start_index(wal.clone(), data, f)?
+        st = dck2_wal_replay_over(move st, wal, start, !load_rows)?
+    }
+    return .Some(st)
+}
+
+priv fn dck_wal_find_table(st: Dck2WalState, name: str) -> Dck2WalTable fails { bd.types.DbError } {
+    for i in 0..st.tables.len() {
+        if !st.tables[i].dropped && st.tables[i].name == name {
+            return st.tables[i].clone()
+        }
+    }
+    fail bd.types.DbError.new(.Catalog, "Table with name $name does not exist")
+}
+
+priv fn dck_wal_table_schema(move t: Dck2WalTable) -> bd.types.Schema fails { bd.types.DbError } {
+    let ti: Dck2TableInfo = Dck2TableInfo {
+        name: t.name
+        columns: t.columns
+        table_pointer: Dck2MetaPtr { block_pointer: 0, offset: 0 }
+        total_rows: 0
+        index_pointers: Vec.new()
+        index_storage_infos: Vec.new()
+        next_row_id: 0
+    }
+    dck2_table_schema(ti)?
+}
+
+// ---------------------------------------------------------------------------
 // Public API.
 
 priv fn dck_read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { bd.types.DbError } {
@@ -986,6 +1209,22 @@ pub fn duckdb_list_tables(path: str) -> Vec<str> needs { std.sys.Fs } fails { bd
     let data: [u8] = raw.view_of()
     if dck_is_v2(data) {
         let f = dck2_open(data)?
+        let ov: Option<Dck2WalState> = dck_wal_overlay(path, data, f.clone(), false, "")?
+        match ov {
+            .Some(st) => {
+                let names: Vec<str> = Vec.new()
+                for i in 0..st.tables.len() {
+                    if !st.tables[i].dropped {
+                        names.push(st.tables[i].name.clone())
+                    }
+                }
+                return names
+            }
+            .None => {}
+        }
+        if f.db.meta_block == DCK2_NO_META_BLOCK || f.db.block_count == 0 {
+            return Vec.new()
+        }
         return dck2_list_tables(data, f)?
     }
     let db: DckDb = dck_open(data)?
@@ -1002,6 +1241,17 @@ pub fn duckdb_table_schema(path: str, table: str) -> bd.types.Schema needs { std
     let data: [u8] = raw.view_of()
     if dck_is_v2(data) {
         let f = dck2_open(data)?
+        let ov: Option<Dck2WalState> = dck_wal_overlay(path, data, f.clone(), false, table.clone())?
+        match ov {
+            .Some(st) => {
+                let t: Dck2WalTable = dck_wal_find_table(st, table)?
+                return dck_wal_table_schema(move t)?
+            }
+            .None => {}
+        }
+        if f.db.meta_block == DCK2_NO_META_BLOCK || f.db.block_count == 0 {
+            fail bd.types.DbError.new(.Catalog, "Table with name $table does not exist")
+        }
         let ti = dck2_find_table(data, f, table)?
         return dck2_table_schema(ti)?
     }
@@ -1021,6 +1271,17 @@ pub fn read_duckdb(path: str, table: str) -> bd.types.Table needs { std.sys.Fs }
     let data: [u8] = raw.view_of()
     if dck_is_v2(data) {
         let f = dck2_open(data)?
+        let ov: Option<Dck2WalState> = dck_wal_overlay(path, data, f.clone(), true, table.clone())?
+        match ov {
+            .Some(st) => {
+                let t: Dck2WalTable = dck_wal_find_table(st, table)?
+                return t.to_table()?
+            }
+            .None => {}
+        }
+        if f.db.meta_block == DCK2_NO_META_BLOCK || f.db.block_count == 0 {
+            fail bd.types.DbError.new(.Catalog, "Table with name $table does not exist")
+        }
         return dck2_read_table_by_name(data, f, table)?
     }
     let db: DckDb = dck_open(data)?
