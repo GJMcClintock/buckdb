@@ -1,10 +1,2142 @@
-/// Wave W8 scalar implementations. Owned by the W8 lane.
+/// Wave W8 scalar implementations: variant (DuckDB 2.0.1 semantics) + spatial.
+/// VARIANT values are text-backed canonical JSON (P1 types), GEOMETRY values are
+/// little-endian WKB blobs; st_setcrs appends a "CRS\x01" trailer after the WKB
+/// (stripped by st_aswkb/st_asbinary and ignored by the shared WKT displayer).
+/// shortcut: variant_comparator/variant_to_parquet_variant implement the decoded
+/// DuckDB encodings for the JSON-reachable type set (bool/int64/uint64/double/
+/// string/array/object); native-only variant kinds (DECIMAL/INT128/DATE/...) are
+/// unreachable from stored JSON text and not encoded. Upgrade if a literal-return
+/// hook preserves cast provenance.
 namespace bd.functions
+
+// ------------------------------------------------------------------ JSON tree
+
+/// Canonicalize an object's entries: sort by key bytes, last value wins.
+priv fn w8_obj_entries(j: W5J) -> Vec<(str, W5J)> {
+    let raw: Vec<(str, W5J)> = match j {
+        W5J.W5JObj(es) => es,
+        _ => Vec.new()
+    }
+    let out: Vec<(str, W5J)> = Vec.new()
+    for i in 0..raw.len() {
+        let (k, v) = raw[i].clone()
+        let found: i64 = -1
+        for q in 0..out.len() {
+            if out[q].0 == k { found = q.to_i64(); break }
+        }
+        if found >= 0 { out[found.to_u64()].1 = v } else { out.push((k, v)) }
+    }
+    // insertion sort by key bytes (stable)
+    let n = out.len()
+    for i in 1..n {
+        let q = i
+        while q > 0 && w8_str_lt(out[q].0.clone(), out[q - 1].0.clone()) {
+            let tmp = out[q - 1].clone()
+            out[q - 1] = out[q].clone()
+            out[q] = tmp
+            q -= 1
+        }
+    }
+    out
+}
+
+priv fn w8_str_lt(a: str, b: str) -> bool {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x != y { return x < y }
+    }
+    a.len() < b.len()
+}
+
+/// Canonical double text: DuckDB shortest repr, integral doubles keep ".0",
+/// exponents without '+' or leading zeros ('1e+300' -> '1e300').
+priv fn w8_json_double(x: f64) -> str {
+    if std.f64.is_nan(x) { return "NaN".clone() }
+    if std.f64.is_infinite(x) {
+        if x < 0.0 { return "-Infinity".clone() }
+        return "Infinity".clone()
+    }
+    let s = bd.types.format_double(x)
+    let ei: i64 = -1
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 'e' || c == 'E' { ei = i.to_i64(); break }
+    }
+    if ei < 0 { return s }
+    let e = ei.to_u64()
+    let mant = s[0..e].clone()
+    let exp = s[e + 1..].clone()
+    let neg = exp.len() > 0 && exp.byte(0) == '-'
+    if neg { exp = exp[1..].clone() } else if exp.len() > 0 && exp.byte(0) == '+' { exp = exp[1..].clone() }
+    while exp.len() > 1 && exp.byte(0) == '0' { exp = exp[1..].clone() }
+    let out = "${mant}e${if neg { "-" } else { "" }}${exp}"
+    out
+}
+
+/// JSON string escape for canonical variant text (keeps UTF-8 raw).
+priv fn w8_json_str(s: str) -> str {
+    w5_esc(s)
+}
+
+/// Canonical serializer for stored VARIANT JSON (sorted/deduped object keys,
+/// canonicalized numbers). Matches the oracle's variant->JSON writer.
+priv fn w8_ser(j: W5J) -> str {
+    if w8_is_jnull(j.clone()) { return "null".clone() }
+    match j.clone() {
+        W5J.W5JBool(b) => if b { "true".clone() } else { "false".clone() }
+        W5J.W5JNum(t) => w8_num_canon(t)
+        W5J.W5JStr(s) => w8_json_str(s)
+        W5J.W5JArr(items) => {
+            let out = "["
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                out.push(w8_ser(items[i].clone()))
+            }
+            out.push("]")
+            out
+        }
+        _ => {
+            let es = w8_obj_entries(j)
+            let out = "{"
+            for i in 0..es.len() {
+                if i > 0 { out.push(",") }
+                out.push(w8_json_str(es[i].0.clone()))
+                out.push(":")
+                out.push(w8_ser(es[i].1.clone()))
+            }
+            out.push("}")
+            out
+        }
+    }
+}
+
+/// Canonical number text from stored JSON number text.
+priv fn w8_num_canon(t: str) -> str {
+    if w8_is_int_text(t) {
+        let mag = if t.byte(0) == '-' { t[1..].clone() } else { t.clone() }
+        if mag.len() > 0 && mag.byte(0) == '0' && mag.len() > 1 { return w8_num_canon_f(t) }
+        if t.byte(0) == '-' {
+            if mag == "0" { return "0".clone() }
+            if w8_fits_i64(mag) { return t.clone() }
+            return w8_num_canon_f(t)
+        }
+        if w8_fits_u64(mag) { return t.clone() }
+        return w8_num_canon_f(t)
+    }
+    w8_num_canon_f(t)
+}
+
+priv fn w8_num_canon_f(t: str) -> str {
+    match bd.types.parse_f64_text(t.clone()) {
+        .Some(x) => w8_json_double(x),
+        .None => t.clone()
+    }
+}
+
+priv fn w8_is_int_text(t: str) -> bool {
+    if t.len() == 0 { return false }
+    let start = if t.byte(0) == '-' { 1u64 } else { 0u64 }
+    if start == 1 && t.len() == 1 { return false }
+    for i in start..t.len() {
+        let c = t.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+priv fn w8_fits_u64(mag: str) -> bool {
+    if mag.len() < 20 { return true }
+    if mag.len() > 20 { return false }
+    w8_str_lt(mag.clone(), "18446744073709551616") || mag == "18446744073709551615"
+}
+
+priv fn w8_fits_i64(mag: str) -> bool {
+    if mag.len() < 19 { return true }
+    if mag.len() > 19 { return false }
+    w8_str_lt(mag.clone(), "9223372036854775809") || mag == "9223372036854775808"
+}
+
+/// Integer digits (no sign); strips leading zeros.
+priv fn w8_int_digits(t: str) -> str {
+    let mag = if t.len() > 0 && t.byte(0) == '-' { t[1..].clone() } else { t.clone() }
+    let s = mag
+    while s.len() > 1 && s.byte(0) == '0' { s = s[1..].clone() }
+    s
+}
+
+// ------------------------------------------------------- variant type names
+
+/// variant_typeof name of a JSON tree node.
+priv fn w8_typeof_name(j: W5J) -> str {
+    match j.clone() {
+        W5J.W5JNull => "VARIANT_NULL".clone()
+        W5J.W5JBool(b) => if b { "BOOL_TRUE".clone() } else { "BOOL_FALSE".clone() }
+        W5J.W5JStr(_) => "VARCHAR".clone()
+        W5J.W5JNum(t) => w8_num_kind(t)
+        W5J.W5JArr(items) => "ARRAY(${items.len()})".clone()
+        _ => {
+            let es = w8_obj_entries(j)
+            let out = "OBJECT"
+            if es.len() > 0 {
+                out.push("(")
+                for i in 0..es.len() {
+                    if i > 0 { out.push(", ") }
+                    out.push(es[i].0.clone())
+                }
+                out.push(")")
+            } else {
+                out.push("()")
+            }
+            out
+        }
+    }
+}
+
+/// variant_type name (container kinds without nested detail).
+priv fn w8_type_name(j: W5J) -> str {
+    match j {
+        W5J.W5JArr(_) => "ARRAY".clone()
+        W5J.W5JObj(_) => "OBJECT".clone()
+        _ => w8_typeof_name(j)
+    }
+}
+
+priv fn w8_num_kind(t: str) -> str {
+    if w8_is_int_text(t) {
+        let neg = t.byte(0) == '-'
+        let mag = w8_int_digits(t)
+        if neg {
+            if w8_fits_i64(mag) { return "INT64".clone() }
+            return "DOUBLE".clone()
+        }
+        if w8_fits_u64(mag) { return "UINT64".clone() }
+        return "DOUBLE".clone()
+    }
+    "DOUBLE".clone()
+}
+
+// ------------------------------------------------------------- path lookup
+
+/// Top-level field lookup (VARCHAR path = exact object key).
+priv fn w8_field(j: W5J, path: str) -> Option<W5J> {
+    let es = w8_obj_entries(j.clone())
+    for i in 0..es.len() {
+        if es[i].0 == path { return .Some(es[i].1.clone()) }
+    }
+    .None
+}
+
+// ----------------------------------------------------------- comparator key
+
+/// DuckDB variant binary sort key (version-4 scheme, decoded from oracle).
+priv fn w8_comparator(j: W5J) -> Option<Vec<u8>> {
+    if w8_is_jnull(j.clone()) { return .None }
+    .Some(w8_comparator_enc(j).into_vec())
+}
+
+priv fn w8_comparator_enc(j: W5J) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    w8_cmp_node(mut b, j)
+    b
+}
+
+priv fn w8_cmp_push_bytes_inc(mut b: std.bytes.Bytes, s: str) {
+    for i in 0..s.len() {
+        let v = (s.byte(i).to_u64() + 1u64) & 0xffu64
+        b.push_byte(v.to_u8())
+    }
+}
+
+priv fn w8_cmp_push_f64(mut b: std.bytes.Bytes, x: f64) {
+    let v: u64 = if x >= 0.0 {
+        std.f64.to_bits(x) | 0x8000000000000000u64
+    } else {
+        ~(std.f64.to_bits(-x) | 0x8000000000000000u64)
+    }
+    for k in 0..8u64 {
+        let sh = 56 - k * 8u64
+        b.push_byte(((v >> sh.to_u32()) & 0xffu64).to_u8())
+    }
+}
+
+priv fn w8_cmp_u64(mut b: std.bytes.Bytes, digits: str) {
+    if digits == "0" {
+        b.push_byte(0x02u8)
+        b.push_byte(0x01u8)
+        return
+    }
+    let n = digits.len()
+    let end = n
+    while end > 1 && digits.byte(end - 1) == '0' { end -= 1 }
+    b.push_byte(0x02u8)
+    b.push_byte(0x02u8)
+    b.push_byte(0x80u8)
+    for _ in 0..6 { b.push_byte(0x00u8) }
+    b.push_byte((n - 1).to_u8())
+    for k in 0..end {
+        b.push_byte(((digits.byte(k) - '0').to_u64() + 1u64).to_u8())
+    }
+    b.push_byte(0x00u8)
+}
+
+priv fn w8_cmp_i64(mut b: std.bytes.Bytes, digits: str) {
+    // digits = magnitude (no sign); trailing zeros are dropped from the digit
+    // run, the full digit count is biased into the header byte.
+    let n = digits.len()
+    let end = n
+    while end > 1 && digits.byte(end - 1) == '0' { end -= 1 }
+    b.push_byte(0x02u8)
+    b.push_byte(0x00u8)
+    b.push_byte(0x7fu8)
+    for _ in 0..6 { b.push_byte(0xffu8) }
+    b.push_byte((0xffu64 - (n - 1)).to_u8())
+    for k in 0..end {
+        b.push_byte((0xfeu64 - (digits.byte(k) - '0').to_u64()).to_u8())
+    }
+    b.push_byte(0xffu8)
+}
+
+priv fn w8_cmp_node(mut b: std.bytes.Bytes, j: W5J) {
+    match j.clone() {
+        W5J.W5JNull => b.push_byte(0x10u8)
+        W5J.W5JBool(v) => {
+            b.push_byte(0x01u8)
+            b.push_byte(if v { 0x01u8 } else { 0x00u8 })
+        }
+        W5J.W5JNum(t) => {
+            if w8_is_int_text(t) {
+                let digits = w8_int_digits(t)
+                if digits == "0" {
+                    w8_cmp_u64(mut b, digits)
+                } else if t.byte(0) == '-' {
+                    w8_cmp_i64(mut b, digits)
+                } else if w8_fits_u64(digits) {
+                    w8_cmp_u64(mut b, digits)
+                } else {
+                    b.push_byte(0x03u8)
+                    w8_cmp_push_f64(mut b, bd.types.parse_f64_text(t) ?? 0.0)
+                }
+            } else {
+                b.push_byte(0x03u8)
+                w8_cmp_push_f64(mut b, bd.types.parse_f64_text(t) ?? 0.0)
+            }
+        }
+        W5J.W5JStr(s) => {
+            b.push_byte(0x04u8)
+            w8_cmp_push_bytes_inc(mut b, s)
+            b.push_byte(0x00u8)
+        }
+        W5J.W5JArr(items) => {
+            b.push_byte(0x0eu8)
+            for i in 0..items.len() {
+                w8_cmp_node(mut b, items[i].clone())
+            }
+            b.push_byte(0x00u8)
+        }
+        _ => {
+            b.push_byte(0x0fu8)
+            let es = w8_obj_entries(j)
+            for i in 0..es.len() {
+                w8_cmp_push_bytes_inc(mut b, es[i].0.clone())
+                b.push_byte(0x00u8)
+                w8_cmp_node(mut b, es[i].1.clone())
+            }
+            b.push_byte(0x00u8)
+        }
+    }
+}
+
+// ----------------------------------------------------- parquet variant encode
+
+/// Parquet-variant encoding of a stored VARIANT JSON tree: returns
+/// (metadata blob, value blob). Metadata dictionary keys follow input order.
+priv fn w8_parquet(j: W5J) -> (Vec<u8>, Vec<u8>) {
+    let dict: Vec<str> = Vec.new()
+    w8_pq_collect(j.clone(), mut dict)
+    let meta = std.bytes.Bytes.new()
+    meta.push_byte(0x01u8)
+    meta.push_byte(dict.len().to_u8())
+    let off: u8 = 0u8
+    meta.push_byte(off)
+    for i in 0..dict.len() {
+        off += dict[i].len().to_u8()
+        meta.push_byte(off)
+    }
+    for i in 0..dict.len() {
+        for k in 0..dict[i].len() { meta.push_byte(dict[i].byte(k)) }
+    }
+    let val = std.bytes.Bytes.new()
+    w8_pq_node(mut val, j, mut dict)
+    (meta.into_vec(), val.into_vec())
+}
+
+priv fn w8_pq_collect(j: W5J, mut dict: Vec<str>) {
+    match j.clone() {
+        W5J.W5JObj(_) => {
+            let raw: Vec<(str, W5J)> = match j { W5J.W5JObj(es) => es, _ => Vec.new() }
+            for i in 0..raw.len() {
+                let (k, v) = raw[i].clone()
+                let have = false
+                for q in 0..dict.len() {
+                    if dict[q] == k { have = true; break }
+                }
+                if !have { dict.push(k) }
+                w8_pq_collect(v, mut dict)
+            }
+        }
+        W5J.W5JArr(items) => {
+            for i in 0..items.len() { w8_pq_collect(items[i].clone(), mut dict) }
+        }
+        _ => {}
+    }
+}
+
+priv fn w8_pq_dict_id(dict: Vec<str>, k: str) -> u64 {
+    for q in 0..dict.len() {
+        if dict[q] == k { return q }
+    }
+    0
+}
+
+priv fn w8_pq_node(mut b: std.bytes.Bytes, j: W5J, mut dict: Vec<str>) {
+    match j {
+        W5J.W5JNull => b.push_byte(0x00u8)
+        W5J.W5JBool(v) => b.push_byte(if v { 0x04u8 } else { 0x08u8 })
+        W5J.W5JNum(t) => {
+            if w8_is_int_text(t) {
+                let digits = w8_int_digits(t)
+                if digits == "0" {
+                    b.push_byte(0x18u8)
+                    b.push_u64_le(0u64)
+                } else if t.byte(0) == '-' {
+                    if w8_fits_i64(digits) {
+                        b.push_byte(0x18u8)
+                        b.push_u64_le((~w8_u64_from_digits(digits) + 1u64))
+                    } else {
+                        b.push_byte(0x1cu8)
+                        b.push_u64_le(std.f64.to_bits(bd.types.parse_f64_text(t) ?? 0.0))
+                    }
+                } else if w8_fits_u64(digits) {
+                    b.push_byte(0x18u8)
+                    b.push_u64_le(w8_u64_from_digits(digits))
+                } else {
+                    b.push_byte(0x1cu8)
+                    b.push_u64_le(std.f64.to_bits(bd.types.parse_f64_text(t) ?? 0.0))
+                }
+            } else {
+                b.push_byte(0x1cu8)
+                b.push_u64_le(std.f64.to_bits(bd.types.parse_f64_text(t) ?? 0.0))
+            }
+        }
+        W5J.W5JStr(s) => {
+            b.push_byte((((s.len() << 2u64) | 1u64)).to_u8())
+            for k in 0..s.len() { b.push_byte(s.byte(k)) }
+        }
+        W5J.W5JArr(items) => {
+            b.push_byte(0x03u8)
+            b.push_byte(items.len().to_u8())
+            let starts: Vec<u8> = Vec.new()
+            let data = std.bytes.Bytes.new()
+            for i in 0..items.len() {
+                let save = data.len()
+                w8_pq_node(mut data, items[i].clone(), mut dict)
+                starts.push((data.len() - save).to_u8())
+            }
+            let acc: u8 = 0u8
+            b.push_byte(acc)
+            for i in 0..starts.len() {
+                acc += starts[i]
+                b.push_byte(acc)
+            }
+            let dv = data.into_vec()
+            for k in 0..dv.len() { b.push_byte(dv[k]) }
+        }
+        _ => {
+            let es = match j { W5J.W5JObj(x) => x, _ => Vec.new() }
+            b.push_byte(0x02u8)
+            b.push_byte(es.len().to_u8())
+            for i in 0..es.len() {
+                b.push_byte(w8_pq_dict_id(dict.clone(), es[i].0.clone()).to_u8())
+            }
+            let starts: Vec<u8> = Vec.new()
+            let data = std.bytes.Bytes.new()
+            for i in 0..es.len() {
+                let save = data.len()
+                w8_pq_node(mut data, es[i].1.clone(), mut dict)
+                starts.push((data.len() - save).to_u8())
+            }
+            let acc: u8 = 0u8
+            b.push_byte(acc)
+            for i in 0..starts.len() {
+                acc += starts[i]
+                b.push_byte(acc)
+            }
+            let dv = data.into_vec()
+            for k in 0..dv.len() { b.push_byte(dv[k]) }
+        }
+    }
+}
+
+/// Format a parquet-variant blob the way DuckDB renders it inside the
+/// PARQUET_VARIANT struct text: printable ASCII stays literal, other bytes as
+/// \\xNN (two literal backslashes).
+priv fn w8_pq_blob_text(b: Vec<u8>) -> str {
+    let out = ""
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 0x20u8 && c < 0x7fu8 && c != '"' && c != '\'' && c != '\\' {
+            let lb: Vec<u8> = Vec.new()
+            lb.push(c)
+            out.push(std.text.from_utf8(lb) ?? "")
+        } else {
+            out.push("\\\\x")
+            out.push(w8_hex2(c))
+        }
+    }
+    out
+}
+
+priv fn w8_u64_from_digits(digits: str) -> u64 {
+    let v: u64 = 0
+    for k in 0..digits.len() {
+        v = v * 10u64 + (digits.byte(k) - '0').to_u64()
+    }
+    v
+}
+
+// ------------------------------------------------------------------- stats
+
+/// stats(value) as a canonical VARIANT JSON object (alphabetical keys).
+priv fn w8_stats_text(v: bd.types.Value, ty: bd.types.LogicalType) -> str {
+    match v {
+        .Null => "{\"approx_unique\":1,\"has_no_null\":false,\"has_null\":true}".clone()
+        .List(items) => {
+            let elem = match ty {
+                .List(e) => e.get(),
+                .Array(e, _) => e.get(),
+                _ => bd.types.LogicalType.Null
+            }
+            let child = w8_stats_list_child(items.clone(), elem.clone())
+            "{\"approx_unique\":1,\"child_stats\":${child},\"has_no_null\":true,\"has_null\":false}"
+        }
+        .Struct(items) => {
+            let fields: Vec<bd.types.Field> = match ty {
+                .Struct(fs) => fs.clone(),
+                _ => Vec.new()
+            }
+            let child = "{"
+            for i in 0..items.len() {
+                if i > 0 { child.push(",") }
+                child.push(w8_stats_esc_key(fields[i].name.clone()))
+                child.push(":")
+                let fty = if i < fields.len() { fields[i].ty.clone() } else { bd.types.LogicalType.Null }
+                child.push(w8_stats_text(items[i].clone(), fty))
+            }
+            child.push("}")
+            "{\"approx_unique\":1,\"child_stats\":${child},\"has_no_null\":true,\"has_null\":false}"
+        }
+        _ => {
+            let (mx, mn) = w8_stats_scalar_pair(v.clone(), ty.clone())
+            if ty is .Varchar {
+                let s = match v { .Text(x) => x, _ => "".clone() }
+                let uni = w8_has_unicode(s.clone())
+                let len = s.len()
+                let unitxt = if uni { "true" } else { "false" }
+                "{\"approx_unique\":1,\"has_no_null\":true,\"has_null\":false,\"has_unicode\":${unitxt},\"max\":${mx},\"max_string_length\":${len},\"min\":${mn},\"min_string_length\":${len}}"
+            } else {
+                "{\"approx_unique\":1,\"has_no_null\":true,\"has_null\":false,\"max\":${mx},\"min\":${mn}}"
+            }
+        }
+    }
+}
+
+priv fn w8_stats_esc_key(s: str) -> str { w8_stats_str_json(s) }
+
+/// stats-specific JSON string escaping: bytes outside printable ASCII (plus
+/// quote/backslash) as JSON-escaped \\xNN (oracle form).
+priv fn w8_stats_str_json(s: str) -> str {
+    let out = "\""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 0x20u8 && c < 0x7fu8 && c != '"' && c != '\\' {
+            out.push(s[i..i + 1])
+        } else {
+            out.push("\\\\x")
+            out.push(w8_hex2(c))
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn w8_hex2(c: u8) -> str {
+    let hi = ((c.to_u64() >> 4u64) & 0xfu64).to_u8()
+    let lo = (c.to_u64() & 0xfu64).to_u8()
+    "${w8_hexd(hi)}${w8_hexd(lo)}"
+}
+
+priv fn w8_hexd(c: u8) -> str {
+    let ch: u8 = if c < 10u8 { '0' + c } else { 'A' + (c - 10u8) }
+    let lb: Vec<u8> = Vec.new()
+    lb.push(ch)
+    std.text.from_utf8(lb) ?? ""
+}
+
+priv fn w8_utf8_len(c: u8) -> u64 {
+    if c >= 0xf0u8 { 4 } else if c >= 0xe0u8 { 3 } else if c >= 0xc0u8 { 2 } else { 1 }
+}
+
+priv fn w8_has_unicode(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) >= 0x80u8 { return true }
+    }
+    false
+}
+
+/// min/max pair of a scalar rendered as JSON text.
+priv fn w8_stats_scalar_pair(v: bd.types.Value, ty: bd.types.LogicalType) -> (str, str) {
+    match v {
+        .Bool(b) => (if b { "true".clone() } else { "false".clone() }, if b { "true".clone() } else { "false".clone() })
+        .Int(x) => {
+            match ty {
+                .Date | .Time | .TimeNs | .TimeTz | .Timestamp | .TimestampS | .TimestampMs
+                | .TimestampNs | .TimestampTz | .TimestampTzNs | .Enum { .. } => {
+                    let s = v.format_typed(ty)
+                    (w8_stats_str_json(s.clone()), w8_stats_str_json(s))
+                }
+                _ => (std.text.show(x), std.text.show(x))
+            }
+        }
+        .UInt(x) => (std.text.show(x), std.text.show(x))
+        .Double(x) => (w8_json_double(x), w8_json_double(x))
+        .Decimal(d) => (bd.types.Decimal128.format(d), bd.types.Decimal128.format(d))
+        .HugeInt { hi, lo } => (bd.types.format_hugeint(hi, lo), bd.types.format_hugeint(hi, lo))
+        .UHugeInt(u) => (bd.types.U128.format(u), bd.types.U128.format(u))
+        .BigNum(b) => (bd.types.Bignum.format(b), bd.types.Bignum.format(b))
+        .Text(s) => (w8_stats_str_json(s.clone()), w8_stats_str_json(s))
+        .Blob(b) => {
+            let s = bd.types.format_blob(b)
+            (w8_stats_str_json(s.clone()), w8_stats_str_json(s))
+        }
+        .Interval { months, days, micros } => {
+            let s = bd.types.format_interval(months, days, micros)
+            (w8_stats_str_json(s.clone()), w8_stats_str_json(s))
+        }
+        _ => ("null".clone(), "null".clone())
+    }
+}
+
+/// child_stats for a list: has_null flags + min/max over non-null scalar
+/// elements; list-valued elements recurse into a nested child_stats object.
+priv fn w8_stats_list_child(items: Vec<bd.types.Value>, elem: bd.types.LogicalType) -> str {
+    let nn = false
+    let has_n = false
+    for i in 0..items.len() {
+        if items[i] is .Null { has_n = true } else { nn = true }
+    }
+    let nntxt = if nn { "true" } else { "false" }
+    let hntxt = if has_n { "true" } else { "false" }
+    let base = "{\"has_no_null\":${nntxt},\"has_null\":${hntxt}}"
+    if !nn || has_n { return base }
+    if elem is .List(_) || elem is .Array(_, _) {
+        // element is itself a list: descend one level (unwrap the elements)
+        let sub = match elem {
+            .List(e) => e.get(),
+            .Array(e, _) => e.get(),
+            _ => bd.types.LogicalType.Null
+        }
+        let child: Vec<bd.types.Value> = Vec.new()
+        for i in 0..items.len() {
+            match items[i].clone() {
+                .List(xs) => {
+                    for q in 0..xs.len() { child.push(xs[q].clone()) }
+                }
+                _ => {}
+            }
+        }
+        let cc = w8_stats_list_child(child, sub)
+        return "{\"child_stats\":${cc},\"has_no_null\":${nntxt},\"has_null\":${hntxt}}"
+    }
+    // min/max over elements (numeric or text comparison)
+    let mini: i64 = -1
+    let maxi: i64 = -1
+    for i in 0..items.len() {
+        if items[i] is .Null { continue }
+        if mini < 0 { mini = i.to_i64(); maxi = i.to_i64(); continue }
+        if w8_val_lt(items[i].clone(), items[mini.to_u64()].clone(), elem.clone()) { mini = i.to_i64() }
+        if w8_val_lt(items[maxi.to_u64()].clone(), items[i].clone(), elem.clone()) { maxi = i.to_i64() }
+    }
+    let mx = w8_stats_scalar_pair(items[maxi.to_u64()].clone(), elem.clone()).0
+    let mn = w8_stats_scalar_pair(items[mini.to_u64()].clone(), elem.clone()).0
+    "{\"has_no_null\":${nntxt},\"has_null\":${hntxt},\"max\":${mx},\"min\":${mn}}"
+}
+
+priv fn w8_val_lt(a: bd.types.Value, b: bd.types.Value, ty: bd.types.LogicalType) -> bool {
+    let _ = ty
+    if a is .Int(x) && b is .Int(y) { return x < y }
+    if a is .UInt(x) && b is .UInt(y) { return x < y }
+    if a is .Double(x) && b is .Double(y) { return x < y }
+    if a is .Text(x) && b is .Text(y) { return w8_str_lt(x, y) }
+    false
+}
+
+// ----------------------------------------------------------------- geometry
+
+/// Parsed WKB geometry tree (2D coords; Z/M dims kept per geometry).
+priv enum W8G {
+    W8GPoint(bool, Vec<f64>)
+    W8GLine(bool, Vec<Vec<f64>>)
+    W8GPoly(bool, Vec<Vec<Vec<f64>>>)
+    W8GMPoint(bool, Vec<Vec<f64>>)
+    W8GMLine(bool, Vec<Vec<Vec<f64>>>)
+    W8GMPoly(bool, Vec<Vec<Vec<Vec<f64>>>>)
+    W8GColl(bool, Vec<W8G>)
+}
+
+priv struct W8Geom {
+    g: W8G
+    base: u64
+    z: bool
+    m: bool
+    end: u64
+}
+
+priv fn w8_rd_u32(src: [u8], pos: u64, le: bool) -> Option<u32> {
+    if pos + 4 > src.len() { return .None }
+    if le {
+        .Some((src[pos].to_u32()) | (src[pos + 1].to_u32() << 8u32) | (src[pos + 2].to_u32() << 16u32) | (src[pos + 3].to_u32() << 24u32))
+    } else {
+        .Some((src[pos + 3].to_u32()) | (src[pos + 2].to_u32() << 8u32) | (src[pos + 1].to_u32() << 16u32) | (src[pos].to_u32() << 24u32))
+    }
+}
+
+priv fn w8_rd_f64(src: [u8], pos: u64, le: bool) -> Option<f64> {
+    if pos + 8 > src.len() { return .None }
+    let v: u64 = 0
+    if le {
+        for k in 0..8 { v = v | (src[pos + k].to_u64() << (k * 8u64).to_u32()) }
+    } else {
+        for k in 0..8 { v = v | (src[pos + 7 - k].to_u64() << (k * 8u64).to_u32()) }
+    }
+    .Some(std.f64.from_bits(v))
+}
+
+priv fn w8_read_pos(src: [u8], mut pos: u64, le: bool, ndim: u64) -> Option<(Vec<f64>, u64)> {
+    let out: Vec<f64> = Vec.new()
+    for _ in 0..ndim {
+        match w8_rd_f64(src, pos, le) {
+            .Some(x) => out.push(x),
+            .None => return .None
+        }
+        pos += 8
+    }
+    .Some((out, pos))
+}
+
+/// Parse one WKB geometry; strict (errors on truncation/garbage). Unused; kept
+/// for symmetry with w8_parse_geom_opt.
+priv fn w8_parse_geom(src: [u8], pos_in: u64) -> W8Geom fails { bd.types.DbError } {
+    let g = w8_parse_geom_opt(src, pos_in)?
+    match g {
+        .Some(x) => x
+        .None => fail bd.types.DbError.new(.InvalidInput, "Invalid Input Error: Failed to parse geometry")
+    }
+}
+
+priv fn w8_parse_geom_opt(src: [u8], pos_in: u64) -> Option<W8Geom> fails { bd.types.DbError } {
+    if pos_in + 5 > src.len() {
+        fail bd.types.DbError.new(.InvalidInput, "Unexpected end of binary data at position ${pos_in + 5}")
+    }
+    let flag = src[pos_in]
+    if flag != 0 && flag != 1 {
+        fail bd.types.DbError.new(.InvalidInput, "Unsupported geometry flag ${flag.to_u64()} in WKB")
+    }
+    let le = flag == 1
+    let code = match w8_rd_u32(src, pos_in + 1, le) { .Some(c) => c, .None => fail bd.types.DbError.new(.InvalidInput, "Unexpected end of binary data at position ${pos_in + 1}") }
+    let base = (code % 1000).to_u64()
+    let z = (code / 1000) % 2 == 1
+    let m = (code / 2000) % 2 == 1
+    if base < 1 || base > 7 || code >= 4000 {
+        fail bd.types.DbError.new(.InvalidInput, "Unsupported geometry type in WKB")
+    }
+    let ndim: u64 = 2 + (if z { 1u64 } else { 0u64 }) + (if m { 1u64 } else { 0u64 })
+    let pos = pos_in + 5
+    if base == 1 {
+        let (c, np) = match w8_read_pos(src, mut pos, le, ndim) { .Some(x) => x, .None => fail bd.types.DbError.new(.InvalidInput, "Unexpected end of binary data at position ${pos}") }
+        let empty = true
+        for i in 0..c.len() {
+            if !std.f64.is_nan(c[i]) { empty = false }
+        }
+        return .Some(W8Geom { g: W8G.W8GPoint(empty, c), base: 1, z: z, m: m, end: np })
+    }
+    if base == 2 {
+        let cnt = match w8_rd_u32(src, pos, le) { .Some(c) => c.to_u64(), .None => fail bd.types.DbError.new(.InvalidInput, "Unexpected end of binary data at position ${pos}") }
+        pos += 4
+        let pts: Vec<Vec<f64>> = Vec.new()
+        for _ in 0..cnt {
+            let (c, np) = match w8_read_pos(src, mut pos, le, ndim) { .Some(x) => x, .None => fail bd.types.DbError.new(.InvalidInput, "Unexpected end of binary data at position ${pos}") }
+            pts.push(c)
+            pos = np
+        }
+        return .Some(W8Geom { g: W8G.W8GLine(cnt == 0, pts), base: 2, z: z, m: m, end: pos })
+    }
+    if base == 3 {
+        let nrings = match w8_rd_u32(src, pos, le) { .Some(c) => c.to_u64(), .None => fail bd.types.DbError.new(.InvalidInput, "Unexpected end of binary data at position ${pos}") }
+        pos += 4
+        let rings: Vec<Vec<Vec<f64>>> = Vec.new()
+        for _ in 0..nrings {
+            let cnt = match w8_rd_u32(src, pos, le) { .Some(c) => c.to_u64(), .None => fail bd.types.DbError.new(.InvalidInput, "Unexpected end of binary data at position ${pos}") }
+            pos += 4
+            let ring: Vec<Vec<f64>> = Vec.new()
+            for _ in 0..cnt {
+                let (c, np) = match w8_read_pos(src, mut pos, le, ndim) { .Some(x) => x, .None => fail bd.types.DbError.new(.InvalidInput, "Unexpected end of binary data at position ${pos}") }
+                ring.push(c)
+                pos = np
+            }
+            rings.push(ring)
+        }
+        return .Some(W8Geom { g: W8G.W8GPoly(nrings == 0, rings), base: 3, z: z, m: m, end: pos })
+    }
+    if base == 4 || base == 5 || base == 6 {
+        let cnt = match w8_rd_u32(src, pos, le) { .Some(c) => c.to_u64(), .None => fail bd.types.DbError.new(.InvalidInput, "Unexpected end of binary data at position ${pos}") }
+        pos += 4
+        let parts: Vec<W8G> = Vec.new()
+        for _ in 0..cnt {
+            let want: u64 = if base == 4 { 1u64 } else if base == 5 { 2u64 } else { 3u64 }
+            let cho = w8_parse_geom_expect(src, pos, want)?
+            let ch = match cho {
+                .Some(x) => x
+                .None => return .None
+            }
+            parts.push(ch.g)
+            pos = ch.end
+        }
+        if base == 4 { return .Some(W8Geom { g: W8G.W8GMPoint(cnt == 0, w8_parts_points(parts)), base: 4, z: z, m: m, end: pos }) }
+        if base == 5 { return .Some(W8Geom { g: W8G.W8GMLine(cnt == 0, w8_parts_lines(parts)), base: 5, z: z, m: m, end: pos }) }
+        return .Some(W8Geom { g: W8G.W8GMPoly(cnt == 0, w8_parts_polys(parts)), base: 6, z: z, m: m, end: pos })
+    }
+    // base 7: geometry collection
+    let cnt = match w8_rd_u32(src, pos, le) { .Some(c) => c.to_u64(), .None => fail bd.types.DbError.new(.InvalidInput, "Unexpected end of binary data at position ${pos}") }
+    pos += 4
+    let parts: Vec<W8G> = Vec.new()
+    for _ in 0..cnt {
+        let cho = w8_parse_geom_opt(src, pos)?
+        let ch = match cho {
+            .Some(x) => x
+            .None => return .None
+        }
+        parts.push(ch.g)
+        pos = ch.end
+    }
+    .Some(W8Geom { g: W8G.W8GColl(cnt == 0, parts), base: 7, z: z, m: m, end: pos })
+}
+
+priv fn w8_parse_geom_expect(src: [u8], pos: u64, want: u64) -> Option<W8Geom> fails { bd.types.DbError } {
+    let cho = w8_parse_geom_opt(src, pos)?
+    let ch = match cho {
+        .Some(x) => x
+        .None => return .None
+    }
+    if ch.base != want { return .None }
+    .Some(ch)
+}
+
+priv fn w8_parts_points(parts: Vec<W8G>) -> Vec<Vec<f64>> {
+    let out: Vec<Vec<f64>> = Vec.new()
+    for i in 0..parts.len() {
+        match parts[i].clone() {
+            W8G.W8GPoint(_, c) => out.push(c)
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn w8_parts_lines(parts: Vec<W8G>) -> Vec<Vec<Vec<f64>>> {
+    let out: Vec<Vec<Vec<f64>>> = Vec.new()
+    for i in 0..parts.len() {
+        match parts[i].clone() {
+            W8G.W8GLine(_, ps) => out.push(ps),
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn w8_parts_polys(parts: Vec<W8G>) -> Vec<Vec<Vec<Vec<f64>>>> {
+    let out: Vec<Vec<Vec<Vec<f64>>>> = Vec.new()
+    for i in 0..parts.len() {
+        match parts[i].clone() {
+            W8G.W8GPoly(_, rs) => out.push(rs),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// WKT coordinate text (DuckDB style: shortest repr, ".0" stripped).
+priv fn w8_wkt_num(x: f64) -> str {
+    if std.f64.is_nan(x) { return "nan".clone() }
+    if x == 0.0 {
+        if (std.f64.to_bits(x) >> 63u64) == 1u64 { return "-0".clone() }
+        return "0".clone()
+    }
+    if std.f64.is_infinite(x) {
+        if x < 0.0 { return "-inf".clone() }
+        return "inf".clone()
+    }
+    let s = bd.types.format_double(x)
+    if s.len() >= 2 && s.ends_with(".0") { return s[0..s.len() - 2].clone() }
+    s
+}
+
+priv fn w8_wkt_pos(c: Vec<f64>) -> str {
+    let out = ""
+    for i in 0..c.len() {
+        if i > 0 { out.push(" ") }
+        out.push(w8_wkt_num(c[i]))
+    }
+    out
+}
+
+priv fn w8_wkt_poslist(ps: Vec<Vec<f64>>) -> str {
+    let out = ""
+    for i in 0..ps.len() {
+        if i > 0 { out.push(", ") }
+        out.push(w8_wkt_pos(ps[i].clone()))
+    }
+    out
+}
+
+priv fn w8_base_name(base: u64) -> str {
+    if base == 1 { "POINT" }
+    else if base == 2 { "LINESTRING" }
+    else if base == 3 { "POLYGON" }
+    else if base == 4 { "MULTIPOINT" }
+    else if base == 5 { "MULTILINESTRING" }
+    else if base == 6 { "MULTIPOLYGON" }
+    else { "GEOMETRYCOLLECTION" }
+}
+
+/// Render a parsed geometry as DuckDB WKT text (st_astext/st_aswkt form).
+priv fn w8_wkt(g: W8G, base: u64, z: bool, m: bool) -> str {
+    let tag = if z && m { " ZM".clone() } else if z { " Z".clone() } else if m { " M".clone() } else { "".clone() }
+    let name = "${w8_base_name(base)}${tag}"
+    let empty = w8_is_empty(g.clone())
+    if empty { return "${name} EMPTY" }
+    match g {
+        W8G.W8GPoint(_, c) => "${name} (${w8_wkt_pos(c)})"
+        W8G.W8GLine(_, ps) => "${name} (${w8_wkt_poslist(ps)})"
+        W8G.W8GPoly(_, rings) => "${name} (${w8_wkt_rings(rings)})"
+        W8G.W8GMPoint(_, ps) => "${name} (${w8_wkt_poslist(ps)})"
+        W8G.W8GMLine(_, ls) => {
+            let out = "${name} ("
+            for i in 0..ls.len() {
+                if i > 0 { out.push(", ") }
+                out.push("(")
+                out.push(w8_wkt_poslist(ls[i].clone()))
+                out.push(")")
+            }
+            out.push(")")
+            out
+        }
+        W8G.W8GMPoly(_, ps) => {
+            let out = "${name} ("
+            for i in 0..ps.len() {
+                if i > 0 { out.push(", ") }
+                out.push("(")
+                out.push(w8_wkt_rings(ps[i].clone()))
+                out.push(")")
+            }
+            out.push(")")
+            out
+        }
+        W8G.W8GColl(_, parts) => {
+            let out = "${name} ("
+            for i in 0..parts.len() {
+                if i > 0 { out.push(", ") }
+                out.push(w8_wkt_child(parts[i].clone()))
+            }
+            out.push(")")
+            out
+        }
+    }
+}
+
+priv fn w8_wkt_rings(rings: Vec<Vec<Vec<f64>>>) -> str {
+    let out = ""
+    for i in 0..rings.len() {
+        if i > 0 { out.push(", ") }
+        out.push("(")
+        out.push(w8_wkt_poslist(rings[i].clone()))
+        out.push(")")
+    }
+    out
+}
+
+priv fn w8_wkt_child(g: W8G) -> str {
+    match g.clone() {
+        W8G.W8GPoint(_, _) => w8_wkt(g, 1, false, false)
+        W8G.W8GLine(_, _) => w8_wkt(g, 2, false, false)
+        W8G.W8GPoly(_, _) => w8_wkt(g, 3, false, false)
+        W8G.W8GMPoint(_, _) => w8_wkt(g, 4, false, false)
+        W8G.W8GMLine(_, _) => w8_wkt(g, 5, false, false)
+        W8G.W8GMPoly(_, _) => w8_wkt(g, 6, false, false)
+        W8G.W8GColl(_, _) => w8_wkt(g, 7, false, false)
+    }
+}
+
+priv fn w8_is_empty(g: W8G) -> bool {
+    match g {
+        W8G.W8GPoint(e, _) => e
+        W8G.W8GLine(e, _) => e
+        W8G.W8GPoly(e, _) => e
+        W8G.W8GMPoint(e, _) => e
+        W8G.W8GMLine(e, _) => e
+        W8G.W8GMPoly(e, _) => e
+        W8G.W8GColl(_, parts) => parts.len() == 0
+    }
+}
+
+/// 2D bounding box, or None when the geometry (or any part) is empty.
+priv fn w8_bbox(g: W8G) -> Option<(f64, f64, f64, f64)> {
+    let acc: Vec<f64> = Vec.new()
+    w8_bbox_walk(g, mut acc)
+    if acc.len() < 4 { return .None }
+    // acc holds flat minx,miny,maxx,maxy in first 4 slots
+    .Some((acc[0], acc[1], acc[2], acc[3]))
+}
+
+priv fn w8_bbox_walk(g: W8G, mut acc: Vec<f64>) {
+    let ps: Vec<Vec<f64>> = Vec.new()
+    match g {
+        W8G.W8GPoint(e, c) => { if !e { ps.push(c.clone()) } }
+        W8G.W8GLine(_, xs) => ps = xs.clone()
+        W8G.W8GPoly(_, rings) => {
+            for i in 0..rings.len() {
+                for q in 0..rings[i].len() { ps.push(rings[i][q].clone()) }
+            }
+        }
+        W8G.W8GMPoint(_, xs) => ps = xs.clone()
+        W8G.W8GMLine(_, ls) => {
+            for i in 0..ls.len() {
+                for q in 0..ls[i].len() { ps.push(ls[i][q].clone()) }
+            }
+        }
+        W8G.W8GMPoly(_, ps2) => {
+            for i in 0..ps2.len() {
+                for q in 0..ps2[i].len() {
+                    for r in 0..ps2[i][q].len() { ps.push(ps2[i][q][r].clone()) }
+                }
+            }
+        }
+        W8G.W8GColl(_, parts) => {
+            for i in 0..parts.len() { w8_bbox_walk(parts[i].clone(), mut acc) }
+            return
+        }
+    }
+    for i in 0..ps.len() {
+        let x = ps[i][0]
+        let y = ps[i][1]
+        if acc.len() < 4 {
+            acc.push(x)
+            acc.push(y)
+            acc.push(x)
+            acc.push(y)
+        } else {
+            if x < acc[0] { acc[0] = x }
+            if y < acc[1] { acc[1] = y }
+            if x > acc[2] { acc[2] = x }
+            if y > acc[3] { acc[3] = y }
+        }
+    }
+}
+
+/// GeoJSON coordinate text; doubles keep ".0" (DuckDB JSON style). M is dropped.
+priv fn w8_gj_num(x: f64) -> str {
+    if std.f64.is_nan(x) || std.f64.is_infinite(x) { return "0.0".clone() }
+    w8_json_double(x)
+}
+
+priv fn w8_gj_pos(c: Vec<f64>, z: bool) -> str {
+    let n = if z && c.len() >= 3 { 3u64 } else { 2u64 }
+    let out = "["
+    for i in 0..n {
+        if i > 0 { out.push(",") }
+        out.push(w8_gj_num(c[i]))
+    }
+    out.push("]")
+    out
+}
+
+priv fn w8_gj_poslist(ps: Vec<Vec<f64>>, z: bool) -> str {
+    let out = "["
+    for i in 0..ps.len() {
+        if i > 0 { out.push(",") }
+        out.push(w8_gj_pos(ps[i].clone(), z))
+    }
+    out.push("]")
+    out
+}
+
+priv fn w8_gj_rings(rings: Vec<Vec<Vec<f64>>>, z: bool) -> str {
+    let out = "["
+    for i in 0..rings.len() {
+        if i > 0 { out.push(",") }
+        out.push(w8_gj_poslist(rings[i].clone(), z))
+    }
+    out.push("]")
+    out
+}
+
+/// Render a parsed geometry as GeoJSON text (st_asgeojson form).
+priv fn w8_geojson(g: W8G, base: u64, z: bool) -> str {
+    let empty = w8_is_empty(g.clone())
+    if base == 1 {
+        if empty { return "{\"type\":\"Point\",\"coordinates\":[]}" }
+        match g {
+            W8G.W8GPoint(_, c) => return "{\"type\":\"Point\",\"coordinates\":${w8_gj_pos(c, z)}}",
+            _ => {}
+        }
+    }
+    if base == 2 {
+        if empty { return "{\"type\":\"LineString\",\"coordinates\":[]}" }
+        match g {
+            W8G.W8GLine(_, ps) => return "{\"type\":\"LineString\",\"coordinates\":${w8_gj_poslist(ps, z)}}",
+            _ => {}
+        }
+    }
+    if base == 3 {
+        if empty { return "{\"type\":\"Polygon\",\"coordinates\":[]}" }
+        match g {
+            W8G.W8GPoly(_, rings) => return "{\"type\":\"Polygon\",\"coordinates\":${w8_gj_rings(rings, z)}}",
+            _ => {}
+        }
+    }
+    if base == 4 {
+        if empty { return "{\"type\":\"MultiPoint\",\"coordinates\":[]}" }
+        match g {
+            W8G.W8GMPoint(_, ps) => return "{\"type\":\"MultiPoint\",\"coordinates\":${w8_gj_poslist(ps, z)}}",
+            _ => {}
+        }
+    }
+    if base == 5 {
+        if empty { return "{\"type\":\"MultiLineString\",\"coordinates\":[]}" }
+        match g {
+            W8G.W8GMLine(_, ls) => {
+                let out = "{\"type\":\"MultiLineString\",\"coordinates\":["
+                for i in 0..ls.len() {
+                    if i > 0 { out.push(",") }
+                    out.push(w8_gj_poslist(ls[i].clone(), z))
+                }
+                out.push("]}")
+                return out
+            }
+            _ => {}
+        }
+    }
+    if base == 6 {
+        if empty { return "{\"type\":\"MultiPolygon\",\"coordinates\":[]}" }
+        match g {
+            W8G.W8GMPoly(_, ps) => {
+                let out = "{\"type\":\"MultiPolygon\",\"coordinates\":["
+                for i in 0..ps.len() {
+                    if i > 0 { out.push(",") }
+                    out.push(w8_gj_rings(ps[i].clone(), z))
+                }
+                out.push("]}")
+                return out
+            }
+            _ => {}
+        }
+    }
+    // base 7
+    let parts = match g {
+        W8G.W8GColl(_, ps) => ps,
+        _ => Vec.new()
+    }
+    let out = "{\"type\":\"GeometryCollection\",\"geometries\":["
+    for i in 0..parts.len() {
+        if i > 0 { out.push(",") }
+        match parts[i].clone() {
+            W8G.W8GPoint(_, c) => {
+                let e = w8_is_empty(parts[i].clone())
+                if e { out.push("{\"type\":\"Point\",\"coordinates\":[]}") } else { out.push("{\"type\":\"Point\",\"coordinates\":${w8_gj_pos(c, false)}}") }
+            }
+            W8G.W8GLine(e, ps) => {
+                if e { out.push("{\"type\":\"LineString\",\"coordinates\":[]}") } else { out.push("{\"type\":\"LineString\",\"coordinates\":${w8_gj_poslist(ps, false)}}") }
+            }
+            W8G.W8GPoly(e, rings) => {
+                if e { out.push("{\"type\":\"Polygon\",\"coordinates\":[]}") } else { out.push("{\"type\":\"Polygon\",\"coordinates\":${w8_gj_rings(rings, false)}}") }
+            }
+            W8G.W8GMPoint(e, ps) => {
+                if e { out.push("{\"type\":\"MultiPoint\",\"coordinates\":[]}") } else { out.push("{\"type\":\"MultiPoint\",\"coordinates\":${w8_gj_poslist(ps, false)}}") }
+            }
+            W8G.W8GMLine(e, ls) => {
+                if e { out.push("{\"type\":\"MultiLineString\",\"coordinates\":[]}") } else { out.push(w8_geojson(W8G.W8GMLine(e, ls), 5, false)) }
+            }
+            W8G.W8GMPoly(e, ps) => {
+                if e { out.push("{\"type\":\"MultiPolygon\",\"coordinates\":[]}") } else { out.push(w8_geojson(W8G.W8GMPoly(e, ps), 6, false)) }
+            }
+            W8G.W8GColl(_, ps2) => out.push(w8_geojson(W8G.W8GColl(false, ps2), 7, false))
+        }
+    }
+    out.push("]}")
+    out
+}
+
+// ------------------------------------------------------- WKB writer (GeoJSON)
+
+priv fn w8_push_pos(mut b: std.bytes.Bytes, c: Vec<f64>, ndim: u64) {
+    for i in 0..ndim {
+        let x = if i < c.len() { c[i] } else { 0.0 }
+        b.push_u64_le(std.f64.to_bits(x))
+    }
+}
+
+priv fn w8_push_header(mut b: std.bytes.Bytes, base: u32, z: bool) {
+    b.push_byte(1u8)
+    b.push_u32_le(base + (if z { 1000u32 } else { 0u32 }))
+}
+
+/// Build little-endian WKB from a GeoJSON-parsed tree (see w8_gj_geom).
+priv fn w8_write_wkb(g: W8G) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    w8_write_node(mut b, g)
+    b.into_vec()
+}
+
+priv fn w8_write_node(mut b: std.bytes.Bytes, g: W8G) {
+    match g {
+        W8G.W8GPoint(e, c) => {
+            let z = c.len() >= 3
+            let nd = if z { 3u64 } else { 2u64 }
+            w8_push_header(mut b, 1u32, z)
+            if e {
+                for _ in 0..nd { b.push_u64_le(9_221_120_237_041_090_560u64) }
+            } else {
+                w8_push_pos(mut b, c, nd)
+            }
+        }
+        W8G.W8GLine(_, ps) => {
+            w8_push_header(mut b, 2u32, ps.len() > 0 && ps[0].len() >= 3)
+            b.push_u32_le(ps.len().to_u32())
+            let nd = if ps.len() > 0 && ps[0].len() >= 3 { 3u64 } else { 2u64 }
+            for i in 0..ps.len() { w8_push_pos(mut b, ps[i].clone(), nd) }
+        }
+        W8G.W8GPoly(_, rings) => {
+            w8_push_header(mut b, 3u32, w8_rings_z(rings))
+            b.push_u32_le(rings.len().to_u32())
+            for i in 0..rings.len() {
+                b.push_u32_le(rings[i].len().to_u32())
+                let nd = if rings[i].len() > 0 && rings[i][0].len() >= 3 { 3u64 } else { 2u64 }
+                for q in 0..rings[i].len() { w8_push_pos(mut b, rings[i][q].clone(), nd) }
+            }
+        }
+        W8G.W8GMPoint(_, ps) => {
+            w8_push_header(mut b, 4u32, false)
+            b.push_u32_le(ps.len().to_u32())
+            for i in 0..ps.len() { w8_write_node(mut b, W8G.W8GPoint(false, ps[i].clone())) }
+        }
+        W8G.W8GMLine(_, ls) => {
+            w8_push_header(mut b, 5u32, false)
+            b.push_u32_le(ls.len().to_u32())
+            for i in 0..ls.len() { w8_write_node(mut b, W8G.W8GLine(ls[i].len() == 0, ls[i].clone())) }
+        }
+        W8G.W8GMPoly(_, ps) => {
+            w8_push_header(mut b, 6u32, false)
+            b.push_u32_le(ps.len().to_u32())
+            for i in 0..ps.len() { w8_write_node(mut b, W8G.W8GPoly(ps[i].len() == 0, ps[i].clone())) }
+        }
+        W8G.W8GColl(_, parts) => {
+            w8_push_header(mut b, 7u32, false)
+            b.push_u32_le(parts.len().to_u32())
+            for i in 0..parts.len() { w8_write_node(mut b, parts[i].clone()) }
+        }
+    }
+}
+
+priv fn w8_rings_z(rings: Vec<Vec<Vec<f64>>>) -> bool {
+    for i in 0..rings.len() {
+        for q in 0..rings[i].len() {
+            if rings[i][q].len() >= 3 { return true }
+        }
+    }
+    false
+}
+
+// --------------------------------------------------------------- GeoJSON in
+
+priv fn w8_gj_num_of(j: W5J) -> Option<f64> {
+    match j {
+        W5J.W5JNum(t) => bd.types.parse_f64_text(t),
+        _ => .None
+    }
+}
+
+/// Validate + convert a GeoJSON position node; `ty` names the geometry in errors.
+priv fn w8_gj_position(j: W5J, ty: str) -> Vec<f64> fails { bd.types.DbError } {
+    let ps = match j {
+        W5J.W5JArr(items) => items,
+        _ => fail bd.types.DbError.new(.InvalidInput, "Invalid GeoJSON: ${ty} position must be an array of at least 2 numbers")
+    }
+    if ps.len() < 2 {
+        fail bd.types.DbError.new(.InvalidInput, "Invalid GeoJSON: ${ty} position must be an array of at least 2 numbers")
+    }
+    let out: Vec<f64> = Vec.new()
+    for i in 0..ps.len() {
+        match w8_gj_num_of(ps[i].clone()) {
+            .Some(x) => out.push(x),
+            .None => fail bd.types.DbError.new(.InvalidInput, "Invalid GeoJSON: ${ty} position must contain only numbers")
+        }
+    }
+    out
+}
+
+priv fn w8_gj_positions(j: W5J, ty: str) -> Vec<Vec<f64>> fails { bd.types.DbError } {
+    let items = match j {
+        W5J.W5JArr(items) => items,
+        _ => fail bd.types.DbError.new(.InvalidInput, "Invalid GeoJSON: ${ty} position must be an array of at least 2 numbers")
+    }
+    let out: Vec<Vec<f64>> = Vec.new()
+    for i in 0..items.len() { out.push(w8_gj_position(items[i].clone(), ty)?) }
+    out
+}
+
+priv fn w8_gj_rings_in(j: W5J, ty: str) -> Vec<Vec<Vec<f64>>> fails { bd.types.DbError } {
+    let items = match j {
+        W5J.W5JArr(items) => items,
+        _ => fail bd.types.DbError.new(.InvalidInput, "Invalid GeoJSON: ${ty} position must be an array of at least 2 numbers")
+    }
+    let out: Vec<Vec<Vec<f64>>> = Vec.new()
+    for i in 0..items.len() { out.push(w8_gj_positions(items[i].clone(), ty)?) }
+    out
+}
+
+priv fn w8_gj_field(j: W5J, key: str) -> Option<W5J> {
+    match j {
+        W5J.W5JObj(es) => {
+            for i in 0..es.len() {
+                if es[i].0 == key { return .Some(es[i].1.clone()) }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Parse a GeoJSON text into a geometry tree (errors mirror DuckDB messages).
+priv fn w8_gj_parse(s: str) -> W8G fails { bd.types.DbError } {
+    let root: W5J = try { w5_parse_text(s.clone(), .InvalidInput)? } catch { e =>
+        fail bd.types.DbError.new(.InvalidInput, "Malformed JSON: ${e.format()}")
+    }
+    let ty = match w8_gj_field(root.clone(), "type") {
+        .Some(W5J.W5JStr(t)) => t,
+        _ => fail bd.types.DbError.new(.InvalidInput, "Invalid GeoJSON: geometry must be an object")
+    }
+    let base: u64 = if ty == "Point" { 1u64 }
+        else if ty == "LineString" { 2u64 }
+        else if ty == "Polygon" { 3u64 }
+        else if ty == "MultiPoint" { 4u64 }
+        else if ty == "MultiLineString" { 5u64 }
+        else if ty == "MultiPolygon" { 6u64 }
+        else if ty == "GeometryCollection" { 7u64 }
+        else { fail bd.types.DbError.new(.InvalidInput, "Invalid GeoJSON: unknown geometry type \"${ty}\"") }
+    if base == 7 {
+        let geoms = match w8_gj_field(root.clone(), "geometries") {
+            .Some(W5J.W5JArr(items)) => items,
+            _ => fail bd.types.DbError.new(.InvalidInput, "Invalid GeoJSON: GeometryCollection requires a \"geometries\" array")
+        }
+        let out: Vec<W8G> = Vec.new()
+        for i in 0..geoms.len() {
+            let co = w8_gj_child(geoms[i].clone())?
+            let c = match co {
+                .Some(x) => x
+                .None => fail bd.types.DbError.new(.InvalidInput, "Invalid GeoJSON: geometry must be an object")
+            }
+            out.push(c)
+        }
+        return W8G.W8GColl(out.len() == 0, out)
+    }
+    let coords = match w8_gj_field(root.clone(), "coordinates") {
+        .Some(c) => c,
+        .None => fail bd.types.DbError.new(.InvalidInput, "Invalid GeoJSON: ${ty} requires a \"coordinates\" array")
+    }
+    if base == 1 {
+        match coords {
+            W5J.W5JArr(items) => {
+                if items.len() == 0 { return W8G.W8GPoint(true, Vec.new()) }
+            }
+            _ => {}
+        }
+        let c = w8_gj_position(coords, ty.clone())?
+        return W8G.W8GPoint(false, c)
+    }
+    if base == 2 {
+        let ps = w8_gj_positions(coords, ty.clone())?
+        return W8G.W8GLine(ps.len() == 0, ps)
+    }
+    if base == 3 {
+        let rs = w8_gj_rings_in(coords, ty.clone())?
+        return W8G.W8GPoly(rs.len() == 0, rs)
+    }
+    if base == 4 {
+        let ps = w8_gj_positions(coords, ty.clone())?
+        return W8G.W8GMPoint(ps.len() == 0, ps)
+    }
+    if base == 5 {
+        let items = match coords { W5J.W5JArr(items) => items, _ => fail bd.types.DbError.new(.InvalidInput, "Invalid GeoJSON: ${ty} requires a \"coordinates\" array") }
+        let out: Vec<Vec<Vec<f64>>> = Vec.new()
+        for i in 0..items.len() { out.push(w8_gj_positions(items[i].clone(), ty.clone())?) }
+        return W8G.W8GMLine(out.len() == 0, out)
+    }
+    let items = match coords { W5J.W5JArr(items) => items, _ => fail bd.types.DbError.new(.InvalidInput, "Invalid GeoJSON: ${ty} requires a \"coordinates\" array") }
+    let out: Vec<Vec<Vec<Vec<f64>>>> = Vec.new()
+    for i in 0..items.len() { out.push(w8_gj_rings_in(items[i].clone(), ty.clone())?) }
+    W8G.W8GMPoly(out.len() == 0, out)
+}
+
+priv fn w8_gj_child(j: W5J) -> Option<W8G> fails { bd.types.DbError } {
+    let ty = match w8_gj_field(j.clone(), "type") {
+        .Some(W5J.W5JStr(t)) => t,
+        _ => fail bd.types.DbError.new(.InvalidInput, "Invalid GeoJSON: geometry must be an object")
+    }
+    let base: u64 = if ty == "Point" { 1u64 }
+        else if ty == "LineString" { 2u64 }
+        else if ty == "Polygon" { 3u64 }
+        else if ty == "MultiPoint" { 4u64 }
+        else if ty == "MultiLineString" { 5u64 }
+        else if ty == "MultiPolygon" { 6u64 }
+        else if ty == "GeometryCollection" { 7u64 }
+        else { fail bd.types.DbError.new(.InvalidInput, "Invalid GeoJSON: unknown geometry type \"${ty}\"") }
+    if base == 7 {
+        let geoms = match w8_gj_field(j.clone(), "geometries") {
+            .Some(W5J.W5JArr(items)) => items,
+            _ => fail bd.types.DbError.new(.InvalidInput, "Invalid GeoJSON: GeometryCollection requires a \"geometries\" array")
+        }
+        let out: Vec<W8G> = Vec.new()
+        for i in 0..geoms.len() {
+            let co = w8_gj_child(geoms[i].clone())?
+            let c = match co {
+                .Some(x) => x
+                .None => fail bd.types.DbError.new(.InvalidInput, "Invalid GeoJSON: geometry must be an object")
+            }
+            out.push(c)
+        }
+        return .Some(W8G.W8GColl(out.len() == 0, out))
+    }
+    let coords = match w8_gj_field(j.clone(), "coordinates") {
+        .Some(c) => c,
+        .None => fail bd.types.DbError.new(.InvalidInput, "Invalid GeoJSON: ${ty} requires a \"coordinates\" array")
+    }
+    if base == 1 {
+        match coords {
+            W5J.W5JArr(items) => {
+                if items.len() == 0 { return .Some(W8G.W8GPoint(true, Vec.new())) }
+            }
+            _ => {}
+        }
+        return .Some(W8G.W8GPoint(false, w8_gj_position(coords, ty.clone())?))
+    }
+    if base == 2 {
+        let ps = w8_gj_positions(coords, ty.clone())?
+        return .Some(W8G.W8GLine(ps.len() == 0, ps))
+    }
+    if base == 3 {
+        let rs = w8_gj_rings_in(coords, ty.clone())?
+        return .Some(W8G.W8GPoly(rs.len() == 0, rs))
+    }
+    if base == 4 {
+        let ps = w8_gj_positions(coords, ty.clone())?
+        return .Some(W8G.W8GMPoint(ps.len() == 0, ps))
+    }
+    if base == 5 {
+        let items = match coords { W5J.W5JArr(items) => items, _ => fail bd.types.DbError.new(.InvalidInput, "Invalid GeoJSON: ${ty} requires a \"coordinates\" array") }
+        let out: Vec<Vec<Vec<f64>>> = Vec.new()
+        for i in 0..items.len() { out.push(w8_gj_positions(items[i].clone(), ty.clone())?) }
+        return .Some(W8G.W8GMLine(out.len() == 0, out))
+    }
+    let items = match coords { W5J.W5JArr(items) => items, _ => fail bd.types.DbError.new(.InvalidInput, "Invalid GeoJSON: ${ty} requires a \"coordinates\" array") }
+    let out: Vec<Vec<Vec<Vec<f64>>>> = Vec.new()
+    for i in 0..items.len() { out.push(w8_gj_rings_in(items[i].clone(), ty.clone())?) }
+    .Some(W8G.W8GMPoly(out.len() == 0, out))
+}
+
+// ----------------------------------------------------------------- CRS sidecar
+
+priv const W8_CRS_MARKER: str = "CRS\x01"
+
+/// CRS stored as a trailer after the WKB geometry ("CRS\x01<crs>"), or None.
+priv fn w8_crs_of(src: [u8]) -> Option<str> {
+    match w8_parse_geom_safe(src) {
+        .Some(g) => {
+            let end = g.end
+            let mk = W8_CRS_MARKER
+            if end + mk.len() <= src.len() {
+                let ok = true
+                for k in 0..mk.len() {
+                    if src[end + k] != mk.byte(k) { ok = false }
+                }
+                                if ok {
+                    let out = ""
+                    for q in (end + mk.len())..src.len() {
+                        let nb: Vec<u8> = Vec.new()
+                        nb.push(src[q])
+                        out.push(std.text.from_utf8(nb) ?? "")
+                    }
+                    return .Some(out)
+                }
+            }
+            .None
+        }
+        .None => .None
+    }
+}
+
+priv fn w8_parse_geom_safe(src: [u8]) -> Option<W8Geom> {
+    let r: Option<W8Geom> = try { w8_parse_geom_opt(src, 0)? } catch { e => .None }
+    r
+}
+
+priv fn w8_geom_end(src: [u8]) -> Option<u64> {
+    match w8_parse_geom_safe(src) {
+        .Some(g) => .Some(g.end),
+        .None => .None
+    }
+}
+
+// -------------------------------------------------------------------- dispatch
+
+priv fn w8_arg_json(v: bd.types.Value) -> str fails { bd.types.DbError } {
+    match v {
+        .Text(s) => s.clone()
+        _ => fail bd.types.DbError.new(.InvalidInput, "Expected VARIANT argument")
+    }
+}
+
+priv fn w8_arg_blob(v: bd.types.Value) -> Vec<u8> fails { bd.types.DbError } {
+    match v {
+        .Blob(b) => b.clone()
+        _ => fail bd.types.DbError.new(.InvalidInput, "Expected GEOMETRY/BLOB argument")
+    }
+}
+
+priv fn w8_arg_str(v: bd.types.Value) -> str fails { bd.types.DbError } {
+    match v {
+        .Text(s) => s.clone()
+        _ => fail bd.types.DbError.new(.InvalidInput, "Expected VARCHAR argument")
+    }
+}
+
+priv fn w8_jstr_list(v: bd.types.Value) -> Vec<str> fails { bd.types.DbError } {
+    match v {
+        .List(items) => {
+            let out: Vec<str> = Vec.new()
+            for i in 0..items.len() {
+                match items[i].clone() {
+                    .Text(s) => out.push(s),
+                    .Null => out.push("".clone()),
+                    _ => fail bd.types.DbError.new(.InvalidInput, "Expected VARCHAR path elements")
+                }
+            }
+            out
+        }
+        _ => fail bd.types.DbError.new(.InvalidInput, "Expected VARCHAR[] argument")
+    }
+}
+
+priv fn w8_text_val(s: str) -> bd.types.Value { .Text(s.clone()) }
+priv fn w8_u64_val(x: u64) -> bd.types.Value { .UInt(x) }
+
+/// True if the node is JSON null (extracted variant null -> SQL NULL).
+priv fn w8_is_jnull(j: W5J) -> bool {
+    match j { W5J.W5JNull => true, _ => false }
+}
+
+// ------------------------------------------------- variant v1 binary decode
+
+priv fn w8_vdec_need(blob: [u8], pos: u64, n: u64) fails { bd.types.DbError } {
+    if pos + n > blob.len() {
+        fail bd.types.DbError.new(.Io, "Data corruption detected, read of length_in_bytes (${n}) would exceed buffer capacity")
+    }
+}
+
+priv fn w8_vdec_u32_le(blob: [u8], pos: u64) -> u32 {
+    blob[pos].to_u32() | (blob[pos + 1].to_u32() << 8u32)
+        | (blob[pos + 2].to_u32() << 16u32) | (blob[pos + 3].to_u32() << 24u32)
+}
+
+priv fn w8_vdec_u64_le(blob: [u8], pos: u64) -> u64 {
+    let v: u64 = 0
+    for k in 0..8u64 { v = v | (blob[pos + k].to_u64() << (k * 8u64).to_u32()) }
+    v
+}
+
+priv fn w8_vdec_i8_at(blob: [u8], pos: u64) -> i64 {
+    let u = blob[pos].to_i64()
+    if u >= 128 { u - 256 } else { u }
+}
+
+priv fn w8_vdec_i16_at(blob: [u8], pos: u64) -> i64 {
+    let u: u64 = blob[pos].to_u64() | (blob[pos + 1].to_u64() << 8u32)
+    if u >= 32768u64 { u.to_i64() - 65536 } else { u.to_i64() }
+}
+
+priv fn w8_vdec_i32_at(blob: [u8], pos: u64) -> i64 {
+    let u: u64 = blob[pos].to_u64() | (blob[pos + 1].to_u64() << 8u32)
+        | (blob[pos + 2].to_u64() << 16u32) | (blob[pos + 3].to_u64() << 24u32)
+    if u >= 2147483648u64 { u.to_i64() - 4294967296 } else { u.to_i64() }
+}
+
+priv fn w8_vdec_hexd(c: u64) -> str {
+    let ch: u8 = if c < 10u64 { '0' + c.to_u8() } else { 'a' + (c - 10u64).to_u8() }
+    let lb: Vec<u8> = Vec.new()
+    lb.push(ch)
+    std.text.from_utf8(lb) ?? ""
+}
+
+priv fn w8_vdec_hex2(c: u8) -> str {
+    let hi = (c.to_u64() >> 4u64) & 15u64
+    let lo = c.to_u64() & 15u64
+    "${w8_vdec_hexd(hi)}${w8_vdec_hexd(lo)}"
+}
+
+priv fn w8_vdec_uuid(blob: [u8], pos: u64) -> str {
+    let out = ""
+    for i in 0..16u64 {
+        if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 { out.push("-") }
+        out.push(w8_vdec_hex2(blob[pos + i]))
+    }
+    out
+}
+
+/// DuckDB BLOB text: printable ASCII stays literal, other bytes as \xNN.
+priv fn w8_vdec_blob_text(b: Vec<u8>) -> str {
+    let out = ""
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 0x20u8 && c < 0x7fu8 {
+            let lb: Vec<u8> = Vec.new()
+            lb.push(c)
+            out.push(std.text.from_utf8(lb) ?? "")
+        } else {
+            out.push("\\x")
+            out.push(w8_hex2(c))
+        }
+    }
+    out
+}
+
+/// Decode one parquet-variant value node at `pos_in`; returns (tree, next pos).
+priv fn w8_vdec_node(blob: [u8], pos_in: u64, dict: Vec<str>) -> (W5J, u64) fails { bd.types.DbError } {
+    let mutp = pos_in
+    w8_vdec_need(blob, mutp, 1)?
+    let h = blob[mutp]
+    mutp += 1
+    let kind = h.to_u64() & 3u64
+    if kind == 0 {
+        let id = h.to_u64() >> 2u64
+        if id == 0 { return (W5J.W5JNull, mutp) }
+        if id == 1 { return (W5J.W5JBool(true), mutp) }
+        if id == 2 { return (W5J.W5JBool(false), mutp) }
+        if id == 3 {
+            w8_vdec_need(blob, mutp, 1)?
+            let x = w8_vdec_i8_at(blob, mutp)
+            return (W5J.W5JNum(std.text.show(x)), mutp + 1)
+        }
+        if id == 4 {
+            w8_vdec_need(blob, mutp, 2)?
+            let x = w8_vdec_i16_at(blob, mutp)
+            return (W5J.W5JNum(std.text.show(x)), mutp + 2)
+        }
+        if id == 5 {
+            w8_vdec_need(blob, mutp, 4)?
+            let x = w8_vdec_i32_at(blob, mutp)
+            return (W5J.W5JNum(std.text.show(x)), mutp + 4)
+        }
+        if id == 6 {
+            w8_vdec_need(blob, mutp, 8)?
+            let x = w8_vdec_u64_le(blob, mutp).to_i64()
+            return (W5J.W5JNum(std.text.show(x)), mutp + 8)
+        }
+        if id == 7 {
+            w8_vdec_need(blob, mutp, 8)?
+            let x = std.f64.from_bits(w8_vdec_u64_le(blob, mutp))
+            return (W5J.W5JNum(w8_json_double(x)), mutp + 8)
+        }
+        if id == 8 {
+            w8_vdec_need(blob, mutp, 1)?
+            let scale = blob[mutp]
+            mutp += 1
+            w8_vdec_need(blob, mutp, 4)?
+            let val = w8_vdec_i32_at(blob, mutp)
+            return (W5J.W5JNum(bd.types.format_decimal(val, scale)), mutp + 4)
+        }
+        if id == 9 {
+            w8_vdec_need(blob, mutp, 1)?
+            let scale = blob[mutp]
+            mutp += 1
+            w8_vdec_need(blob, mutp, 8)?
+            let val = w8_vdec_u64_le(blob, mutp).to_i64()
+            return (W5J.W5JNum(bd.types.format_decimal(val, scale)), mutp + 8)
+        }
+        if id == 10 {
+            w8_vdec_need(blob, mutp, 1)?
+            let scale = blob[mutp]
+            mutp += 1
+            w8_vdec_need(blob, mutp, 16)?
+            let vb: Vec<u8> = Vec.new()
+            for k in 0..16u64 { vb.push(blob[mutp + k]) }
+            let iv = bd.types.I128.from_le_signed(vb)?
+            let dv = bd.types.Decimal128.new(iv, 38u8, scale)?
+            return (W5J.W5JNum(bd.types.Decimal128.format(dv)), mutp + 16)
+        }
+        if id == 11 {
+            w8_vdec_need(blob, mutp, 4)?
+            let d = w8_vdec_i32_at(blob, mutp)
+            return (W5J.W5JStr(bd.types.format_date(d)), mutp + 4)
+        }
+        if id == 12 {
+            w8_vdec_need(blob, mutp, 8)?
+            let us = w8_vdec_u64_le(blob, mutp).to_i64()
+            return (W5J.W5JStr(bd.types.format_timestamp_tz(us, "Etc/UTC")), mutp + 8)
+        }
+        if id == 13 {
+            w8_vdec_need(blob, mutp, 8)?
+            let us = w8_vdec_u64_le(blob, mutp).to_i64()
+            return (W5J.W5JStr(bd.types.format_timestamp(us)), mutp + 8)
+        }
+        if id == 14 {
+            w8_vdec_need(blob, mutp, 4)?
+            let x = std.f32.from_bits(w8_vdec_u32_le(blob, mutp)).to_f64()
+            return (W5J.W5JNum(w8_json_double(x)), mutp + 4)
+        }
+        if id == 15 || id == 16 {
+            w8_vdec_need(blob, mutp, 4)?
+            let n = w8_vdec_u32_le(blob, mutp).to_u64()
+            mutp += 4
+            w8_vdec_need(blob, mutp, n)?
+            let bytes: Vec<u8> = Vec.new()
+            for k in 0..n { bytes.push(blob[mutp + k]) }
+            if id == 15 {
+                return (W5J.W5JStr(w8_vdec_blob_text(bytes)), mutp + n)
+            }
+            let so: Option<str> = try { .Some(std.text.from_utf8(bytes)?) } catch { e => .None }
+            let s = match so {
+                .Some(x) => x,
+                .None => fail bd.types.DbError.new(.Io, "Can't decode Variant string, it isn't valid UTF8")
+            }
+            return (W5J.W5JStr(s), mutp + n)
+        }
+        if id == 17 {
+            w8_vdec_need(blob, mutp, 8)?
+            let us = w8_vdec_u64_le(blob, mutp).to_i64()
+            return (W5J.W5JStr(bd.types.format_time(us)), mutp + 8)
+        }
+        if id == 18 {
+            w8_vdec_need(blob, mutp, 8)?
+            let ns = w8_vdec_u64_le(blob, mutp).to_i64()
+            return (W5J.W5JStr(bd.types.format_timestamp_tz_ns(ns, "Etc/UTC")), mutp + 8)
+        }
+        if id == 19 {
+            w8_vdec_need(blob, mutp, 8)?
+            let ns = w8_vdec_u64_le(blob, mutp).to_i64()
+            return (W5J.W5JStr(bd.types.format_timestamp_ns(ns)), mutp + 8)
+        }
+        if id == 20 {
+            w8_vdec_need(blob, mutp, 16)?
+            return (W5J.W5JStr(w8_vdec_uuid(blob, mutp)), mutp + 16)
+        }
+        fail bd.types.DbError.new(.NotImplemented, "Variant PrimitiveType (${id}) is not supported")
+    }
+    if kind == 1 {
+        let slen = h.to_u64() >> 2u64
+        w8_vdec_need(blob, mutp, slen)?
+        let bytes: Vec<u8> = Vec.new()
+        for k in 0..slen { bytes.push(blob[mutp + k]) }
+        let so: Option<str> = try { .Some(std.text.from_utf8(bytes)?) } catch { e => .None }
+        let s = match so {
+            .Some(x) => x,
+            .None => fail bd.types.DbError.new(.InvalidInput, "IO Error: Can't decode Variant string, it isn't valid UTF8")
+        }
+        return (W5J.W5JStr(s), mutp + slen)
+    }
+    if kind == 2 {
+        w8_vdec_need(blob, mutp, 1)?
+        let count = blob[mutp].to_u64()
+        mutp += 1
+        let es: Vec<(str, W5J)> = Vec.new()
+        if count == 0 { return (W5J.W5JObj(es), mutp) }
+        w8_vdec_need(blob, mutp, count)?
+        let ids: Vec<u8> = Vec.new()
+        for _ in 0..count { ids.push(blob[mutp]); mutp += 1 }
+        w8_vdec_need(blob, mutp, count + 1)?
+        let offs: Vec<u64> = Vec.new()
+        for _ in 0..(count + 1) { offs.push(blob[mutp].to_u64()); mutp += 1 }
+        let data = mutp
+        for i in 0..count {
+            let (cv, _np) = w8_vdec_node(blob, data + offs[i], dict.clone())?
+            let fid = ids[i].to_u64()
+            if fid >= dict.len() { fail bd.types.DbError.new(.Io, "Corrupted VARIANT 'metadata' buffer") }
+            es.push((dict[fid].clone(), cv))
+        }
+        return (W5J.W5JObj(es), data + offs[count])
+    }
+    // kind == 3: array
+    w8_vdec_need(blob, mutp, 1)?
+    let count = blob[mutp].to_u64()
+    mutp += 1
+    let items: Vec<W5J> = Vec.new()
+    if count == 0 { return (W5J.W5JArr(items), mutp) }
+    w8_vdec_need(blob, mutp, count + 1)?
+    let offs: Vec<u64> = Vec.new()
+    for _ in 0..(count + 1) { offs.push(blob[mutp].to_u64()); mutp += 1 }
+    let data = mutp
+    for i in 0..count {
+        let (cv, _np) = w8_vdec_node(blob, data + offs[i], dict.clone())?
+        items.push(cv)
+    }
+    (W5J.W5JArr(items), data + offs[count])
+}
 
 /// Evaluate a scalar name claimed by w8_scalar_exists.
 pub fn w8_ext_eval(nm: str, args: Vec<bd.types.Value>, arg_types: Vec<bd.types.LogicalType>, ret_ty: bd.types.LogicalType) -> bd.types.Value needs { std.sys.Fs } fails { bd.types.DbError } {
-    let _ = args
-    let _ = arg_types
     let _ = ret_ty
+    // ---- variant introspection
+    if nm == "variant_typeof" {
+        let j = match args[0].clone() {
+            .Null => return .Text("VARIANT_NULL".clone()),
+            v => w5_parse_text(w8_arg_json(v)?, .InvalidInput)?
+        }
+        return .Text(w8_typeof_name(j))
+    }
+    if nm == "variant_type" || nm == "variant_keys" || nm == "variant_array_length" || nm == "variant_exists" || nm == "variant_extract_string" {
+        return w8_path_fn(nm, args, arg_types)?
+    }
+    if nm == "variant_extract" {
+        let j = w5_parse_text(w8_arg_json(args[0].clone())?, .InvalidInput)?
+        match args[1].clone() {
+            .Text(path) => {
+                return match w8_field(j, path) {
+                    .Some(sub) => if w8_is_jnull(sub) { .Null } else { .Text(w8_ser(sub)) },
+                    .None => .Null
+                }
+            }
+            .Int(ix) => {
+                if ix == 0 { fail bd.types.DbError.new(.Binder, "Extracting index 0 from VARIANT(ARRAY) is invalid, indexes are 1-based") }
+                return w8_extract_index(j, ix)
+            }
+            .UInt(ix) => {
+                if ix == 0 { fail bd.types.DbError.new(.Binder, "Extracting index 0 from VARIANT(ARRAY) is invalid, indexes are 1-based") }
+                return w8_extract_index(j, ix.to_i64())
+            }
+            _ => fail bd.types.DbError.new(.InvalidInput, "Expected VARCHAR/UINTEGER path")
+        }
+    }
+    if nm == "variant_contains" {
+        let h = w5_parse_text(w8_arg_json(args[0].clone())?, .InvalidInput)?
+        let n = w5_parse_text(w8_arg_json(args[1].clone()), .InvalidInput)?
+        return .Bool(w5_contains(h, n))
+    }
+    if nm == "variant_normalize" {
+        let j = w5_parse_text(w8_arg_json(args[0].clone())?, .InvalidInput)?
+        return .Text(w8_ser(j))
+    }
+    if nm == "variant_comparator" {
+        let j = w5_parse_text(w8_arg_json(args[0].clone())?, .InvalidInput)?
+        return match w8_comparator(j) {
+            .Some(bytes) => .Blob(bytes),
+            .None => .Null
+        }
+    }
+    if nm == "variant_bytes_to_variant" {
+        match args[0].clone() {
+            .Null => return .Null,
+            .Blob(b) => {
+                if b.len() == 0 {
+                    fail bd.types.DbError.new(.Io, "Corrupted VARIANT 'metadata' buffer, empty or nullptr")
+                }
+                let ver = b[0]
+                if ver != 1u8 {
+                    fail bd.types.DbError.new(.NotImplemented, "Only version 1 of the Variant encoding scheme is supported, found version: ${ver.to_u64()}")
+                }
+                w8_vdec_need(b.clone(), 1, 1)?
+                let dict_size = b[1].to_u64()
+                let mutp: u64 = 2
+                let offs: Vec<u64> = Vec.new()
+                for _ in 0..(dict_size + 1) {
+                    w8_vdec_need(b.clone(), mutp, 1)?
+                    offs.push(b[mutp].to_u64())
+                    mutp += 1
+                }
+                let key_total = offs[dict_size]
+                if mutp + key_total > b.len() {
+                    fail bd.types.DbError.new(.Io, "Corrupted VARIANT 'metadata' buffer")
+                }
+                let dict: Vec<str> = Vec.new()
+                for i in 0..dict_size {
+                    let start = mutp + offs[i]
+                    let end = mutp + offs[i + 1]
+                    let kb: Vec<u8> = Vec.new()
+                    for q in start..end { kb.push(b[q]) }
+                    dict.push(std.text.from_utf8(kb) ?? "")
+                }
+                let (j, _np) = w8_vdec_node(b.clone(), mutp + key_total, dict)?
+                return .Text(w8_ser(j))
+            }
+            _ => fail bd.types.DbError.new(.InvalidInput, "Expected BLOB argument")
+        }
+    }
+    if nm == "variant_to_parquet_variant" {
+        let j: W5J = if args[0] is .Null {
+            W5J.W5JNull
+        } else {
+            w5_parse_text(w8_arg_json(args[0].clone())?, .InvalidInput)?
+        }
+        let (meta, val) = w8_parquet(j)
+        let out = "{'metadata': '"
+        out.push(w8_pq_blob_text(meta))
+        out.push("', 'value': '")
+        out.push(w8_pq_blob_text(val))
+        out.push("'}")
+        return .Text(out)
+    }
+    if nm == "stats" {
+        return .Text(w8_stats_text(args[0].clone(), arg_types.get_cloned(0) ?? bd.types.LogicalType.Null))
+    }
+    // ---- spatial
+    if nm == "st_astext" || nm == "st_aswkt" {
+        let b = w8_arg_blob(args[0].clone())?
+        let g = match w8_parse_geom_safe(b) {
+            .Some(x) => x
+            .None => fail bd.types.DbError.new(.InvalidInput, "Invalid Input Error: Failed to parse geometry")
+        }
+        return .Text(w8_wkt(g.g, g.base, g.z, g.m))
+    }
+    if nm == "st_aswkb" || nm == "st_asbinary" {
+        let b = w8_arg_blob(args[0].clone())?
+        let end = match w8_geom_end(b.clone()) {
+            .Some(e) => e
+            .None => fail bd.types.DbError.new(.InvalidInput, "Invalid Input Error: Failed to parse geometry")
+        }
+        let out = std.bytes.Bytes.new()
+        for k in 0..end { out.push_byte(b[k]) }
+        return .Blob(out.into_vec())
+    }
+    if nm == "st_asgeojson" {
+        let b = w8_arg_blob(args[0].clone())?
+        let g = match w8_parse_geom_safe(b) {
+            .Some(x) => x
+            .None => fail bd.types.DbError.new(.InvalidInput, "Invalid Input Error: Failed to parse geometry")
+        }
+        return .Text(w8_geojson(g.g, g.base, g.z))
+    }
+    if nm == "st_crs" {
+        let b = w8_arg_blob(args[0].clone())?
+        return match w8_crs_of(b) {
+            .Some(c) => .Text(c),
+            .None => .Null
+        }
+    }
+    if nm == "st_setcrs" {
+        let b = w8_arg_blob(args[0].clone())?
+        let crs = w8_arg_str(args[1].clone())?
+        let end = match w8_geom_end(b.clone()) {
+            .Some(e) => e
+            .None => fail bd.types.DbError.new(.InvalidInput, "Invalid Input Error: Failed to parse geometry")
+        }
+        let out = std.bytes.Bytes.new()
+        for k in 0..end { out.push_byte(b[k]) }
+        if crs.len() == 0 { return .Blob(out.into_vec()) }
+        // Non-constant CRS binds as plain GEOMETRY; drop the trailer so the blob
+        // still validates as GEOMETRY when materialized.
+        if ret_ty is .Geometry { return .Blob(out.into_vec()) }
+        let mk = W8_CRS_MARKER
+        for k in 0..mk.len() { out.push_byte(mk.byte(k)) }
+        for k in 0..crs.len() { out.push_byte(crs.byte(k)) }
+        return .Blob(out.into_vec())
+    }
+    if nm == "st_geomfromwkb" {
+        let b = w8_arg_blob(args[0].clone())?
+        let go = w8_parse_geom_opt(b.clone(), 0)?
+        let g = match go {
+            .Some(x) => x
+            .None => fail bd.types.DbError.new(.InvalidInput, "Invalid Input Error: Failed to parse geometry")
+        }
+        if g.end != b.len() {
+            fail bd.types.DbError.new(.InvalidInput, "Invalid Input Error: Unexpected trailing data at position ${g.end}")
+        }
+        return .Blob(b)
+    }
+    if nm == "st_geomfromgeojson" {
+        let s = w8_arg_json(args[0].clone())?
+        let g = w8_gj_parse(s)?
+        return .Blob(w8_write_wkb(g))
+    }
+    if nm == "st_intersects_extent" {
+        let a = match w8_parse_geom_safe(w8_arg_blob(args[0].clone())?) {
+            .Some(x) => x
+            .None => fail bd.types.DbError.new(.InvalidInput, "Invalid Input Error: Failed to parse geometry")
+        }
+        let b2 = match w8_parse_geom_safe(w8_arg_blob(args[1].clone())?) {
+            .Some(x) => x
+            .None => fail bd.types.DbError.new(.InvalidInput, "Invalid Input Error: Failed to parse geometry")
+        }
+        let ba = match w8_bbox(a.g) { .Some(x) => x, .None => return .Bool(false) }
+        let bb = match w8_bbox(b2.g) { .Some(x) => x, .None => return .Bool(false) }
+        let ok = ba.0 <= bb.2 && bb.0 <= ba.2 && ba.1 <= bb.3 && bb.1 <= ba.3
+        return .Bool(ok)
+    }
+    if nm == "vertex_extract" {
+        // Key validation precedes NULL geometry / empty / non-point checks (oracle).
+        let key = match args[1].clone() {
+            .Null => fail bd.types.DbError.new(.Binder, "The \"coordinate\" argument in function \"vertex_extract\" must not be NULL"),
+            .Text(s) => s,
+            _ => fail bd.types.DbError.new(.InvalidInput, "Expected VARCHAR argument")
+        }
+        let k = w8_lower1(key.clone())
+        if !(k == "x" || k == "y" || k == "z" || k == "m") {
+            fail bd.types.DbError.new(.Binder, "vertex_extract: invalid vertex argument '${key}', expected one of 'x', 'y', 'z', or 'm'")
+        }
+        if args[0] is .Null { return .Null }
+        let b = w8_arg_blob(args[0].clone())?
+        let g = match w8_parse_geom_safe(b) {
+            .Some(x) => x
+            .None => fail bd.types.DbError.new(.InvalidInput, "Invalid Input Error: Failed to parse geometry")
+        }
+        if g.base != 1 { return .Null }
+        let coords = match g.g { W8G.W8GPoint(_, c) => c, _ => Vec.new() }
+        if coords.len() == 0 { return .Null }
+        let all_nan = true
+        for i in 0..coords.len() {
+            if !std.f64.is_nan(coords[i]) { all_nan = false }
+        }
+        if all_nan { return .Null }
+        let idx: i64 = if k == "x" { 0 }
+            else if k == "y" { 1 }
+            else if k == "z" { if g.z { 2 } else { return .Null } }
+            else { if g.m { (coords.len() - 1).to_i64() } else { return .Null } }
+        if idx < 0 || idx.to_u64() >= coords.len() { return .Null }
+        return .Double(coords[idx.to_u64()])
+    }
     fail bd.types.DbError.new(.Catalog, "Scalar Function with name \"$nm\" does not exist!")
 }
+
+priv fn w8_lower1(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            let lb: Vec<u8> = Vec.new()
+            lb.push(c - 'A' + 'a')
+            out.push(std.text.from_utf8(lb) ?? "")
+        } else {
+            out.push(s[i..i + 1])
+        }
+    }
+    out
+}
+
+priv fn w8_extract_index(j: W5J, ix: i64) -> bd.types.Value {
+    let items = match j {
+        W5J.W5JArr(items) => items,
+        _ => return .Null
+    }
+    if ix < 1 || ix.to_u64() > items.len() { return .Null }
+    let sub = items[(ix - 1).to_u64()].clone()
+    if w8_is_jnull(sub) { return .Null }
+    .Text(w8_ser(sub))
+}
+
+/// Shared path-overload evaluation (keys / array_length / exists / type /
+/// extract_string) with no-path, VARCHAR and VARCHAR[] path forms.
+priv fn w8_path_fn(nm: str, args: Vec<bd.types.Value>, arg_types: Vec<bd.types.LogicalType>) -> bd.types.Value fails { bd.types.DbError } {
+    let root_j: Option<W5J> = match args[0].clone() {
+        .Null => .None,
+        v => .Some(w5_parse_text(w8_arg_json(v)?, .InvalidInput)?)
+    }
+    if args.len() < 2 {
+        // no-path form: the root value itself (non-objects give []/0, not NULL)
+        return w8_path_one(nm, root_j, "", true)
+    }
+    let a1ty = arg_types.get_cloned(1) ?? bd.types.LogicalType.Null
+    if a1ty is .List(_) {
+        let paths = w8_jstr_list(args[1].clone())?
+        let out: Vec<bd.types.Value> = Vec.new()
+        for i in 0..paths.len() {
+            out.push(w8_path_one(nm, root_j.clone(), paths[i].clone(), false))
+        }
+        return .List(out)
+    }
+    let path = w8_arg_str(args[1].clone())?
+    w8_path_one(nm, root_j, path, false)
+}
+
+priv fn w8_path_one(nm: str, root: Option<W5J>, path: str, no_path: bool) -> bd.types.Value {
+    let j = match root {
+        .Some(j) => j.clone(),
+        .None => return .Null
+    }
+    let sub: Option<W5J> = if no_path {
+        .Some(j)
+    } else if path.len() == 0 {
+        // empty path = the root value itself, for every root kind
+        .Some(j.clone())
+    } else {
+        w8_field(j, path)
+    }
+    if nm == "variant_keys" {
+        return match sub {
+            .Some(s) => {
+                match s {
+                    W5J.W5JObj(_) => {
+                        let es = w8_obj_entries(s)
+                        let out: Vec<bd.types.Value> = Vec.new()
+                        for i in 0..es.len() { out.push(.Text(es[i].0.clone())) }
+                        .List(out)
+                    }
+                    _ => .List(Vec.new())
+                }
+            }
+            .None => .Null
+        }
+    }
+    if nm == "variant_array_length" {
+        return match sub {
+            .Some(s) => {
+                match s {
+                    W5J.W5JArr(items) => w8_u64_val(items.len())
+                    _ => w8_u64_val(0)
+                }
+            }
+            .None => .Null
+        }
+    }
+    if nm == "variant_exists" {
+        return .Bool(sub is .Some(_))
+    }
+    if nm == "variant_type" {
+        return match sub {
+            .Some(s) => .Text(w8_type_name(s)),
+            .None => .Null
+        }
+    }
+    if nm == "variant_extract_string" {
+        return match sub {
+            .Some(s) => {
+                match s {
+                    W5J.W5JNull => .Null
+                    W5J.W5JStr(t) => .Text(t.clone())
+                    W5J.W5JNum(t) => .Text(w8_num_canon(t.clone()))
+                    W5J.W5JBool(b) => .Text(if b { "true".clone() } else { "false".clone() })
+                    _ => .Text(w8_ser(s))
+                }
+            }
+            .None => .Null
+        }
+    }
+    .Null
+}
+
