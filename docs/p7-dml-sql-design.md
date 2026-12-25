@@ -294,21 +294,59 @@ satisfied clause wins per row). **Unverified**: multiple-match error text; probe
 
 ### 4.3 Recursive CTE (P7-10)
 
-Binder: `Query.recursive` + CTE body = set-op (UNION/UNION ALL) of anchor and recursive
-rel where the recursive side references the CTE name. Exec loop:
+Implemented in `planner/bind.blood`, `planner/plan.blood`, `exec/exec.blood`.
+
+Binder: for `WITH RECURSIVE`, a CTE body whose top node is UNION/UNION ALL (not BY
+NAME) is split at the top-level union chain: the left subtree is the anchor (multi-
+anchor chains stay a plain `SetOp` tree) and the rightmost term is the recursive
+member. Column arity must match (`Set operations can only apply to expressions with
+the same number of result columns`), declared names must be unique (DuckDB wording),
+and the recursive term is cast to the anchor's column types (anchor types win:
+`SELECT 1 UNION ALL SELECT n+0.9` yields INTEGER `1,2,3`). If the body never
+references the CTE it is still bound under the recursive type-casting rule (matching
+2.0.1), then lowered to a normal `SetOp`. References to `r` (including qualified
+`r.n`, aliases, and two self-joins in one FROM) bind as `Node.WorkTable("r")`;
+recursive references are legal only after the anchor, in the rightmost branch and only
+for UNION/UNION ALL. Anything else (single SELECT, INTERSECT/EXCEPT, UNION BY NAME,
+non-final arm) raises `Binder Error: Circular reference to CTE "r", use WITH
+RECURSIVE to use recursive CTEs.`; a non-recursive `WITH` self-reference raises the
+same error. Non-recursive CTEs may be mixed in `WITH RECURSIVE` and earlier CTEs are
+visible to later bodies (forward references fail as `Table with name ... does not
+exist` at bind time). SEARCH/CYCLE clauses remain parser errors (syntax error).
+New nodes: `Node.RecursiveCte { name, anchor, recursive, union_all }` and
+`Node.WorkTable { name }` (`plan.blood`).
+
+Exec (`run_recursive_cte`): materialize the anchor into the output and working table,
+then loop:
 
 ```
-work = eval(anchor); emit work
+work = eval(anchor); emit anchor rows; seen = emitted row keys
 while work not empty:
-    work = eval(recursive_side with CTE bound to work)
-    if UNION: drop rows already emitted (hash on serialized key)
-    emit work
+    rel = subst_work_rel(recursive, name, work)   # WorkTable -> Values(work rows)
+    rows = eval(rel)
+    if UNION ALL: emit all rows
+    if UNION: emit only rows whose make_row_key is not in seen (all accumulated rows)
+    work = emitted rows
 ```
 
-Safety: dedup on UNION terminates cycles; for UNION ALL add a `max recursion depth`
-guard (DuckDB has none documented — probe needed; **unverified**). Output order: oracle
-probes don't test order; don't promise order parity. `CREATE RECURSIVE VIEW` needs the
-column-list parse (P2 ST-26) and rebinds lazily per use — no catalog change.
+This matches 2.0.1 probes: UNION ALL streams duplicates, UNION dedups against every
+previously emitted row (cycles terminate), emitted order is breadth-first per
+iteration (no order guarantee in the oracle's unordered output, but single-anchor
+recursion is BFS). Aggregates, windows, GROUP BY, DISTINCT and self-joins inside the
+recursive member work because the whole recursive Rel is rewritten before each run.
+The oracle rejects ORDER BY/LIMIT/OFFSET inside a recursive member at parse time, so
+only the outer query may order/limit. There is **no arbitrary recursion cap**:
+non-terminating UNION ALL chains materialize lazily only as far as the outer query
+consumes them in 2.0.1 (which streams), whereas bloodduck materializes each iteration
+eagerly, so an outer LIMIT over an unbounded recursive CTE does not short-circuit
+(shortcut: eager recursive working table, add demand-driven iteration if outer LIMIT
+over non-terminating recursion becomes required).
+
+`CREATE RECURSIVE VIEW` binder support is present (stores an equivalent `WITH
+RECURSIVE "<name>" (<cols>) AS (<body>) SELECT <cols> FROM "<name>"` view SQL for
+lazy rebinding). Parser note: the current parser accepts `CREATE VIEW RECURSIVE name`
+(non-oracle syntax); it does not yet accept oracle's `CREATE RECURSIVE VIEW` token
+order (P2 ST-26 parser-lane file, outside P7-C owned files).
 
 ### 4.4 Transactions + DML CTE atomicity (P7-08/09)
 
@@ -381,8 +419,12 @@ item. F/G/H can interleave with P3 as long as `exec` arm boundaries are respecte
 3. **Typed `PREPARE p(INT) AS`**: oracle probe hit the Python API path
    (`TypeList ... has not been implemented`) — verify via the 2.0.1 CLI/`bloodduck`-style
    harness before matching.
-4. **UNION ALL recursive CTE infinite loop behavior** in 2.0.1 (no depth guard found in
-   docs; timeout behavior unverified).
+4. **UNION ALL recursive CTE infinite loop behavior**: resolved — 2.0.1 has no depth
+   guard; a non-terminating chain runs forever on a full materialize (`SELECT * FROM r`)
+   except that an outer LIMIT can stop the stream because 2.0.1 iterates lazily.
+   bloodduck intentionally adds no arbitrary cap (matching "runs forever"); it
+   materializes each working iteration eagerly, so an outer LIMIT over an unbounded
+   recursive CTE does not short-circuit (documented shortcut in §4.3).
 5. **`TRUNCATE` result row**: resolved — 2.0.1 returns a `Count` row with the number of
    truncated rows (0 when empty); bloodduck shares `count_outcome` with DML Count rows
    (P7-35). Parity harness reads the last query block via start/end markers.
@@ -511,3 +553,72 @@ docs + `tests/fixtures/out.csv`; sibling in-flight cli/storage worktree edits,
   mutated-file smoke, 51 malformed-SQL smoke)
 - Hostile DML sweep (59 ON CONFLICT/OR-* malformed/edge queries against snapshot binary)
   → 59/59 clean, 0 traps/crashes
+
+### 8.4 Slice C (P7-C recursive CTE) evidence and gates
+
+Oracle probes (DuckDB 2.0.1, subprocess per query with timeout) established:
+- **Dedup/streaming**: `UNION ALL` emits duplicates and iteration batches in breadth-first
+  order; `UNION` dedups each candidate against all accumulated rows (including anchor),
+  so cycles terminate; a duplicate emitted inside one recursive batch is dropped.
+- **Anchors and arm position**: only the rightmost union term is recursive; the left
+  subtree may be a multi-anchor UNION/UNION ALL tree (`1 UNION ALL 10 UNION ALL n+1`).
+  A self-reference in any non-final arm, under INTERSECT/EXCEPT/single SELECT, or under
+  `UNION ALL BY NAME` raises `Binder Error: Circular reference to CTE "r", use WITH
+  RECURSIVE to use recursive CTEs.`. Non-recursive `WITH` self-reference raises the same.
+- **Types/names**: anchor column types win and the recursive term is cast to them
+  (`1 UNION ALL n+0.5` → INTEGER truncation; DECIMAL/BIGINT/DOUBLE anchors preserved);
+  aliases are positional, extra alias names are ignored, missing aliases take column
+  names from the value; duplicate declared names error `table "r" has duplicate column
+  name "a"`; arity mismatch errors `Set operations can only apply to expressions with
+  the same number of result columns`.
+- **Non-recursive part**: a `WITH RECURSIVE` body without a self-reference still applies
+  anchor-type casting (`SELECT 1 UNION ALL SELECT 2.5` → `1,3`); plain CTEs may be mixed
+  in `WITH RECURSIVE` and nested `WITH` inside recursive bodies works; forward references
+  to later CTEs fail with `Table with name ... does not exist`.
+- **Member contents**: GROUP BY/aggregates, DISTINCT, window functions, and two references
+  to the working CTE in one FROM all bind and execute; correlated recursive CTEs see outer
+  columns. ORDER BY/LIMIT/OFFSET inside a recursive member are rejected by the parser
+  (`ORDER BY in a recursive query is not allowed`, `LIMIT or OFFSET in a recursive query
+  is not allowed`). SEARCH/CYCLE clauses are parser syntax errors in 2.0.1; kept as parser
+  errors (honest unsupported, no planner node).
+- **Termination**: no depth guard in 2.0.1; a non-terminating UNION ALL chain runs
+  forever when fully materialized. bloodduck adds no cap. Known gap: outer LIMIT over an
+  unbounded recursive CTE does not short-circuit because bloodduck materializes each
+  working iteration eagerly (oracle streams); finite outer LIMIT/OFFSET/ORDER BY match.
+
+Implemented: `Node.RecursiveCte`/`Node.WorkTable` in `planner/plan.blood`; recursive CTE
+binding (split anchor/rightmost recursive arm, column/type rules, errors, recursive view
+wrapper) in `planner/bind.blood`; iterative working-table executor with AST substitution
+(`run_recursive_cte`, `subst_work_*`) and dispatch in `exec/exec.blood`; renderer
+exhaustiveness arms for the two new nodes in `bux_backend/backend.blood` (mechanical,
+outside the slice-owned list but required for full `blood check`). Unit tests added to
+`planner/planner_tests.blood` and `exec/exec_tests.blood`; 53 oracle-valid `p7_rec_*`
+goldens added to `tests/cases_p7.py` (39 result cases + 14 error cases).
+
+Known gap / deferred: `CREATE RECURSIVE VIEW` parser token order is still the P2
+parser-lane's `CREATE VIEW RECURSIVE` syntax; binder/exec support is implemented and
+tested via that current syntax plus hand-checked wrapper SQL, and works unchanged once
+P2 accepts oracle token order (a recursive-view oracle golden cannot land from P7-C
+files alone). SEARCH/CYCLE and outer-LIMIT lazy streaming deferred as above. Forward
+references in an unused earlier CTE fail eagerly at bind time (oracle is lazy and only
+errors when the forward-referencing CTE is actually used).
+
+Isolated snapshot validation (`HEAD a155457` + owned files + `tests/fixtures/out.csv` +
+the mechanical `bux_backend/backend.blood` renderer arms; sibling cli/storage/gen/Git
+worktree edits excluded):
+
+- `blood check` → ok
+- `blood test parser` → 137/137 passed
+- `blood test planner` → 78/78 passed
+- `blood test exec` → 88/88 passed
+- `blood build cli -o bloodduck-bin` → ok
+- `python3 tests/parity.py` → 139 cases, exit 0 (138 passed + 1 known 2.0.1 XFAIL)
+- `python3 tests/parity_v02.py --check-duckdb` → 1666/1666 cases valid on 2.0.1
+- `python3 tests/parity_v02.py` → 1666/1666 passed, exit 0 (53 new recursive cases)
+- `python3 tests/robustness.py` → 270/270 checks passed (37 finding checks, 181
+  mutated-file smoke, 51 malformed-SQL smoke)
+- Hostile recursive SQL sweep (60 terminating/error malformed-edge queries against
+  snapshot binary) → 60/60 clean, 0 traps/timeouts. Four deliberately non-terminating
+  probe queries (`n+1` with no predicate; self-join `a.n<3`; EXISTS self-subquery;
+  outer-LIMIT over IN self-subquery) are not count-terminating in bloodduck: the first
+  three also run forever in 2.0.1, the last exposes the documented eager outer-LIMIT gap.

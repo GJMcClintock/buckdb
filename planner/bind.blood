@@ -444,13 +444,41 @@ priv fn plan_stmt_raw(stmt: bd.parser.Stmt, catalog: bd.types.Catalog) -> Statem
             Statement.AlterTable { table: canon, action: pact }
         }
         .CreateView { name, columns, query, or_replace, if_not_exists, secure, recursive, temp } => {
-            if columns.len() > 0 { fail bd.types.DbError.new(.NotImplemented, "CREATE VIEW column lists are not implemented yet") }
             if secure { fail bd.types.DbError.new(.NotImplemented, "CREATE SECURE VIEW is not implemented yet") }
-            if recursive { fail bd.types.DbError.new(.NotImplemented, "CREATE RECURSIVE VIEW is not implemented yet") }
             if temp { fail bd.types.DbError.new(.NotImplemented, "temporary views are not implemented yet") }
-            let _ = bind_query(query.clone(), catalog, ctx)?
-            let sql = render_query(query)
-            Statement.CreateView { name: name.clone(), sql: sql, or_replace: or_replace, if_not_exists: if_not_exists }
+            if recursive {
+                if columns.len() == 0 { fail bd.types.DbError.new(.Parser, "CREATE RECURSIVE VIEW requires a column list") }
+                // Store an equivalent WITH RECURSIVE query (DuckDB's lazy view
+                // rebinding then executes it like any recursive CTE).
+                let qname = render_ident(name.clone())
+                let cols_sql = ""
+                for i in 0..columns.len() {
+                    if i > 0 { cols_sql.push(", ") }
+                    cols_sql.push(render_ident(columns[i].clone()))
+                }
+                let wrapper = "WITH RECURSIVE ${qname} (${cols_sql}) AS (${render_query(query.clone())}) SELECT ${cols_sql} FROM ${qname}"
+                let stmts = bd.parser.parse_sql(wrapper.clone())?
+                let wq: Option<bd.parser.Query> = .None
+                for i in 0..stmts.len() {
+                    let sv = stmts.get_view(i)
+                    if sv is .Some(st) {
+                        match st {
+                            .Query(qq) => { wq = .Some(qq.clone()) }
+                            _ => {}
+                        }
+                    }
+                }
+                match wq {
+                    .Some(qq) => { let _ = bind_query(qq, catalog, ctx)? }
+                    .None => fail bd.types.DbError.new(.Internal, "recursive view wrapper did not parse as a query")
+                }
+                Statement.CreateView { name: name.clone(), sql: wrapper, or_replace: or_replace, if_not_exists: if_not_exists }
+            } else {
+                if columns.len() > 0 { fail bd.types.DbError.new(.NotImplemented, "CREATE VIEW column lists are not implemented yet") }
+                let _ = bind_query(query.clone(), catalog, ctx)?
+                let sql = render_query(query)
+                Statement.CreateView { name: name.clone(), sql: sql, or_replace: or_replace, if_not_exists: if_not_exists }
+            }
         }
         .CreateType { name, labels, kind, fields, query, if_not_exists, or_replace } => {
             if !(kind is .Enum) { fail bd.types.DbError.new(.NotImplemented, "CREATE TYPE ... AS STRUCT/UNION/query is not implemented yet") }
@@ -1627,6 +1655,16 @@ priv fn prune_rel(rel: bd.plan.Rel, need_out: Vec<bool>) -> (bd.plan.Rel, Vec<bo
             need_merge(mut outer, reqs)
             Node.Window { input: Box.new(ni), funcs: out_funcs }
         },
+        .RecursiveCte { name, anchor, recursive, union_all } => {
+            let aw = anchor.view().schema.len()
+            let rw = recursive.view().schema.len()
+            let (na, areqs) = prune_rel(anchor.view().to_owned(), need_all(aw))
+            let (nr, rreqs) = prune_rel(recursive.view().to_owned(), need_all(rw))
+            need_merge(mut outer, areqs)
+            need_merge(mut outer, rreqs)
+            Node.RecursiveCte { name: name.clone(), anchor: Box.new(na), recursive: Box.new(nr), union_all: union_all }
+        },
+        .WorkTable { name } => Node.WorkTable { name: name.clone() },
         .Empty => Node.Empty
     }
     (Rel { schema: schema, node: node }, outer)
@@ -1669,69 +1707,179 @@ priv fn prune_stmt(move stmt: Statement) -> Statement {
 // Queries, CTEs, set operations, ORDER/LIMIT
 
 pub fn bind_query(q: bd.parser.Query, catalog: bd.types.Catalog, ctx: Ctx) -> Rel needs { std.sys.Fs } fails { bd.types.DbError } {
-    let env: Vec<CteBinding> = ctx.env.clone()
-    for i in 0..q.ctes.len() {
-        let cv = q.ctes.get_view(i)
+    let env = bind_ctes(q.ctes.clone(), q.recursive, catalog, ctx.env.clone(), ctx)?
+    let lctx = Ctx { env: env, active: ctx.active.clone(), outer: ctx.outer.clone(), corr_blocked: ctx.corr_blocked, flag_cols: 0 }
+    bind_query_body(q, catalog, lctx)?
+}
+
+priv fn bind_ctes(ctes: Vec<bd.parser.Cte>, recursive_allowed: bool, catalog: bd.types.Catalog, env_in: Vec<CteBinding>, ctx: Ctx) -> Vec<CteBinding> needs { std.sys.Fs } fails { bd.types.DbError } {
+    let env: Vec<CteBinding> = env_in.clone()
+    for i in 0..ctes.len() {
+        let cv = ctes.get_view(i)
         if cv is .Some(ct) {
-            // e.g. hand-built recursive CTE: mark this name active while binding its body
-            let act: Vec<str> = ctx.active.clone()
-            act.push(ct.name.clone())
-            let cctx = Ctx { env: env.clone(), active: act, outer: ctx.outer.clone(), corr_blocked: ctx.corr_blocked, flag_cols: 0 }
-            let bound = bind_query(ct.query, catalog, cctx)?
-            let brel = bound.clone()
-            if ct.columns.len() > 0 {
-                let bfields: Vec<bd.types.Field> = []
-                let used: Vec<str> = []
-                for ci in 0..bound.schema.fields.len() {
-                    let base = if ci < ct.columns.len() { ct.columns[ci].clone() } else { bound.schema.fields[ci].name.clone() }
-                    let cnm = base.clone()
-                    let low = lower_ascii(base.clone())
-                    let taken = false
-                    for u in used {
-                        if lower_ascii(u) == low { taken = true }
-                    }
-                    if taken {
-                        let n: u64 = 1
-                        loop {
-                            let cand = "${base}_${n}"
-                            let clow = lower_ascii(cand.clone())
-                            let clash = false
-                            for u2 in used {
-                                if lower_ascii(u2) == clow { clash = true }
-                            }
-                            if !clash {
-                                cnm = cand
-                                break
-                            }
-                            n += 1
-                        }
-                    }
-                    used.push(cnm.clone())
-                    bfields.push(bd.types.Field.new(cnm, bound.schema.fields[ci].ty.clone()))
-                }
-                brel = Rel { schema: bd.types.Schema { fields: bfields }, node: bound.node }
-            }
+            let brel = bind_one_cte(ct.clone(), recursive_allowed, catalog, env.clone(), ctx.clone())?
             env.push(CteBinding { name: ct.name.clone(), rel: brel })
         }
     }
-    let lctx = Ctx { env: env.clone(), active: ctx.active.clone(), outer: ctx.outer.clone(), corr_blocked: ctx.corr_blocked, flag_cols: 0 }
-    let rel = Rel { schema: bd.types.Schema.empty(), node: Node.Empty }
-    match q.body {
-        .Select(sel) => {
-            rel = bind_select(sel, q.order_by, catalog, lctx)?
+    env
+}
+
+priv fn rename_cte_columns(bound: Rel, columns: Vec<str>) -> Rel {
+    if columns.len() == 0 { return bound.clone() }
+    let bfields: Vec<bd.types.Field> = []
+    let used: Vec<str> = []
+    for ci in 0..bound.schema.fields.len() {
+        let base = if ci < columns.len() { columns[ci].clone() } else { bound.schema.fields[ci].name.clone() }
+        let cnm = base.clone()
+        let low = lower_ascii(base.clone())
+        let taken = false
+        for u in used {
+            if lower_ascii(u) == low { taken = true }
         }
+        if taken {
+            let n: u64 = 1
+            loop {
+                let cand = "${base}_${n}"
+                let clow = lower_ascii(cand.clone())
+                let clash = false
+                for u2 in used {
+                    if lower_ascii(u2) == clow { clash = true }
+                }
+                if !clash {
+                    cnm = cand
+                    break
+                }
+                n += 1
+            }
+        }
+        used.push(cnm.clone())
+        bfields.push(bd.types.Field.new(cnm, bound.schema.fields[ci].ty.clone()))
+    }
+    Rel { schema: bd.types.Schema { fields: bfields }, node: bound.node.clone() }
+}
+
+/// Recursive CTE column naming: positional aliases, duplicate names are a
+/// Binder error (unlike plain CTEs, which dedupe with `_1`).
+priv fn recursive_cte_schema(anchor_schema: bd.types.Schema, columns: Vec<str>, cte_name: str) -> bd.types.Schema fails { bd.types.DbError } {
+    let fields: Vec<bd.types.Field> = []
+    let used: Vec<str> = []
+    for ci in 0..anchor_schema.fields.len() {
+        let base = if ci < columns.len() { columns[ci].clone() } else { anchor_schema.fields[ci].name.clone() }
+        let low = lower_ascii(base.clone())
+        for u in used {
+            if lower_ascii(u) == low {
+                fail bd.types.DbError.new(.Binder, "table \"${cte_name}\" has duplicate column name \"${base}\"")
+            }
+        }
+        used.push(base.clone())
+        fields.push(bd.types.Field.new(base, anchor_schema.fields[ci].ty.clone()))
+    }
+    bd.types.Schema { fields: fields }
+}
+
+priv fn with_anchor_names(rel: Rel, anchor_schema: bd.types.Schema) -> Rel {
+    let fields: Vec<bd.types.Field> = []
+    for i in 0..rel.schema.fields.len() {
+        let nm = if i < anchor_schema.fields.len() { anchor_schema.fields[i].name.clone() } else { rel.schema.fields[i].name.clone() }
+        fields.push(bd.types.Field.new(nm, rel.schema.fields[i].ty.clone()))
+    }
+    Rel { schema: bd.types.Schema { fields: fields }, node: rel.node.clone() }
+}
+
+priv fn bind_one_cte(ct: bd.parser.Cte, recursive_allowed: bool, catalog: bd.types.Catalog, env_in: Vec<CteBinding>, ctx: Ctx) -> Rel needs { std.sys.Fs } fails { bd.types.DbError } {
+    let q = ct.query.clone()
+    let env = bind_ctes(q.ctes.clone(), q.recursive, catalog, env_in.clone(), ctx.clone())?
+    let act_anchor: Vec<str> = ctx.active.clone()
+    act_anchor.push(ct.name.clone())
+    let anchor_ctx = Ctx { env: env.clone(), active: act_anchor.clone(), outer: ctx.outer.clone(), corr_blocked: ctx.corr_blocked, flag_cols: 0 }
+    let body = q.body.clone()
+    match body {
+        .SetOp { op, all, by_name, left, right } => {
+            let use_rec = recursive_allowed && !by_name && (op is .Union)
+            if use_rec {
+                let anchor_raw = bind_set_expr(left.view(), catalog, anchor_ctx.clone())?
+                let anchor_schema = recursive_cte_schema(anchor_raw.schema.clone(), ct.columns.clone(), ct.name.clone())?
+                let tag = "${ct.name}\u{1f}${env.len()}"
+                let ph = Rel { schema: anchor_schema.clone(), node: Node.WorkTable { name: tag.clone() } }
+                let renv: Vec<CteBinding> = env.clone()
+                renv.push(CteBinding { name: ct.name.clone(), rel: ph })
+                let rec_ctx = Ctx { env: renv, active: act_anchor.clone(), outer: ctx.outer.clone(), corr_blocked: ctx.corr_blocked, flag_cols: 0 }
+                let right_raw = bind_set_expr(right.view(), catalog, rec_ctx.clone())?
+                if rel_has_work(right_raw.clone(), tag.clone()) {
+                    if q.order_by.len() > 0 || q.order_by_all is .Some(_) {
+                        fail bd.types.DbError.new(.Parser, "ORDER BY in a recursive query is not allowed")
+                    }
+                    if !(q.limit is .None) || q.offset is .Some(_) {
+                        fail bd.types.DbError.new(.Parser, "LIMIT or OFFSET in a recursive query is not allowed")
+                    }
+                    if anchor_raw.schema.len() != right_raw.schema.len() {
+                        fail bd.types.DbError.new(.Binder, "Set operations can only apply to expressions with the same number of result columns")
+                    }
+                    let tys: Vec<bd.types.LogicalType> = Vec.with_capacity(anchor_schema.len())
+                    for i in 0..anchor_schema.len() {
+                        tys.push(anchor_schema.fields[i].ty.clone())
+                    }
+                    let rcast = cast_project(right_raw, tys)
+                    let rrel = Rel { schema: anchor_schema.clone(), node: rcast.node }
+                    let arel = Rel { schema: anchor_schema.clone(), node: anchor_raw.node }
+                    Rel { schema: anchor_schema.clone(), node: Node.RecursiveCte { name: tag, anchor: Box.new(arel), recursive: Box.new(rrel), union_all: all } }
+                } else {
+                    if anchor_raw.schema.len() != right_raw.schema.len() {
+                        fail bd.types.DbError.new(.Binder, "Set operations can only apply to expressions with the same number of result columns")
+                    }
+                    let tys: Vec<bd.types.LogicalType> = Vec.with_capacity(anchor_schema.len())
+                    for i in 0..anchor_schema.len() {
+                        tys.push(anchor_schema.fields[i].ty.clone())
+                    }
+                    let rcast = cast_project(right_raw, tys)
+                    let rrel = Rel { schema: anchor_schema.clone(), node: rcast.node }
+                    let arel = Rel { schema: anchor_schema.clone(), node: anchor_raw.node }
+                    let comb = combine_setop(arel, rrel, op, all)?
+                    let ordered = apply_order_rel(comb, q.order_by.clone(), catalog, rec_ctx.clone())?
+                    let named = with_anchor_names(ordered, anchor_schema)
+                    bind_query_tail(named, q, catalog, rec_ctx)?
+                }
+            } else {
+                let bl = bind_set_expr(left.view(), catalog, anchor_ctx.clone())?
+                let br = bind_set_expr(right.view(), catalog, anchor_ctx.clone())?
+                let combined: Rel = if by_name {
+                    if !(op is .Union) {
+                        if op is .Except {
+                            fail bd.types.DbError.new(.Parser, "Invalid combination of EXCEPT and BY NAME")
+                        }
+                        fail bd.types.DbError.new(.Parser, "syntax error at or near \"BY\"")
+                    }
+                    combine_setop_by_name(bl, br, all)?
+                } else {
+                    combine_setop(bl, br, op, all)?
+                }
+                let ordered = apply_order_rel(combined, q.order_by.clone(), catalog, anchor_ctx.clone())?
+                let done = bind_query_tail(ordered, q, catalog, anchor_ctx)?
+                rename_cte_columns(done, ct.columns.clone())
+            }
+        }
+        _ => {
+            let bound = bind_query_body(q, catalog, anchor_ctx)?
+            rename_cte_columns(bound, ct.columns.clone())
+        }
+    }
+}
+
+priv fn bind_query_body(q: bd.parser.Query, catalog: bd.types.Catalog, ctx: Ctx) -> Rel needs { std.sys.Fs } fails { bd.types.DbError } {
+    let rel: Rel = match q.body.clone() {
+        .Select(sel) => bind_select(sel, q.order_by.clone(), catalog, ctx)?,
         .Values(rows) => {
-            let vr = bind_values(rows, catalog, lctx)?
-            rel = apply_order_rel(vr, q.order_by, catalog, lctx)?
+            let vr = bind_values(rows, catalog, ctx)?
+            apply_order_rel(vr, q.order_by.clone(), catalog, ctx)?
         }
         .Paren(q2) => {
             // inner query keeps its own ORDER BY / LIMIT; outer ones wrap on top
-            let inner = bind_query(q2, catalog, lctx)?
-            rel = apply_order_rel(inner, q.order_by, catalog, lctx)?
+            let inner = bind_query(q2, catalog, ctx)?
+            apply_order_rel(inner, q.order_by.clone(), catalog, ctx)?
         }
         .SetOp { op, all, by_name, left, right } => {
-            let l = bind_set_expr(left.view(), catalog, lctx)?
-            let r = bind_set_expr(right.view(), catalog, lctx)?
+            let l = bind_set_expr(left.view(), catalog, ctx)?
+            let r = bind_set_expr(right.view(), catalog, ctx)?
             let combined: Rel = if by_name {
                 if !(op is .Union) {
                     if op is .Except {
@@ -1743,9 +1891,14 @@ pub fn bind_query(q: bd.parser.Query, catalog: bd.types.Catalog, ctx: Ctx) -> Re
             } else {
                 combine_setop(l, r, op, all)?
             }
-            rel = apply_order_rel(combined, q.order_by, catalog, lctx)?
+            apply_order_rel(combined, q.order_by.clone(), catalog, ctx)?
         }
     }
+    bind_query_tail(rel, q, catalog, ctx)?
+}
+
+priv fn bind_query_tail(rel_in: Rel, q: bd.parser.Query, catalog: bd.types.Catalog, ctx: Ctx) -> Rel needs { std.sys.Fs } fails { bd.types.DbError } {
+    let rel = rel_in.clone()
     if q.order_by_all is .Some(_) {
         let desc_oa = false
         let nf_oa: Option<bool> = .None
@@ -1772,28 +1925,193 @@ pub fn bind_query(q: bd.parser.Query, catalog: bd.types.Catalog, ctx: Ctx) -> Re
     match q.limit {
         .None => ()
         .All => ()
-        .Limit(le) => lim = .Some(bind_limit_expr(le, catalog, lctx, "LIMIT")?),
+        .Limit(le) => lim = .Some(bind_limit_expr(le, catalog, ctx, "LIMIT")?),
         .Percent(le) => {
             pct_lim = true
-            lim = .Some(bind_limit_expr(le, catalog, lctx, "LIMIT")?)
+            lim = .Some(bind_limit_expr(le, catalog, ctx, "LIMIT")?)
         }
         .Fetch { count, with_ties } => {
             if with_ties { fail bd.types.DbError.new(.NotImplemented, "FETCH FIRST ... WITH TIES is not implemented yet") }
             match count {
-                .Some(c) => { lim = .Some(bind_limit_expr(c, catalog, lctx, "LIMIT")?) }
+                .Some(c) => { lim = .Some(bind_limit_expr(c, catalog, ctx, "LIMIT")?) }
                 .None => { lim = .Some(bd.plan.Expr { kind: .Literal(bd.types.Value.Int(1)), ty: .Integer }) }
             }
         }
     }
     let off: Option<bd.plan.Expr> = .None
     if q.offset is .Some(oe) {
-        off = .Some(bind_limit_expr(oe, catalog, lctx, "OFFSET")?)
+        off = .Some(bind_limit_expr(oe, catalog, ctx, "OFFSET")?)
     }
     if lim.is_some() || off.is_some() {
         let schema = rel.schema.clone()
         return Rel { schema: schema, node: Node.Limit { input: Box.new(rel), limit: lim, offset: off, percent: pct_lim } }
     }
     rel
+}
+
+// ---------------------------------------------------------------------------
+// Recursive CTE helpers: detect WorkTable leaves inside a bound recursive side.
+
+priv fn any_expr_has_work(es: Vec<bd.plan.Expr>, tag: str) -> bool {
+    for e in es {
+        if expr_has_work(e, tag.clone()) { return true }
+    }
+    false
+}
+
+priv fn frame_bound_has_work(b: bd.plan.FrameBound, tag: str) -> bool {
+    match b.offset {
+        .Some(e) => expr_has_work(e, tag),
+        .None => false
+    }
+}
+
+priv fn frame_has_work(fr: bd.plan.WindowFrame, tag: str) -> bool {
+    if frame_bound_has_work(fr.start, tag.clone()) { return true }
+    frame_bound_has_work(fr.end, tag)
+}
+
+priv fn agg_has_work(ac: bd.plan.AggCall, tag: str) -> bool {
+    match ac.arg {
+        .Some(e) => if expr_has_work(e, tag.clone()) { return true },
+        .None => {}
+    }
+    match ac.arg2 {
+        .Some(e) => if expr_has_work(e, tag.clone()) { return true },
+        .None => {}
+    }
+    match ac.filter {
+        .Some(e) => if expr_has_work(e, tag.clone()) { return true },
+        .None => {}
+    }
+    for k in ac.order_by {
+        if expr_has_work(k.expr, tag.clone()) { return true }
+    }
+    false
+}
+
+priv fn expr_has_work(e: bd.plan.Expr, tag: str) -> bool {
+    match e.kind {
+        .ScalarSubquery { rel } => rel_has_work(rel.view().to_owned(), tag),
+        .InSubquery { arg, rel, .. } => {
+            if expr_has_work(arg.view().to_owned(), tag.clone()) { return true }
+            rel_has_work(rel.view().to_owned(), tag)
+        }
+        .Exists { rel, .. } => rel_has_work(rel.view().to_owned(), tag),
+        .Unary { arg, .. } => expr_has_work(arg.view().to_owned(), tag),
+        .Binary { left, right, .. } => {
+            if expr_has_work(left.view().to_owned(), tag.clone()) { return true }
+            expr_has_work(right.view().to_owned(), tag)
+        }
+        .Func { args, .. } => any_expr_has_work(args, tag),
+        .Cast { arg, .. } => expr_has_work(arg.view().to_owned(), tag),
+        .Case { whens, else_ } => {
+            for w in whens {
+                if expr_has_work(w.0, tag.clone()) { return true }
+                if expr_has_work(w.1, tag.clone()) { return true }
+            }
+            match else_ {
+                .Some(ee) => expr_has_work(ee.view().to_owned(), tag),
+                .None => false
+            }
+        }
+        .IsNull { arg, .. } => expr_has_work(arg.view().to_owned(), tag),
+        .InList { arg, list, .. } => {
+            if expr_has_work(arg.view().to_owned(), tag.clone()) { return true }
+            any_expr_has_work(list, tag)
+        }
+        .Like { arg, pattern, .. } => {
+            if expr_has_work(arg.view().to_owned(), tag.clone()) { return true }
+            expr_has_work(pattern.view().to_owned(), tag)
+        }
+        _ => false
+    }
+}
+
+priv fn rel_has_work(rel: bd.plan.Rel, tag: str) -> bool {
+    match rel.node {
+        .WorkTable { name } => name == tag,
+        .Scan { .. } => false,
+        .ScanFile { .. } => false,
+        .TableFunction { args, .. } => any_expr_has_work(args, tag),
+        .Values { rows } => {
+            for row in rows {
+                if any_expr_has_work(row, tag.clone()) { return true }
+            }
+            false
+        }
+        .Filter { input, predicate } => {
+            if expr_has_work(predicate, tag.clone()) { return true }
+            rel_has_work(input.view().to_owned(), tag)
+        }
+        .Project { input, exprs } => {
+            if any_expr_has_work(exprs, tag.clone()) { return true }
+            rel_has_work(input.view().to_owned(), tag)
+        }
+        .Unnest { input, lists } => {
+            if any_expr_has_work(lists, tag.clone()) { return true }
+            rel_has_work(input.view().to_owned(), tag)
+        }
+        .Aggregate { input, groups, aggs } => {
+            if any_expr_has_work(groups, tag.clone()) { return true }
+            for ac in aggs {
+                if agg_has_work(ac, tag.clone()) { return true }
+            }
+            rel_has_work(input.view().to_owned(), tag)
+        }
+        .Join { left, right, on, .. } => {
+            match on {
+                .Some(e) => if expr_has_work(e, tag.clone()) { return true },
+                .None => {}
+            }
+            if rel_has_work(left.view().to_owned(), tag.clone()) { return true }
+            rel_has_work(right.view().to_owned(), tag)
+        }
+        .Order { input, keys } => {
+            for k in keys {
+                if expr_has_work(k.expr, tag.clone()) { return true }
+            }
+            rel_has_work(input.view().to_owned(), tag)
+        }
+        .Limit { input, limit, offset, .. } => {
+            match limit {
+                .Some(e) => if expr_has_work(e, tag.clone()) { return true },
+                .None => {}
+            }
+            match offset {
+                .Some(e) => if expr_has_work(e, tag.clone()) { return true },
+                .None => {}
+            }
+            rel_has_work(input.view().to_owned(), tag)
+        }
+        .Distinct { input, .. } => rel_has_work(input.view().to_owned(), tag),
+        .SetOp { left, right, .. } => {
+            if rel_has_work(left.view().to_owned(), tag.clone()) { return true }
+            rel_has_work(right.view().to_owned(), tag)
+        }
+        .Window { input, funcs } => {
+            for wc in funcs {
+                if any_expr_has_work(wc.args, tag.clone()) { return true }
+                if any_expr_has_work(wc.partition_by, tag.clone()) { return true }
+                for k in wc.order_by {
+                    if expr_has_work(k.expr, tag.clone()) { return true }
+                }
+                for k in wc.arg_order_by {
+                    if expr_has_work(k.expr, tag.clone()) { return true }
+                }
+                match wc.frame {
+                    .Some(fr) => if frame_has_work(fr, tag.clone()) { return true },
+                    .None => {}
+                }
+            }
+            rel_has_work(input.view().to_owned(), tag)
+        }
+        .RecursiveCte { anchor, recursive, .. } => {
+            if rel_has_work(anchor.view().to_owned(), tag.clone()) { return true }
+            rel_has_work(recursive.view().to_owned(), tag)
+        }
+        .Empty => false
+    }
 }
 
 priv fn bind_limit_expr(e: bd.parser.Expr, catalog: bd.types.Catalog, ctx: Ctx, what: str) -> bd.plan.Expr needs { std.sys.Fs } fails { bd.types.DbError } {
@@ -3458,6 +3776,17 @@ priv fn bind_table_ref(r: bd.parser.TableRef, catalog: bd.types.Catalog, ctx: Ct
         .Table { name, alias, sample, pivot } => {
             if sample is .Some(_) { fail bd.types.DbError.new(.NotImplemented, "TABLESAMPLE / USING SAMPLE is not implemented yet") }
             if pivot is .Some(_) { fail bd.types.DbError.new(.NotImplemented, "PIVOT/UNPIVOT table refs are not implemented yet") }
+            // CTE lookup, innermost/latest first (a recursive placeholder wins
+            // over the active-name circular check).
+            for i in 0..ctx.env.len() {
+                let idx = ctx.env.len() - 1 - i
+                if ctx.env[idx].name == name {
+                    let cr = ctx.env[idx].rel.clone()
+                    let al: str = match alias { .Some(a) => a.clone(), .None => name.clone() }
+                    let sc = single_scope(al, cr.schema.clone())
+                    return FromRes { rel: cr, scope: sc }
+                }
+            }
             for a in ctx.active {
                 if a == name {
                     // an active name is a recursive CTE unless it names a view under bind
@@ -3467,18 +3796,8 @@ priv fn bind_table_ref(r: bd.parser.TableRef, catalog: bd.types.Catalog, ctx: Ct
                         .None => {}
                     }
                     if !is_view {
-                        fail bd.types.DbError.new(.NotImplemented, "recursive CTE \"${name}\" is not implemented")
+                        fail bd.types.DbError.new(.Binder, "Circular reference to CTE \"${name}\", use WITH RECURSIVE to use recursive CTEs.")
                     }
-                }
-            }
-            // CTE lookup, innermost/latest first
-            for i in 0..ctx.env.len() {
-                let idx = ctx.env.len() - 1 - i
-                if ctx.env[idx].name == name {
-                    let cr = ctx.env[idx].rel.clone()
-                    let al: str = match alias { .Some(a) => a.clone(), .None => name.clone() }
-                    let sc = single_scope(al, cr.schema.clone())
-                    return FromRes { rel: cr, scope: sc }
                 }
             }
             match catalog_lookup(catalog, name) {
