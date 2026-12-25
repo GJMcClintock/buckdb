@@ -288,7 +288,7 @@ priv fn millis_to_micros(x: i64) -> i64 fails { bd.types.DbError } {
 }
 
 /// Decode one leaf column across row groups [rg_from, rg_to) into a typed column.
-priv fn decode_column_range(fd: std.os.Fd, file_len: u64, meta: parquet.FileMetaData, ci: u64, path: str, rg_from: u64, rg_to: u64, time_units: [u16]) -> bd.types.Column needs { std.sys.Fs } fails { bd.types.DbError } {
+priv fn decode_column_range(fd: std.os.Fd, file_len: u64, meta: parquet.FileMetaData, ci: u64, path: str, rg_from: u64, rg_to: u64, time_units: [u16], mask: [u8]) -> bd.types.Column needs { std.sys.Fs } fails { bd.types.DbError } {
     let leaf = meta.leaves[ci]
     let se = meta.schema[ci + 1]
     let tu: u16 = if ci + 1 < time_units.len() { time_units[ci + 1] } else { 0 }
@@ -309,9 +309,16 @@ priv fn decode_column_range(fd: std.os.Fd, file_len: u64, meta: parquet.FileMeta
     for rg in rg_from..rg_to {
         let nr: u64 = meta.row_groups[rg].num_rows.to_u64()
         if nr > parquet.MAX_RG_ROWS { fail page_err("row group row count out of range") }
+        let add: u64 = if mask.len() > 0 {
+            let sel: u64 = 0
+            for i in 0..nr { if mask[i] == 2 { sel += 1 } }
+            sel
+        } else {
+            nr
+        }
         if cap < cap_lim {
             let room: u64 = cap_lim - cap
-            cap += if nr < room { nr } else { room }
+            cap += if add < room { add } else { room }
         }
     }
     let col = bd.types.Column.with_capacity(ty.clone(), cap)
@@ -327,7 +334,7 @@ priv fn decode_column_range(fd: std.os.Fd, file_len: u64, meta: parquet.FileMeta
         let (start, clen) = chunk_span(cm, file_len)?
         if clen == 0 { continue }
         let ch = read_at_checked(fd, start, clen, path)?
-        decode_chunk(ch.view_of(), cm.codec, nvals, pt, unsigned, max_def, flba_len, dec_bytes, uuid_col, mut col)?
+        decode_chunk(ch.view_of(), cm.codec, nvals, pt, unsigned, max_def, flba_len, dec_bytes, uuid_col, mut col, mask)?
     }
     // MILLIS timestamps and TIMETZ (stored UTC micros) need post-decode scaling.
     let tkind: u16 = tu % 4
@@ -363,7 +370,8 @@ priv fn decode_column_range(fd: std.os.Fd, file_len: u64, meta: parquet.FileMeta
 }
 
 priv fn decode_column(fd: std.os.Fd, file_len: u64, meta: parquet.FileMetaData, ci: u64, path: str, time_units: [u16]) -> bd.types.Column needs { std.sys.Fs } fails { bd.types.DbError } {
-    decode_column_range(fd, file_len, meta, ci, path, 0, meta.row_groups.len(), time_units)?
+    let nomask: Vec<u8> = Vec.new()
+    decode_column_range(fd, file_len, meta, ci, path, 0, meta.row_groups.len(), time_units, nomask.view_of())?
 }
 
 /// Big-endian two's-complement bytes (1..8) to a signed i64.
@@ -422,6 +430,7 @@ priv fn decode_chunk(
     dec_bytes: bool,
     uuid_col: bool,
     mut col: bd.types.Column,
+    mask: [u8],
 ) -> u64 fails { bd.types.DbError } {
     let dict = new_dict()
     let pos: u64 = 0
@@ -458,7 +467,7 @@ priv fn decode_chunk(
             }
             if pv > parquet.MAX_PAGE_VALUES { fail page_err("page num_values out of range") }
             if pv > nvals - got { fail page_err("page num_values exceeds remaining chunk values") }
-            let pn = decode_data_page(hdr, body, codec, pt, unsigned, max_def, dict, flba_len, dec_bytes, uuid_col, mut col)?
+            let pn = decode_data_page(hdr, body, codec, pt, unsigned, max_def, dict, flba_len, dec_bytes, uuid_col, mut col, mask, got)?
             if pn > std.u64.MAX - got { fail page_err("page value count overflow") }
             got += pn
         }
@@ -583,7 +592,8 @@ pub fn ParquetSource.read_group(p: ParquetSource, rg: u64, want: [bool]) -> (Vec
         if projected && !want[ci] {
             cols.push(bd.types.Column.new(p.schema.fields[ci].ty.clone()))
         } else {
-            let col = decode_column_range(fd, p.file_len, p.meta, ci, p.path, rg, rg + 1, p.time_units.view_of())?
+            let nomask: Vec<u8> = Vec.new()
+            let col = decode_column_range(fd, p.file_len, p.meta, ci, p.path, rg, rg + 1, p.time_units.view_of(), nomask.view_of())?
             if col.len() != nrows {
                 fail page_err("column '${p.meta.leaves[ci].name}' decoded ${col.len()} values, expected ${nrows}")
             }
@@ -591,6 +601,20 @@ pub fn ParquetSource.read_group(p: ParquetSource, rg: u64, want: [bool]) -> (Vec
         }
     }
     (cols, nrows)
+}
+
+/// Decode one column of one row group, keeping only rows whose mask code is 2.
+pub fn ParquetSource.read_col_masked(p: ParquetSource, rg: u64, ci: u64, mask: [u8], sel: u64) -> bd.types.Column needs { std.sys.Fs } fails { bd.types.DbError } {
+    let fd = open_input(p.path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if ci >= p.meta.leaves.len() { fail page_err("column index out of range") }
+    let nrows: u64 = p.meta.row_groups[rg].num_rows.to_u64()
+    if mask.len() != nrows { fail page_err("row mask length mismatch") }
+    let col = decode_column_range(fd, p.file_len, p.meta, ci, p.path, rg, rg + 1, p.time_units.view_of(), mask)?
+    if col.len() != sel {
+        fail page_err("column '${p.meta.leaves[ci].name}' decoded ${col.len()} values, expected ${sel}")
+    }
+    col
 }
 
 priv fn parquet_schema_impl(path: str) -> bd.types.Schema needs { std.sys.Fs } fails { bd.types.DbError } {

@@ -80,15 +80,38 @@ priv fn decode_rle(src: [u8], bit_width: u64, count: u64) -> Vec<u32> fails { bd
             let nbits: u64 = groups * bit_width
             let n: u64 = groups * 8
             let take: u64 = if n < count - done { n } else { count - done }
+            if bit_width == 1 || bit_width == 2 || bit_width == 4 || bit_width == 8 {
+                let per_byte: u64 = 8 / bit_width
+                let bi: u64 = 0
+                let left: u64 = take
+                while left > 0 {
+                    let bu: u64 = src[pos + bi].to_u64()
+                    bi += 1
+                    let m: u64 = if left < per_byte { left } else { per_byte }
+                    for j in 0..m {
+                        out.push(((bu >> (j * bit_width)) & mask).to_u32())
+                    }
+                    left -= m
+                }
+                pos += nbits
+                done += take
+                continue
+            }
             let end: u64 = pos + nbits
             let p: u64 = pos
             let buf: u64 = 0
             let avail: u64 = 0
             for _ in 0..take {
                 while avail < bit_width && p < end {
-                    buf |= src[p].to_u64() << avail
-                    p += 1
-                    avail += 8
+                    if avail == 0 && p + 8 <= end {
+                        buf = std.bytes.load_u64_le(src, p)
+                        p += 8
+                        avail = 64
+                    } else {
+                        buf |= src[p].to_u64() << avail
+                        p += 1
+                        avail += 8
+                    }
                 }
                 out.push((buf & mask).to_u32())
                 buf >>= bit_width
@@ -639,6 +662,8 @@ priv fn decode_data_page(
     dec_bytes: bool,
     uuid_col: bool,
     mut col: bd.types.Column,
+    mask: [u8],
+    row_base: u64,
 ) -> u64 fails { bd.types.DbError } {
     if hdr.ptype == 3 {
         let h2: PageV2 = match hdr.v2 {
@@ -675,9 +700,9 @@ priv fn decode_data_page(
         let nn: u64 = if max_def > 0 { h2.nv - h2.num_nulls } else { h2.nv }
         if h2.is_compressed && codec != parquet.CompressionCodec.Uncompressed {
             let raw: Vec<u8> = decompress_page(codec, vcomp, hdr.uncomp - h2.def_len)?
-            append_page_values(raw.view_of(), h2.enc, pt, unsigned, nn, dict, flba_len, dmask, defs.view_of(), h2.nv, dec_bytes, uuid_col, mut col)?
+            append_page_values(raw.view_of(), h2.enc, pt, unsigned, nn, dict, flba_len, dmask, defs.view_of(), h2.nv, dec_bytes, uuid_col, mut col, mask, row_base)?
         } else {
-            append_page_values(vcomp, h2.enc, pt, unsigned, nn, dict, flba_len, dmask, defs.view_of(), h2.nv, dec_bytes, uuid_col, mut col)?
+            append_page_values(vcomp, h2.enc, pt, unsigned, nn, dict, flba_len, dmask, defs.view_of(), h2.nv, dec_bytes, uuid_col, mut col, mask, row_base)?
         }
         return h2.nv
     }
@@ -722,14 +747,268 @@ priv fn decode_data_page(
         } else {
             h1.nv
         }
-        append_page_values(r[voff..r.len()], h1.enc, pt, unsigned, nn, dict, flba_len, dmask, defs.view_of(), h1.nv, dec_bytes, uuid_col, mut col)?
+        append_page_values(r[voff..r.len()], h1.enc, pt, unsigned, nn, dict, flba_len, dmask, defs.view_of(), h1.nv, dec_bytes, uuid_col, mut col, mask, row_base)?
         return h1.nv
     }
     fail page_err("unexpected page type ${hdr.ptype}")
 }
 
 /// Append a page's values (in row order, interleaving def-level nulls) to `col`.
+/// A non-empty `mask` selects only rows whose mask code is 2 (filter pushdown).
 priv fn append_page_values(
+    raw_vals: [u8],
+    enc: i64,
+    pt: parquet.PhysicalType,
+    unsigned: bool,
+    count: u64,
+    dict: PDict,
+    flba_len: u64,
+    max_def: u64,
+    defs: [u32],
+    nv: u64,
+    dec_bytes: bool,
+    uuid_col: bool,
+    mut col: bd.types.Column,
+    mask: [u8],
+    row_base: u64,
+) -> () fails { bd.types.DbError } {
+    if mask.len() == 0 {
+        append_page_values_full(raw_vals, enc, pt, unsigned, count, dict, flba_len, max_def, defs, nv, dec_bytes, uuid_col, mut col)?
+        return
+    }
+    if count == 0 {
+        for i in 0..nv {
+            if mask[row_base + i] == 2 { col.push_null() }
+        }
+        return
+    }
+    if raw_vals.is_empty() {
+        fail page_err("empty value stream")
+    }
+    if max_def == 0 && count == nv {
+        if enc == 2 || enc == 8 {
+            if dict.kind == 5 {
+                decode_dict_text_masked_into(raw_vals, count, dict, mask, row_base, mut col)?
+                return
+            }
+            if dict.kind >= 1 && dict.kind <= 4 {
+                decode_dict_masked_into(raw_vals, count, dict, mask, row_base, mut col)?
+                return
+            }
+        }
+        if enc == 0 {
+            if pt == parquet.PhysicalType.Boolean || pt == parquet.PhysicalType.Int32 || pt == parquet.PhysicalType.Int64 || pt == parquet.PhysicalType.Float || pt == parquet.PhysicalType.Double {
+                decode_plain_masked_into(raw_vals, pt, unsigned, count, mask, row_base, mut col)?
+                return
+            }
+        }
+    }
+    let tmp = bd.types.Column.new(col.ty())
+    append_page_values_full(raw_vals, enc, pt, unsigned, count, dict, flba_len, max_def, defs, nv, dec_bytes, uuid_col, mut tmp)?
+    copy_masked_rows(mut col, tmp, mask, row_base)?
+}
+
+/// Copy the rows of `src` selected by `mask` (code 2) including nulls.
+priv fn copy_masked_rows(mut col: bd.types.Column, src: bd.types.Column, mask: [u8], row_base: u64) -> () fails { bd.types.DbError } {
+    let nv = src.len()
+    for i in 0..nv {
+        if mask[row_base + i] == 2 {
+            if src.is_valid(i) {
+                col.push_value(src.get(i))?
+            } else {
+                col.push_null()
+            }
+        }
+    }
+}
+
+/// All-valid PLAIN page decoded straight to selected rows of typed column.
+priv fn decode_plain_masked_into(raw: [u8], pt: parquet.PhysicalType, unsigned: bool, count: u64, mask: [u8], row_base: u64, mut col: bd.types.Column) -> () fails { bd.types.DbError } {
+    if pt == parquet.PhysicalType.Boolean {
+        if count / 8 + (if count % 8 == 0 { 0 } else { 1 }) > raw.len() { fail page_err("truncated boolean page") }
+        for i in 0..count {
+            if mask[row_base + i] == 2 {
+                let bit: u64 = (raw[i / 8].to_u64() >> (i % 8)) & 1
+                col.push_bool(bit == 1)
+            }
+        }
+        return
+    }
+    if pt == parquet.PhysicalType.Int32 {
+        if count > raw.len() / 4 { fail page_err("truncated int32 page") }
+        for i in 0..count {
+            if mask[row_base + i] == 2 {
+                if unsigned { col.push_uint(std.bytes.load_u32_le(raw, i * 4).to_u64()) }
+                else { col.push_int(std.bytes.load_i32_le(raw, i * 4).to_i64()) }
+            }
+        }
+        return
+    }
+    if pt == parquet.PhysicalType.Int64 {
+        if count > raw.len() / 8 { fail page_err("truncated int64 page") }
+        for i in 0..count {
+            if mask[row_base + i] == 2 {
+                if unsigned { col.push_uint(std.bytes.load_u64_le(raw, i * 8)) }
+                else { col.push_int(std.bytes.load_i64_le(raw, i * 8)) }
+            }
+        }
+        return
+    }
+    if pt == parquet.PhysicalType.Float {
+        if count > raw.len() / 4 { fail page_err("truncated float page") }
+        for i in 0..count {
+            if mask[row_base + i] == 2 {
+                let f: f32 = std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4))
+                col.push_double(f.to_f64())
+            }
+        }
+        return
+    }
+    if count > raw.len() / 8 { fail page_err("truncated double page") }
+    for i in 0..count {
+        if mask[row_base + i] == 2 {
+            col.push_double(std.f64.from_bits(std.bytes.load_u64_le(raw, i * 8)))
+        }
+    }
+}
+
+/// All-valid dictionary page for numeric/bool dictionaries, selected rows only.
+priv fn decode_dict_masked_into(raw_vals: [u8], count: u64, dict: PDict, mask: [u8], row_base: u64, mut col: bd.types.Column) -> () fails { bd.types.DbError } {
+    if raw_vals.len() < 1 { fail page_err("empty dictionary code stream") }
+    let bw: u64 = raw_vals[0].to_u64()
+    let codes = decode_rle(raw_vals[1..raw_vals.len()], bw, count)?
+    if dict.kind == 1 {
+        for i in 0..count {
+            let code: u64 = codes[i].to_u64()
+            if code >= dict.bools.len() { fail page_err("dictionary code out of range") }
+            if mask[row_base + i] == 2 { col.push_bool(dict.bools[code]) }
+        }
+    } else if dict.kind == 2 {
+        for i in 0..count {
+            let code: u64 = codes[i].to_u64()
+            if code >= dict.ints.len() { fail page_err("dictionary code out of range") }
+            if mask[row_base + i] == 2 { col.push_int(dict.ints[code]) }
+        }
+    } else if dict.kind == 3 {
+        for i in 0..count {
+            let code: u64 = codes[i].to_u64()
+            if code >= dict.uints.len() { fail page_err("dictionary code out of range") }
+            if mask[row_base + i] == 2 { col.push_uint(dict.uints[code]) }
+        }
+    } else {
+        for i in 0..count {
+            let code: u64 = codes[i].to_u64()
+            if code >= dict.floats.len() { fail page_err("dictionary code out of range") }
+            if mask[row_base + i] == 2 { col.push_double(dict.floats[code]) }
+        }
+    }
+}
+
+/// All-valid text dictionary page, fused RLE stream that clones only selected rows' text.
+priv fn decode_dict_text_masked_into(raw_vals: [u8], count: u64, dict: PDict, mask: [u8], row_base: u64, mut col: bd.types.Column) -> () fails { bd.types.DbError } {
+    if raw_vals.len() < 1 { fail page_err("empty dictionary code stream") }
+    let ntext = dict.texts.len()
+    let bit_width: u64 = raw_vals[0].to_u64()
+    if bit_width > 32 { fail page_err("unsupported RLE bit width $bit_width") }
+    if bit_width == 0 {
+        if ntext == 0 && count > 0 { fail page_err("dictionary code out of range") }
+        if count > 0 {
+            let t = dict.texts[0].clone()
+            for i in 0..count {
+                if mask[row_base + i] == 2 { col.push_text(t.clone()) }
+            }
+        }
+        return
+    }
+    let src: [u8] = raw_vals[1..raw_vals.len()]
+    let mask_bits: u64 = (1u64 << bit_width) - 1
+    let byte_w: u64 = (bit_width + 7) / 8
+    let pos: u64 = 0
+    let done: u64 = 0
+    while done < count {
+        let (hdr, p2) = read_uleb128(src, pos)?
+        pos = p2
+        if (hdr & 1) == 0 {
+            let run: u64 = hdr >> 1
+            if byte_w > src.len() - pos { fail page_err("truncated RLE run value") }
+            let code: u64 = read_le_val(src, pos, byte_w) & mask_bits
+            pos += byte_w
+            if code >= ntext { fail page_err("dictionary code out of range") }
+            let take: u64 = if run < count - done { run } else { count - done }
+            for j in 0..take {
+                if mask[row_base + done + j] == 2 { col.push_text(dict.texts[code].clone()) }
+            }
+            done += take
+        } else {
+            let groups: u64 = hdr >> 1
+            if groups > (src.len() - pos) / bit_width { fail page_err("truncated bit-packed run") }
+            let nbits: u64 = groups * bit_width
+            let n: u64 = groups * 8
+            let take: u64 = if n < count - done { n } else { count - done }
+            if bit_width == 1 || bit_width == 2 {
+                let per_byte: u64 = if bit_width == 1 { 8 } else { 4 }
+                let all_codes = ntext >= (if bit_width == 1 { 2 } else { 4 })
+                let bi: u64 = 0
+                let left: u64 = take
+                while left > 0 {
+                    let bu: u64 = src[pos + bi].to_u64()
+                    bi += 1
+                    let m: u64 = if left < per_byte { left } else { per_byte }
+                    let ri: u64 = row_base + done + (take - left)
+                    if bit_width == 1 && all_codes {
+                        for j in 0..m {
+                            if mask[ri + j] == 2 {
+                                let code: u64 = (bu >> j) & 1
+                                col.push_text(dict.texts[code].clone())
+                            }
+                        }
+                    } else {
+                        for j in 0..m {
+                            let code: u64 = if bit_width == 1 { (bu >> j) & 1 } else { (bu >> (j * 2)) & 3 }
+                            if code >= ntext { fail page_err("dictionary code out of range") }
+                            if mask[ri + j] == 2 {
+                                col.push_text(dict.texts[code].clone())
+                            }
+                        }
+                    }
+                    left -= m
+                }
+                pos += nbits
+                done += take
+                continue
+            }
+            let end: u64 = pos + nbits
+            let p: u64 = pos
+            let buf: u64 = 0
+            let avail: u64 = 0
+            for j in 0..take {
+                while avail < bit_width && p < end {
+                    if avail == 0 && p + 8 <= end {
+                        buf = std.bytes.load_u64_le(src, p)
+                        p += 8
+                        avail = 64
+                    } else {
+                        buf |= src[p].to_u64() << avail
+                        p += 1
+                        avail += 8
+                    }
+                }
+                let code: u64 = buf & mask_bits
+                buf >>= bit_width
+                avail -= bit_width
+                if code >= ntext { fail page_err("dictionary code out of range") }
+                if mask[row_base + done + j] == 2 {
+                    col.push_text(dict.texts[code].clone())
+                }
+            }
+            pos += nbits
+            done += take
+        }
+    }
+}
+
+/// Full page decode without row selection.
+priv fn append_page_values_full(
     raw_vals: [u8],
     enc: i64,
     pt: parquet.PhysicalType,
@@ -1105,22 +1384,34 @@ priv fn decode_dict_into(
                 col.push_prevalid_bool(dict.bools[code])
             }
         } else if dict.kind == 2 {
+            let n = dict.ints.len()
+            let is_dec = col.ty.is_decimal()
+            let (w, s): (u8, u8) = match col.ty {
+                .Decimal { width, scale } => (width, scale),
+                _ => (18u8, 3u8)
+            }
             for i in 0..nv {
                 let code: u64 = codes[i].to_u64()
-                if code >= dict.ints.len() { fail page_err("dictionary code out of range") }
-                col.push_prevalid_int(dict.ints[code])
+                if code >= n { fail page_err("dictionary code out of range") }
+                if is_dec {
+                    col.vals.push(.Decimal(bd.types.Decimal128 { value: bd.types.I128.from_i64(dict.ints[code]), width: w, scale: s }))
+                } else {
+                    col.ints.push(dict.ints[code])
+                }
             }
         } else if dict.kind == 3 {
+            let n = dict.uints.len()
             for i in 0..nv {
                 let code: u64 = codes[i].to_u64()
-                if code >= dict.uints.len() { fail page_err("dictionary code out of range") }
-                col.push_prevalid_uint(dict.uints[code])
+                if code >= n { fail page_err("dictionary code out of range") }
+                col.uints.push(dict.uints[code])
             }
         } else {
+            let n = dict.floats.len()
             for i in 0..nv {
                 let code: u64 = codes[i].to_u64()
-                if code >= dict.floats.len() { fail page_err("dictionary code out of range") }
-                col.push_prevalid_double(dict.floats[code])
+                if code >= n { fail page_err("dictionary code out of range") }
+                col.doubles.push(dict.floats[code])
             }
         }
         col.finish_prevalid_rows(nv)
