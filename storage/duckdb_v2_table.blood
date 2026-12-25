@@ -1,0 +1,1817 @@
+/// DuckDB v2 (storage version 69) table-data reader (P5 S3):
+/// table statistics, row groups, per-column metadata blocks, PCD/DataPointers,
+/// delete masks, and scalar segment decode (Uncompressed/Constant/RLE/DICT_FSST mode 0).
+namespace bd.storage
+
+priv const S3_BLOCK_START: u64 = 12288
+priv const S3_BLOCK_HEADER: u64 = 8
+priv const S3_BLOCK_MASK: u64 = 72057594037927935
+priv const S3_U64_MAX: u64 = 18446744073709551615
+priv const S3_HIGH_BIT: u64 = 9223372036854775808
+priv const S3_MAX_RG_ROWS: u64 = 122880
+priv const S3_VECTOR_SIZE: u64 = 2048
+
+priv fn s3_err(msg: str) -> bd.types.DbError {
+    bd.types.DbError.new(.Conversion, "DuckDB v2 table: $msg")
+}
+
+priv fn s3_unimpl(msg: str) -> bd.types.DbError {
+    bd.types.DbError.new(.NotImplemented, "DuckDB v2 table: $msg")
+}
+
+priv fn s3_comp_name(id: u64) -> str {
+    match id {
+        0 => "AUTO"
+        1 => "UNCOMPRESSED"
+        2 => "CONSTANT"
+        3 => "RLE"
+        4 => "DICTIONARY"
+        5 => "PFOR_DELTA"
+        6 => "BITPACKING"
+        7 => "FSST"
+        8 => "CHIMP"
+        9 => "PATAS"
+        10 => "ALP"
+        11 => "ALPRD"
+        12 => "ZSTD"
+        13 => "ROARING"
+        14 => "EMPTY_VALIDITY"
+        15 => "DICT_FSST"
+        _ => "COMPRESSION_$id"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public model.
+
+pub enum Dck2StatVal {
+    Bool(bool)
+    Int(i64)
+    UInt(u64)
+    Double(f64)
+    Huge { hi: i64, lo: u64 }
+    Text(str)
+    Bytes(Vec<u8>)
+}
+
+pub struct Dck2Stats {
+    pub has_null: bool
+    pub has_no_null: bool
+    pub distinct_count: u64
+    pub min: Option<Dck2StatVal>
+    pub max: Option<Dck2StatVal>
+    pub has_unicode: bool
+    pub has_max_string_length: bool
+    pub max_string_length: u64
+    pub has_total_string_length: bool
+    pub total_string_length: u64
+    pub has_string_min_max: bool
+    pub min_string_len: u64
+    pub max_string_len: u64
+    pub packed_field: u64
+    pub legacy_string_stats: bool
+}
+
+priv fn s3_stats_new() -> Dck2Stats {
+    let mn: Option<Dck2StatVal> = .None
+    let mx: Option<Dck2StatVal> = .None
+    Dck2Stats {
+        has_null: false
+        has_no_null: false
+        distinct_count: 0
+        min: mn
+        max: mx
+        has_unicode: true
+        has_max_string_length: false
+        max_string_length: 0
+        has_total_string_length: false
+        total_string_length: 0
+        has_string_min_max: false
+        min_string_len: 0
+        max_string_len: 0
+        packed_field: 0
+        legacy_string_stats: false
+    }
+}
+
+pub struct Dck2ColumnStats {
+    pub stats: Dck2Stats
+    pub has_distinct: bool
+    pub distinct_sample_count: u64
+    pub distinct_total_count: u64
+    pub has_hll: bool
+    pub hll_type: u64
+    pub hll_bytes_len: u64
+}
+
+pub struct Dck2TableMeta {
+    pub columns: Vec<Dck2ColumnStats>
+    pub has_table_sample: bool
+    pub sample_type: u64
+    pub sample_count: u64
+    pub row_groups: Vec<Dck2RowGroupMeta>
+}
+
+pub struct Dck2DataPtr {
+    pub row_start: u64
+    pub tuple_count: u64
+    pub block_id: i64
+    pub offset: u64
+    pub compression: u64
+    pub stats: Dck2Stats
+    pub has_byte_size: bool
+    pub byte_size: u64
+}
+
+pub struct Dck2Pcd {
+    pub main: Vec<Dck2DataPtr>
+    pub validity: Vec<Dck2DataPtr>
+    pub has_validity: bool
+}
+
+pub struct Dck2RowGroupMeta {
+    pub row_start: u64
+    pub tuple_count: u64
+    pub data_pointers: Vec<Dck2MetaPtr>
+    pub delete_pointers: Vec<Dck2MetaPtr>
+    pub has_metadata_blocks: bool
+    pub extra_metadata_blocks: Vec<u64>
+    pub has_per_column_metadata_blocks: bool
+    pub per_column_metadata_blocks: Vec<u64>
+}
+
+// ---------------------------------------------------------------------------
+// Stream/blob helpers.
+
+priv fn s3_need(buf: [u8], c: Dck2Cur, n: u64) fails { bd.types.DbError } {
+    if c.p > buf.len() || n > buf.len() - c.p {
+        fail s3_err("truncated table metadata (need $n bytes at ${c.p}, have ${buf.len()})")
+    }
+}
+
+priv fn s3_blob(buf: [u8], mut c: Dck2Cur) -> Vec<u8> fails { bd.types.DbError } {
+    let n: u64 = dck2_var(buf, mut c)?
+    s3_need(buf, c, n)?
+    let start: u64 = c.p
+    c.p += n
+    let chunk: [u8] = buf[start..start + n]
+    let out: Vec<u8> = Vec.new()
+    out.push_bytes(chunk)
+    out
+}
+
+priv fn s3_list_precheck(buf: [u8], c: Dck2Cur, n: u64) fails { bd.types.DbError } {
+    if c.p > buf.len() || n > buf.len() - c.p {
+        fail s3_err("truncated table metadata list (count $n at ${c.p})")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Geometry / metadata slots (mirrors S1 checks for independent public use).
+
+priv fn s3_check_geom(data: [u8], f: Dck2File) -> u64 fails { bd.types.DbError } {
+    if data.len() < S3_BLOCK_START {
+        fail s3_err("file too small to be a DuckDB database (${data.len()} bytes)")
+    }
+    let alloc: u64 = f.db.alloc
+    if alloc < 16384 || alloc > 262144 {
+        fail s3_err("invalid block_alloc_size $alloc (must be in [16384, 262144])")
+    }
+    if (alloc & (alloc - 1)) != 0 {
+        fail s3_err("invalid block_alloc_size $alloc (must be a power of two)")
+    }
+    if f.db.vector_size != 2048 {
+        fail s3_err("unsupported vector_size ${f.db.vector_size} (expected 2048)")
+    }
+    let mslot: u64 = (((alloc - S3_BLOCK_HEADER) / 64) / 8) * 8
+    if mslot <= S3_BLOCK_HEADER || mslot > alloc {
+        fail s3_err("invalid metadata block size $mslot")
+    }
+    if f.metadata_block_size != mslot {
+        fail s3_err("invalid metadata block size ${f.metadata_block_size} (expected $mslot)")
+    }
+    let have: u64 = data.len() - S3_BLOCK_START
+    let max_blocks: u64 = have / alloc
+    if f.db.block_count > max_blocks {
+        fail s3_err("file truncated: block_count ${f.db.block_count} needs more than $max_blocks available blocks")
+    }
+    max_blocks
+}
+
+priv fn s3_node_span(data: [u8], f: Dck2File, block_id: u64, slot: u64, offset: u64) -> (u64, u64) fails { bd.types.DbError } {
+    let max_blocks: u64 = s3_check_geom(data, f)?
+    if slot >= 64 {
+        fail s3_err("invalid metadata slot $slot")
+    }
+    if block_id >= f.db.block_count || block_id >= max_blocks {
+        fail s3_err("metadata block $block_id out of range")
+    }
+    let _ = dck2_verify_block_checksum(data, f, block_id)?
+    let bstart: u64 = S3_BLOCK_START + block_id * f.db.alloc + S3_BLOCK_HEADER
+    let bend: u64 = S3_BLOCK_START + block_id * f.db.alloc + f.db.alloc
+    let mslot: u64 = f.metadata_block_size
+    let slots_fit: u64 = (bend - bstart) / mslot
+    if slot >= slots_fit {
+        fail s3_err("metadata slot $slot out of block bounds")
+    }
+    let slot_base: u64 = bstart + slot * mslot
+    if offset > mslot {
+        fail s3_err("metadata offset $offset out of slot")
+    }
+    (slot_base, mslot)
+}
+
+/// One metadata slot (data from max(offset, 8) to slot end), no chain following.
+priv fn s3_read_slot(data: [u8], f: Dck2File, bp: u64, offset: u64) -> Vec<u8> fails { bd.types.DbError } {
+    let block: u64 = bp & S3_BLOCK_MASK
+    let slot: u64 = (bp >> 56) & 255
+    let off: u64 = if offset < S3_BLOCK_HEADER { S3_BLOCK_HEADER } else { offset }
+    let (slot_base, mslot) = s3_node_span(data, f, block, slot, off)?
+    let out: Vec<u8> = Vec.new()
+    if off < mslot {
+        let chunk: [u8] = data[slot_base + off..slot_base + mslot]
+        out.push_bytes(chunk)
+    }
+    out
+}
+
+/// Logical metadata stream from the first pointer plus the chain's continuation
+/// slot packed pointers (used to validate delete_pointers).
+priv fn s3_meta_stream_slots(data: [u8], f: Dck2File, bp: u64, offset: u64) -> (Vec<u8>, Vec<u64>) fails { bd.types.DbError } {
+    let max_blocks: u64 = s3_check_geom(data, f)?
+    let out: Vec<u8> = Vec.new()
+    let cont: Vec<u64> = Vec.new()
+    let block0: u64 = bp & S3_BLOCK_MASK
+    let slot0: u64 = (bp >> 56) & 255
+    let off0: u64 = if offset < S3_BLOCK_HEADER { S3_BLOCK_HEADER } else { offset }
+    if slot0 >= 64 {
+        fail s3_err("invalid metadata slot $slot0")
+    }
+    if off0 > f.metadata_block_size {
+        fail s3_err("metadata offset $offset out of slot")
+    }
+    let mslot: u64 = f.metadata_block_size
+    let slots_per_block: u64 = (f.db.alloc - S3_BLOCK_HEADER) / mslot
+    let max_hops: u64 = std.u64.saturating_add(std.u64.saturating_mul(max_blocks, slots_per_block), 1)
+    let hops: u64 = 0
+    let block: u64 = block0
+    let slot: u64 = slot0
+    let off: u64 = off0
+    loop {
+        if hops >= max_hops {
+            fail s3_err("metadata slot chain cycle or exceeds block count")
+        }
+        hops += 1
+        let o: u64 = if off < S3_BLOCK_HEADER { S3_BLOCK_HEADER } else { off }
+        let (slot_base, ms) = s3_node_span(data, f, block, slot, o)?
+        if o < ms {
+            let chunk: [u8] = data[slot_base + o..slot_base + ms]
+            out.push_bytes(chunk)
+        }
+        let nxt: u64 = std.bytes.load_u64_le(data, slot_base)
+        if nxt == S3_U64_MAX {
+            return (out, cont)
+        }
+        block = nxt & S3_BLOCK_MASK
+        slot = (nxt >> 56) & 255
+        off = S3_BLOCK_HEADER
+        cont.push(nxt)
+    }
+    (out, cont)
+}
+
+// ---------------------------------------------------------------------------
+// Statistics parsing (TableStatistics / ColumnStatistics / BaseStatistics).
+
+priv fn s3_stat_bytes(bytes: [u8], ty: bd.types.LogicalType) -> Dck2StatVal fails { bd.types.DbError } {
+    if ty is .Blob {
+        let out: Vec<u8> = Vec.new()
+        out.push_bytes(bytes)
+        return Dck2StatVal.Bytes(move out)
+    }
+    if !std.bytes.is_valid_utf8(bytes) {
+        fail s3_err("invalid UTF-8 in string statistics")
+    }
+    Dck2StatVal.Text(std.text.from_utf8_lossy(bytes))
+}
+
+priv fn s3_stat_scalar(buf: [u8], mut c: Dck2Cur, ty: bd.types.LogicalType) -> Dck2StatVal fails { bd.types.DbError } {
+    match ty {
+        .Boolean => Dck2StatVal.Bool(dck2_u8(buf, mut c)? != 0),
+        .TinyInt | .SmallInt | .Integer | .BigInt | .Date | .Time | .TimeNs | .TimeTz
+        | .Timestamp | .TimestampS | .TimestampMs | .TimestampNs | .TimestampTz | .TimestampTzNs => {
+            Dck2StatVal.Int(dck2_svar(buf, mut c)?)
+        }
+        .Decimal { width, .. } => {
+            if width <= 18 {
+                Dck2StatVal.Int(dck2_svar(buf, mut c)?)
+            } else {
+                let hi: i64 = dck2_svar(buf, mut c)?
+                let lo: u64 = dck2_var(buf, mut c)?
+                Dck2StatVal.Huge { hi: hi, lo: lo }
+            }
+        }
+        .UTinyInt | .USmallInt | .UInteger | .UBigInt | .Enum { .. } => {
+            Dck2StatVal.UInt(dck2_var(buf, mut c)?)
+        }
+        .Float => {
+            s3_need(buf, c, 4)?
+            let bits: u32 = std.bytes.load_u32_le(buf, c.p)
+            c.p += 4
+            let v: f32 = std.f32.from_bits(bits)
+            Dck2StatVal.Double(v.to_f64())
+        }
+        .Double => {
+            s3_need(buf, c, 8)?
+            let bits: u64 = std.bytes.load_u64_le(buf, c.p)
+            c.p += 8
+            Dck2StatVal.Double(std.f64.from_bits(bits))
+        }
+        _ => fail s3_unimpl("statistics value for type ${ty.name()} is not supported")
+    }
+}
+
+priv fn s3_parse_numeric_obj(buf: [u8], mut c: Dck2Cur, ty: bd.types.LogicalType) -> Option<Dck2StatVal> fails { bd.types.DbError } {
+    let has_value: bool = false
+    let val: Option<Dck2StatVal> = .None
+    loop {
+        let f: u64 = dck2_u16(buf, mut c)?
+        if f == 65535 {
+            if has_value { return val }
+            return .None
+        }
+        if f == 100 {
+            has_value = dck2_u8(buf, mut c)? != 0
+        } else if f == 101 {
+            val = .Some(s3_stat_scalar(buf, mut c, ty.clone())?)
+        } else {
+            fail s3_unimpl("NumericStatsValue: field $f is not supported")
+        }
+    }
+    .None
+}
+
+priv fn s3_parse_string_stats(buf: [u8], mut c: Dck2Cur, ty: bd.types.LogicalType, mut out: Dck2Stats) fails { bd.types.DbError } {
+    let has_uname: bool = true
+    let has_legacy_min: bool = false
+    let has_legacy_max: bool = false
+    let legacy_min: Vec<u8> = Vec.new()
+    let legacy_max: Vec<u8> = Vec.new()
+    let has_legacy_unicode: bool = false
+    let legacy_unicode: bool = true
+    let has_legacy_hasmax: bool = false
+    let legacy_hasmax: bool = false
+    let has_maxlen: bool = false
+    let maxlen: u64 = 0
+    let has_minmax: bool = false
+    let minmax: Vec<u8> = Vec.new()
+    let has_packed: bool = false
+    let packed: u64 = 0
+    let has_total: bool = false
+    let total: u64 = 0
+    loop {
+        let f: u64 = dck2_u16(buf, mut c)?
+        if f == 65535 { break }
+        if f == 200 {
+            legacy_min = s3_blob(buf, mut c)?
+            has_legacy_min = true
+        } else if f == 201 {
+            legacy_max = s3_blob(buf, mut c)?
+            has_legacy_max = true
+        } else if f == 202 {
+            legacy_unicode = dck2_u8(buf, mut c)? != 0
+            has_legacy_unicode = true
+        } else if f == 203 {
+            legacy_hasmax = dck2_u8(buf, mut c)? != 0
+            has_legacy_hasmax = true
+        } else if f == 204 {
+            maxlen = dck2_var(buf, mut c)?
+            has_maxlen = true
+        } else if f == 205 {
+            minmax = s3_blob(buf, mut c)?
+            has_minmax = true
+        } else if f == 206 {
+            packed = dck2_var(buf, mut c)?
+            has_packed = true
+        } else if f == 207 {
+            total = dck2_var(buf, mut c)?
+            has_total = true
+        } else {
+            fail s3_unimpl("StringStats: field $f is not supported")
+        }
+    }
+    out.has_max_string_length = has_maxlen || (has_legacy_hasmax && legacy_hasmax)
+    out.max_string_length = maxlen
+    out.has_total_string_length = has_total
+    out.total_string_length = total
+    if has_packed || has_minmax {
+        out.packed_field = packed
+        out.has_unicode = (packed & 1) == 0
+        let min_len: u64 = (packed >> 3) & 15
+        let max_len: u64 = (packed >> 7) & 15
+        out.min_string_len = min_len
+        out.max_string_len = max_len
+        out.has_string_min_max = has_minmax
+        let min_exact: bool = (packed & 2) != 0
+        let max_exact: bool = (packed & 4) != 0
+        if has_minmax {
+            let mb: [u8] = minmax.view_of()
+            if mb.len() < 24 {
+                fail s3_err("StringStats min_max is ${mb.len()} bytes (expected 24)")
+            }
+            if min_exact {
+                if min_len > 12 { fail s3_err("StringStats min length $min_len exceeds 12") }
+                let bytes: [u8] = mb[0..min_len]
+                out.min = .Some(s3_stat_bytes(bytes, ty.clone())?)
+            }
+            if max_exact {
+                if max_len > 12 { fail s3_err("StringStats max length $max_len exceeds 12") }
+                let bytes: [u8] = mb[12..12 + max_len]
+                out.max = .Some(s3_stat_bytes(bytes, ty.clone())?)
+            }
+        }
+    } else {
+        out.legacy_string_stats = true
+        if has_legacy_unicode {
+            out.has_unicode = legacy_unicode
+        } else {
+            out.has_unicode = has_uname
+        }
+        if has_legacy_min {
+            let mb: [u8] = legacy_min.view_of()
+            let mut_n: u64 = if mb.len() > 8 { 8 } else { mb.len() }
+            while mut_n > 0 && mb[mut_n - 1] == 0 { mut_n -= 1 }
+            let bytes: [u8] = mb[0..mut_n]
+            out.min = .Some(s3_stat_bytes(bytes, ty.clone())?)
+        }
+        if has_legacy_max {
+            let mb: [u8] = legacy_max.view_of()
+            let mut_n: u64 = if mb.len() > 8 { 8 } else { mb.len() }
+            while mut_n > 0 && mb[mut_n - 1] == 0 { mut_n -= 1 }
+            let bytes: [u8] = mb[0..mut_n]
+            out.max = .Some(s3_stat_bytes(bytes, ty.clone())?)
+        }
+    }
+}
+
+priv fn s3_parse_type_stats(buf: [u8], mut c: Dck2Cur, ty: bd.types.LogicalType, mut out: Dck2Stats) fails { bd.types.DbError } {
+    if ty is .Varchar || ty is .Blob {
+        s3_parse_string_stats(buf, mut c, ty, mut out)?
+        return
+    }
+    loop {
+        let f: u64 = dck2_u16(buf, mut c)?
+        if f == 65535 { return }
+        if f == 200 {
+            out.min = s3_parse_numeric_obj(buf, mut c, ty.clone())?
+        } else if f == 201 {
+            out.max = s3_parse_numeric_obj(buf, mut c, ty.clone())?
+        } else {
+            fail s3_unimpl("BaseStatistics type_stats: field $f is not supported for ${ty.name()}")
+        }
+    }
+}
+
+priv fn s3_parse_base_stats(buf: [u8], mut c: Dck2Cur, ty: bd.types.LogicalType) -> Dck2Stats fails { bd.types.DbError } {
+    let out: Dck2Stats = s3_stats_new()
+    loop {
+        let f: u64 = dck2_u16(buf, mut c)?
+        if f == 65535 { return out }
+        if f == 100 {
+            out.has_null = dck2_u8(buf, mut c)? != 0
+        } else if f == 101 {
+            out.has_no_null = dck2_u8(buf, mut c)? != 0
+        } else if f == 102 {
+            out.distinct_count = dck2_var(buf, mut c)?
+        } else if f == 103 {
+            s3_parse_type_stats(buf, mut c, ty.clone(), mut out)?
+        } else {
+            fail s3_unimpl("BaseStatistics: field $f is not supported")
+        }
+    }
+    out
+}
+
+priv fn s3_parse_hll(buf: [u8], mut c: Dck2Cur, mut cs: Dck2ColumnStats) fails { bd.types.DbError } {
+    loop {
+        let f: u64 = dck2_u16(buf, mut c)?
+        if f == 65535 { return }
+        if f == 100 {
+            cs.hll_type = dck2_var(buf, mut c)?
+        } else if f == 101 {
+            let b: Vec<u8> = s3_blob(buf, mut c)?
+            cs.hll_bytes_len = b.len()
+        } else {
+            fail s3_unimpl("HyperLogLog: field $f is not supported")
+        }
+    }
+}
+
+priv fn s3_parse_distinct(buf: [u8], mut c: Dck2Cur, mut cs: Dck2ColumnStats) fails { bd.types.DbError } {
+    loop {
+        let f: u64 = dck2_u16(buf, mut c)?
+        if f == 65535 { return }
+        if f == 100 {
+            cs.distinct_sample_count = dck2_var(buf, mut c)?
+        } else if f == 101 {
+            cs.distinct_total_count = dck2_var(buf, mut c)?
+        } else if f == 102 {
+            let present: u64 = dck2_u8(buf, mut c)?
+            if present != 0 {
+                cs.has_hll = true
+                s3_parse_hll(buf, mut c, mut cs)?
+            }
+        } else {
+            fail s3_unimpl("DistinctStatistics: field $f is not supported")
+        }
+    }
+}
+
+priv fn s3_parse_column_stats(buf: [u8], mut c: Dck2Cur, ty: bd.types.LogicalType) -> Dck2ColumnStats fails { bd.types.DbError } {
+    let st: Dck2Stats = s3_stats_new()
+    let has_dist: bool = false
+    let ssc: u64 = 0
+    let stc: u64 = 0
+    let hh: bool = false
+    let ht: u64 = 0
+    let hb: u64 = 0
+    let cs: Dck2ColumnStats = Dck2ColumnStats {
+        stats: st
+        has_distinct: has_dist
+        distinct_sample_count: ssc
+        distinct_total_count: stc
+        has_hll: hh
+        hll_type: ht
+        hll_bytes_len: hb
+    }
+    loop {
+        let f: u64 = dck2_u16(buf, mut c)?
+        if f == 65535 { return cs }
+        if f == 100 {
+            cs.stats = s3_parse_base_stats(buf, mut c, ty.clone())?
+        } else if f == 101 {
+            let present: u64 = dck2_u8(buf, mut c)?
+            if present != 0 {
+                cs.has_distinct = true
+                s3_parse_distinct(buf, mut c, mut cs)?
+            }
+        } else {
+            fail s3_unimpl("ColumnStatistics: field $f is not supported")
+        }
+    }
+    cs
+}
+
+// Sample state is parsed only far enough to reach row_group_count.
+priv fn s3_parse_base_reservoir(buf: [u8], mut c: Dck2Cur) fails { bd.types.DbError } {
+    loop {
+        let f: u64 = dck2_u16(buf, mut c)?
+        if f == 65535 { return }
+        if f == 100 || f == 102 || f == 103 || f == 104 {
+            let _ = dck2_var(buf, mut c)?
+        } else if f == 101 {
+            s3_need(buf, c, 8)?
+            c.p += 8
+        } else if f == 105 {
+            let n: u64 = dck2_var(buf, mut c)?
+            s3_list_precheck(buf, c, n)?
+            for _ in 0..n {
+                loop {
+                    let pf: u64 = dck2_u16(buf, mut c)?
+                    if pf == 65535 { break }
+                    if pf == 0 {
+                        s3_need(buf, c, 8)?
+                        c.p += 8
+                    } else if pf == 1 {
+                        let _ = dck2_var(buf, mut c)?
+                    } else {
+                        fail s3_unimpl("BaseReservoirSampling weight pair: field $pf is not supported")
+                    }
+                }
+            }
+        } else {
+            fail s3_unimpl("BaseReservoirSampling: field $f is not supported")
+        }
+    }
+}
+
+priv fn s3_parse_table_sample(buf: [u8], mut c: Dck2Cur, mut tm: Dck2TableMeta) fails { bd.types.DbError } {
+    let stype: u64 = 0
+    loop {
+        let f: u64 = dck2_u16(buf, mut c)?
+        if f == 65535 {
+            tm.sample_type = stype
+            return
+        }
+        if f == 100 {
+            let present: u64 = dck2_u8(buf, mut c)?
+            if present != 0 {
+                s3_parse_base_reservoir(buf, mut c)?
+            }
+        } else if f == 101 {
+            stype = dck2_var(buf, mut c)?
+        } else if f == 102 {
+            let _ = dck2_u8(buf, mut c)?
+        } else if f == 200 {
+            if stype == 1 {
+                tm.sample_count = dck2_var(buf, mut c)?
+            } else if stype == 2 {
+                s3_need(buf, c, 8)?
+                c.p += 8
+            } else {
+                fail s3_unimpl("BlockingSample: field 200 for sample type $stype is not supported")
+            }
+        } else if f == 201 {
+            if stype == 1 {
+                let present: u64 = dck2_u8(buf, mut c)?
+                if present != 0 {
+                    fail s3_unimpl("ReservoirChunk sample state is not supported")
+                }
+            } else if stype == 2 {
+                let _ = dck2_var(buf, mut c)?
+            } else {
+                fail s3_unimpl("BlockingSample: field 201 for sample type $stype is not supported")
+            }
+        } else {
+            fail s3_unimpl("BlockingSample: field $f is not supported")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DataPointer / PersistentColumnData / RowGroup.
+
+pub fn dck2_parse_pcd_stream(stream: [u8], col: Dck2Column) -> Dck2Pcd fails { bd.types.DbError } {
+    let c = Dck2Cur { p: 0 }
+    s3_parse_pcd(stream, mut c, col.ty.clone(), 0)?
+}
+
+/// PCD parser for callers that only have a logical type (used by segment tests).
+pub fn dck2_parse_pcd_for_type(stream: [u8], ty: bd.types.LogicalType) -> Dck2Pcd fails { bd.types.DbError } {
+    let c = Dck2Cur { p: 0 }
+    s3_parse_pcd(stream, mut c, ty, 0)?
+}
+
+priv fn s3_parse_data_ptr(buf: [u8], mut c: Dck2Cur, ty: bd.types.LogicalType) -> Dck2DataPtr fails { bd.types.DbError } {
+    let tuple_count: u64 = 0
+    let block_id: i64 = -1
+    let offset: u64 = 0
+    let compression: u64 = 0
+    let got_comp: bool = false
+    let stats: Dck2Stats = s3_stats_new()
+    let has_bs: bool = false
+    let byte_size: u64 = 0
+    loop {
+        let f: u64 = dck2_u16(buf, mut c)?
+        if f == 65535 {
+            if !got_comp { fail s3_err("DataPointer missing compression_type (field 103)") }
+            return Dck2DataPtr {
+                row_start: 0
+                tuple_count: tuple_count
+                block_id: block_id
+                offset: offset
+                compression: compression
+                stats: stats
+                has_byte_size: has_bs
+                byte_size: byte_size
+            }
+        }
+        if f == 100 {
+            let _ = dck2_var(buf, mut c)? // deleted legacy row_start
+        } else if f == 101 {
+            tuple_count = dck2_var(buf, mut c)?
+        } else if f == 102 {
+            let bp = dck2_parse_block_ptr(buf, mut c)?
+            block_id = bp.block_id
+            offset = bp.offset
+        } else if f == 103 {
+            compression = dck2_var(buf, mut c)?
+            got_comp = true
+        } else if f == 104 {
+            stats = s3_parse_base_stats(buf, mut c, ty.clone())?
+        } else if f == 105 {
+            let present: u64 = dck2_u8(buf, mut c)?
+            if present != 0 {
+                fail s3_unimpl("DataPointer segment_state is not supported")
+            }
+        } else if f == 106 {
+            let present: u64 = dck2_u8(buf, mut c)?
+            if present != 0 {
+                has_bs = true
+                byte_size = dck2_var(buf, mut c)?
+            }
+        } else {
+            fail s3_unimpl("DataPointer: field $f is not supported")
+        }
+    }
+    Dck2DataPtr {
+        row_start: 0
+        tuple_count: 0
+        block_id: -1
+        offset: 0
+        compression: 0
+        stats: stats
+        has_byte_size: has_bs
+        byte_size: byte_size
+    }
+}
+
+priv fn s3_parse_pcd(buf: [u8], mut c: Dck2Cur, ty: bd.types.LogicalType, depth: u64) -> Dck2Pcd fails { bd.types.DbError } {
+    if depth > 8 {
+        fail s3_err("PersistentColumnData nesting too deep")
+    }
+    let main: Vec<Dck2DataPtr> = Vec.new()
+    let validity: Vec<Dck2DataPtr> = Vec.new()
+    let has_validity: bool = false
+    let main_rows: u64 = 0
+    let val_rows: u64 = 0
+    loop {
+        let f: u64 = dck2_u16(buf, mut c)?
+        if f == 65535 {
+            return Dck2Pcd { main: main, validity: validity, has_validity: has_validity }
+        }
+        if f == 99 {
+            let present: u64 = dck2_u8(buf, mut c)?
+            if present != 0 {
+                fail s3_unimpl("PersistentColumnData extra_data (VARIANT/GEOMETRY) is not supported")
+            }
+        } else if f == 100 {
+            let n: u64 = dck2_var(buf, mut c)?
+            s3_list_precheck(buf, c, n)?
+            for _ in 0..n {
+                let dp = s3_parse_data_ptr(buf, mut c, ty.clone())?
+                if dp.tuple_count > S3_MAX_RG_ROWS {
+                    fail s3_err("DataPointer tuple_count ${dp.tuple_count} exceeds maximum $S3_MAX_RG_ROWS")
+                }
+                dp.row_start = main_rows
+                main_rows = main_rows + dp.tuple_count
+                main.push(dp)
+            }
+        } else if f == 101 {
+            if depth > 0 {
+                fail s3_unimpl("nested validity children are not supported")
+            }
+            let child = s3_parse_pcd(buf, mut c, ty.clone(), depth + 1)?
+            for i in 0..child.main.len() {
+                validity.push(child.main[i].clone())
+            }
+            has_validity = true
+        } else if f == 102 {
+            fail s3_unimpl("nested column children (LIST/ARRAY/STRUCT) are not supported")
+        } else {
+            fail s3_unimpl("PersistentColumnData: field $f is not supported")
+        }
+    }
+    let _ = val_rows
+    Dck2Pcd { main: main, validity: validity, has_validity: has_validity }
+}
+
+priv fn s3_parse_row_group(buf: [u8], mut c: Dck2Cur, ncols: u64, expected_start: u64) -> Dck2RowGroupMeta fails { bd.types.DbError } {
+    let row_start: u64 = expected_start
+    let has_rs: bool = false
+    let tuple_count: u64 = 0
+    let data_pointers: Vec<Dck2MetaPtr> = Vec.new()
+    let delete_pointers: Vec<Dck2MetaPtr> = Vec.new()
+    let has_meta: bool = false
+    let extra_meta: Vec<u64> = Vec.new()
+    let has_percol: bool = false
+    let percol: Vec<u64> = Vec.new()
+    loop {
+        let f: u64 = dck2_u16(buf, mut c)?
+        if f == 65535 { break }
+        if f == 100 {
+            row_start = dck2_var(buf, mut c)?
+            has_rs = true
+        } else if f == 101 {
+            tuple_count = dck2_var(buf, mut c)?
+        } else if f == 102 {
+            let n: u64 = dck2_var(buf, mut c)?
+            s3_list_precheck(buf, c, n)?
+            for _ in 0..n {
+                let mp = dck2_parse_meta_ptr(buf, mut c)?
+                data_pointers.push(mp)
+            }
+        } else if f == 103 {
+            let n: u64 = dck2_var(buf, mut c)?
+            s3_list_precheck(buf, c, n)?
+            for _ in 0..n {
+                let mp = dck2_parse_meta_ptr(buf, mut c)?
+                delete_pointers.push(mp)
+            }
+        } else if f == 104 {
+            has_meta = dck2_u8(buf, mut c)? != 0
+        } else if f == 105 {
+            let n: u64 = dck2_var(buf, mut c)?
+            s3_list_precheck(buf, c, n)?
+            for _ in 0..n {
+                extra_meta.push(dck2_var(buf, mut c)?)
+            }
+        } else if f == 106 {
+            has_percol = dck2_u8(buf, mut c)? != 0
+        } else if f == 107 {
+            let n: u64 = dck2_var(buf, mut c)?
+            s3_list_precheck(buf, c, n)?
+            for _ in 0..n {
+                percol.push(dck2_var(buf, mut c)?)
+            }
+        } else {
+            fail s3_unimpl("RowGroup: field $f is not supported")
+        }
+    }
+    if data_pointers.len() != ncols {
+        fail s3_err("row group has ${data_pointers.len()} column pointers, expected $ncols")
+    }
+    if tuple_count > S3_MAX_RG_ROWS {
+        fail s3_err("row group tuple_count $tuple_count exceeds maximum $S3_MAX_RG_ROWS")
+    }
+    if !has_rs {
+        row_start = expected_start
+    }
+    if percol.len() > 0 {
+        let cur: i64 = -1
+        let seen: bool = false
+        for i in 0..percol.len() {
+            let v: u64 = percol[i]
+            if (v & S3_HIGH_BIT) != 0 {
+                let ci: u64 = v & (S3_HIGH_BIT - 1)
+                if ci >= ncols {
+                    fail s3_err("per-column metadata marker column $ci out of range ($ncols columns)")
+                }
+                cur = ci.to_i64()
+                seen = true
+            } else {
+                if !seen {
+                    fail s3_err("per-column metadata block pointer before column marker")
+                }
+            }
+        }
+        let _ = cur
+    }
+    Dck2RowGroupMeta {
+        row_start: row_start
+        tuple_count: tuple_count
+        data_pointers: data_pointers
+        delete_pointers: delete_pointers
+        has_metadata_blocks: has_meta
+        extra_metadata_blocks: extra_meta
+        has_per_column_metadata_blocks: has_percol
+        per_column_metadata_blocks: percol
+    }
+}
+
+/// Parse TableStatistics + raw row_group_count + RowGroups from a logical stream.
+pub fn dck2_parse_table_meta_stream(stream: [u8], table: Dck2TableInfo) -> Dck2TableMeta fails { bd.types.DbError } {
+    let types: Vec<bd.types.LogicalType> = Vec.with_capacity(table.columns.len())
+    for i in 0..table.columns.len() {
+        types.push(table.columns[i].ty.clone())
+    }
+    dck2_parse_table_meta_stream_types(stream, types)?
+}
+
+/// Same parser keyed by logical types (used by metadata-stream tests).
+pub fn dck2_parse_table_meta_stream_types(stream: [u8], types: Vec<bd.types.LogicalType>) -> Dck2TableMeta fails { bd.types.DbError } {
+    let c = Dck2Cur { p: 0 }
+    let f: u64 = dck2_u16(stream, mut c)?
+    if f != 100 {
+        fail s3_err("TableStatistics: expected field 100, got $f")
+    }
+    let n: u64 = dck2_var(stream, mut c)?
+    let ncols: u64 = types.len()
+    if n != ncols {
+        fail s3_err("table statistics column count $n != catalog column count $ncols")
+    }
+    s3_list_precheck(stream, c, n)?
+    let cols: Vec<Dck2ColumnStats> = Vec.with_capacity(n)
+    for i in 0..n {
+        let present: u64 = dck2_u8(stream, mut c)?
+        if present == 0 {
+            fail s3_err("null column statistics are not supported")
+        }
+        let cs = s3_parse_column_stats(stream, mut c, types[i].clone())?
+        cols.push(cs)
+    }
+    let meta: Dck2TableMeta = Dck2TableMeta {
+        columns: cols
+        has_table_sample: false
+        sample_type: 0
+        sample_count: 0
+        row_groups: Vec.new()
+    }
+    loop {
+        let tf: u64 = dck2_u16(stream, mut c)?
+        if tf == 65535 { break }
+        if tf == 101 {
+            let present: u64 = dck2_u8(stream, mut c)?
+            if present != 0 {
+                meta.has_table_sample = true
+                s3_parse_table_sample(stream, mut c, mut meta)?
+            }
+        } else {
+            fail s3_unimpl("TableStatistics: field $tf is not supported")
+        }
+    }
+    let rg_count: u64 = dck2_u64(stream, mut c)?
+    if rg_count > (stream.len() - c.p) / 2 {
+        fail s3_err("row_group_count $rg_count exceeds remaining table metadata")
+    }
+    let expected: u64 = 0
+    for _ in 0..rg_count {
+        let rg = s3_parse_row_group(stream, mut c, ncols, expected)?
+        if rg.tuple_count > S3_U64_MAX - expected {
+            fail s3_err("row group row_start overflow")
+        }
+        expected = expected + rg.tuple_count
+        meta.row_groups.push(rg)
+    }
+    meta
+}
+
+pub fn dck2_parse_table_meta(data: [u8], f: Dck2File, table: Dck2TableInfo) -> Dck2TableMeta fails { bd.types.DbError } {
+    let tp: Dck2MetaPtr = table.table_pointer
+    let stream: Vec<u8> = dck2_meta_stream(data, f, tp.block_pointer, tp.offset)?
+    let buf: [u8] = stream.view_of()
+    dck2_parse_table_meta_stream(buf, table)?
+}
+
+// ---------------------------------------------------------------------------
+// Delete masks (RowVersionManager stream; raw fixed-width LE fields).
+
+pub fn dck2_parse_delete_stream(stream: [u8], tuple_count: u64) -> Vec<bool> fails { bd.types.DbError } {
+    if tuple_count > S3_MAX_RG_ROWS {
+        fail s3_err("delete mask tuple_count $tuple_count exceeds maximum $S3_MAX_RG_ROWS")
+    }
+    let c = Dck2Cur { p: 0 }
+    let chunk_count: u64 = dck2_u64(stream, mut c)?
+    if chunk_count > (stream.len() - c.p) / 9 {
+        fail s3_err("delete chunk_count $chunk_count exceeds remaining stream")
+    }
+    let deleted: Vec<bool> = Vec.with_capacity(tuple_count)
+    for _ in 0..tuple_count { deleted.push(false) }
+    for _ in 0..chunk_count {
+        let vindex: u64 = dck2_u64(stream, mut c)?
+        let ctype: u64 = dck2_u8(stream, mut c)?
+        if vindex > tuple_count / S3_VECTOR_SIZE + 1 {
+            fail s3_err("delete chunk vector_index $vindex out of row group range")
+        }
+        if ctype == 0 {
+            let start: u64 = dck2_u64(stream, mut c)?
+            let expected: u64 = vindex * S3_VECTOR_SIZE
+            if start != expected {
+                fail s3_err("delete CONSTANT chunk start $start does not match vector_index $vindex")
+            }
+            if start > tuple_count || tuple_count - start < S3_VECTOR_SIZE {
+                fail s3_err("delete CONSTANT chunk claims rows past tuple_count ($tuple_count)")
+            }
+            for i in 0..S3_VECTOR_SIZE {
+                deleted[start + i] = true
+            }
+        } else if ctype == 1 {
+            let start: u64 = dck2_u64(stream, mut c)?
+            let expected: u64 = vindex * S3_VECTOR_SIZE
+            if start != expected {
+                fail s3_err("delete VECTOR chunk start $start does not match vector_index $vindex")
+            }
+            if start >= tuple_count {
+                fail s3_err("delete VECTOR chunk start $start is past tuple_count ($tuple_count)")
+            }
+            let vec_rows: u64 = if tuple_count - start < S3_VECTOR_SIZE { tuple_count - start } else { S3_VECTOR_SIZE }
+            let tag: u64 = dck2_u8(stream, mut c)?
+            if tag == 0 {
+                s3_need(stream, c, 256)?
+                for w in 0..32 {
+                    let word: u64 = std.bytes.load_u64_le(stream, c.p + w * 8)
+                    for b in 0..64 {
+                        let local: u64 = w * 64 + b
+                        if local < vec_rows && ((word >> b) & 1) == 1 {
+                            deleted[start + local] = true
+                        }
+                    }
+                }
+                c.p += 256
+            } else if tag == 1 || tag == 2 {
+                let n: u64 = dck2_u32(stream, mut c)?
+                let width: u64 = if n < 65535 { 2 } else { 4 }
+                if c.p > stream.len() || n > (stream.len() - c.p) / width {
+                    fail s3_err("delete mask index list ($n entries) is truncated")
+                }
+                if tag == 2 {
+                    for k in 0..vec_rows { deleted[start + k] = true }
+                }
+                for _ in 0..n {
+                    let local: u64 = if width == 2 {
+                        dck2_u16(stream, mut c)?
+                    } else {
+                        dck2_u32(stream, mut c)?
+                    }
+                    if local >= S3_VECTOR_SIZE {
+                        fail s3_err("delete mask index $local exceeds vector size $S3_VECTOR_SIZE")
+                    }
+                    if tag == 1 {
+                        if local >= vec_rows {
+                            fail s3_err("delete mask claims row $local past tuple_count ($tuple_count)")
+                        }
+                        deleted[start + local] = true
+                    } else {
+                        if local < vec_rows {
+                            deleted[start + local] = false
+                        }
+                    }
+                }
+            } else {
+                fail s3_unimpl("delete mask serialization tag $tag is not supported")
+            }
+        } else if ctype == 2 {
+            // EMPTY_INFO: no payload
+        } else {
+            fail s3_unimpl("RowVersionManager ChunkInfoType $ctype is not supported")
+        }
+    }
+    deleted
+}
+
+priv fn s3_row_group_deleted(data: [u8], f: Dck2File, rg: Dck2RowGroupMeta) -> Vec<bool> fails { bd.types.DbError } {
+    let empty: Vec<bool> = Vec.new()
+    if rg.delete_pointers.len() == 0 {
+        return empty
+    }
+    let first: Dck2MetaPtr = rg.delete_pointers[0].clone()
+    let (stream, slots) = s3_meta_stream_slots(data, f, first.block_pointer, first.offset)?
+    if slots.len() != rg.delete_pointers.len() - 1 {
+        fail s3_err("delete_pointers has ${rg.delete_pointers.len()} entries but chain has ${slots.len()} continuation slots")
+    }
+    for i in 1..rg.delete_pointers.len() {
+        let p: Dck2MetaPtr = rg.delete_pointers[i].clone()
+        if p.block_pointer != slots[i - 1] {
+            fail s3_err("delete_pointers[$i] does not match metadata chain continuation slot")
+        }
+    }
+    let buf: [u8] = stream.view_of()
+    dck2_parse_delete_stream(buf, rg.tuple_count)?
+}
+
+// ---------------------------------------------------------------------------
+// Column metadata stream + segment decoding.
+
+priv fn s3_col_extras(rg: Dck2RowGroupMeta, col: u64) -> Vec<u64> fails { bd.types.DbError } {
+    let out: Vec<u64> = Vec.new()
+    if rg.per_column_metadata_blocks.len() == 0 {
+        return out
+    }
+    let cur: i64 = -1
+    let seen: bool = false
+    for i in 0..rg.per_column_metadata_blocks.len() {
+        let v: u64 = rg.per_column_metadata_blocks[i]
+        if (v & S3_HIGH_BIT) != 0 {
+            cur = (v & (S3_HIGH_BIT - 1)).to_i64()
+            seen = true
+        } else {
+            if !seen {
+                fail s3_err("per-column metadata block pointer before column marker")
+            }
+            if cur == col.to_i64() {
+                out.push(v)
+            }
+        }
+    }
+    out
+}
+
+priv fn s3_column_stream(data: [u8], f: Dck2File, mp: Dck2MetaPtr, extras: Vec<u64>) -> Vec<u8> fails { bd.types.DbError } {
+    if extras.len() == 0 {
+        return dck2_meta_stream(data, f, mp.block_pointer, mp.offset)?
+    }
+    let out: Vec<u8> = Vec.new()
+    let first: Vec<u8> = s3_read_slot(data, f, mp.block_pointer, mp.offset)?
+    out.push_bytes(first.view_of())
+    for i in 0..extras.len() {
+        let chunk: Vec<u8> = s3_read_slot(data, f, extras[i], 0)?
+        out.push_bytes(chunk.view_of())
+    }
+    out
+}
+
+priv fn s3_block_payload(data: [u8], f: Dck2File, block_id: i64) -> (u64, u64) fails { bd.types.DbError } {
+    if block_id < 0 {
+        fail s3_err("invalid data block id $block_id")
+    }
+    let bid: u64 = block_id.to_u64()
+    let _ = dck2_verify_block_checksum(data, f, bid)?
+    let base: u64 = S3_BLOCK_START + bid * f.db.alloc
+    (base + S3_BLOCK_HEADER, base + f.db.alloc)
+}
+
+priv fn s3_fixed_width(ty: bd.types.LogicalType) -> u64 fails { bd.types.DbError } {
+    match ty {
+        .Boolean | .TinyInt | .UTinyInt => 1,
+        .SmallInt | .USmallInt => 2,
+        .Integer | .UInteger | .Date | .Float => 4,
+        .BigInt | .UBigInt | .Time | .TimeNs | .TimeTz | .Timestamp | .TimestampS
+        | .TimestampMs | .TimestampNs | .TimestampTz | .TimestampTzNs | .Double => 8,
+        .Decimal { width, .. } => {
+            if width <= 4 { 2 } else if width <= 9 { 4 } else if width <= 18 { 8 } else { 16 }
+        }
+        .Enum { .. } => 1,
+        .Varchar | .Blob => 0,
+        _ => fail s3_unimpl("column type ${ty.name()} is not supported")
+    }
+}
+
+priv fn s3_read_fixed(data: [u8], at: u64, ty: bd.types.LogicalType) -> bd.types.Value fails { bd.types.DbError } {
+    match ty {
+        .Boolean => bd.types.Value.Bool(data[at] != 0),
+        .TinyInt => {
+            let b: i64 = data[at].to_i64()
+            bd.types.Value.Int(if b >= 128 { b - 256 } else { b })
+        }
+        .SmallInt => bd.types.Value.Int(std.bytes.load_i16_le(data, at).to_i64()),
+        .Integer | .Date => bd.types.Value.Int(std.bytes.load_i32_le(data, at).to_i64()),
+        .BigInt | .Time | .TimeNs | .TimeTz | .Timestamp | .TimestampS | .TimestampMs
+        | .TimestampNs | .TimestampTz | .TimestampTzNs => bd.types.Value.Int(std.bytes.load_i64_le(data, at)),
+        .UTinyInt => bd.types.Value.UInt(data[at].to_u64()),
+        .USmallInt => bd.types.Value.UInt(std.bytes.load_u16_le(data, at).to_u64()),
+        .UInteger => bd.types.Value.UInt(std.bytes.load_u32_le(data, at).to_u64()),
+        .UBigInt => bd.types.Value.UInt(std.bytes.load_u64_le(data, at)),
+        .Float => {
+            let v: f32 = std.f32.from_bits(std.bytes.load_u32_le(data, at))
+            bd.types.Value.Double(v.to_f64())
+        }
+        .Double => bd.types.Value.Double(std.f64.from_bits(std.bytes.load_u64_le(data, at))),
+        .Decimal { width, scale } => {
+            let iv: bd.types.I128 = if width <= 4 {
+                bd.types.I128.from_i64(std.bytes.load_i16_le(data, at).to_i64())
+            } else if width <= 9 {
+                bd.types.I128.from_i64(std.bytes.load_i32_le(data, at).to_i64())
+            } else if width <= 18 {
+                bd.types.I128.from_i64(std.bytes.load_i64_le(data, at))
+            } else {
+                let chunk: [u8] = data[at..at + 16]
+                bd.types.I128.from_le_signed(chunk)?
+            }
+            bd.types.Value.Decimal(bd.types.Decimal128 { value: iv, width: width, scale: scale })
+        }
+        .Enum { .. } => bd.types.Value.Int(data[at].to_i64()),
+        _ => fail s3_unimpl("fixed value type ${ty.name()} is not supported")
+    }
+}
+
+priv fn s3_string_value(bytes: [u8], ty: bd.types.LogicalType) -> bd.types.Value fails { bd.types.DbError } {
+    if ty is .Blob {
+        let out: Vec<u8> = Vec.new()
+        out.push_bytes(bytes)
+        return bd.types.Value.Blob(move out)
+    }
+    if !std.bytes.is_valid_utf8(bytes) {
+        fail s3_err("invalid UTF-8 in VARCHAR value")
+    }
+    bd.types.Value.Text(std.text.from_utf8_lossy(bytes))
+}
+
+priv fn s3_decode_fixed_uncompressed_payload(payload: [u8], dp: Dck2DataPtr, ty: bd.types.LogicalType) -> Vec<bd.types.Value> fails { bd.types.DbError } {
+    let count: u64 = dp.tuple_count
+    let width: u64 = s3_fixed_width(ty.clone())?
+    if width == 0 {
+        fail s3_err("fixed uncompressed decoder called for variable-width type")
+    }
+    let plen: u64 = payload.len()
+    if dp.offset > plen {
+        fail s3_err("data pointer offset out of block bounds")
+    }
+    if width > plen - dp.offset || count > (plen - dp.offset) / width {
+        fail s3_err("uncompressed segment tuple_count $count out of block bounds")
+    }
+    let out: Vec<bd.types.Value> = Vec.with_capacity(count)
+    for i in 0..count {
+        out.push(s3_read_fixed(payload, dp.offset + i * width, ty.clone())?)
+    }
+    out
+}
+
+priv fn s3_decode_fixed_uncompressed(data: [u8], f: Dck2File, dp: Dck2DataPtr, ty: bd.types.LogicalType) -> Vec<bd.types.Value> fails { bd.types.DbError } {
+    let (start, end) = s3_block_payload(data, f, dp.block_id)?
+    let payload: [u8] = data[start..end]
+    s3_decode_fixed_uncompressed_payload(payload, dp, ty)?
+}
+
+priv fn s3_read_overflow_string(data: [u8], f: Dck2File, block_id: i64, offset: u64) -> Vec<u8> fails { bd.types.DbError } {
+    let (s0, e0) = s3_block_payload(data, f, block_id)?
+    let blen0: u64 = e0 - s0
+    if blen0 < 8 || offset > blen0 || blen0 - offset < 4 {
+        fail s3_err("overflow string length out of block bounds")
+    }
+    let sl: u64 = std.bytes.load_u32_le(data, s0 + offset).to_u64()
+    if sl > data.len() {
+        fail s3_err("overflow string length exceeds file size")
+    }
+    let out: Vec<u8> = Vec.new()
+    let left: u64 = sl
+    let cur_block: i64 = block_id
+    let cur_pos: u64 = offset + 4
+    let hops: u64 = 0
+    let max_hops: u64 = data.len() / f.db.alloc + 1
+    loop {
+        if hops > max_hops {
+            fail s3_err("overflow string block chain cycle")
+        }
+        hops += 1
+        let (s, e) = s3_block_payload(data, f, cur_block)?
+        let blen: u64 = e - s
+        if blen < 8 || cur_pos > blen - 8 {
+            fail s3_err("overflow string offset out of block payload")
+        }
+        let avail: u64 = (blen - 8) - cur_pos
+        let take: u64 = if left < avail { left } else { avail }
+        if take > 0 {
+            let chunk: [u8] = data[s + cur_pos..s + cur_pos + take]
+            out.push_bytes(chunk)
+        }
+        left -= take
+        if left == 0 { return out }
+        let nxt: i64 = std.bytes.load_i64_le(data, s + blen - 8)
+        if nxt < 0 { fail s3_err("invalid overflow string next block id $nxt") }
+        cur_block = nxt
+        cur_pos = 0
+    }
+    out
+}
+
+priv fn s3_decode_varchar(data: [u8], f: Dck2File, dp: Dck2DataPtr, ty: bd.types.LogicalType) -> Vec<bd.types.Value> fails { bd.types.DbError } {
+    let count: u64 = dp.tuple_count
+    let (start, end) = s3_block_payload(data, f, dp.block_id)?
+    let plen: u64 = end - start
+    if dp.offset > plen || plen - dp.offset < 8 {
+        fail s3_err("varchar header out of block bounds")
+    }
+    let base: u64 = dp.offset
+    let dict_size: u64 = std.bytes.load_u32_le(data, start + base).to_u64()
+    let dict_end: u64 = std.bytes.load_u32_le(data, start + base + 4).to_u64()
+    if dict_end > plen - base || dict_size > dict_end {
+        fail s3_err("varchar dictionary bounds are invalid")
+    }
+    if count > (plen - base - 8) / 4 {
+        fail s3_err("varchar offsets out of block bounds")
+    }
+    let dict_abs: u64 = base + dict_end
+    let out: Vec<bd.types.Value> = Vec.with_capacity(count)
+    let prev_abs: u64 = 0
+    for i in 0..count {
+        let o: i64 = std.bytes.load_i32_le(data, start + base + 8 + i * 4).to_i64()
+        let abs_o: u64 = if o < 0 { (-o).to_u64() } else { o.to_u64() }
+        if abs_o < prev_abs {
+            fail s3_err("varchar offset sequence went backwards")
+        }
+        let slen: u64 = abs_o - prev_abs
+        prev_abs = abs_o
+        if o >= 0 {
+            if abs_o > dict_end { fail s3_err("varchar dictionary offset out of range") }
+            let s: u64 = base + dict_end - abs_o
+            if s > plen || slen > plen - s { fail s3_err("varchar string out of block bounds") }
+            let bytes: [u8] = data[start + s..start + s + slen]
+            out.push(s3_string_value(bytes, ty.clone())?)
+        } else {
+            if abs_o > dict_abs { fail s3_err("varchar overflow marker out of range") }
+            let m: u64 = dict_abs - abs_o
+            if m > plen || plen - m < 12 { fail s3_err("varchar overflow marker out of block bounds") }
+            let bid: i64 = std.bytes.load_i64_le(data, start + m)
+            let so: i64 = std.bytes.load_i32_le(data, start + m + 8).to_i64()
+            if so < 0 { fail s3_err("negative overflow string offset") }
+            let sbytes: Vec<u8> = s3_read_overflow_string(data, f, bid, so.to_u64())?
+            let sbuf: [u8] = sbytes.view_of()
+            out.push(s3_string_value(sbuf, ty.clone())?)
+        }
+    }
+    out
+}
+
+priv fn s3_decode_constant(count: u64, ty: bd.types.LogicalType, stats: Dck2Stats) -> Vec<bd.types.Value> fails { bd.types.DbError } {
+    let out: Vec<bd.types.Value> = Vec.with_capacity(count)
+    if count == 0 { return out }
+    if stats.has_null && !stats.has_no_null {
+        for _ in 0..count { out.push(bd.types.Value.Null) }
+        return out
+    }
+    let mv: Dck2StatVal = match stats.min {
+        .Some(v) => v,
+        .None => fail s3_err("CONSTANT segment has no minimum statistic")
+    }
+    let v: bd.types.Value = match ty {
+        .Boolean => match mv { Dck2StatVal.Bool(x) => bd.types.Value.Bool(x), _ => fail s3_err("constant boolean statistic mismatch") }
+        .TinyInt | .SmallInt | .Integer | .BigInt | .Date | .Time | .TimeNs | .TimeTz
+        | .Timestamp | .TimestampS | .TimestampMs | .TimestampNs | .TimestampTz | .TimestampTzNs => {
+            match mv { Dck2StatVal.Int(x) => bd.types.Value.Int(x), _ => fail s3_err("constant integer statistic mismatch") }
+        }
+        .UTinyInt | .USmallInt | .UInteger | .UBigInt => {
+            match mv { Dck2StatVal.UInt(x) => bd.types.Value.UInt(x), _ => fail s3_err("constant unsigned statistic mismatch") }
+        }
+        .Float | .Double => {
+            match mv { Dck2StatVal.Double(x) => bd.types.Value.Double(x), _ => fail s3_err("constant float statistic mismatch") }
+        }
+        .Decimal { width, scale } => {
+            let iv: bd.types.I128 = match mv {
+                Dck2StatVal.Int(x) => bd.types.I128.from_i64(x),
+                Dck2StatVal.Huge { hi, lo } => bd.types.I128.from_halves(hi, lo),
+                _ => fail s3_err("constant decimal statistic mismatch")
+            }
+            bd.types.Value.Decimal(bd.types.Decimal128 { value: iv, width: width, scale: scale })
+        }
+        .Varchar => match mv {
+            Dck2StatVal.Text(s) => bd.types.Value.Text(s.clone()),
+            Dck2StatVal.Bytes(b) => {
+                let buf: [u8] = b.view_of()
+                s3_string_value(buf, ty.clone())?
+            }
+            _ => fail s3_err("constant varchar statistic mismatch")
+        },
+        .Blob => match mv {
+            Dck2StatVal.Bytes(b) => bd.types.Value.Blob(b.clone()),
+            Dck2StatVal.Text(s) => {
+                let bytes: Vec<u8> = std.bytes.of_str(s.clone())
+                bd.types.Value.Blob(move bytes)
+            }
+            _ => fail s3_err("constant blob statistic mismatch")
+        },
+        _ => fail s3_unimpl("CONSTANT ${ty.name()} segments are not supported")
+    }
+    for _ in 0..count { out.push(v.clone()) }
+    out
+}
+
+priv fn s3_decode_rle_payload(payload: [u8], dp: Dck2DataPtr, ty: bd.types.LogicalType) -> Vec<bd.types.Value> fails { bd.types.DbError } {
+    let count: u64 = dp.tuple_count
+    let width: u64 = s3_fixed_width(ty.clone())?
+    if width == 0 {
+        fail s3_unimpl("RLE ${ty.name()} segments are not supported")
+    }
+    let plen: u64 = payload.len()
+    if dp.offset > plen || plen - dp.offset < 8 {
+        fail s3_err("RLE header out of block bounds")
+    }
+    let base: u64 = dp.offset
+    let rle_off: u64 = std.bytes.load_u64_le(payload, base)
+    if rle_off < 8 || rle_off > plen - base {
+        fail s3_err("RLE count offset $rle_off out of block bounds")
+    }
+    let cap: u64 = (rle_off - 8) / width
+    if count > 0 && cap == 0 {
+        fail s3_err("RLE segment has no value capacity")
+    }
+    let vals_start: u64 = base + 8
+    let counts_start: u64 = base + rle_off
+    let out: Vec<bd.types.Value> = Vec.with_capacity(count)
+    let produced: u64 = 0
+    let idx: u64 = 0
+    while produced < count {
+        if idx >= cap {
+            fail s3_err("RLE runs exceed value capacity $cap")
+        }
+        let cpos: u64 = counts_start + idx * 2
+        if cpos > plen || plen - cpos < 2 {
+            fail s3_err("RLE counts out of block bounds")
+        }
+        let run: u64 = std.bytes.load_u16_le(payload, cpos).to_u64()
+        if run == 0 {
+            fail s3_err("RLE run length is zero")
+        }
+        if run > count - produced {
+            fail s3_err("RLE runs exceed tuple_count $count")
+        }
+        let v: bd.types.Value = s3_read_fixed(payload, vals_start + idx * width, ty.clone())?
+        for _ in 0..run {
+            out.push(v.clone())
+        }
+        produced += run
+        idx += 1
+    }
+    out
+}
+
+priv fn s3_decode_rle(data: [u8], f: Dck2File, dp: Dck2DataPtr, ty: bd.types.LogicalType) -> Vec<bd.types.Value> fails { bd.types.DbError } {
+    let (start, end) = s3_block_payload(data, f, dp.block_id)?
+    let payload: [u8] = data[start..end]
+    s3_decode_rle_payload(payload, dp, ty)?
+}
+
+priv fn s3_align8(x: u64) -> u64 {
+    if x > S3_U64_MAX - 7 { return S3_U64_MAX }
+    ((x + 7) / 8) * 8
+}
+
+priv fn s3_bitpack_u32(data: [u8], base: u64, i: u64, width: u64) -> u64 fails { bd.types.DbError } {
+    if width == 0 { return 0 }
+    if width > 32 {
+        fail s3_err("bitpack width $width exceeds 32")
+    }
+    let group: u64 = i / 32
+    let group_bytes: u64 = 4 * width
+    let bit_in_group: u64 = (i % 32) * width
+    let byte_pos: u64 = bit_in_group / 8
+    let shift: u64 = bit_in_group % 8
+    let nbytes: u64 = (shift + width + 7) / 8
+    let at: u64 = base + group * group_bytes + byte_pos
+    if base > S3_U64_MAX - group * group_bytes || at > data.len() || nbytes > data.len() - at {
+        fail s3_err("bitpacked value out of block bounds")
+    }
+    let raw: u64 = 0
+    for k in 0..nbytes {
+        raw = raw | (data[at + k].to_u64() << (k * 8))
+    }
+    let mask: u64 = (1u64 << width) - 1
+    (raw >> shift) & mask
+}
+
+priv fn s3_decode_dict_fsst_payload(payload: [u8], dp: Dck2DataPtr, ty: bd.types.LogicalType) -> Vec<bd.types.Value> fails { bd.types.DbError } {
+    let count: u64 = dp.tuple_count
+    let plen: u64 = payload.len()
+    if dp.offset > plen || plen - dp.offset < 16 {
+        fail s3_err("DICT_FSST header out of block bounds")
+    }
+    let base: u64 = dp.offset
+    let seg_len: u64 = plen - base
+    let hbase: u64 = base
+    let dict_size: u64 = std.bytes.load_u32_le(payload, hbase).to_u64()
+    let dict_count: u64 = std.bytes.load_u32_le(payload, hbase + 4).to_u64()
+    let mode: u64 = payload[hbase + 8].to_u64()
+    let len_width: u64 = payload[hbase + 9].to_u64()
+    let idx_width: u64 = payload[hbase + 10].to_u64()
+    let symbol_size: u64 = std.bytes.load_u32_le(payload, hbase + 12).to_u64()
+    if mode != 0 {
+        fail s3_unimpl("DICT_FSST mode $mode requires an FSST decoder")
+    }
+    if len_width > 32 || idx_width > 32 {
+        fail s3_err("DICT_FSST bit widths exceed 32 (lengths $len_width, indices $idx_width)")
+    }
+    let dict_off: u64 = 16
+    if dict_size > seg_len - dict_off {
+        fail s3_err("DICT_FSST dictionary size $dict_size out of block bounds")
+    }
+    let dict_end: u64 = dict_off + dict_size
+    let sym_off: u64 = s3_align8(dict_end)
+    if sym_off > seg_len || symbol_size > seg_len - sym_off {
+        fail s3_err("DICT_FSST symbol table out of block bounds")
+    }
+    let sym_end: u64 = sym_off + symbol_size
+    let len_off: u64 = s3_align8(sym_end)
+    if len_off > seg_len {
+        fail s3_err("DICT_FSST string lengths out of block bounds")
+    }
+    let len_groups: u64 = (dict_count + 31) / 32
+    if len_groups > seg_len / 4 {
+        fail s3_err("DICT_FSST dictionary count $dict_count out of block bounds")
+    }
+    let len_bytes: u64 = len_groups * 4 * len_width
+    if len_bytes > seg_len - len_off {
+        fail s3_err("DICT_FSST string lengths out of block bounds")
+    }
+    let idx_off: u64 = s3_align8(len_off + len_bytes)
+    if idx_off > seg_len {
+        fail s3_err("DICT_FSST indices out of block bounds")
+    }
+    let idx_groups: u64 = (count + 31) / 32
+    if idx_groups > seg_len / 4 {
+        fail s3_err("DICT_FSST tuple_count $count out of block bounds")
+    }
+    let idx_bytes: u64 = idx_groups * 4 * idx_width
+    if idx_bytes > seg_len - idx_off {
+        fail s3_err("DICT_FSST indices out of block bounds")
+    }
+    if count > 0 && dict_count == 0 {
+        fail s3_err("DICT_FSST dictionary is empty")
+    }
+    let lengths: Vec<u64> = Vec.with_capacity(dict_count)
+    let offs: Vec<u64> = Vec.with_capacity(dict_count)
+    let running: u64 = 0
+    let len_base: u64 = base + len_off
+    for i in 0..dict_count {
+        let l: u64 = s3_bitpack_u32(payload, len_base, i, len_width)?
+        if l > dict_size || l > dict_size - running {
+            fail s3_err("DICT_FSST dictionary length exceeds dict_size $dict_size")
+        }
+        lengths.push(l)
+        offs.push(running)
+        running += l
+    }
+    let out: Vec<bd.types.Value> = Vec.with_capacity(count)
+    let idx_base: u64 = base + idx_off
+    let dict_abs: u64 = base + dict_off
+    for i in 0..count {
+        let idx: u64 = s3_bitpack_u32(payload, idx_base, i, idx_width)?
+        if idx == 0 {
+            out.push(bd.types.Value.Null)
+        } else {
+            if idx >= dict_count {
+                fail s3_err("DICT_FSST dictionary index $idx out of range ($dict_count entries)")
+            }
+            let l: u64 = lengths[idx]
+            let o: u64 = offs[idx]
+            if o > dict_size || l > dict_size - o {
+                fail s3_err("DICT_FSST string out of dictionary bounds")
+            }
+            let bytes: [u8] = payload[dict_abs + o..dict_abs + o + l]
+            out.push(s3_string_value(bytes, ty.clone())?)
+        }
+    }
+    out
+}
+
+priv fn s3_decode_dict_fsst(data: [u8], f: Dck2File, dp: Dck2DataPtr, ty: bd.types.LogicalType) -> Vec<bd.types.Value> fails { bd.types.DbError } {
+    let (start, end) = s3_block_payload(data, f, dp.block_id)?
+    let payload: [u8] = data[start..end]
+    s3_decode_dict_fsst_payload(payload, dp, ty)?
+}
+
+priv fn s3_decode_validity_seg_payload(payload: [u8], dp: Dck2DataPtr) -> Vec<bool> fails { bd.types.DbError } {
+    let n: u64 = dp.tuple_count
+    let out: Vec<bool> = Vec.with_capacity(n)
+    if dp.compression == 14 {
+        for _ in 0..n { out.push(true) }
+        return out
+    }
+    if dp.compression == 2 {
+        if !dp.stats.has_null {
+            for _ in 0..n { out.push(true) }
+        } else if !dp.stats.has_no_null {
+            for _ in 0..n { out.push(false) }
+        } else {
+            fail s3_err("constant validity with mixed null state")
+        }
+        return out
+    }
+    if dp.compression == 1 {
+        let plen: u64 = payload.len()
+        if dp.offset > plen {
+            fail s3_err("validity offset out of block bounds")
+        }
+        let base: u64 = dp.offset
+        let words: u64 = n / 64 + if n % 64 == 0 { 0 } else { 1 }
+        if n > 0 && (words > (plen - base) / 8) {
+            fail s3_err("validity bitset out of block bounds")
+        }
+        for w in 0..words {
+            let word: u64 = std.bytes.load_u64_le(payload, base + w * 8)
+            let lo: u64 = w * 64
+            let rem: u64 = if n > lo { n - lo } else { 0 }
+            let limit: u64 = if rem > 64 { 64 } else { rem }
+            for b in 0..limit {
+                out.push(((word >> b) & 1) == 1)
+            }
+        }
+        return out
+    }
+    if dp.compression == 13 {
+        fail s3_unimpl("validity compression ROARING (id 13) is not supported")
+    }
+    fail s3_unimpl("validity compression ${s3_comp_name(dp.compression)} (id ${dp.compression}) is not supported")
+}
+
+priv fn s3_decode_validity_seg(data: [u8], f: Dck2File, dp: Dck2DataPtr) -> Vec<bool> fails { bd.types.DbError } {
+    if dp.compression == 2 || dp.compression == 14 {
+        return s3_decode_validity_seg_payload(data, dp)?
+    }
+    let (start, end) = s3_block_payload(data, f, dp.block_id)?
+    let payload: [u8] = data[start..end]
+    s3_decode_validity_seg_payload(payload, dp)?
+}
+
+/// Decode a PCD from one raw data-block payload (no checksum/geometry; used to
+/// validate captured DuckDB 2.0.1 probe block payloads in tests).
+pub fn dck2_decode_pcd_payload(payload: [u8], pcd: Dck2Pcd, ty: bd.types.LogicalType, rg_rows: u64) -> Vec<bd.types.Value> fails { bd.types.DbError } {
+    let vals: Vec<bd.types.Value> = Vec.with_capacity(rg_rows)
+    if pcd.main.len() == 0 {
+        for _ in 0..rg_rows { vals.push(bd.types.Value.Null) }
+    } else {
+        for i in 0..pcd.main.len() {
+            let dp: Dck2DataPtr = pcd.main[i].clone()
+            let seg: Vec<bd.types.Value> = if dp.compression == 1 {
+                if ty is .Varchar || ty is .Blob {
+                    fail s3_unimpl("uncompressed varchar payload helper requires the full file")
+                } else {
+                    s3_decode_fixed_uncompressed_payload(payload, dp, ty.clone())?
+                }
+            } else if dp.compression == 2 {
+                s3_decode_constant(dp.tuple_count, ty.clone(), dp.stats.clone())?
+            } else if dp.compression == 3 {
+                s3_decode_rle_payload(payload, dp, ty.clone())?
+            } else if dp.compression == 15 {
+                if ty is .Varchar || ty is .Blob {
+                    s3_decode_dict_fsst_payload(payload, dp, ty.clone())?
+                } else {
+                    fail s3_unimpl("DICT_FSST compression for type ${ty.name()} is not supported")
+                }
+            } else {
+                fail s3_unimpl("compression ${s3_comp_name(dp.compression)} (id ${dp.compression}) is not supported")
+            }
+            if seg.len() != dp.tuple_count {
+                fail s3_err("segment decoded ${seg.len()} values, expected ${dp.tuple_count}")
+            }
+            for j in 0..seg.len() { vals.push(seg[j].clone()) }
+        }
+        if vals.len() != rg_rows {
+            fail s3_err("column decoded ${vals.len()} values, expected $rg_rows")
+        }
+    }
+    if !pcd.has_validity || pcd.validity.len() == 0 {
+        return vals
+    }
+    let valid: Vec<bool> = Vec.with_capacity(rg_rows)
+    for i in 0..pcd.validity.len() {
+        let dp: Dck2DataPtr = pcd.validity[i].clone()
+        let seg: Vec<bool> = s3_decode_validity_seg_payload(payload, dp)?
+        if seg.len() != dp.tuple_count {
+            fail s3_err("validity segment has ${seg.len()} bits, expected ${dp.tuple_count}")
+        }
+        for j in 0..seg.len() { valid.push(seg[j]) }
+    }
+    if valid.len() != rg_rows {
+        fail s3_err("validity has ${valid.len()} bits, expected $rg_rows")
+    }
+    let out: Vec<bd.types.Value> = Vec.with_capacity(rg_rows)
+    for i in 0..rg_rows {
+        if valid[i] { out.push(vals[i].clone()) } else { out.push(bd.types.Value.Null) }
+    }
+    out
+}
+
+priv fn s3_decode_column(data: [u8], f: Dck2File, pcd: Dck2Pcd, ty: bd.types.LogicalType, rg_rows: u64) -> Vec<bd.types.Value> fails { bd.types.DbError } {
+    let vals: Vec<bd.types.Value> = Vec.with_capacity(rg_rows)
+    if pcd.main.len() == 0 {
+        for _ in 0..rg_rows { vals.push(bd.types.Value.Null) }
+    } else {
+        for i in 0..pcd.main.len() {
+            let dp: Dck2DataPtr = pcd.main[i].clone()
+            let seg: Vec<bd.types.Value> = if dp.compression == 1 {
+                if ty is .Varchar || ty is .Blob {
+                    s3_decode_varchar(data, f, dp, ty.clone())?
+                } else {
+                    s3_decode_fixed_uncompressed(data, f, dp, ty.clone())?
+                }
+            } else if dp.compression == 2 {
+                s3_decode_constant(dp.tuple_count, ty.clone(), dp.stats.clone())?
+            } else if dp.compression == 3 {
+                s3_decode_rle(data, f, dp, ty.clone())?
+            } else if dp.compression == 15 {
+                if ty is .Varchar || ty is .Blob {
+                    s3_decode_dict_fsst(data, f, dp, ty.clone())?
+                } else {
+                    fail s3_unimpl("DICT_FSST compression for type ${ty.name()} is not supported")
+                }
+            } else {
+                fail s3_unimpl("compression ${s3_comp_name(dp.compression)} (id ${dp.compression}) is not supported")
+            }
+            if seg.len() != dp.tuple_count {
+                fail s3_err("segment decoded ${seg.len()} values, expected ${dp.tuple_count}")
+            }
+            for j in 0..seg.len() { vals.push(seg[j].clone()) }
+        }
+        if vals.len() != rg_rows {
+            fail s3_err("column decoded ${vals.len()} values, expected $rg_rows")
+        }
+    }
+    if !pcd.has_validity || pcd.validity.len() == 0 {
+        return vals
+    }
+    let valid: Vec<bool> = Vec.with_capacity(rg_rows)
+    for i in 0..pcd.validity.len() {
+        let dp: Dck2DataPtr = pcd.validity[i].clone()
+        let seg: Vec<bool> = s3_decode_validity_seg(data, f, dp)?
+        if seg.len() != dp.tuple_count {
+            fail s3_err("validity segment has ${seg.len()} bits, expected ${dp.tuple_count}")
+        }
+        for j in 0..seg.len() { valid.push(seg[j]) }
+    }
+    if valid.len() != rg_rows {
+        fail s3_err("validity has ${valid.len()} bits, expected $rg_rows")
+    }
+    let out: Vec<bd.types.Value> = Vec.with_capacity(rg_rows)
+    for i in 0..rg_rows {
+        if valid[i] { out.push(vals[i].clone()) } else { out.push(bd.types.Value.Null) }
+    }
+    out
+}
+
+priv fn s3_push_val(mut col: bd.types.Column, v: bd.types.Value) fails { bd.types.DbError } {
+    match v {
+        .Null => col.push_null(),
+        .Bool(b) => col.push_bool(b),
+        .Int(x) => col.push_int(x),
+        .UInt(x) => col.push_uint(x),
+        .Double(x) => col.push_double(x),
+        .Decimal(d) => col.push_nested(bd.types.Value.Decimal(d)),
+        .Text(s) => col.push_text(s.clone()),
+        .Blob(b) => col.push_blob(b.clone()),
+        _ => fail s3_err("unsupported decoded value type ${v.type_name()}")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public read API.
+
+pub fn dck2_table_schema(table: Dck2TableInfo) -> bd.types.Schema fails { bd.types.DbError } {
+    let fields: Vec<bd.types.Field> = Vec.with_capacity(table.columns.len())
+    for i in 0..table.columns.len() {
+        let c: Dck2Column = table.columns[i].clone()
+        let _ = s3_fixed_width(c.ty.clone())?
+        fields.push(bd.types.Field.new(c.name.clone(), c.ty.clone()))
+    }
+    bd.types.Schema { fields: fields }
+}
+
+/// Decode one table into typed columns (surviving/visible rows only).
+pub fn dck2_read_table_columns(data: [u8], f: Dck2File, table: Dck2TableInfo) -> (bd.types.Schema, Vec<bd.types.Column>) fails { bd.types.DbError } {
+    let schema: bd.types.Schema = dck2_table_schema(table.clone())?
+    let ncols: u64 = table.columns.len()
+    let meta: Dck2TableMeta = dck2_parse_table_meta(data, f, table.clone())?
+    let cols: Vec<bd.types.Column> = Vec.with_capacity(ncols)
+    for c in 0..ncols {
+        cols.push(bd.types.Column.new(table.columns[c].ty.clone()))
+    }
+    let emitted: u64 = 0
+    for gi in 0..meta.row_groups.len() {
+        let rg: Dck2RowGroupMeta = meta.row_groups[gi].clone()
+        let deleted: Vec<bool> = s3_row_group_deleted(data, f, rg.clone())?
+        let has_del: bool = deleted.len() > 0
+        for c in 0..ncols {
+            let extras: Vec<u64> = s3_col_extras(rg.clone(), c)?
+            let mp: Dck2MetaPtr = rg.data_pointers[c].clone()
+            let pstream: Vec<u8> = s3_column_stream(data, f, mp, extras)?
+            let pbuf: [u8] = pstream.view_of()
+            let col: Dck2Column = table.columns[c].clone()
+            let pcd: Dck2Pcd = dck2_parse_pcd_stream(pbuf, col.clone())?
+            let vals: Vec<bd.types.Value> = s3_decode_column(data, f, pcd, col.ty.clone(), rg.tuple_count)?
+            if vals.len() != rg.tuple_count {
+                fail s3_err("column ${c} row group $gi decoded ${vals.len()} values, expected ${rg.tuple_count}")
+            }
+            for r in 0..rg.tuple_count {
+                if has_del && deleted[r] { continue }
+                s3_push_val(mut cols[c], vals[r].clone())?
+            }
+        }
+        let add: u64 = if has_del {
+            let mut_n: u64 = 0
+            for r in 0..rg.tuple_count {
+                if !deleted[r] { mut_n += 1 }
+            }
+            mut_n
+        } else {
+            rg.tuple_count
+        }
+        emitted += add
+    }
+    for c in 0..ncols {
+        if cols[c].len() != emitted {
+            fail s3_err("column ${c} has ${cols[c].len()} rows, expected $emitted")
+        }
+    }
+    (schema, move cols)
+}
+
+pub fn dck2_read_table_batch(data: [u8], f: Dck2File, table: Dck2TableInfo) -> bd.types.Batch fails { bd.types.DbError } {
+    let (_schema, cols) = dck2_read_table_columns(data, f, table)?
+    let b = bd.types.Batch.new()
+    for c in move cols { b.push_column(move c) }
+    b
+}
+
+pub fn dck2_read_table(data: [u8], f: Dck2File, table: Dck2TableInfo) -> bd.types.Table fails { bd.types.DbError } {
+    let (schema, cols) = dck2_read_table_columns(data, f, table.clone())?
+    let b = bd.types.Batch.new()
+    for c in move cols { b.push_column(move c) }
+    bd.types.Table { name: table.name.clone(), schema: schema, batch: b }
+}
+
+/// Find a table by simple name in the S2 catalog.
+pub fn dck2_find_table(data: [u8], f: Dck2File, name: str) -> Dck2TableInfo fails { bd.types.DbError } {
+    let cat: Dck2Catalog = dck2_parse_catalog(data, f)?
+    for i in 0..cat.entries.len() {
+        let e: Dck2Entry = cat.entries[i].clone()
+        if e.catalog_type == 1 {
+            let ti: Dck2TableInfo = match e.info {
+                .Table(t) => t,
+                _ => continue
+            }
+            if ti.name == name {
+                return ti
+            }
+        }
+    }
+    fail bd.types.DbError.new(.Catalog, "Table with name $name does not exist")
+}
+
+/// Find a table by simple name in the S2 catalog and decode it.
+pub fn dck2_read_table_by_name(data: [u8], f: Dck2File, name: str) -> bd.types.Table fails { bd.types.DbError } {
+    let ti: Dck2TableInfo = dck2_find_table(data, f, name)?
+    dck2_read_table(data, f, ti)?
+}
+
+pub fn dck2_list_tables(data: [u8], f: Dck2File) -> Vec<str> fails { bd.types.DbError } {
+    let cat: Dck2Catalog = dck2_parse_catalog(data, f)?
+    let names: Vec<str> = Vec.new()
+    for i in 0..cat.entries.len() {
+        let e: Dck2Entry = cat.entries[i].clone()
+        if e.catalog_type == 1 {
+            match e.info {
+                .Table(t) => names.push(t.name.clone()),
+                _ => {}
+            }
+        }
+    }
+    names
+}
