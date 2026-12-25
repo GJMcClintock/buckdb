@@ -287,3 +287,352 @@ CASES.append({
     "query": "SELECT 'NaN'::JSON::VARIANT::VARCHAR AS a, ('NaN'::DOUBLE)::VARIANT::VARCHAR AS b, 'Infinity'::JSON::VARIANT::VARCHAR AS c, ('Infinity'::DOUBLE)::VARIANT::VARCHAR AS d, '-Infinity'::JSON::VARIANT::VARCHAR AS e, ('-Infinity'::DOUBLE)::VARIANT::VARCHAR AS f, 'inf'::JSON::VARIANT::VARCHAR AS g, '-inf'::JSON::VARIANT::VARCHAR AS h, '{\"a\":NaN,\"b\":Infinity,\"c\":-Infinity,\"d\":[1,NaN]}'::JSON::VARIANT::VARCHAR AS i",
     "note": "VARIANT renders NaN/Inf as nan/inf/-inf (nested too)",
 })
+
+
+# Deferred W5 JSON names: from_json/json_transform, SQL/plan serialize/deserialize, json_group_* aggregates.
+
+CASES.append({
+    "name": "w5_from_json_basic",
+    "query": "SELECT to_json(from_json('[1,2]','[\"INTEGER\"]')) AS a, typeof(from_json('[1,2]','[\"INTEGER\"]')) AS at, to_json(from_json('{\"a\":1,\"b\":2}','{\"a\":\"INTEGER\",\"b\":\"VARCHAR\"}')) AS b, typeof(from_json('{\"a\":1,\"b\":2}','{\"a\":\"INTEGER\",\"b\":\"VARCHAR\"}')) AS bt, to_json(from_json_strict('[null,1]','[\"INTEGER\"]')) AS c, to_json(from_json('{\"a\":{\"b\":1}}','{\"a\":{\"b\":\"INTEGER\"}}')) AS d, to_json(from_json('[{\"b\":1},{\"b\":2}]','[{\"b\":\"INTEGER\"}]')) AS e, to_json(from_json('{\"a\":1}','{\"a\":\"JSON\"}')) AS f",
+    "note": "from_json/json_transform_sql: structure JSON -> LIST/STRUCT/JSON types and values",
+})
+CASES.append({
+    "name": "w5_from_json_lenient_and_strict",
+    "query": "SELECT to_json(from_json('[1,\"a\",null,true]','[\"INTEGER\"]')) AS a, to_json(from_json('{\"a\":1}','{\"a\":\"INTEGER\",\"b\":\"INTEGER\"}')) AS b, to_json(from_json('{\"a\":1}','[\"INTEGER\"]')) AS c, to_json(from_json('{\"a\":1}','{\"a\":{\"b\":\"INTEGER\"}}')) AS d, to_json(from_json('[1,2,3]','\"INTEGER[2]\"')) AS e, to_json(from_json('null','\"INTEGER\"')) AS f, to_json(json_transform('[1,\"a\"]','[\"INTEGER\"]')) AS g, to_json(json_transform_strict('{\"a\":1}','{\"a\":\"INTEGER\"}')) AS h, to_json(json_transform('{\"a\":[1,2]}','{\"a\":\"INTEGER[]\"}')) AS i, to_json(json_transform('{\"a\":1}','{\"a\":\"VARCHAR\"}')) AS j, to_json(json_transform('{\"a\":1,\"b\":2}','{\"b\":\"INTEGER\",\"a\":\"INTEGER\"}')) AS k",
+    "note": "from_json lenient NULLs / shape fallbacks and strict success",
+})
+CASES.append({
+    "name": "w5_from_json_types",
+    "query": "SELECT typeof(from_json('1','\"DECIMAL(4,2)\"')) AS a, to_json(from_json('\"2020-01-01\"','\"DATE\"')) AS b, typeof(from_json('\"2020-01-01T10:00:00\"','\"TIMESTAMP\"')) AS c, to_json(from_json('{\"a\":1}','{\"a\":\"JSON\"}')) AS d, to_json(from_json('[1,2]','[\"UBIGINT\"]')) AS e, to_json(from_json('{\"a\":1}','{\"a\":\"MAP(VARCHAR, INTEGER)\"}')) AS f, from_json('1','\"DECIMAL(4,2)\"') AS g, to_json(from_json('true','\"BOOLEAN\"')) AS h, to_json(from_json('1','\"BOOLEAN\"')) AS i",
+    "note": "from_json target types: DECIMAL, DATE, TIMESTAMP, JSON, UBIGINT, MAP, BOOLEAN",
+})
+CASES.append({
+    "name": "w5_err_from_json_strict_cast",
+    "expect_error": "Failed to cast value to numerical",
+    "query": "SELECT from_json_strict('[1,\"a\"]','[\"INTEGER\"]')",
+    "note": "strict cast failure message",
+})
+CASES.append({
+    "name": "w5_err_from_json_strict_key",
+    "expect_error": "does not have key",
+    "query": "SELECT json_transform_strict('{\"a\":1}','{\"a\":\"INTEGER\",\"b\":\"INTEGER\"}')",
+    "note": "strict missing key",
+})
+CASES.append({
+    "name": "w5_err_from_json_shape",
+    "expect_error": "Expected ARRAY, but got OBJECT",
+    "query": "SELECT from_json_strict('{\"a\":1}','[\"INTEGER\"]')",
+    "note": "strict array/object shape mismatch",
+})
+CASES.append({
+    "name": "w5_err_from_json_array_size",
+    "expect_error": "Expected array of size 2",
+    "query": "SELECT from_json_strict('[1,2,3]','\"INTEGER[2]\"')",
+    "note": "fixed array size mismatch",
+})
+CASES.append({
+    "name": "w5_err_from_json_struct_too_many",
+    "expect_error": "Too many values in array of JSON structure",
+    "query": "SELECT from_json('1','[\"INTEGER\",\"VARCHAR\"]')",
+    "note": "structure array must hold one element type",
+})
+CASES.append({
+    "name": "w5_err_from_json_struct_empty",
+    "expect_error": "Empty object in JSON structure",
+    "query": "SELECT from_json('1','{}')",
+    "note": "empty structure object",
+})
+CASES.append({
+    "name": "w5_err_from_json_struct_bad",
+    "expect_error": "invalid JSON structure",
+    "query": "SELECT from_json('1','1')",
+    "note": "invalid JSON structure",
+})
+CASES.append({
+    "name": "w5_err_from_json_unknown_type",
+    "expect_error": "Type with name NOSUCHTYPE does not exist",
+    "query": "SELECT from_json('1','\"NOSUCHTYPE\"')",
+    "note": "unknown type in structure",
+})
+CASES.append({
+    "name": "w5_err_from_json_nonconst_structure",
+    "expect_error": "must be a constant expression",
+    "query": "SELECT from_json(j,s) FROM (VALUES ('[1]','[\"INTEGER\"]')) t(j,s)",
+    "note": "structure argument must be a constant expression",
+})
+CASES.append({
+    "name": "w5_err_from_json_malformed",
+    "expect_error": "Malformed JSON at byte 1 of input: unexpected character",
+    "query": "SELECT from_json('{bad','[\"INTEGER\"]')",
+    "note": "malformed input document",
+})
+CASES.append({
+    "name": "w5_err_json_transform_unknown_type",
+    "expect_error": "Type with name NOSUCHTYPE does not exist",
+    "query": "SELECT json_transform('{\"a\":1}','{\"a\":\"NOSUCHTYPE\"}')",
+    "note": "unknown type in json_transform",
+})
+CASES.append({
+    "name": "w5_json_group_array",
+    "query": "SELECT json_group_array(x) AS a, typeof(json_group_array(x)) AS t FROM (VALUES (1),(2)) t(x)",
+    "note": "json_group_array aggregate and JSON type",
+})
+CASES.append({
+    "name": "w5_json_group_array_nulls_empty",
+    "query": "SELECT (SELECT json_group_array(x) FROM (VALUES (NULL),(1)) t(x))::VARCHAR AS a, (SELECT json_group_array(x) IS NULL FROM (SELECT 1 AS x WHERE false)) AS b, (SELECT json_group_array(x) FROM (VALUES ('a'),('b')) t(x))::VARCHAR AS c, (SELECT json_group_array(x) FROM (VALUES ([1,2])) t(x))::VARCHAR AS d, (SELECT json_group_array(x) FROM (VALUES (DATE '2020-01-01')) t(x))::VARCHAR AS e, (SELECT json_group_array(x) FROM (VALUES (1::DECIMAL(10,2))) t(x))::VARCHAR AS f",
+    "note": "json_group_array NULL rows, empty group, strings/lists/dates/decimals",
+})
+CASES.append({
+    "name": "w5_json_group_object",
+    "query": "SELECT (SELECT json_group_object(k,v) FROM (VALUES ('a',1),('b',2)) t(k,v))::VARCHAR AS a, (SELECT json_group_object(k,v) FROM (VALUES ('a',1),('a',2)) t(k,v))::VARCHAR AS b, (SELECT json_group_object(k,v) FROM (VALUES ('a',NULL)) t(k,v))::VARCHAR AS c, (SELECT json_group_object(k,v) FROM (VALUES (1,2)) t(k,v))::VARCHAR AS d, (SELECT json_group_object(k,v) FROM (VALUES ('a',[1,2])) t(k,v))::VARCHAR AS e, (SELECT json_group_object(k,v) IS NULL FROM (SELECT 'a' AS k, 1 AS v WHERE false)) AS f, typeof((SELECT json_group_object(k,v) FROM (VALUES ('a',1)) t(k,v))) AS g",
+    "note": "json_group_object keys/values, duplicates, empty",
+})
+CASES.append({
+    "name": "w5_err_json_group_object_null_key",
+    "expect_error": "json_group_object key cannot be NULL",
+    "query": "SELECT json_group_object(k,v) FROM (VALUES (NULL,1)) t(k,v)",
+    "note": "json_group_object NULL key",
+})
+CASES.append({
+    "name": "w5_json_group_structure",
+    "query": "SELECT (SELECT json_group_structure(x) FROM (VALUES (1),(2)) t(x))::VARCHAR AS a, (SELECT json_group_structure(x) FROM (VALUES (1),(2.5)) t(x))::VARCHAR AS b, (SELECT json_group_structure(x) FROM (VALUES ('a'),('b')) t(x))::VARCHAR AS c, (SELECT json_group_structure(x) FROM (VALUES ([1,2])) t(x))::VARCHAR AS d, (SELECT json_group_structure(x) FROM (VALUES ({'a':1}),({'a':2,'b':'x'})) t(x))::VARCHAR AS e, (SELECT json_group_structure(x) IS NULL FROM (SELECT 1 AS x WHERE false)) AS f, typeof((SELECT json_group_structure(x) FROM (VALUES (1)) t(x))) AS g",
+    "note": "json_group_structure scalar/list/struct structures",
+})
+CASES.append({
+    "name": "w5_json_serialize_sql_basic",
+    "query": "SELECT json_serialize_sql('SELECT 1') AS a, json_serialize_sql('SELECT 1+1 AS x') AS b, json_serialize_sql('SELECT 1 AS a, ''x'' AS b FROM t WHERE a > 2') AS c, json_serialize_sql('VALUES (1, ''a''), (2, ''b'')') AS d",
+    "note": "AST JSON for simple SELECT/VALUES",
+})
+CASES.append({
+    "name": "w5_json_serialize_sql_more",
+    "query": "SELECT json_serialize_sql('SELECT * FROM t') AS a, json_serialize_sql('SELECT a FROM t ORDER BY a DESC LIMIT 3') AS b, json_serialize_sql('SELECT lower(''A'')') AS c, json_serialize_sql('SELECT * FROM t AS x') AS d, json_serialize_sql('SELECT a AS x FROM db.sch.t') AS e, json_serialize_sql('SELECT 1.5, true, NULL, -1, ''a''''b'' AS q, a.b, t.*') AS f, json_serialize_sql('SELECT a FROM t WHERE a = 1 AND b <> 2') AS g, json_serialize_sql('SELECT a FROM t ORDER BY a ASC, b DESC NULLS FIRST LIMIT 3 OFFSET 1') AS h",
+    "note": "AST JSON for columns/star/functions/where/order/limit",
+})
+CASES.append({
+    "name": "w5_json_serialize_sql_errors_and_flags",
+    "query": "SELECT json_serialize_sql('') AS a, json_serialize_sql('SELEC 1') AS b, json_serialize_sql('CREATE TABLE t (a INTEGER)') AS c, json_serialize_sql(NULL) IS NULL AS d, json_serialize_sql('SELECT 1', skip_null := true) AS e, json_serialize_sql('SELECT 1', skip_empty := true) AS f, json_serialize_sql('SELECT 1', skip_default := true) AS g, json_serialize_sql('SELECT 1', format := true) AS h, json_serialize_sql('SELECT 1', skip_null := true, skip_empty := true, skip_default := true, format := true) AS i",
+    "note": "serialize_sql error objects, flags and pretty format",
+})
+CASES.append({
+    "name": "w5_json_deserialize_sql",
+    "query": "SELECT json_deserialize_sql(json_serialize_sql('SELECT 1+1 AS x')) AS a, json_deserialize_sql(json_serialize_sql('VALUES (1, ''a''), (2, ''b'')')) AS b, json_deserialize_sql(json_serialize_sql('SELECT a FROM t WHERE a > 2')) AS c, json_deserialize_sql(json_serialize_sql('SELECT a FROM t ORDER BY a DESC LIMIT 3')) AS d, json_deserialize_sql(json_serialize_sql('SELECT 1.5, true, NULL, -1, ''a''''b'' AS q, a.b, t.*')) AS e, json_deserialize_sql(json_serialize_sql('SELECT a AS x FROM db.sch.t')) AS f",
+    "note": "json_deserialize_sql roundtrips",
+})
+CASES.append({
+    "name": "w5_err_json_deserialize_bad",
+    "expect_error": "no statements array",
+    "query": "SELECT json_deserialize_sql('{}')",
+    "note": "deserialize error: no statements array",
+})
+CASES.append({
+    "name": "w5_err_json_deserialize_malformed",
+    "expect_error": "Malformed JSON at byte 1 of input",
+    "query": "SELECT json_deserialize_sql('{bad')",
+    "note": "deserialize error: malformed JSON",
+})
+CASES.append({
+    "name": "w5_json_serialize_plan",
+    "query": "SELECT json_serialize_plan('SELECT 1') AS a, json_serialize_plan('SELECT 1+1 AS x') AS b, json_serialize_plan('SELECT ''x'' AS s') AS c, json_serialize_plan('SELECT 1.5 AS d') AS d, json_serialize_plan('SELECT NULL AS n') AS e, json_serialize_plan('SELECT true AS b') AS f, json_serialize_plan('') AS g, json_serialize_plan('SELEC 1') AS h, json_serialize_plan('SELECT 1+1 AS x', optimize := true) AS i, json_serialize_plan('SELECT 1+1 AS x', skip_default := true) AS j, json_serialize_plan('SELECT 1', format := true) AS k, json_serialize_plan('SELECT 1+1 AS x', skip_null := true, skip_empty := true, skip_default := true, format := true, optimize := true) AS l",
+    "note": "json_serialize_plan constant SELECT plans, optimize and flags",
+})
+
+# ---- W5 deferred-JSON review fixes ------------------------------------------
+
+CASES.append({
+    "name": "w5_from_json_wide_integers",
+    "query": r"""SELECT from_json('10000000000000000001','"UBIGINT"') AS a, from_json('18446744073709551615','"UBIGINT"') AS b, from_json('170141183460469231731687303715884105727','"HUGEINT"') AS c, from_json('340282366920938463463374607431768211455','"UHUGEINT"') AS d, from_json('1e2','"BIGINT"') AS e, from_json('1.5','"BIGINT"') AS f, from_json('1e2','"UHUGEINT"') AS g, from_json('-1','"UBIGINT"') IS NULL AS h""",
+    "note": "wide integer conversion exact above i64 (UBIGINT/HUGEINT/UHUGEINT)",
+})
+CASES.append({
+    "name": "w5_err_from_json_strict_wide_overflow",
+    "expect_error": "Failed to cast value to numerical: 18446744073709551616",
+    "query": r"""SELECT from_json_strict('18446744073709551616','"UBIGINT"')""",
+    "note": "strict wide-integer overflow reports cast numerical error",
+})
+CASES.append({
+    "name": "w5_err_from_json_strict_huge_overflow",
+    "expect_error": "Failed to cast value to numerical: 170141183460469231731687303715884105728",
+    "query": r"""SELECT from_json_strict('170141183460469231731687303715884105728','"HUGEINT"')""",
+    "note": "strict HUGEINT overflow reports cast numerical error",
+})
+CASES.append({
+    "name": "w5_from_json_enum",
+    "query": r"""SELECT from_json('"a"','"ENUM(''a'',''b'')"') AS e, typeof(from_json('"a"','"ENUM(''a'',''b'')"')) AS t, to_json(from_json('"a"','"ENUM(''a'',''b'')"')) AS j, from_json('"bad"','"ENUM(''a'',''b'')"') IS NULL AS n""",
+    "note": "ENUM structure parsing, value/typeof, lenient invalid NULL",
+})
+CASES.append({
+    "name": "w5_err_from_json_strict_enum_invalid",
+    "expect_error": "Could not convert string 'bad' to ENUM('a', 'b')",
+    "query": r"""SELECT from_json_strict('"bad"','"ENUM(''a'',''b'')"')""",
+    "note": "strict ENUM invalid label error",
+})
+CASES.append({
+    "name": "w5_from_json_union",
+    "query": r"""SELECT to_json(from_json('{"i":1}','"UNION(i INTEGER, s VARCHAR)"')) AS j, typeof(from_json('{"i":1}','"UNION(i INTEGER, s VARCHAR)"')) AS t, from_json('{"i":1}','"UNION(i INTEGER, s VARCHAR)"') IS NOT NULL AS ok, from_json('1','"UNION(i INTEGER, s VARCHAR)"') IS NULL AS bad, json_group_array(union_value(i:=1))::VARCHAR AS ga, json_group_structure(union_value(i:=1))::VARCHAR AS gs""",
+    "note": "UNION from_json value/typeof/lenient NULL and union aggregates",
+})
+CASES.append({
+    "name": "w5_err_from_json_strict_union_invalid",
+    "expect_error": "Expected an object representing a union, got sint",
+    "query": r"""SELECT from_json_strict('-1','"UNION(i INTEGER, s VARCHAR)"')""",
+    "note": "strict UNION non-object error",
+})
+CASES.append({
+    "name": "w5_err_from_json_strict_union_multi_key",
+    "expect_error": "Found object containing more than one key, instead of union",
+    "query": r"""SELECT from_json_strict('{"i":1,"s":"x"}','"UNION(i INTEGER, s VARCHAR)"')""",
+    "note": "strict UNION multiple keys error",
+})
+CASES.append({
+    "name": "w5_from_json_uuid",
+    "query": r"""SELECT from_json('"550E8400-E29B-41D4-A716-446655440000"','"UUID"') AS u, from_json('"bad"','"UUID"') IS NULL AS n, typeof(from_json('"550e8400-e29b-41d4-a716-446655440000"','"UUID"')) AS t""",
+    "note": "UUID parsing normalization and lenient invalid NULL",
+})
+CASES.append({
+    "name": "w5_err_from_json_strict_uuid_invalid",
+    "expect_error": "Could not convert string 'bad' to UUID",
+    "query": r"""SELECT from_json_strict('"bad"','"UUID"')""",
+    "note": "strict UUID invalid error",
+})
+CASES.append({
+    "name": "w5_from_json_map_duplicate_keys",
+    "query": r"""SELECT from_json('{"a":1,"a":2}','"MAP(VARCHAR, INTEGER)"') IS NULL AS n, to_json(from_json('{"a":1,"b":2}','"MAP(VARCHAR, INTEGER)"')) AS j, typeof(from_json('{"a":1}','"MAP(VARCHAR, INTEGER)"')) AS t""",
+    "note": "MAP duplicate keys lenient NULL, valid map to_json/typeof",
+})
+CASES.append({
+    "name": "w5_err_from_json_strict_map_duplicate_keys",
+    "expect_error": "Map keys must be unique",
+    "query": r"""SELECT from_json_strict('{"a":1,"a":2}','"MAP(VARCHAR, INTEGER)"')""",
+    "note": "strict MAP duplicate keys error",
+})
+CASES.append({
+    "name": "w5_json_serialize_sql_operators_spans",
+    "query": r"""SELECT json_serialize_sql('SELECT a <= 2, a >= 2 FROM t') AS a, json_serialize_sql('SELECT a*b, 2*3 FROM t') AS b, json_serialize_sql('SELECT NOT a = 1 FROM t') AS c, json_serialize_sql('SELECT a FROM t WHERE (a = 1 OR b = 2) AND c = 3') AS d, json_serialize_sql('SELECT (1+2)*3') AS e""",
+    "note": "serialize_sql compare names, operator spans, NOT precedence, paren span",
+})
+CASES.append({
+    "name": "w5_json_serialize_sql_offset_skip_default_coalesce",
+    "query": r"""SELECT json_serialize_sql('SELECT a FROM t OFFSET 1') AS a, json_serialize_sql('SELECT a FROM t LIMIT 3', skip_default := true) AS b, json_serialize_sql('SELECT coalesce(a,b)') AS c""",
+    "note": "serialize_sql OFFSET, skip_default LIMIT_MODIFIER, OPERATOR_COALESCE",
+})
+CASES.append({
+    "name": "w5_json_serialize_sql_error_shapes",
+    "query": r"""SELECT json_serialize_sql('SELECT 1 +') AS a, json_serialize_sql('SELECT') AS b, json_serialize_sql('SELECT ''abc') AS c, json_serialize_sql('SELECT "abc') AS d, json_serialize_sql('SELECT 1 /* unterminated') AS e""",
+    "note": "serialize_sql error JSON shapes, location [pos,len], EOF token messages",
+})
+CASES.append({
+    "name": "w5_json_serialize_plan_negative_and_overflow",
+    "query": r"""SELECT json_serialize_plan('SELECT -1') AS a, json_serialize_plan('SELECT -1.5') AS b, json_serialize_plan('SELECT 1-2', optimize := true) AS c, json_serialize_plan('SELECT 2*3') AS d, json_serialize_plan('SELECT (1+2)*3') AS e, json_serialize_plan('SELECT 9223372036854775807+1', optimize := true) AS f, json_serialize_plan('SELECT 9223372036854775807*2', optimize := true) AS g, json_serialize_plan('SELECT -9223372036854775808-1', optimize := true) AS h, json_serialize_plan('SELECT -9223372036854775808*-1', optimize := true) AS i, json_serialize_plan('SELECT (1+2)*3', optimize := false) AS j""",
+    "note": "serialize_plan signed constants, checked overflow, spans, inner folding",
+})
+CASES.append({
+    "name": "w5_json_deserialize_sql_roundtrip_fixes",
+    "query": r"""SELECT json_deserialize_sql(json_serialize_sql('SELECT lower(trim('' A ''))')) AS a, json_deserialize_sql(json_serialize_sql('SELECT a FROM t WHERE NOT a = 1')) AS b, json_deserialize_sql(json_serialize_sql('SELECT coalesce(a,b)')) AS c, json_deserialize_sql(json_serialize_sql('SELECT a FROM t OFFSET 1')) AS d""",
+    "note": "deserialize_sql keyword-name quoting, NOT, COALESCE, OFFSET",
+})
+CASES.append({
+    "name": "w5_err_json_deserialize_statement_no_node",
+    "expect_error": "no select node found in json",
+    "query": r"""SELECT json_deserialize_sql('{"error":false,"statements":[{}]}')""",
+    "note": "deserialize malformed AST statement error",
+})
+CASES.append({
+    "name": "w5_json_serialize_sql_non_ascii",
+    "query": r"""SELECT json_serialize_sql('SELECT ''é''') AS a, json_serialize_sql('SELECT "é"') AS b, json_serialize_sql('SELECT é') AS c""",
+    "note": "UTF-8-safe lexer slices for strings, quoted and bare identifiers",
+})
+CASES.append({
+    "name": "w5_json_serialize_sql_depth_limit",
+    "query": "SELECT json_serialize_sql('SELECT " + "(" * 1000 + "1" + ")" * 1000 + "') AS a, json_serialize_sql('SELECT " + "(" * 2000 + "1" + ")" * 2000 + "') AS b",
+    "note": "deep paren nesting returns clean parser depth-limit error JSON",
+})
+
+# ---- W5 deferred-JSON numeric conversion: half-to-even ties and unsigned negatives ----
+
+_W5_NUM_TYPES = ["BIGINT", "INTEGER", "SMALLINT", "TINYINT", "HUGEINT", "UBIGINT", "UINTEGER", "USMALLINT", "UTINYINT", "UHUGEINT"]
+_W5_NUM_UNSIGNED = ["UBIGINT", "UINTEGER", "USMALLINT", "UTINYINT", "UHUGEINT"]
+_W5_NUM_VALS = ["0.5", "1.5", "2.5", "3.5", "4.5", "-0.5", "-1.5", "-2.5", "-4.5", "0.4", "-0.4", "-0.0"]
+_W5_NUM_OK_UNSIGNED = ["0.5", "1.5", "2.5", "3.5", "4.5", "-0.5", "-0.4", "-0.0", "0.4"]
+_W5_NUM_STRUCT_TYPES = ["BIGINT", "INTEGER", "UBIGINT", "UTINYINT"]
+_W5_NUM_STRUCT_VALS = ["0.5", "2.5", "-0.5", "-0.4"]
+
+for _ty in _W5_NUM_TYPES:
+    _cols = []
+    _ci = 0
+    for _fn in ["from_json", "json_transform"]:
+        for _v in _W5_NUM_VALS:
+            _cols.append(_fn + "('" + _v + "','\"" + _ty + "\"') AS c" + str(_ci))
+            _ci += 1
+    CASES.append({
+        "name": "w5_from_json_rounding_lenient_" + _ty.lower(),
+        "query": "SELECT " + ", ".join(_cols),
+        "note": _ty + " JSON numeric conversion half-to-even matrix (lenient)",
+    })
+
+for _ty in _W5_NUM_TYPES:
+    _vals = _W5_NUM_VALS if _ty not in _W5_NUM_UNSIGNED else _W5_NUM_OK_UNSIGNED
+    _cols = []
+    _ci = 0
+    for _fn in ["from_json_strict", "json_transform_strict"]:
+        for _v in _vals:
+            _cols.append(_fn + "('" + _v + "','\"" + _ty + "\"') AS c" + str(_ci))
+            _ci += 1
+    CASES.append({
+        "name": "w5_from_json_rounding_strict_" + _ty.lower(),
+        "query": "SELECT " + ", ".join(_cols),
+        "note": _ty + " JSON numeric conversion half-to-even matrix (strict)",
+    })
+
+for _ty in _W5_NUM_UNSIGNED:
+    for _v in ["-0.9", "-1.5"]:
+        _tag = _v.replace("-", "m").replace(".", "_")
+        CASES.append({
+            "name": "w5_err_from_json_strict_neg_" + _ty.lower() + "_" + _tag,
+            "expect_error": "Failed to cast value to numerical: " + _v,
+            "query": "SELECT from_json_strict('" + _v + "','\"" + _ty + "\"')",
+            "note": _ty + " strict negative fractional error",
+        })
+
+CASES.append({
+    "name": "w5_err_json_transform_strict_neg_ubigint",
+    "expect_error": "Failed to cast value to numerical: -0.9",
+    "query": r"""SELECT json_transform_strict('-0.9','"UBIGINT"')""",
+    "note": "json_transform_strict negative fractional error",
+})
+CASES.append({
+    "name": "w5_from_json_rounding_exponents_and_wide",
+    "query": r"""SELECT from_json('25e-1','"BIGINT"') AS a, from_json('1e3','"BIGINT"') AS b, from_json('-0.5e0','"UBIGINT"') AS c, from_json('9007199254740993','"BIGINT"') AS d, from_json('9007199254740993.0','"BIGINT"') AS e, from_json('123456789012345678.5','"HUGEINT"') AS f, from_json('18446744073709551615.0','"UBIGINT"') AS g""",
+    "note": "exponent forms and double-rounded wide values",
+})
+CASES.append({
+    "name": "w5_err_from_json_strict_neg_exp_ubigint",
+    "expect_error": "Failed to cast value to numerical: -1.5",
+    "query": r"""SELECT from_json_strict('-1.5e0','"UBIGINT"')""",
+    "note": "strict negative fractional exponent to unsigned",
+})
+CASES.append({
+    "name": "w5_err_from_json_strict_fractional_ubigint_overflow",
+    "expect_error": "Failed to cast value to numerical: 18446744073709552000.0",
+    "query": r"""SELECT from_json_strict('18446744073709551615.0','"UBIGINT"')""",
+    "note": "fractional UBIGINT overflow reports double-rounded value",
+})
+
+for _ty in _W5_NUM_STRUCT_TYPES:
+    _cols = []
+    _ci = 0
+    for _fn in ["from_json", "from_json_strict", "json_transform", "json_transform_strict"]:
+        for _v in _W5_NUM_STRUCT_VALS:
+            _cols.append(_fn + "('{\"a\":" + _v + "}','{\"a\":\"" + _ty + "\"}') AS c" + str(_ci))
+            _ci += 1
+    CASES.append({
+        "name": "w5_from_json_rounding_struct_" + _ty.lower(),
+        "query": "SELECT " + ", ".join(_cols),
+        "note": _ty + " struct field JSON numeric conversion half-to-even",
+    })
+
+CASES.append({
+    "name": "w5_err_from_json_strict_struct_neg_ubigint",
+    "expect_error": "Failed to cast value to numerical: -1.5",
+    "query": r"""SELECT from_json_strict('{"a":-1.5}','{"a":"UBIGINT"}')""",
+    "note": "strict struct field negative fractional error",
+})

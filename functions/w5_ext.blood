@@ -2240,7 +2240,21 @@ priv fn w5_val_json(v: bd.types.Value, ty: bd.types.LogicalType) -> str {
             out.push("}")
             out
         }
-        .Union { value, .. } => w5_val_json(value.get().clone(), ty)
+        .Union { tag, value } => {
+            let fields: Vec<bd.types.Field> = match ty {
+                .Union(fs) => fs.clone(),
+                _ => Vec.new()
+            }
+            let tu = tag.to_u64()
+            let name = if tu < fields.len() { fields[tu].name.clone() } else { "f${tu}".clone() }
+            let ft = if tu < fields.len() { fields[tu].ty.clone() } else { bd.types.LogicalType.Null }
+            let out = "{"
+            out.push(w5_esc(name))
+            out.push(":")
+            out.push(w5_val_json(value.get().clone(), ft))
+            out.push("}")
+            out
+        }
     }
 }
 
@@ -2436,6 +2450,2752 @@ priv fn w5_multi_allowed(nm: str, ret_ty: bd.types.LogicalType) -> bool {
     }
 }
 
+
+// ------------------------------------------------------------------ W5 deferred JSON names
+// from_json / from_json_strict / json_transform / json_transform_strict:
+// the structure argument is itself a JSON document describing a type
+// (`"INTEGER"`, `["INTEGER"]`, `{"a":"VARCHAR"}`), evaluated to a type at
+// bind time (w5_struct_ty) and used to convert the parsed document.
+
+priv fn w5_split_type_fields(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let start: u64 = 0
+    let depth: i64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '(' || c == '[' { depth += 1 }
+        else if c == ')' || c == ']' { depth -= 1 }
+        else if c == ',' && depth == 0 {
+            out.push(s[start..i].trim().clone())
+            start = i + 1
+        }
+    }
+    out.push(s[start..s.len()].trim().clone())
+    out
+}
+
+priv fn w5_type_field(spec: str) -> (str, str) fails { bd.types.DbError } {
+    let t = spec.trim()
+    let sp: i64 = -1
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c == ' ' || c == '\t' { sp = i.to_i64(); break }
+    }
+    if sp <= 0 || sp.to_u64() + 1 >= t.len() {
+        fail bd.types.DbError.new(.InvalidInput, "Invalid type field definition '${spec}'")
+    }
+    (t[0..sp.to_u64()].trim().clone(), t[sp.to_u64() + 1..].trim().clone())
+}
+
+/// Parse the single-quoted label list of an ENUM type (`'a','b'`, '' escapes).
+priv fn w5_enum_labels(inner: str, orig: str) -> Vec<str> fails { bd.types.DbError } {
+    let bad = "Value \"${orig}\" can not be converted to a DuckDB Type."
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < inner.len() {
+        while i < inner.len() && (inner.byte(i) == ' ' || inner.byte(i) == '\t') { i += 1 }
+        if i >= inner.len() { break }
+        if inner.byte(i) != '\'' { fail bd.types.DbError.new(.InvalidInput, bad.clone()) }
+        i += 1
+        let lab = ""
+        let closed = false
+        while i < inner.len() {
+            let c = inner.byte(i)
+            if c == '\'' {
+                if i + 1u64 < inner.len() && inner.byte(i + 1u64) == '\'' {
+                    lab.push("'")
+                    i += 2u64
+                    continue
+                }
+                i += 1
+                closed = true
+                break
+            }
+            let cl = w5_char_len(c)
+            lab.push(inner[i..i + cl])
+            i += cl
+        }
+        if !closed { fail bd.types.DbError.new(.InvalidInput, bad.clone()) }
+        out.push(lab)
+        while i < inner.len() && (inner.byte(i) == ' ' || inner.byte(i) == '\t') { i += 1 }
+        if i < inner.len() {
+            if inner.byte(i) != ',' { fail bd.types.DbError.new(.InvalidInput, bad.clone()) }
+            i += 1
+        }
+    }
+    if out.len() == 0 {
+        fail bd.types.DbError.new(.Binder, "ENUM type requires at least one argument")
+    }
+    for a in 0..out.len() {
+        for b in a + 1u64..out.len() {
+            if out[a] == out[b] {
+                fail bd.types.DbError.new(.InvalidInput, "Attempted to create ENUM type with duplicate value ${out[a]}")
+            }
+        }
+    }
+    out
+}
+
+/// Resolve a DuckDB type name (as string) used inside a JSON structure.
+priv fn w5_type_name_parse(spec: str) -> bd.types.LogicalType fails { bd.types.DbError } {
+    let orig = spec.trim().clone()
+    let t = lower_ascii(orig.clone())
+    if t.len() > 0 && t.byte(t.len() - 1u64) == ']' {
+        let lb: i64 = -1
+        for i in 0..t.len() {
+            if t.byte(i) == '[' { lb = i.to_i64() }
+        }
+        if lb > 0 {
+            let lbu = lb.to_u64()
+            let suffix: str = t[lbu + 1u64..t.len() - 1u64].trim().clone()
+            let elem = w5_type_name_parse(orig[0..lbu].trim().clone())?
+            if suffix.is_empty() {
+                return .List(Box.new(elem))
+            }
+            let nopt: Option<u64> = try std.num.parse_u64(suffix)
+            match nopt {
+                .Some(n) => {
+                    if n == 0 {
+                        fail bd.types.DbError.new(.InvalidInput, "Array size must be greater than 0")
+                    }
+                    return .Array(Box.new(elem), n)
+                }
+                .None => fail bd.types.DbError.new(.InvalidInput, "Invalid array size in type ${spec}")
+            }
+        }
+    }
+    let lp: i64 = -1
+    for i in 0..t.len() {
+        if t.byte(i) == '(' { lp = i.to_i64(); break }
+    }
+    let base: str = if lp >= 0 { t[0..lp.to_u64()].trim().clone() } else { t.clone() }
+    let has_inner = lp >= 0 && t.len() > 0 && t.byte(t.len() - 1u64) == ')'
+    let inner: str = if has_inner { orig[lp.to_u64() + 1u64..orig.len() - 1u64].trim().clone() } else { "".clone() }
+    match base {
+        "struct" => {
+            if !has_inner {
+                fail bd.types.DbError.new(.InvalidInput, "STRUCT type requires fields")
+            }
+            let fields: Vec<bd.types.Field> = Vec.new()
+            for fspec in w5_split_type_fields(inner) {
+                let (fname, ftyname) = w5_type_field(fspec.clone())?
+                let fty = w5_type_name_parse(ftyname)?
+                fields.push(bd.types.Field.new(fname, fty))
+            }
+            .Struct(fields)
+        },
+        "map" => {
+            if !has_inner {
+                fail bd.types.DbError.new(.InvalidInput, "MAP type requires key and value types")
+            }
+            let parts = w5_split_type_fields(inner)
+            if parts.len() != 2 {
+                fail bd.types.DbError.new(.InvalidInput, "MAP type requires key and value types")
+            }
+            let kt = w5_type_name_parse(parts[0].clone())?
+            let vt = w5_type_name_parse(parts[1].clone())?
+            .Map(Box.new(kt), Box.new(vt))
+        },
+        "union" => {
+            if !has_inner {
+                fail bd.types.DbError.new(.InvalidInput, "UNION type requires fields")
+            }
+            let fields: Vec<bd.types.Field> = Vec.new()
+            for fspec in w5_split_type_fields(inner) {
+                let (fname, ftyname) = w5_type_field(fspec.clone())?
+                let fty = w5_type_name_parse(ftyname)?
+                fields.push(bd.types.Field.new(fname, fty))
+            }
+            .Union(fields)
+        },
+        "decimal" | "numeric" | "dec" => {
+            if !has_inner {
+                .Decimal { width: 18, scale: 3 }
+            } else {
+                let parts = inner.split(",")
+                let wpart = parts.get_view(0)
+                let wtext = if wpart is .Some(x) { x.trim() } else { "" }
+                let wopt: Option<u64> = try std.num.parse_u64(wtext)
+                let wv = match wopt {
+                    .Some(x) => x,
+                    .None => fail bd.types.DbError.new(.InvalidInput, "Invalid decimal width in type ${spec}")
+                }
+                let sv: u64 = 0
+                if parts.len() > 1 {
+                    let spart = parts.get_view(1)
+                    let stext = if spart is .Some(x) { x.trim() } else { "" }
+                    let sopt: Option<u64> = try std.num.parse_u64(stext)
+                    sv = match sopt {
+                        .Some(x) => x,
+                        .None => fail bd.types.DbError.new(.InvalidInput, "Invalid decimal scale in type ${spec}")
+                    }
+                }
+                if wv < 1 || wv > 38 || sv > wv {
+                    fail bd.types.DbError.new(.OutOfRange, "Decimal width/scale out of range in type ${spec}")
+                }
+                .Decimal { width: wv.to_u8(), scale: sv.to_u8() }
+            }
+        },
+        "enum" => {
+            if !has_inner {
+                fail bd.types.DbError.new(.InvalidInput, "Value \"${orig}\" can not be converted to a DuckDB Type.")
+            }
+            let labels = w5_enum_labels(inner.clone(), orig.clone())?
+            .Enum { name: "".clone(), labels: labels }
+        },
+        "list" => {
+            fail bd.types.DbError.new(.InvalidInput, "Value \"${spec}\" can not be converted to a DuckDB Type.")
+        },
+        "boolean" | "bool" => .Boolean,
+        "tinyint" | "int1" => .TinyInt,
+        "smallint" | "int2" | "int16" | "short" => .SmallInt,
+        "integer" | "int" | "int4" | "int32" | "signed" => .Integer,
+        "bigint" | "int8" | "int64" | "long" => .BigInt,
+        "hugeint" | "int128" => .HugeInt,
+        "uhugeint" | "uint128" => .UHugeInt,
+        "bignum" | "varint" => .Bignum,
+        "utinyint" | "uint8" => .UTinyInt,
+        "usmallint" | "uint16" => .USmallInt,
+        "uinteger" | "uint32" => .UInteger,
+        "ubigint" | "uint64" => .UBigInt,
+        "float" | "real" | "float4" => .Float,
+        "double" | "float8" | "double precision" => .Double,
+        "varchar" | "text" | "string" | "char" | "bpchar" => .Varchar,
+        "date" => .Date,
+        "time" | "time without time zone" => .Time,
+        "time_ns" => .TimeNs,
+        "timetz" | "time with time zone" => .TimeTz,
+        "timestamp" | "datetime" | "timestamp_us" | "timestamp without time zone" => .Timestamp,
+        "timestamp_s" => .TimestampS,
+        "timestamp_ms" => .TimestampMs,
+        "timestamp_ns" => .TimestampNs,
+        "timestamptz" | "timestamp with time zone" => .TimestampTz,
+        "timestamptz_ns" => .TimestampTzNs,
+        "interval" => .Interval,
+        "uuid" | "guid" => .Uuid,
+        "blob" | "bytea" | "binary" | "varbinary" => .Blob,
+        "bit" | "bitstring" => .Bit,
+        "json" => .Json,
+        "variant" => .Variant,
+        _ => fail bd.types.DbError.new(.Catalog, "Type with name ${orig} does not exist!")
+    }
+}
+
+/// Bind-time structure literal -> LogicalType.
+pub fn w5_struct_ty(s: str) -> bd.types.LogicalType fails { bd.types.DbError } {
+    let j = w5_parse_text(s, .InvalidInput)?
+    w5_struct_ty_node(j)?
+}
+
+priv fn w5_struct_ty_node(j: W5J) -> bd.types.LogicalType fails { bd.types.DbError } {
+    match j {
+        W5J.W5JStr(t) => w5_type_name_parse(t.clone())?,
+        W5J.W5JArr(items) => {
+            if items.len() != 1 {
+                fail bd.types.DbError.new(.Binder, "Too many values in array of JSON structure")
+            }
+            .List(Box.new(w5_struct_ty_node(items[0].clone())?))
+        },
+        W5J.W5JObj(entries) => {
+            if entries.len() == 0 {
+                fail bd.types.DbError.new(.Binder, "Empty object in JSON structure")
+            }
+            let fields: Vec<bd.types.Field> = Vec.new()
+            for i in 0..entries.len() {
+                let k = entries[i].0.clone()
+                let v = entries[i].1.clone()
+                let dup = false
+                for j2 in 0..i {
+                    if entries[j2].0 == k { dup = true }
+                }
+                if dup {
+                    fail bd.types.DbError.new(.InvalidInput, "Duplicate keys in object in JSON structure: ${w5_ser(v)}")
+                }
+                let ft = w5_struct_ty_node(v)?
+                fields.push(bd.types.Field.new(k, ft))
+            }
+            .Struct(fields)
+        },
+        _ => fail bd.types.DbError.new(.Binder, "invalid JSON structure")
+    }
+}
+
+priv fn w5_shape_err(want: str, node: W5J) fails { bd.types.DbError } {
+    fail bd.types.DbError.new(.InvalidInput, "Expected ${want}, but got ${w5_jtype(node)}: ${w5_ser(node)}")
+}
+
+priv fn w5_cast_fail(node: W5J, ty: bd.types.LogicalType) fails { bd.types.DbError } {
+    let txt = w5_ser(node)
+    if ty.is_integer() || ty.is_float() || ty is .Boolean {
+        fail bd.types.DbError.new(.InvalidInput, "Failed to cast value to numerical: ${txt}")
+    }
+    if ty is .Decimal {
+        fail bd.types.DbError.new(.InvalidInput, "Failed to cast value to decimal: ${txt}")
+    }
+    if ty is .Date || ty is .Time || ty is .TimeNs || ty is .TimeTz || ty is .Timestamp
+        || ty is .TimestampS || ty is .TimestampMs || ty is .TimestampNs
+        || ty is .TimestampTz || ty is .TimestampTzNs {
+        let inner = match node {
+            W5J.W5JStr(s) => s.clone(),
+            _ => txt.clone()
+        }
+        fail bd.types.DbError.new(.InvalidInput, "Unable to cast '${inner}' to ${ty.name()}")
+    }
+    fail bd.types.DbError.new(.InvalidInput, "Failed to cast value: ${txt}")
+}
+
+/// Normalize a UUID string (optional braces; dashes ignored) to lowercase
+/// 8-4-4-4-12 form, or None when it is not 32 hex digits.
+priv fn w5_uuid_norm(s: str) -> Option<str> {
+    let n = s.len()
+    let lo: u64 = if n > 0 && s.byte(0) == '{' { 1 } else { 0 }
+    let hi: u64 = if lo == 1u64 {
+        if n < 2 || s.byte(n - 1u64) != '}' { return .None }
+        n - 1u64
+    } else { n }
+    let hex = ""
+    let count: u64 = 0
+    let i = lo
+    while i < hi {
+        let c = s.byte(i)
+        if c == '-' { i += 1; continue }
+        let lc: u8 = if c >= '0' && c <= '9' { c }
+            else if c >= 'a' && c <= 'f' { c }
+            else if c >= 'A' && c <= 'F' { c - 'A' + 'a' }
+            else { return .None }
+        if count >= 32 { return .None }
+        hex.push(w5_byte_str(lc))
+        count += 1
+        i += 1
+    }
+    if count != 32 { return .None }
+    let out = hex[0..8].clone()
+    out.push("-")
+    out.push(hex[8..12].clone())
+    out.push("-")
+    out.push(hex[12..16].clone())
+    out.push("-")
+    out.push(hex[16..20].clone())
+    out.push("-")
+    out.push(hex[20..32].clone())
+    .Some(out)
+}
+
+/// DuckDB's JSONType word for union conversion errors.
+priv fn w5_union_jtype(node: W5J) -> str {
+    match node {
+        W5J.W5JNull => "null",
+        W5J.W5JBool(b) => if b { "true".clone() } else { "false".clone() },
+        W5J.W5JStr(_) => "string".clone(),
+        W5J.W5JArr(_) => "array".clone(),
+        W5J.W5JObj(_) => "object".clone(),
+        W5J.W5JNum(t) => {
+            let is_fp = false
+            for i in 0..t.len() {
+                let c = t.byte(i)
+                if c == '.' || c == 'e' || c == 'E' { is_fp = true; break }
+            }
+            if is_fp { "real".clone() }
+            else if t.len() > 0 && t.byte(0) == '-' { "sint".clone() }
+            else { "uint".clone() }
+        }
+    }
+}
+
+priv fn w5_num_has_fp(t: str) -> bool {
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c == '.' || c == 'e' || c == 'E' { return true }
+    }
+    false
+}
+
+priv fn w5_scalar_conv(node: W5J, ty: bd.types.LogicalType, strict: bool) -> bd.types.Value fails { bd.types.DbError } {
+    let cand: bd.types.Value = match node.clone() {
+        W5J.W5JStr(s) => .Text(s),
+        W5J.W5JNum(t) => {
+            if ty.is_integer() {
+                // Plain integers stay exact text for wide targets. Fractional or
+                // exponent numbers round through DOUBLE (half-to-even) like CAST.
+                if w5_num_has_fp(t.clone()) {
+                    match bd.types.parse_f64_text(t.clone()) {
+                        .Some(x) => .Double(x),
+                        .None => .Text(t)
+                    }
+                } else {
+                    .Text(t)
+                }
+            } else if ty is .Boolean {
+                match bd.types.parse_i64_text(t.clone()) {
+                    .Some(x) => .Int(x),
+                    .None => .Text(t)
+                }
+            } else if ty.is_float() {
+                match bd.types.parse_f64_text(t.clone()) {
+                    .Some(x) => .Double(x),
+                    .None => .Text(t)
+                }
+            } else {
+                .Text(t)
+            }
+        },
+        W5J.W5JBool(b) => {
+            if ty is .Boolean {
+                .Bool(b)
+            } else if ty.is_numeric() {
+                .Int(if b { 1 } else { 0 })
+            } else {
+                .Text(if b { "true".clone() } else { "false".clone() })
+            }
+        },
+        _ => .Null
+    }
+    if cand is .Null {
+        if strict { w5_cast_fail(node, ty)? }
+        return .Null
+    }
+    match try cand.clone().into_column_value(ty.clone()) {
+        .Ok(v) => v,
+        .Err(_) => {
+            if strict { w5_cast_fail(node, ty)? }
+            .Null
+        }
+    }
+}
+
+/// Convert a parsed JSON document to a value of `ty` (from_json/json_transform).
+priv fn w5_json_to_val(node: W5J, ty: bd.types.LogicalType, strict: bool) -> bd.types.Value fails { bd.types.DbError } {
+    if ty is .Null { return .Null }
+    if ty is .Json {
+        return match node { W5J.W5JNull => .Null, _ => .Text(w5_ser(node)) }
+    }
+    match node {
+        W5J.W5JNull => return .Null,
+        _ => {}
+    }
+    if ty is .Varchar {
+        return match node {
+            W5J.W5JStr(s) => .Text(s.clone()),
+            _ => .Text(w5_ser(node))
+        }
+    }
+    if ty is .Enum { .. } {
+        let labels: Vec<str> = match ty { .Enum { labels, .. } => labels, _ => Vec.new() }
+        match node.clone() {
+            W5J.W5JStr(s) => {
+                for i in 0..labels.len() {
+                    if labels[i] == s { return .Int(i.to_i64()) }
+                }
+                if strict {
+                    fail bd.types.DbError.new(.InvalidInput, "Could not convert string '${s}' to ${ty.name()}")
+                }
+                return .Null
+            },
+            _ => {
+                if strict {
+                    fail bd.types.DbError.new(.InvalidInput, "Unable to cast '${w5_ser(node)}' to ENUM")
+                }
+                return .Null
+            }
+        }
+    }
+    if ty is .Union(_) {
+        let fields: Vec<bd.types.Field> = match ty { .Union(fs) => fs, _ => Vec.new() }
+        let entries: Vec<(str, W5J)> = match node.clone() {
+            W5J.W5JObj(es) => es,
+            _ => {
+                if strict {
+                    fail bd.types.DbError.new(.InvalidInput, "Expected an object representing a union, got ${w5_union_jtype(node)}")
+                }
+                return .Null
+            }
+        }
+        if entries.len() == 0 {
+            if strict { fail bd.types.DbError.new(.InvalidInput, "Found empty object, instead of union") }
+            return .Null
+        }
+        if entries.len() > 1 {
+            if strict { fail bd.types.DbError.new(.InvalidInput, "Found object containing more than one key, instead of union") }
+            return .Null
+        }
+        let k = entries[0].0.clone()
+        let idx: i64 = -1
+        for i in 0..fields.len() {
+            if fields[i].name == k { idx = i.to_i64(); break }
+        }
+        if idx < 0 {
+            if strict {
+                fail bd.types.DbError.new(.InvalidInput, "Found object containing unknown key, instead of union: ${k}")
+            }
+            return .Null
+        }
+        let iv = w5_json_to_val(entries[0].1.clone(), fields[idx.to_u64()].ty.clone(), strict)?
+        return .Union { tag: idx.to_u32(), value: Box.new(iv) }
+    }
+    if ty is .Uuid {
+        match node.clone() {
+            W5J.W5JStr(s) => {
+                match w5_uuid_norm(s.clone()) {
+                    .Some(x) => return .Text(x),
+                    .None => {
+                        if strict {
+                            fail bd.types.DbError.new(.InvalidInput, "Could not convert string '${s}' to UUID")
+                        }
+                        return .Null
+                    }
+                }
+            },
+            _ => {
+                if strict {
+                    fail bd.types.DbError.new(.InvalidInput, "Unable to cast '${w5_ser(node)}' to UUID")
+                }
+                return .Null
+            }
+        }
+    }
+    if ty is .Date || ty is .Time || ty is .TimeNs || ty is .TimeTz || ty is .Timestamp
+        || ty is .TimestampS || ty is .TimestampMs || ty is .TimestampNs
+        || ty is .TimestampTz || ty is .TimestampTzNs {
+        let parsed: Option<i64> = match node.clone() {
+            W5J.W5JStr(s) => w4_parse_temporal(s.clone(), ty.clone()),
+            _ => .None
+        }
+        match parsed {
+            .Some(x) => return .Int(x),
+            .None => {
+                if strict { w5_cast_fail(node, ty)? }
+                return .Null
+            }
+        }
+    }
+    if ty is .Struct(_) {
+        let fields: Vec<bd.types.Field> = match ty { .Struct(fs) => fs, _ => Vec.new() }
+        let entries: Vec<(str, W5J)> = match node.clone() {
+            W5J.W5JObj(es) => es,
+            _ => {
+                if strict { w5_shape_err("OBJECT", node.clone())? }
+                Vec.new()
+            }
+        }
+        let vals: Vec<bd.types.Value> = Vec.new()
+        for fi in 0..fields.len() {
+            let fname = fields[fi].name.clone()
+            let fty = fields[fi].ty.clone()
+            let found: i64 = -1
+            for j in 0..entries.len() {
+                if entries[j].0 == fname { found = j.to_i64(); break }
+            }
+            if found >= 0 {
+                vals.push(w5_json_to_val(entries[found.to_u64()].1.clone(), fty, strict)?)
+            } else {
+                if strict {
+                    fail bd.types.DbError.new(.InvalidInput, "Object ${w5_ser(node.clone())} does not have key \"${fname}\"")
+                }
+                vals.push(.Null)
+            }
+        }
+        return .Struct(vals)
+    }
+    if ty is .List(_) {
+        let elem: bd.types.LogicalType = match ty { .List(e) => e.get(), _ => .Null }
+        let items: Vec<W5J> = match node.clone() {
+            W5J.W5JArr(xs) => xs,
+            _ => {
+                if strict { w5_shape_err("ARRAY", node.clone())? }
+                return .Null
+            }
+        }
+        let out: Vec<bd.types.Value> = Vec.new()
+        for it in items { out.push(w5_json_to_val(it, elem.clone(), strict)?) }
+        return .List(out)
+    }
+    if ty is .Array(_, _) {
+        let elem: bd.types.LogicalType = match ty { .Array(e, _) => e.get(), _ => .Null }
+        let n: u64 = match ty.clone() { .Array(_, nn) => nn, _ => 0 }
+        let items: Vec<W5J> = match node.clone() {
+            W5J.W5JArr(xs) => xs,
+            _ => {
+                if strict { w5_shape_err("ARRAY", node.clone())? }
+                return .Null
+            }
+        }
+        if items.len() != n {
+            if strict {
+                fail bd.types.DbError.new(.InvalidInput, "Expected array of size ${n}, but got '${w5_ser(node.clone())}' with size ${items.len()}")
+            }
+            return .Null
+        }
+        let out: Vec<bd.types.Value> = Vec.new()
+        for it in items { out.push(w5_json_to_val(it, elem.clone(), strict)?) }
+        return .List(out)
+    }
+    if ty is .Map(_, _) {
+        let kty: bd.types.LogicalType = match ty { .Map(k, _) => k.get(), _ => .Null }
+        let vty: bd.types.LogicalType = match ty { .Map(_, v) => v.get(), _ => .Null }
+        let entries: Vec<(str, W5J)> = match node.clone() {
+            W5J.W5JObj(es) => es,
+            _ => {
+                if strict { w5_shape_err("OBJECT", node.clone())? }
+                return .Null
+            }
+        }
+        let out: Vec<(bd.types.Value, bd.types.Value)> = Vec.new()
+        for e in entries {
+            let k = w5_json_to_val(W5J.W5JStr(e.0.clone()), kty.clone(), strict)?
+            let v = w5_json_to_val(e.1.clone(), vty.clone(), strict)?
+            if k is .Null {
+                if !strict { return .Null }
+                fail bd.types.DbError.new(.InvalidInput, "Map keys can not be NULL.")
+            }
+            for j in 0..out.len() {
+                if bd.types.nested_eq(out[j].0.clone(), k.clone()) {
+                    if strict { fail bd.types.DbError.new(.InvalidInput, "Map keys must be unique") }
+                    return .Null
+                }
+            }
+            out.push((k, v))
+        }
+        return .Map(out)
+    }
+    w5_scalar_conv(node, ty, strict)?
+}
+
+/// Parse a serialized-SQL structure literal to its LogicalType (bind-time).
+pub fn w5_transform_type_of(structure: str) -> bd.types.LogicalType fails { bd.types.DbError } {
+    w5_struct_ty(structure)?
+}
+
+
+
+// ------------------------------------------------------------------ W5 SQL serialize/deserialize
+// Subset of DuckDB 2.0.1 json_serialize_sql/json_serialize_plan: SELECT
+// (constants, columns, *, functions, binary arithmetic, comparisons, AND/OR,
+// FROM one table, WHERE, ORDER BY, LIMIT) and VALUES. Other statements return
+// DuckDB's "not implemented" error shape; unsupported clauses fail with that
+// shape too. Query locations are byte offsets into the input SQL.
+
+enum W5STokK {
+    W5SKWord
+    W5SKStr
+    W5SKNum
+    W5SKPunct
+}
+
+struct W5STok {
+    k: W5STokK
+    text: str
+    orig: str
+    pos: u64
+    len: u64
+}
+
+struct W5SP {
+    toks: Vec<W5STok>
+    i: u64
+    eof: u64
+    depth: u64
+    rec: u64
+}
+
+struct W5SEx {
+    j: W5J
+    start: u64
+    end: u64
+    depth: u64
+}
+
+priv fn w5j_o(entries: Vec<(str, W5J)>) -> W5J { W5J.W5JObj(entries.clone()) }
+priv fn w5j_a(items: Vec<W5J>) -> W5J { W5J.W5JArr(items.clone()) }
+priv fn w5j_s(s: str) -> W5J { W5J.W5JStr(s.clone()) }
+priv fn w5j_n(x: u64) -> W5J { W5J.W5JNum(std.text.show(x)) }
+priv fn w5j_i(x: i64) -> W5J { W5J.W5JNum(std.text.show(x)) }
+
+priv fn w5j_b(b: bool) -> W5J { W5J.W5JBool(b) }
+
+priv fn w5j_field(entries: Vec<(str, W5J)>, key: str) -> Option<W5J> {
+    for e in entries {
+        if e.0 == key { return .Some(e.1.clone()) }
+    }
+    .None
+}
+
+priv fn w5j_str_field(entries: Vec<(str, W5J)>, key: str, dflt: str) -> str {
+    match w5j_field(entries.clone(), key.clone()) {
+        .Some(W5J.W5JStr(s)) => s,
+        _ => dflt
+    }
+}
+
+priv fn w5j_num_field(entries: Vec<(str, W5J)>, key: str, dflt: u64) -> u64 {
+    match w5j_field(entries.clone(), key.clone()) {
+        .Some(W5J.W5JNum(t)) => bd.types.parse_u64_text(t) ?? dflt,
+        _ => dflt
+    }
+}
+
+priv fn w5j_bool_field(entries: Vec<(str, W5J)>, key: str, dflt: bool) -> bool {
+    match w5j_field(entries.clone(), key.clone()) {
+        .Some(W5J.W5JBool(b)) => b,
+        _ => dflt
+    }
+}
+
+priv fn w5s_perr(pos: u64, len: u64, tok: str) fails { bd.types.DbError } {
+    fail bd.types.DbError.new(.Parser, "W5SPERR|${pos}|${len}|${tok}")
+}
+
+priv fn w5s_depth_err() fails { bd.types.DbError } {
+    fail bd.types.DbError.new(.Parser, "W5SDEPTH|")
+}
+
+priv fn w5s_select_empty() fails { bd.types.DbError } {
+    fail bd.types.DbError.new(.Parser, "W5SSELEMPTY|")
+}
+
+priv fn w5s_unterm(pos: u64) fails { bd.types.DbError } {
+    fail bd.types.DbError.new(.Parser, "W5SUNTERM|${pos}")
+}
+
+priv fn w5s_unterm_qid(pos: u64) fails { bd.types.DbError } {
+    fail bd.types.DbError.new(.Parser, "W5SUNTERMQ|${pos}")
+}
+
+priv fn w5s_unterm_bcomment(pos: u64, txt: str) fails { bd.types.DbError } {
+    fail bd.types.DbError.new(.Parser, "W5SUNTERMB|${pos}|${txt}")
+}
+
+/// Count consecutive leading '(' that purely wrap the whole expression (their
+/// matching ')' are a consecutive run); collapses deep paren nesting without
+/// recursion. Returns 1 when the parens are not pure wrappers.
+priv fn w5s_paren_run(p: W5SP) -> u64 {
+    let n = p.toks.len()
+    let k: u64 = 0
+    while p.i + k < n {
+        let tk = p.toks[p.i + k]
+        if tk.k is .W5SKPunct && tk.text == "(" { k += 1 } else { break }
+    }
+    if k == 0 { return 1 }
+    let d: i64 = k.to_i64()
+    let j = p.i + k
+    while j < n {
+        let t = p.toks[j]
+        if t.k is .W5SKPunct {
+            if t.text == ")" {
+                if d == k.to_i64() {
+                    if j + k > n { return 1 }
+                    for z in 0..k {
+                        let tz = p.toks[j + z]
+                        if !(tz.k is .W5SKPunct && tz.text == ")") { return 1 }
+                    }
+                    return k
+                }
+                d -= 1
+            } else if t.text == "(" {
+                d += 1
+            }
+        }
+        j += 1
+    }
+    k
+}
+
+priv fn w5s_notimpl(what: str) fails { bd.types.DbError } {
+    fail bd.types.DbError.new(.NotImplemented, "W5SNOTIMPL|${what}")
+}
+
+priv fn w5s_word_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b >= 0x80u8
+}
+
+priv fn w5s_word_ch(b: u8) -> bool {
+    w5s_word_start(b) || (b >= '0' && b <= '9') || b == '$'
+}
+
+priv fn w5s_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn w5s_lex(sql: str) -> Vec<W5STok> fails { bd.types.DbError } {
+    let out: Vec<W5STok> = Vec.new()
+    let i: u64 = 0
+    while i < sql.len() {
+        let b = sql.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { i += 1; continue }
+        if b == '-' && i + 1u64 < sql.len() && sql.byte(i + 1u64) == '-' {
+            while i < sql.len() && sql.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if b == '/' && i + 1u64 < sql.len() && sql.byte(i + 1u64) == '*' {
+            let cstart = i
+            i += 2u64
+            let closed = false
+            while i + 1u64 < sql.len() {
+                if sql.byte(i) == '*' && sql.byte(i + 1u64) == '/' {
+                    i += 2u64
+                    closed = true
+                    break
+                }
+                i += 1
+            }
+            if !closed { w5s_unterm_bcomment(cstart, sql[cstart..].clone())? }
+            continue
+        }
+        if b == '-' && i + 1u64 < sql.len() && sql.byte(i + 1u64) == '>' {
+            w5s_notimpl("Unsupported lambda expression for json_serialize_sql")?
+        }
+        if b == '$' || b == '?' {
+            w5s_notimpl("Unsupported parameter expression for json_serialize_sql")?
+        }
+        if b == '[' || b == '{' {
+            w5s_notimpl("Unsupported literal expression for json_serialize_sql")?
+        }
+        if b == ':' && i + 1u64 < sql.len() && sql.byte(i + 1u64) == '=' {
+            w5s_notimpl("Unsupported named argument expression for json_serialize_sql")?
+        }
+        let start = i
+        if w5s_word_start(b) {
+            while i < sql.len() && w5s_word_ch(sql.byte(i)) { i += 1 }
+            let otxt = sql[start..i].clone()
+            out.push(W5STok { k: W5STokK.W5SKWord, text: lower_ascii(otxt.clone()), orig: otxt, pos: start, len: i - start })
+            continue
+        }
+        if b == '"' {
+            i += 1
+            let val = ""
+            while i < sql.len() && sql.byte(i) != '"' {
+                let cl = w5_char_len(sql.byte(i))
+                val.push(sql[i..i + cl])
+                i += cl
+            }
+            if i >= sql.len() { w5s_unterm_qid(start)? }
+            if i < sql.len() { i += 1 }
+            out.push(W5STok { k: W5STokK.W5SKWord, text: val.clone(), orig: val, pos: start, len: i - start })
+            continue
+        }
+        if b == '\'' {
+            i += 1
+            let val = ""
+            let closed = false
+            while i < sql.len() {
+                let c = sql.byte(i)
+                if c == '\'' {
+                    if i + 1u64 < sql.len() && sql.byte(i + 1u64) == '\'' {
+                        val.push("'")
+                        i += 2u64
+                        continue
+                    }
+                    i += 1
+                    closed = true
+                    break
+                }
+                let cl = w5_char_len(c)
+                val.push(sql[i..i + cl])
+                i += cl
+            }
+            if !closed { w5s_unterm(start)? }
+            out.push(W5STok { k: W5STokK.W5SKStr, text: val.clone(), orig: val, pos: start, len: i - start })
+            continue
+        }
+        if w5s_digit(b) || (b == '.' && i + 1u64 < sql.len() && w5s_digit(sql.byte(i + 1u64))) {
+            while i < sql.len() && w5s_digit(sql.byte(i)) { i += 1 }
+            if i < sql.len() && sql.byte(i) == '.' {
+                i += 1
+                while i < sql.len() && w5s_digit(sql.byte(i)) { i += 1 }
+            }
+            if i < sql.len() && (sql.byte(i) == 'e' || sql.byte(i) == 'E') {
+                let save = i
+                i += 1
+                if i < sql.len() && (sql.byte(i) == '+' || sql.byte(i) == '-') { i += 1 }
+                let d0 = i
+                while i < sql.len() && w5s_digit(sql.byte(i)) { i += 1 }
+                if i == d0 { i = save }
+            }
+            let ntxt = sql[start..i].clone()
+            out.push(W5STok { k: W5STokK.W5SKNum, text: ntxt.clone(), orig: ntxt, pos: start, len: i - start })
+            continue
+        }
+        if i + 1u64 < sql.len() {
+            let two = sql[i..i + 2u64].clone()
+            if two == "<=" || two == ">=" || two == "<>" || two == "!=" || two == "||"
+                || two == "::" || two == ":=" || two == "=>" {
+                out.push(W5STok { k: W5STokK.W5SKPunct, text: two.clone(), orig: two, pos: start, len: 2 })
+                i += 2u64
+                continue
+            }
+        }
+        if b == ',' || b == '(' || b == ')' || b == '+' || b == '-' || b == '*' || b == '/'
+            || b == '%' || b == '=' || b == '<' || b == '>' || b == '.' || b == ';' {
+            let ptxt = sql[start..start + 1u64].clone()
+            out.push(W5STok { k: W5STokK.W5SKPunct, text: ptxt.clone(), orig: ptxt, pos: start, len: 1 })
+            i += 1
+            continue
+        }
+        let ucl = w5_char_len(b)
+        w5s_perr(start, ucl, sql[start..start + ucl].clone())?
+    }
+    out
+}
+
+priv fn w5s_peek(p: W5SP) -> Option<W5STok> {
+    p.toks.get_cloned(p.i)
+}
+
+priv fn w5s_is_end(p: W5SP) -> bool {
+    p.i >= p.toks.len()
+}
+
+priv fn w5s_is_kw(p: W5SP, w: str) -> bool {
+    match w5s_peek(p.clone()) {
+        .Some(t) => if t.k is .W5SKWord { t.text == w } else { false },
+        .None => false
+    }
+}
+
+priv fn w5s_is_p(p: W5SP, c: str) -> bool {
+    match w5s_peek(p.clone()) {
+        .Some(t) => if t.k is .W5SKPunct { t.text == c } else { false },
+        .None => false
+    }
+}
+
+priv fn w5s_fail_here(p: W5SP) fails { bd.types.DbError } {
+    match w5s_peek(p.clone()) {
+        .Some(t) => w5s_perr(t.pos, t.len, t.orig.clone())?,
+        .None => {
+            // EOF in expression position: report the previous token, like DuckDB.
+            if p.i > 0 && p.i <= p.toks.len() {
+                let prev = p.toks[p.i - 1u64]
+                w5s_perr(prev.pos, prev.len, prev.orig.clone())?
+            }
+            w5s_perr(p.eof, 0, "".clone())?
+        }
+    }
+}
+
+priv fn w5s_expect_p(mut p: W5SP, c: str) fails { bd.types.DbError } {
+    if !w5s_is_p(p.clone(), c.clone()) { w5s_fail_here(p.clone())? }
+    p.i += 1
+}
+
+priv fn w5s_expect_kw(mut p: W5SP, w: str) fails { bd.types.DbError } {
+    if !w5s_is_kw(p.clone(), w.clone()) { w5s_fail_here(p.clone())? }
+    p.i += 1
+}
+
+priv fn w5s_clause_kw(w: str) -> bool {
+    match w {
+        "from" | "where" | "order" | "limit" | "offset" | "group" | "having" | "qualify"
+        | "union" | "intersect" | "except" | "join" | "inner" | "left" | "right" | "full"
+        | "cross" | "on" | "as" | "asc" | "desc" | "nulls" | "and" | "or" | "select"
+        | "values" | "by" | "window" | "using" | "like" | "ilike" | "in" | "between"
+        | "is" | "not" | "when" | "then" | "else" | "end" | "case" | "over" | "filter" => true,
+        _ => false
+    }
+}
+
+priv fn w5s_set_alias(j: W5J, alias: str) -> W5J {
+    match j {
+        W5J.W5JObj(entries) => {
+            let out: Vec<(str, W5J)> = Vec.new()
+            for e in entries {
+                if e.0 == "alias" { out.push(("alias".clone(), w5j_s(alias.clone()))) }
+                else { out.push((e.0.clone(), e.1.clone())) }
+            }
+            W5J.W5JObj(out)
+        },
+        _ => j
+    }
+}
+
+priv fn w5s_const(kind: str, text: str, pos: u64, len: u64) -> W5J {
+    let lit = w5j_o([
+        ("kind".clone(), w5j_s(kind.clone())),
+        ("text".clone(), w5j_s(text.clone()))
+    ])
+    w5j_o([
+        ("class".clone(), w5j_s("CONSTANT".clone())),
+        ("type".clone(), w5j_s("VALUE_CONSTANT".clone())),
+        ("alias".clone(), w5j_s("".clone())),
+        ("query_location".clone(), w5j_n(pos)),
+        ("query_location_length".clone(), w5j_n(len)),
+        ("literal".clone(), lit)
+    ])
+}
+
+priv fn w5s_colref(names: Vec<str>, pos: u64, len: u64) -> W5J {
+    let arr: Vec<W5J> = Vec.new()
+    for n in names { arr.push(w5j_s(n.clone())) }
+    w5j_o([
+        ("class".clone(), w5j_s("COLUMN_REF".clone())),
+        ("type".clone(), w5j_s("COLUMN_REF".clone())),
+        ("alias".clone(), w5j_s("".clone())),
+        ("query_location".clone(), w5j_n(pos)),
+        ("query_location_length".clone(), w5j_n(len)),
+        ("column_names".clone(), w5j_a(arr))
+    ])
+}
+
+priv fn w5s_star(rel: str, pos: u64, len: u64) -> W5J {
+    let empty_a: Vec<W5J> = Vec.new()
+    let empty_b: Vec<W5J> = Vec.new()
+    let empty_c: Vec<W5J> = Vec.new()
+    let empty_d: Vec<W5J> = Vec.new()
+    w5j_o([
+        ("class".clone(), w5j_s("STAR".clone())),
+        ("type".clone(), w5j_s("STAR".clone())),
+        ("alias".clone(), w5j_s("".clone())),
+        ("query_location".clone(), w5j_n(pos)),
+        ("query_location_length".clone(), w5j_n(len)),
+        ("relation_name".clone(), w5j_s(rel.clone())),
+        ("exclude_list".clone(), w5j_a(empty_a)),
+        ("replace_list".clone(), w5j_a(empty_b)),
+        ("columns".clone(), w5j_b(false)),
+        ("expr".clone(), W5J.W5JNull),
+        ("qualified_exclude_list".clone(), w5j_a(empty_c)),
+        ("rename_list".clone(), w5j_a(empty_d))
+    ])
+}
+
+priv fn w5s_binop(op: str, l: W5J, r: W5J, oppos: u64, qloc: u64, qlen: u64) -> W5J {
+    let orders: Vec<W5J> = Vec.new()
+    let ob = w5j_o([
+        ("type".clone(), w5j_s("ORDER_MODIFIER".clone())),
+        ("orders".clone(), w5j_a(orders))
+    ])
+    let a1 = w5j_o([("name".clone(), w5j_s("".clone())), ("expression".clone(), l.clone())])
+    let a2 = w5j_o([("name".clone(), w5j_s("".clone())), ("expression".clone(), r.clone())])
+    let args: Vec<W5J> = Vec.new()
+    args.push(a1)
+    args.push(a2)
+    let path: Vec<W5J> = Vec.new()
+    path.push(w5j_s(op.clone()))
+    let qn = w5j_o([("path".clone(), w5j_a(path))])
+    w5j_o([
+        ("class".clone(), w5j_s("FUNCTION".clone())),
+        ("type".clone(), w5j_s("FUNCTION".clone())),
+        ("alias".clone(), w5j_s("".clone())),
+        ("query_location".clone(), w5j_n(qloc)),
+        ("query_location_length".clone(), w5j_n(qlen)),
+        ("function_name".clone(), w5j_s(op.clone())),
+        ("schema".clone(), w5j_s("".clone())),
+        ("filter".clone(), W5J.W5JNull),
+        ("order_bys".clone(), ob),
+        ("distinct".clone(), w5j_b(false)),
+        ("is_operator".clone(), w5j_b(true)),
+        ("export_state".clone(), w5j_b(false)),
+        ("catalog".clone(), w5j_s("".clone())),
+        ("arguments".clone(), w5j_a(args)),
+        ("qualified_name".clone(), qn),
+        ("is_legacy_function_call".clone(), w5j_b(false))
+    ])
+}
+
+priv fn w5s_func(name: str, name_tok: W5STok, arg_exprs: Vec<W5SEx>, end_pos: u64) -> W5J {
+    let orders: Vec<W5J> = Vec.new()
+    let ob = w5j_o([
+        ("type".clone(), w5j_s("ORDER_MODIFIER".clone())),
+        ("orders".clone(), w5j_a(orders))
+    ])
+    let args: Vec<W5J> = Vec.new()
+    for ex in arg_exprs {
+        args.push(w5j_o([
+            ("name".clone(), w5j_s("".clone())),
+            ("expression".clone(), ex.j.clone())
+        ]))
+    }
+    let path: Vec<W5J> = Vec.new()
+    path.push(w5j_s(name.clone()))
+    let qn = w5j_o([("path".clone(), w5j_a(path))])
+    w5j_o([
+        ("class".clone(), w5j_s("FUNCTION".clone())),
+        ("type".clone(), w5j_s("FUNCTION".clone())),
+        ("alias".clone(), w5j_s("".clone())),
+        ("query_location".clone(), w5j_n(name_tok.pos)),
+        ("query_location_length".clone(), w5j_n(end_pos - name_tok.pos)),
+        ("function_name".clone(), w5j_s(name.clone())),
+        ("schema".clone(), w5j_s("".clone())),
+        ("filter".clone(), W5J.W5JNull),
+        ("order_bys".clone(), ob),
+        ("distinct".clone(), w5j_b(false)),
+        ("is_operator".clone(), w5j_b(false)),
+        ("export_state".clone(), w5j_b(false)),
+        ("catalog".clone(), w5j_s("".clone())),
+        ("arguments".clone(), w5j_a(args)),
+        ("qualified_name".clone(), qn),
+        ("is_legacy_function_call".clone(), w5j_b(false))
+    ])
+}
+
+priv fn w5s_parse_atom(mut p: W5SP) -> W5SEx fails { bd.types.DbError } {
+    if p.depth >= 1000 { w5s_depth_err()? }
+    match w5s_peek(p.clone()) {
+        .None => {
+            w5s_fail_here(p.clone())?
+            W5SEx { j: W5J.W5JNull, start: 0, end: 0, depth: 1 }
+        },
+        .Some(t) => {
+            if t.k is .W5SKNum {
+                p.i += 1
+                let kind = if w5_num_has_fp(t.text.clone()) { "NUMERIC".clone() } else { "INTEGER".clone() }
+                return W5SEx { j: w5s_const(kind, t.text.clone(), t.pos, t.len), start: t.pos, end: t.pos + t.len, depth: 1 }
+            }
+            if t.k is .W5SKStr {
+                p.i += 1
+                return W5SEx { j: w5s_const("STRING".clone(), t.text.clone(), t.pos, t.len), start: t.pos, end: t.pos + t.len, depth: 1 }
+            }
+            if t.k is .W5SKPunct {
+                if t.text == "-" || t.text == "+" {
+                    let nx = w5s_peek(W5SP { toks: p.toks.clone(), i: p.i + 1u64, eof: p.eof, depth: p.depth, rec: p.rec })
+                    match nx {
+                        .Some(n2) => {
+                            if t.text == "-" && n2.k is .W5SKNum {
+                                p.i += 2u64
+                                let txt = "-${n2.text.clone()}"
+                                let kind = if w5_num_has_fp(txt.clone()) { "NUMERIC".clone() } else { "INTEGER".clone() }
+                                let len = t.len + n2.len
+                                return W5SEx { j: w5s_const(kind, txt.clone(), t.pos, len), start: t.pos, end: t.pos + len, depth: 1 }
+                            }
+                        },
+                        .None => {}
+                    }
+                    w5s_notimpl("Unsupported unary expression for json_serialize_sql")?
+                }
+                if t.text == "(" {
+                    let k = w5s_paren_run(p.clone())
+                    let first_pos = t.pos
+                    p.i += 1
+                    p.depth += 1
+                    if p.depth >= 1000 { w5s_depth_err()? }
+                    let opened: u64 = 1
+                    while opened < k {
+                        p.i += 1
+                        p.depth += 1
+                        if p.depth >= 1000 { w5s_depth_err()? }
+                        opened += 1
+                    }
+                    p.rec += 1
+                    if p.rec >= 500 { w5s_depth_err()? }
+                    let inner = w5s_parse_or(mut p)?
+                    p.rec -= 1
+                    let endpos = first_pos
+                    let closed: u64 = 0
+                    while closed < k {
+                        if !w5s_is_p(p.clone(), ")") { w5s_fail_here(p.clone())? }
+                        let ct = match w5s_peek(p.clone()) {
+                            .Some(x) => x,
+                            .None => {
+                                w5s_fail_here(p.clone())?
+                                W5STok { k: W5STokK.W5SKPunct, text: "".clone(), orig: "".clone(), pos: first_pos, len: 0 }
+                            }
+                        }
+                        p.i += 1
+                        p.depth -= 1
+                        endpos = ct.pos + ct.len
+                        closed += 1
+                    }
+                    return W5SEx { j: inner.j, start: first_pos, end: endpos, depth: inner.depth }
+                }
+                if t.text == "*" {
+                    p.i += 1
+                    return W5SEx { j: w5s_star("".clone(), t.pos, t.len), start: t.pos, end: t.pos + t.len, depth: 1 }
+                }
+                w5s_fail_here(p.clone())?
+                return W5SEx { j: W5J.W5JNull, start: t.pos, end: t.pos, depth: 1 }
+            }
+            // word
+            if t.text == "true" || t.text == "false" {
+                p.i += 1
+                return W5SEx { j: w5s_const("BOOLEAN".clone(), t.text.clone(), t.pos, t.len), start: t.pos, end: t.pos + t.len, depth: 1 }
+            }
+            if t.text == "null" {
+                p.i += 1
+                return W5SEx { j: w5s_const("NULL_LITERAL".clone(), "".clone(), t.pos, t.len), start: t.pos, end: t.pos + t.len, depth: 1 }
+            }
+            if t.text == "distinct" {
+                w5s_notimpl("Unsupported DISTINCT modifier for json_serialize_sql")?
+            }
+            if t.text == "case" || t.text == "when" || t.text == "then" || t.text == "else" || t.text == "end" {
+                w5s_notimpl("Unsupported CASE expression for json_serialize_sql")?
+            }
+            if t.text == "select" {
+                w5s_notimpl("Unsupported subquery for json_serialize_sql")?
+            }
+            if t.text == "not" {
+                w5s_notimpl("Unsupported NOT expression for json_serialize_sql")?
+            }
+            // function call: word followed by '('
+            let nx = w5s_peek(W5SP { toks: p.toks.clone(), i: p.i + 1u64, eof: p.eof, depth: p.depth, rec: p.rec })
+            let is_call = match nx.clone() {
+                .Some(n2) => if n2.k is .W5SKPunct { n2.text == "(" } else { false },
+                .None => false
+            }
+            if is_call {
+                if t.text == "cast" {
+                    w5s_notimpl("Unsupported CAST expression for json_serialize_sql")?
+                }
+                p.i += 2u64
+                p.depth += 1
+                if p.depth >= 1000 { w5s_depth_err()? }
+                // count(*) -> count_star() with no arguments
+                // count(*) is serialized as count_star() with no arguments
+                let is_count_star = t.text == "count" && w5s_is_p(p.clone(), "*")
+                if is_count_star {
+                    p.i += 1
+                    let close = w5s_peek(p.clone())
+                    match close {
+                        .Some(ct) => {
+                            p.i += 1
+                            p.depth -= 1
+                            let endpos = ct.pos + ct.len
+                            let j = w5s_func("count_star".clone(), t.clone(), Vec.new(), endpos)
+                            return W5SEx { j: j, start: t.pos, end: endpos, depth: 1 }
+                        },
+                        .None => { w5s_fail_here(p.clone())? }
+                    }
+                }
+                let args: Vec<W5SEx> = Vec.new()
+                if !w5s_is_p(p.clone(), ")") {
+                    loop {
+                        p.rec += 1
+                        if p.rec >= 500 { w5s_depth_err()? }
+                        let a = w5s_parse_or(mut p)?
+                        p.rec -= 1
+                        args.push(a)
+                        if w5s_is_p(p.clone(), ",") {
+                            p.i += 1
+                            continue
+                        }
+                        break
+                    }
+                }
+                let ct_opt = w5s_peek(p.clone())
+                match ct_opt {
+                    .Some(ct) => {
+                        if !(ct.k is .W5SKPunct && ct.text == ")") { w5s_fail_here(p.clone())? }
+                        p.i += 1
+                        p.depth -= 1
+                        let endpos = ct.pos + ct.len
+                        let d: u64 = 1
+                        for a in args.clone() { if a.depth + 1u64 > d { d = a.depth + 1u64 } }
+                        if d > 1000 { w5s_depth_err()? }
+                        if t.text == "coalesce" {
+                            let kids: Vec<W5J> = Vec.new()
+                            for a in args { kids.push(a.j.clone()) }
+                            let cj = w5j_o([
+                                ("class".clone(), w5j_s("OPERATOR".clone())),
+                                ("type".clone(), w5j_s("OPERATOR_COALESCE".clone())),
+                                ("alias".clone(), w5j_s("".clone())),
+                                ("query_location".clone(), w5j_n(t.pos)),
+                                ("query_location_length".clone(), w5j_n(endpos - t.pos)),
+                                ("children".clone(), w5j_a(kids))
+                            ])
+                            return W5SEx { j: cj, start: t.pos, end: endpos, depth: d }
+                        }
+                        let j = w5s_func(t.text.clone(), t.clone(), args, endpos)
+                        return W5SEx { j: j, start: t.pos, end: endpos, depth: d }
+                    },
+                    .None => { w5s_fail_here(p.clone())? }
+                }
+                return W5SEx { j: W5J.W5JNull, start: t.pos, end: t.pos, depth: 1 }
+            }
+            // column reference (possibly qualified)
+            let names: Vec<str> = Vec.new()
+            names.push(t.text.clone())
+            p.i += 1
+            let first_pos = t.pos
+            let last_end = t.pos + t.len
+            let last_end_mut = last_end
+            while w5s_is_p(p.clone(), ".") {
+                p.i += 1
+                match w5s_peek(p.clone()) {
+                    .Some(n2) => {
+                        if n2.k is .W5SKPunct && n2.text == "*" {
+                            p.i += 1
+                            let rel = names[0].clone()
+                            let rel_txt = rel
+                            for k in 1..names.len() { rel_txt.push("."); rel_txt.push(names[k].clone()) }
+                            let endp = n2.pos + n2.len
+                            // w5s_star takes rel; rebuild loc from first token
+                            return W5SEx { j: w5s_star(rel_txt.clone(), first_pos, endp - first_pos), start: first_pos, end: endp, depth: 1 }
+                        }
+                        if n2.k is .W5SKWord {
+                            names.push(n2.text.clone())
+                            p.i += 1
+                            last_end_mut = n2.pos + n2.len
+                            continue
+                        }
+                        w5s_fail_here(p.clone())?
+                    },
+                    .None => { w5s_fail_here(p.clone())? }
+                }
+            }
+            W5SEx { j: w5s_colref(names, first_pos, last_end_mut - first_pos), start: first_pos, end: last_end_mut, depth: 1 }
+        }
+    }
+}
+
+priv fn w5s_parse_mul(mut p: W5SP) -> W5SEx fails { bd.types.DbError } {
+    let left = w5s_parse_atom(mut p)?
+    while w5s_is_p(p.clone(), "*") || w5s_is_p(p.clone(), "/") {
+        let opt = w5s_peek(p.clone())
+        match opt {
+            .Some(ot) => {
+                p.i += 1
+                let right = w5s_parse_atom(mut p)?
+                let d: u64 = if right.depth > left.depth { right.depth + 1u64 } else { left.depth + 1u64 }
+                if d > 1000 { w5s_depth_err()? }
+                let j = w5s_binop(ot.text.clone(), left.j.clone(), right.j.clone(), ot.pos, left.start, right.end - left.start)
+                left = W5SEx { j: j, start: left.start, end: right.end, depth: d }
+            },
+            .None => { break }
+        }
+    }
+    left
+}
+
+priv fn w5s_parse_add(mut p: W5SP) -> W5SEx fails { bd.types.DbError } {
+    let left = w5s_parse_mul(mut p)?
+    while w5s_is_p(p.clone(), "+") || w5s_is_p(p.clone(), "-") {
+        let opt = w5s_peek(p.clone())
+        match opt {
+            .Some(ot) => {
+                p.i += 1
+                let right = w5s_parse_mul(mut p)?
+                let d: u64 = if right.depth > left.depth { right.depth + 1u64 } else { left.depth + 1u64 }
+                if d > 1000 { w5s_depth_err()? }
+                let j = w5s_binop(ot.text.clone(), left.j.clone(), right.j.clone(), ot.pos, ot.pos, 0)
+                left = W5SEx { j: j, start: left.start, end: right.end, depth: d }
+            },
+            .None => { break }
+        }
+    }
+    left
+}
+
+priv fn w5s_cmp_type(op: str) -> str {
+    match op {
+        "=" => "COMPARE_EQUAL".clone(),
+        "<>" | "!=" => "COMPARE_NOTEQUAL".clone(),
+        "<" => "COMPARE_LESSTHAN".clone(),
+        ">" => "COMPARE_GREATERTHAN".clone(),
+        "<=" => "COMPARE_LESSTHANOREQUALTO".clone(),
+        _ => "COMPARE_GREATERTHANOREQUALTO".clone()
+    }
+}
+
+priv fn w5s_is_cmp(p: W5SP) -> bool {
+    match w5s_peek(p.clone()) {
+        .Some(t) => {
+            if t.k is .W5SKPunct {
+                t.text == "=" || t.text == "<>" || t.text == "!=" || t.text == "<"
+                    || t.text == ">" || t.text == "<=" || t.text == ">="
+            } else { false }
+        },
+        .None => false
+    }
+}
+
+priv fn w5s_parse_not(mut p: W5SP) -> W5SEx fails { bd.types.DbError } {
+    if !w5s_is_kw(p.clone(), "not") { return w5s_parse_cmp(mut p)? }
+    let t = match w5s_peek(p.clone()) {
+        .Some(x) => x,
+        .None => {
+            w5s_fail_here(p.clone())?
+            W5STok { k: W5STokK.W5SKWord, text: "not".clone(), orig: "not".clone(), pos: p.eof, len: 0 }
+        }
+    }
+    p.i += 1
+    p.depth += 1
+    if p.depth >= 1000 { w5s_depth_err()? }
+    let op = {
+        p.rec += 1
+        if p.rec >= 500 { w5s_depth_err()? }
+        let r = w5s_parse_not(mut p)?
+        p.rec -= 1
+        r
+    }
+    p.depth -= 1
+    let d: u64 = op.depth + 1u64
+    if d > 1000 { w5s_depth_err()? }
+    let kids: Vec<W5J> = Vec.new()
+    kids.push(op.j.clone())
+    let j = w5j_o([
+        ("class".clone(), w5j_s("OPERATOR".clone())),
+        ("type".clone(), w5j_s("OPERATOR_NOT".clone())),
+        ("alias".clone(), w5j_s("".clone())),
+        ("query_location".clone(), w5j_n(t.pos)),
+        ("query_location_length".clone(), w5j_n(op.end - t.pos)),
+        ("children".clone(), w5j_a(kids))
+    ])
+    W5SEx { j: j, start: t.pos, end: op.end, depth: d }
+}
+
+priv fn w5s_parse_cmp(mut p: W5SP) -> W5SEx fails { bd.types.DbError } {
+    let left = w5s_parse_add(mut p)?
+    if !w5s_is_cmp(p.clone()) { return left }
+    let op = match w5s_peek(p.clone()) {
+        .Some(ot) => ot,
+        .None => {
+            w5s_fail_here(p.clone())?
+            W5STok { k: W5STokK.W5SKPunct, text: "".clone(), orig: "".clone(), pos: 0, len: 0 }
+        }
+    }
+    p.i += 1
+    let right = w5s_parse_add(mut p)?
+    let d: u64 = if right.depth > left.depth { right.depth + 1u64 } else { left.depth + 1u64 }
+    if d > 1000 { w5s_depth_err()? }
+    let j = w5j_o([
+        ("class".clone(), w5j_s("COMPARISON".clone())),
+        ("type".clone(), w5j_s(w5s_cmp_type(op.text.clone()))),
+        ("alias".clone(), w5j_s("".clone())),
+        ("query_location".clone(), w5j_n(left.start)),
+        ("query_location_length".clone(), w5j_n(right.end - left.start)),
+        ("left".clone(), left.j.clone()),
+        ("right".clone(), right.j.clone())
+    ])
+    W5SEx { j: j, start: left.start, end: right.end, depth: d }
+}
+
+priv fn w5s_parse_and(mut p: W5SP) -> W5SEx fails { bd.types.DbError } {
+    let first = w5s_parse_not(mut p)?
+    if !w5s_is_kw(p.clone(), "and") { return first }
+    let kids: Vec<W5J> = Vec.new()
+    kids.push(first.j.clone())
+    let end = first.end
+    let mut_d: u64 = first.depth
+    while w5s_is_kw(p.clone(), "and") {
+        p.i += 1
+        let nxt = w5s_parse_not(mut p)?
+        kids.push(nxt.j.clone())
+        end = nxt.end
+        if nxt.depth > mut_d { mut_d = nxt.depth }
+    }
+    let d: u64 = mut_d + 1u64
+    if d > 1000 { w5s_depth_err()? }
+    let j = w5j_o([
+        ("class".clone(), w5j_s("CONJUNCTION".clone())),
+        ("type".clone(), w5j_s("CONJUNCTION_AND".clone())),
+        ("alias".clone(), w5j_s("".clone())),
+        ("query_location".clone(), w5j_n(first.start)),
+        ("query_location_length".clone(), w5j_n(end - first.start)),
+        ("children".clone(), w5j_a(kids))
+    ])
+    W5SEx { j: j, start: first.start, end: end, depth: d }
+}
+
+priv fn w5s_parse_or(mut p: W5SP) -> W5SEx fails { bd.types.DbError } {
+    let first = w5s_parse_and(mut p)?
+    if !w5s_is_kw(p.clone(), "or") { return first }
+    let kids: Vec<W5J> = Vec.new()
+    kids.push(first.j.clone())
+    let end = first.end
+    let mut_d: u64 = first.depth
+    while w5s_is_kw(p.clone(), "or") {
+        p.i += 1
+        let nxt = w5s_parse_and(mut p)?
+        kids.push(nxt.j.clone())
+        end = nxt.end
+        if nxt.depth > mut_d { mut_d = nxt.depth }
+    }
+    let d: u64 = mut_d + 1u64
+    if d > 1000 { w5s_depth_err()? }
+    let j = w5j_o([
+        ("class".clone(), w5j_s("CONJUNCTION".clone())),
+        ("type".clone(), w5j_s("CONJUNCTION_OR".clone())),
+        ("alias".clone(), w5j_s("".clone())),
+        ("query_location".clone(), w5j_n(first.start)),
+        ("query_location_length".clone(), w5j_n(end - first.start)),
+        ("children".clone(), w5j_a(kids))
+    ])
+    W5SEx { j: j, start: first.start, end: end, depth: d }
+}
+
+priv fn w5j_empty_arr() -> W5J {
+    let v: Vec<W5J> = Vec.new()
+    W5J.W5JArr(v)
+}
+
+priv fn w5s_pos_of(p: W5SP) -> u64 {
+    match w5s_peek(p.clone()) {
+        .Some(t) => t.pos,
+        .None => p.eof
+    }
+}
+
+priv fn w5s_opt_alias(mut p: W5SP) -> (str, u64) fails { bd.types.DbError } {
+    if w5s_is_kw(p.clone(), "as") {
+        p.i += 1
+        match w5s_peek(p.clone()) {
+            .Some(t) => {
+                if t.k is .W5SKWord {
+                    p.i += 1
+                    return (t.text.clone(), t.pos + t.len)
+                }
+                w5s_fail_here(p.clone())?
+            },
+            .None => { w5s_fail_here(p.clone())? }
+        }
+    }
+    match w5s_peek(p.clone()) {
+        .Some(t) => {
+            if t.k is .W5SKWord && !w5s_clause_kw(t.text.clone()) {
+                p.i += 1
+                return (t.text.clone(), t.pos + t.len)
+            }
+        },
+        .None => {}
+    }
+    ("".clone(), 0)
+}
+
+priv fn w5s_empty_from() -> W5J {
+    w5j_o([
+        ("type".clone(), w5j_s("EMPTY".clone())),
+        ("alias".clone(), w5j_s("".clone())),
+        ("sample".clone(), W5J.W5JNull),
+        ("query_location".clone(), w5j_n(std.u64.MAX)),
+        ("query_location_length".clone(), w5j_n(0))
+    ])
+}
+
+priv fn w5s_expr_list(rows: Vec<Vec<W5SEx>>, alias: str) -> W5J {
+    let vals: Vec<W5J> = Vec.new()
+    for row in rows {
+        let r: Vec<W5J> = Vec.new()
+        for ex in row { r.push(ex.j.clone()) }
+        vals.push(w5j_a(r))
+    }
+    let al = if alias.len() > 0 { alias.clone() } else { "valueslist".clone() }
+    w5j_o([
+        ("type".clone(), w5j_s("EXPRESSION_LIST".clone())),
+        ("alias".clone(), w5j_s(al)),
+        ("sample".clone(), W5J.W5JNull),
+        ("query_location".clone(), w5j_n(std.u64.MAX)),
+        ("query_location_length".clone(), w5j_n(0)),
+        ("expected_names".clone(), w5j_empty_arr()),
+        ("expected_types".clone(), w5j_empty_arr()),
+        ("values".clone(), w5j_a(vals))
+    ])
+}
+
+priv fn w5s_parse_values_rows(mut p: W5SP) -> Vec<Vec<W5SEx>> fails { bd.types.DbError } {
+    let rows: Vec<Vec<W5SEx>> = Vec.new()
+    loop {
+        w5s_expect_p(mut p, "(".clone())?
+        let row: Vec<W5SEx> = Vec.new()
+        loop {
+            let e = w5s_parse_or(mut p)?
+            row.push(e)
+            if w5s_is_p(p.clone(), ",") { p.i += 1; continue }
+            break
+        }
+        w5s_expect_p(mut p, ")".clone())?
+        rows.push(row)
+        if w5s_is_p(p.clone(), ",") { p.i += 1; continue }
+        break
+    }
+    rows
+}
+
+priv fn w5s_parse_from(mut p: W5SP) -> W5J fails { bd.types.DbError } {
+    if w5s_is_p(p.clone(), "(") {
+        p.i += 1
+        if w5s_is_kw(p.clone(), "values") {
+            p.i += 1
+            let rows = w5s_parse_values_rows(mut p)?
+            w5s_expect_p(mut p, ")".clone())?
+            let (alias, _aend) = w5s_opt_alias(mut p)?
+            return w5s_expr_list(rows, alias)
+        }
+        w5s_notimpl("Unsupported FROM subquery for json_serialize_sql")?
+    }
+    let parts: Vec<str> = Vec.new()
+    let start = w5s_pos_of(p.clone())
+    let t_end = start
+    match w5s_peek(p.clone()) {
+        .Some(t) => {
+            if t.k is .W5SKWord {
+                parts.push(t.text.clone())
+                p.i += 1
+                t_end = t.pos + t.len
+            } else { w5s_fail_here(p.clone())? }
+        },
+        .None => { w5s_fail_here(p.clone())? }
+    }
+    while w5s_is_p(p.clone(), ".") {
+        p.i += 1
+        match w5s_peek(p.clone()) {
+            .Some(t) => {
+                if t.k is .W5SKWord {
+                    parts.push(t.text.clone())
+                    p.i += 1
+                    t_end = t.pos + t.len
+                } else { w5s_fail_here(p.clone())? }
+            },
+            .None => { w5s_fail_here(p.clone())? }
+        }
+    }
+    let (alias, alias_end) = w5s_opt_alias(mut p)?
+    let endp = if alias.len() > 0 { alias_end } else { t_end }
+    let n = parts.len()
+    let table = if n > 0 { parts[n - 1u64].clone() } else { "".clone() }
+    let schema = if n >= 2 { parts[n - 2u64].clone() } else { "".clone() }
+    let catalog = if n >= 3 { parts[n - 3u64].clone() } else { "".clone() }
+    let path: Vec<W5J> = Vec.new()
+    for k in 0..n { path.push(w5j_s(parts[k].clone())) }
+    let qn = w5j_o([("path".clone(), w5j_a(path))])
+    w5j_o([
+        ("type".clone(), w5j_s("BASE_TABLE".clone())),
+        ("alias".clone(), w5j_s(alias.clone())),
+        ("sample".clone(), W5J.W5JNull),
+        ("query_location".clone(), w5j_n(start)),
+        ("query_location_length".clone(), w5j_n(endp - start)),
+        ("schema_name".clone(), w5j_s(schema.clone())),
+        ("table_name".clone(), w5j_s(table.clone())),
+        ("column_name_alias".clone(), w5j_empty_arr()),
+        ("catalog_name".clone(), w5j_s(catalog.clone())),
+        ("at_clause".clone(), W5J.W5JNull),
+        ("qualified_name".clone(), qn)
+    ])
+}
+
+priv fn w5s_select_node(mods: Vec<W5J>, sel: Vec<W5J>, from: W5J, where_j: W5J) -> W5J {
+    let cte_map = w5j_o([("map".clone(), w5j_empty_arr())])
+    w5j_o([
+        ("type".clone(), w5j_s("SELECT_NODE".clone())),
+        ("modifiers".clone(), w5j_a(mods)),
+        ("cte_map".clone(), cte_map),
+        ("select_list".clone(), w5j_a(sel)),
+        ("from_table".clone(), from.clone()),
+        ("where_clause".clone(), where_j.clone()),
+        ("group_expressions".clone(), w5j_empty_arr()),
+        ("group_sets".clone(), w5j_empty_arr()),
+        ("aggregate_handling".clone(), w5j_s("STANDARD_HANDLING".clone())),
+        ("having".clone(), W5J.W5JNull),
+        ("sample".clone(), W5J.W5JNull),
+        ("qualify".clone(), W5J.W5JNull)
+    ])
+}
+
+priv fn w5s_leftover_check(p: W5SP) fails { bd.types.DbError } {
+    if w5s_is_end(p.clone()) { return }
+    match w5s_peek(p.clone()) {
+        .Some(t) => {
+            if t.k is .W5SKWord && w5s_clause_kw(t.text.clone()) {
+                w5s_notimpl("Unsupported SELECT clause for json_serialize_sql")?
+            }
+            if t.k is .W5SKPunct && t.text == "::" {
+                w5s_notimpl("Unsupported CAST expression for json_serialize_sql")?
+            }
+            if t.k is .W5SKWord && (t.text == "case" || t.text == "cast" || t.text == "in"
+                || t.text == "like" || t.text == "ilike" || t.text == "between" || t.text == "is") {
+                w5s_notimpl("Unsupported expression for json_serialize_sql")?
+            }
+        },
+        .None => {}
+    }
+    w5s_fail_here(p.clone())?
+}
+
+priv fn w5s_parse_select_node(mut p: W5SP) -> W5J fails { bd.types.DbError } {
+    w5s_expect_kw(mut p, "select".clone())?
+    if w5s_is_end(p.clone()) { w5s_select_empty()? }
+    let sel: Vec<W5J> = Vec.new()
+    loop {
+        let ex = w5s_parse_or(mut p)?
+        let alias = "".clone()
+        if w5s_is_kw(p.clone(), "as") {
+            p.i += 1
+            match w5s_peek(p.clone()) {
+                .Some(t) => {
+                    if t.k is .W5SKWord {
+                        alias = t.text.clone()
+                        p.i += 1
+                    } else { w5s_fail_here(p.clone())? }
+                },
+                .None => { w5s_fail_here(p.clone())? }
+            }
+        } else {
+            match w5s_peek(p.clone()) {
+                .Some(t) => {
+                    if t.k is .W5SKWord && !w5s_clause_kw(t.text.clone()) {
+                        alias = t.text.clone()
+                        p.i += 1
+                    }
+                },
+                .None => {}
+            }
+        }
+        let jj = if alias.len() > 0 { w5s_set_alias(ex.j.clone(), alias) } else { ex.j.clone() }
+        sel.push(jj)
+        if w5s_is_p(p.clone(), ",") { p.i += 1; continue }
+        break
+    }
+    let from = w5s_empty_from()
+    if w5s_is_kw(p.clone(), "from") {
+        p.i += 1
+        from = w5s_parse_from(mut p)?
+    }
+    let where_j = W5J.W5JNull
+    if w5s_is_kw(p.clone(), "where") {
+        p.i += 1
+        let w = w5s_parse_or(mut p)?
+        where_j = w.j.clone()
+    }
+    let mods: Vec<W5J> = Vec.new()
+    if w5s_is_kw(p.clone(), "order") {
+        p.i += 1
+        w5s_expect_kw(mut p, "by".clone())?
+        let orders: Vec<W5J> = Vec.new()
+        loop {
+            let ex = w5s_parse_or(mut p)?
+            let dir = "ORDER_DEFAULT".clone()
+            if w5s_is_kw(p.clone(), "asc") { p.i += 1; dir = "ASCENDING".clone() }
+            else if w5s_is_kw(p.clone(), "desc") { p.i += 1; dir = "DESCENDING".clone() }
+            let no = "ORDER_DEFAULT".clone()
+            if w5s_is_kw(p.clone(), "nulls") {
+                p.i += 1
+                if w5s_is_kw(p.clone(), "first") { p.i += 1; no = "NULLS FIRST".clone() }
+                else if w5s_is_kw(p.clone(), "last") { p.i += 1; no = "NULLS LAST".clone() }
+                else { w5s_fail_here(p.clone())? }
+            }
+            orders.push(w5j_o([
+                ("type".clone(), w5j_s(dir.clone())),
+                ("null_order".clone(), w5j_s(no.clone())),
+                ("expression".clone(), ex.j.clone())
+            ]))
+            if w5s_is_p(p.clone(), ",") { p.i += 1; continue }
+            break
+        }
+        mods.push(w5j_o([
+            ("type".clone(), w5j_s("ORDER_MODIFIER".clone())),
+            ("orders".clone(), w5j_a(orders))
+        ]))
+    }
+    let lim_j = W5J.W5JNull
+    let off_j = W5J.W5JNull
+    let has_lim = false
+    if w5s_is_kw(p.clone(), "offset") {
+        p.i += 1
+        let o = w5s_parse_or(mut p)?
+        off_j = o.j.clone()
+        has_lim = true
+    }
+    if w5s_is_kw(p.clone(), "limit") {
+        p.i += 1
+        let l = w5s_parse_or(mut p)?
+        lim_j = l.j.clone()
+        has_lim = true
+        if w5s_is_kw(p.clone(), "offset") {
+            p.i += 1
+            let o = w5s_parse_or(mut p)?
+            off_j = o.j.clone()
+        }
+    }
+    if has_lim {
+        mods.push(w5j_o([
+            ("type".clone(), w5j_s("LIMIT_MODIFIER".clone())),
+            ("limit".clone(), lim_j.clone()),
+            ("offset".clone(), off_j),
+            ("limit_type".clone(), w5j_s("ROW_COUNT".clone()))
+        ]))
+    }
+    w5s_leftover_check(p.clone())?
+    w5s_select_node(mods, sel, from, where_j)
+}
+
+priv fn w5s_known_stmt_kw(w: str) -> bool {
+    match w {
+        "create" | "insert" | "update" | "delete" | "drop" | "alter" | "with" | "explain"
+        | "pragma" | "set" | "copy" | "describe" | "summarize" | "call" | "attach" | "detach"
+        | "use" | "begin" | "commit" | "rollback" | "export" | "import" | "checkpoint"
+        | "vacuum" | "analyze" | "reset" | "load" | "install" | "from" | "table" | "show" => true,
+        _ => false
+    }
+}
+
+priv fn w5s_parse_stmt(toks: Vec<W5STok>, sql: str) -> W5J fails { bd.types.DbError } {
+    let p = W5SP { toks: toks.clone(), i: 0, eof: sql.len(), depth: 0, rec: 0 }
+    let first = match w5s_peek(p.clone()) {
+        .Some(t) => t,
+        .None => return w5j_o([("node".clone(), W5J.W5JNull), ("named_param_map".clone(), w5j_empty_arr())])
+    }
+    if first.k is .W5SKWord && first.text == "select" {
+        let q = p.clone()
+        let node = w5s_parse_select_node(mut q)?
+        return w5j_o([("node".clone(), node), ("named_param_map".clone(), w5j_empty_arr())])
+    }
+    if first.k is .W5SKWord && first.text == "values" {
+        let q = p.clone()
+        q.i += 1
+        let rows = w5s_parse_values_rows(mut q)?
+        w5s_leftover_check(q.clone())?
+        let sel: Vec<W5J> = Vec.new()
+        sel.push(w5s_star("".clone(), std.u64.MAX, 0))
+        let from = w5s_expr_list(rows, "valueslist".clone())
+        let node = w5s_select_node(Vec.new(), sel, from, W5J.W5JNull)
+        return w5j_o([("node".clone(), node), ("named_param_map".clone(), w5j_empty_arr())])
+    }
+    if first.k is .W5SKWord && w5s_known_stmt_kw(first.text.clone()) {
+        w5s_notimpl("Only SELECT statements can be serialized to json!")?
+    }
+    w5s_perr(first.pos, first.len, first.orig.clone())?
+    W5J.W5JNull
+}
+
+priv fn w5s_parse_script(sql: str) -> Vec<W5J> fails { bd.types.DbError } {
+    let toks = w5s_lex(sql)?
+    let stmts: Vec<W5J> = Vec.new()
+    if toks.len() == 0 { return stmts }
+    let cur: Vec<W5STok> = Vec.new()
+    let depth: i64 = 0
+    for t in toks {
+        if t.k is .W5SKPunct && t.text == "(" { depth += 1 }
+        else if t.k is .W5SKPunct && t.text == ")" { depth -= 1 }
+        let is_semi = t.k is .W5SKPunct && t.text == ";"
+        if is_semi && depth == 0 {
+            if cur.len() > 0 {
+                stmts.push(w5s_parse_stmt(cur.clone(), sql.clone())?)
+                cur = Vec.new()
+            }
+            continue
+        }
+        cur.push(t.clone())
+    }
+    if cur.len() > 0 {
+        stmts.push(w5s_parse_stmt(cur.clone(), sql.clone())?)
+    }
+    stmts
+}
+
+priv fn w5s_err_json(msg: str) -> W5J {
+    if msg.contains("W5SNOTIMPL|") {
+        let parts = msg.split("W5SNOTIMPL|")
+        let payload = if parts.len() > 1 { parts[1].clone() } else { "".clone() }
+        return w5j_o([
+            ("error".clone(), w5j_b(true)),
+            ("error_type".clone(), w5j_s("not implemented".clone())),
+            ("error_message".clone(), w5j_s(payload.clone()))
+        ])
+    }
+    if msg.contains("W5SDEPTH|") {
+        return w5j_o([
+            ("error".clone(), w5j_b(true)),
+            ("error_type".clone(), w5j_s("parser".clone())),
+            ("error_message".clone(), w5j_s("Max expression depth limit of 1000 exceeded. Use \"SET max_expression_depth TO x\" to increase the maximum expression depth.".clone()))
+        ])
+    }
+    if msg.contains("W5SSELEMPTY|") {
+        return w5j_o([
+            ("error".clone(), w5j_b(true)),
+            ("error_type".clone(), w5j_s("parser".clone())),
+            ("error_message".clone(), w5j_s("SELECT clause without selection list".clone()))
+        ])
+    }
+    if msg.contains("W5SUNTERM|") {
+        let uparts = msg.split("W5SUNTERM|")
+        let us = if uparts.len() > 1 { uparts[1].clone() } else { "0".clone() }
+        let uopt: Option<u64> = try std.num.parse_u64(us.trim().clone())
+        let upos: u64 = match uopt { .Some(x) => x, .None => 0 }
+        return w5j_o([
+            ("error".clone(), w5j_b(true)),
+            ("error_type".clone(), w5j_s("parser".clone())),
+            ("error_message".clone(), w5j_s("unterminated string literal".clone())),
+            ("location".clone(), w5j_s("[${upos},0]")),
+            ("position".clone(), w5j_s("${upos}")),
+            ("error_subtype".clone(), w5j_s("SYNTAX_ERROR".clone()))
+        ])
+    }
+    if msg.contains("W5SUNTERMQ|") {
+        let uparts = msg.split("W5SUNTERMQ|")
+        let us = if uparts.len() > 1 { uparts[1].clone() } else { "0".clone() }
+        let uopt: Option<u64> = try std.num.parse_u64(us.trim().clone())
+        let upos: u64 = match uopt { .Some(x) => x, .None => 0 }
+        return w5j_o([
+            ("error".clone(), w5j_b(true)),
+            ("error_type".clone(), w5j_s("parser".clone())),
+            ("error_message".clone(), w5j_s("unterminated quoted identifier".clone())),
+            ("location".clone(), w5j_s("[${upos},0]")),
+            ("position".clone(), w5j_s("${upos}")),
+            ("error_subtype".clone(), w5j_s("SYNTAX_ERROR".clone()))
+        ])
+    }
+    if msg.contains("W5SUNTERMB|") {
+        let uparts = msg.split("W5SUNTERMB|")
+        let rest = if uparts.len() > 1 { uparts[1].clone() } else { "0|".clone() }
+        let seps = rest.split("|")
+        let us = if seps.len() > 0 { seps[0].clone() } else { "0".clone() }
+        let btxt = if seps.len() > 1 { rest[us.len() + 1u64..].clone() } else { "".clone() }
+        let uopt: Option<u64> = try std.num.parse_u64(us.trim().clone())
+        let upos: u64 = match uopt { .Some(x) => x, .None => 0 }
+        return w5j_o([
+            ("error".clone(), w5j_b(true)),
+            ("error_type".clone(), w5j_s("parser".clone())),
+            ("error_message".clone(), w5j_s("unterminated /* comment at or near \"${btxt}\"")),
+            ("location".clone(), w5j_s("[${upos},0]")),
+            ("position".clone(), w5j_s("${upos}")),
+            ("error_subtype".clone(), w5j_s("SYNTAX_ERROR".clone()))
+        ])
+    }
+    let pos: u64 = 0
+    let len: u64 = 0
+    let tok = "".clone()
+    let pos_m = pos
+    let len_m = len
+    if msg.contains("W5SPERR|") {
+        let parts = msg.split("W5SPERR|")
+        if parts.len() > 1 {
+            let bits = parts[1].clone().split("|")
+            if bits.len() >= 2 {
+                let ps = match bits.get_view(0) { .Some(x) => x.trim().clone(), .None => "".clone() }
+                let ls = match bits.get_view(1) { .Some(x) => x.trim().clone(), .None => "".clone() }
+                let popt: Option<u64> = try std.num.parse_u64(ps.clone())
+                let lopt: Option<u64> = try std.num.parse_u64(ls.clone())
+                pos_m = match popt { .Some(x) => x, .None => 0 }
+                len_m = match lopt { .Some(x) => x, .None => 0 }
+                if bits.len() >= 3 {
+                    let ts = match bits.get_view(2) { .Some(x) => x.trim().clone(), .None => "".clone() }
+                    tok = ts
+                }
+            }
+        }
+    } else {
+        tok = msg.clone()
+    }
+    w5j_o([
+        ("error".clone(), w5j_b(true)),
+        ("error_type".clone(), w5j_s("parser".clone())),
+        ("error_message".clone(), w5j_s("syntax error at or near \"${tok}\"")),
+        ("location".clone(), w5j_s("[${pos_m},${len_m}]")),
+        ("position".clone(), w5j_s("${pos_m}")),
+        ("error_subtype".clone(), w5j_s("SYNTAX_ERROR".clone()))
+    ])
+}
+
+priv fn w5j_empty_str(j: W5J) -> bool {
+    match j { W5J.W5JStr(s) => s.len() == 0, _ => false }
+}
+
+priv fn w5j_empty_arr_j(j: W5J) -> bool {
+    match j { W5J.W5JArr(items) => items.len() == 0, _ => false }
+}
+
+priv fn w5j_default_val(j: W5J) -> bool {
+    match j {
+        W5J.W5JNull => true,
+        W5J.W5JStr(s) => s.len() == 0 || s == "ROW_COUNT",
+        W5J.W5JArr(items) => items.len() == 0,
+        W5J.W5JNum(t) => t == "0" || t == "18446744073709551615",
+        W5J.W5JBool(b) => !b,
+        _ => false
+    }
+}
+
+priv fn w5_j_filter(j: W5J, sn: bool, se: bool, sd: bool) -> W5J {
+    match j {
+        W5J.W5JArr(items) => {
+            let out: Vec<W5J> = Vec.new()
+            for it in items { out.push(w5_j_filter(it, sn, se, sd)) }
+            W5J.W5JArr(out)
+        },
+        W5J.W5JObj(entries) => {
+            let out: Vec<(str, W5J)> = Vec.new()
+            for e in entries {
+                let v = w5_j_filter(e.1.clone(), sn, se, sd)
+                let protect = e.0 == "error" || e.0 == "is_null" || e.0 == "has_serialize"
+                let drop_null = sn && (v is .W5JNull)
+                let drop_empty = se && (w5j_empty_str(v.clone()) || w5j_empty_arr_j(v.clone()))
+                let drop_def = sd && w5j_default_val(v.clone())
+                if protect || !(drop_null || drop_empty || drop_def) {
+                    out.push((e.0.clone(), v))
+                }
+            }
+            W5J.W5JObj(out)
+        },
+        _ => j.clone()
+    }
+}
+
+pub fn w5_ser_sql_impl(sql: str, sn: bool, se: bool, sd: bool, fmt: bool) -> str fails { bd.types.DbError } {
+    let stmts = match try w5s_parse_script(sql.clone()) {
+        .Ok(s) => s,
+        .Err(e) => {
+            let errj = w5s_err_json(e.format())
+            return w5_ser(errj)
+        }
+    }
+    let stmts_a: Vec<W5J> = Vec.new()
+    for st in stmts { stmts_a.push(st.clone()) }
+    let root = w5j_o([
+        ("error".clone(), w5j_b(false)),
+        ("statements".clone(), w5j_a(stmts_a))
+    ])
+    let filt = w5_j_filter(root, sn, se, sd)
+    if fmt { w5_ser_pretty(filt, 0) } else { w5_ser(filt) }
+}
+
+// ---- json_deserialize_sql (walks the serialized AST subset back to SQL text)
+
+priv fn w5_deser_join(parts: Vec<str>, sep: str) -> str {
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push(sep.clone()) }
+        out.push(parts[i].clone())
+    }
+    out
+}
+
+priv fn w5_deser_sql_str(s: str) -> str {
+    let out = "'"
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '\'' {
+            out.push("''")
+            i += 1
+        } else {
+            let cl = w5_char_len(s.byte(i))
+            out.push(s[i..i + cl])
+            i += cl
+        }
+    }
+    out.push("'")
+    out
+}
+
+priv fn w5_deser_func_name(s: str) -> str {
+    match s {
+        "trim" | "replace" | "substring" | "position" => "\"${s}\"",
+        _ => s.clone()
+    }
+}
+
+priv fn w5_deser_ident(s: str) -> str {
+    let simple = s.len() > 0
+    if simple {
+        let b0 = s.byte(0)
+        if !((b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z') || b0 == '_') { simple = false }
+    }
+    if simple {
+        for i in 0..s.len() {
+            let b = s.byte(i)
+            if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_') {
+                simple = false
+                break
+            }
+        }
+    }
+    if simple { return s.clone() }
+    "\"${s}\""
+}
+
+priv fn w5_deser_expr(j: W5J) -> str fails { bd.types.DbError } {
+    let entries = match j.clone() {
+        W5J.W5JObj(es) => es,
+        _ => { fail bd.types.DbError.new(.Parser, "Error parsing json: expression is not an object") }
+    }
+    let cls = w5j_str_field(entries.clone(), "class", "")
+    let alias = w5j_str_field(entries.clone(), "alias", "")
+    let base = "".clone()
+    match cls {
+        "CONSTANT" => {
+            let lit = match w5j_field(entries.clone(), "literal") {
+                .Some(W5J.W5JObj(ls)) => ls,
+                _ => Vec.new()
+            }
+            let kind = w5j_str_field(lit.clone(), "kind", "")
+            let text = w5j_str_field(lit.clone(), "text", "")
+            if kind == "STRING" { base = w5_deser_sql_str(text.clone()) }
+            else if kind == "NULL_LITERAL" { base = "NULL".clone() }
+            else { base = text.clone() }
+        },
+        "COLUMN_REF" => {
+            let names = match w5j_field(entries.clone(), "column_names") {
+                .Some(W5J.W5JArr(xs)) => xs,
+                _ => Vec.new()
+            }
+            let parts: Vec<str> = Vec.new()
+            for nv in names {
+                match nv {
+                    W5J.W5JStr(s) => parts.push(w5_deser_ident(s.clone())),
+                    _ => parts.push("".clone())
+                }
+            }
+            base = w5_deser_join(parts, ".".clone())
+        },
+        "STAR" => {
+            let rel = w5j_str_field(entries.clone(), "relation_name", "")
+            if rel.len() > 0 { base = "${w5_deser_ident(rel)}.*" } else { base = "*".clone() }
+        },
+        "FUNCTION" => {
+            let fname = w5j_str_field(entries.clone(), "function_name", "")
+            let is_op = w5j_bool_field(entries.clone(), "is_operator", false)
+            let args = match w5j_field(entries.clone(), "arguments") {
+                .Some(W5J.W5JArr(xs)) => xs,
+                _ => Vec.new()
+            }
+            let rendered: Vec<str> = Vec.new()
+            for av in args {
+                match av {
+                    W5J.W5JObj(aes) => {
+                        match w5j_field(aes, "expression") {
+                            .Some(ex) => rendered.push(w5_deser_expr(ex)?),
+                            .None => rendered.push("".clone())
+                        }
+                    },
+                    _ => rendered.push("".clone())
+                }
+            }
+            if is_op && rendered.len() == 2 {
+                base = "(${rendered[0]} ${fname} ${rendered[1]})"
+            } else if is_op && rendered.len() == 1 {
+                base = "(${fname} ${rendered[0]})"
+            } else {
+                base = "${w5_deser_func_name(fname.clone())}(${w5_deser_join(rendered, ", ".clone())})"
+            }
+        },
+        "COMPARISON" => {
+            let ty = w5j_str_field(entries.clone(), "type", "")
+            let op = "=".clone()
+            if ty == "COMPARE_NOTEQUAL" { op = "!=".clone() }
+            else if ty == "COMPARE_LESSTHAN" { op = "<".clone() }
+            else if ty == "COMPARE_GREATERTHAN" { op = ">".clone() }
+            if ty == "COMPARE_LESSTHANOREQUALTO" || ty == "COMPARE_LESSTHANOREQUALS" { op = "<=".clone() }
+            else if ty == "COMPARE_GREATERTHANOREQUALTO" || ty == "COMPARE_GREATERTHANOREQUALS" { op = ">=".clone() }
+            let le = match w5j_field(entries.clone(), "left") {
+                .Some(l) => w5_deser_expr(l)?,
+                .None => "".clone()
+            }
+            let ri = match w5j_field(entries.clone(), "right") {
+                .Some(r) => w5_deser_expr(r)?,
+                .None => "".clone()
+            }
+            base = "(${le} ${op} ${ri})"
+        },
+        "CONJUNCTION" => {
+            let ty = w5j_str_field(entries.clone(), "type", "")
+            let sep = if ty == "CONJUNCTION_OR" { " OR ".clone() } else { " AND ".clone() }
+            let kids = match w5j_field(entries.clone(), "children") {
+                .Some(W5J.W5JArr(xs)) => xs,
+                _ => Vec.new()
+            }
+            let rendered: Vec<str> = Vec.new()
+            for k in kids { rendered.push(w5_deser_expr(k)?) }
+            base = "(${w5_deser_join(rendered, sep)})"
+        },
+        "OPERATOR" => {
+            let ty = w5j_str_field(entries.clone(), "type", "")
+            if ty == "OPERATOR_COALESCE" {
+                let ckids = match w5j_field(entries.clone(), "children") {
+                    .Some(W5J.W5JArr(xs)) => xs,
+                    _ => Vec.new()
+                }
+                let crend: Vec<str> = Vec.new()
+                for ck in ckids { crend.push(w5_deser_expr(ck)?) }
+                base = "COALESCE(${w5_deser_join(crend, ", ".clone())})"
+            } else {
+                if ty != "OPERATOR_NOT" {
+                    w5s_notimpl("Unsupported operator for json_deserialize_sql")?
+                }
+                let kids = match w5j_field(entries.clone(), "children") {
+                    .Some(W5J.W5JArr(xs)) => xs,
+                    _ => Vec.new()
+                }
+                if kids.len() != 1 {
+                    w5s_notimpl("Unsupported operator for json_deserialize_sql")?
+                }
+                let ch = w5_deser_expr(kids[0].clone())?
+                base = "(NOT ${ch})"
+            }
+        },
+        _ => {
+            w5s_notimpl("Unsupported expression class for json_deserialize_sql")?
+        }
+    }
+    if alias.len() > 0 { return "${base} AS ${w5_deser_ident(alias)}" }
+    base
+}
+
+priv fn w5_deser_from(ft: W5J) -> str fails { bd.types.DbError } {
+    let entries = match ft.clone() {
+        W5J.W5JObj(es) => es,
+        _ => { fail bd.types.DbError.new(.Parser, "Error parsing json: from_table is not an object") }
+    }
+    let ty = w5j_str_field(entries.clone(), "type", "")
+    if ty == "EMPTY" { return "".clone() }
+    if ty == "BASE_TABLE" {
+        let parts: Vec<str> = Vec.new()
+        match w5j_field(entries.clone(), "qualified_name") {
+            .Some(W5J.W5JObj(qs)) => {
+                match w5j_field(qs, "path") {
+                    .Some(W5J.W5JArr(xs)) => {
+                        for x in xs {
+                            match x { W5J.W5JStr(s) => parts.push(w5_deser_ident(s.clone())), _ => {} }
+                        }
+                    },
+                    _ => {}
+                }
+            },
+            _ => {}
+        }
+        if parts.len() == 0 {
+            parts.push(w5_deser_ident(w5j_str_field(entries.clone(), "table_name", "")))
+        }
+        let out = " FROM ${w5_deser_join(parts, ".".clone())}"
+        let alias = w5j_str_field(entries.clone(), "alias", "")
+        if alias.len() > 0 {
+            out.push(" AS ")
+            out.push(w5_deser_ident(alias))
+        }
+        return out
+    }
+    if ty == "EXPRESSION_LIST" {
+        let rows = match w5j_field(entries.clone(), "values") {
+            .Some(W5J.W5JArr(xs)) => xs,
+            _ => Vec.new()
+        }
+        let rtext: Vec<str> = Vec.new()
+        for rv in rows {
+            let cells = match rv {
+                W5J.W5JArr(xs) => xs,
+                _ => Vec.new()
+            }
+            let crend: Vec<str> = Vec.new()
+            for c in cells { crend.push(w5_deser_expr(c)?) }
+            rtext.push("(${w5_deser_join(crend, ", ".clone())})")
+        }
+        let out = " FROM (VALUES ${w5_deser_join(rtext, ", ".clone())})"
+        let alias = w5j_str_field(entries.clone(), "alias", "valueslist")
+        if alias.len() > 0 {
+            out.push(" AS ")
+            out.push(w5_deser_ident(alias))
+        }
+        return out
+    }
+    w5s_notimpl("Unsupported FROM type for json_deserialize_sql")?
+    "".clone()
+}
+
+priv fn w5_deser_node(node: W5J) -> str fails { bd.types.DbError } {
+    let entries = match node.clone() {
+        W5J.W5JObj(es) => es,
+        _ => { fail bd.types.DbError.new(.Parser, "Error parsing json: no select node found in json") }
+    }
+    let ty = match w5j_field(entries.clone(), "type") {
+        .Some(W5J.W5JStr(x)) => x,
+        _ => {
+            fail bd.types.DbError.new(.Parser, "Expected but did not find property 'type' in json object: '${w5_ser(node)}'")
+        }
+    }
+    if ty != "SELECT_NODE" {
+        w5s_notimpl("Unsupported statement type for json_deserialize_sql")?
+    }
+    let sel = match w5j_field(entries.clone(), "select_list") {
+        .Some(W5J.W5JArr(xs)) => xs,
+        _ => Vec.new()
+    }
+    let sel_text: Vec<str> = Vec.new()
+    for e in sel { sel_text.push(w5_deser_expr(e)?) }
+    let out = "SELECT ${w5_deser_join(sel_text, ", ".clone())}"
+    match w5j_field(entries.clone(), "from_table") {
+        .Some(ft) => out.push(w5_deser_from(ft)?),
+        .None => {}
+    }
+    match w5j_field(entries.clone(), "where_clause") {
+        .Some(W5J.W5JNull) => {},
+        .Some(w) => {
+            out.push(" WHERE ")
+            out.push(w5_deser_expr(w)?)
+        },
+        .None => {}
+    }
+    match w5j_field(entries.clone(), "modifiers") {
+        .Some(W5J.W5JArr(mods)) => {
+            for m in mods {
+                match m {
+                    W5J.W5JObj(ms) => {
+                        let mt = w5j_str_field(ms.clone(), "type", "")
+                        if mt == "ORDER_MODIFIER" {
+                            let orders = match w5j_field(ms.clone(), "orders") {
+                                .Some(W5J.W5JArr(xs)) => xs,
+                                _ => Vec.new()
+                            }
+                            let otext: Vec<str> = Vec.new()
+                            for ov in orders {
+                                match ov {
+                                    W5J.W5JObj(os) => {
+                                        let oty = w5j_str_field(os.clone(), "type", "")
+                                        let no = w5j_str_field(os.clone(), "null_order", "")
+                                        let ex = match w5j_field(os.clone(), "expression") {
+                                            .Some(x) => w5_deser_expr(x)?,
+                                            .None => "".clone()
+                                        }
+                                        let s1 = ex
+                                        if oty == "ASCENDING" { s1.push(" ASC") }
+                                        else if oty == "DESCENDING" { s1.push(" DESC") }
+                                        if no == "NULLS FIRST" { s1.push(" NULLS FIRST") }
+                                        else if no == "NULLS LAST" { s1.push(" NULLS LAST") }
+                                        otext.push(s1)
+                                    },
+                                    _ => {}
+                                }
+                            }
+                            out.push(" ORDER BY ")
+                            out.push(w5_deser_join(otext, ", ".clone()))
+                        } else if mt == "LIMIT_MODIFIER" {
+                            match w5j_field(ms.clone(), "limit") {
+                                .Some(W5J.W5JNull) => {},
+                                .Some(l) => {
+                                    out.push(" LIMIT ")
+                                    out.push(w5_deser_expr(l)?)
+                                },
+                                .None => {}
+                            }
+                            match w5j_field(ms.clone(), "offset") {
+                                .Some(W5J.W5JNull) => {},
+                                .Some(o) => {
+                                    out.push(" OFFSET ")
+                                    out.push(w5_deser_expr(o)?)
+                                },
+                                .None => {}
+                            }
+                        }
+                    },
+                    _ => {}
+                }
+            }
+        },
+        _ => {}
+    }
+    out
+}
+
+pub fn w5_deser_sql_text(json_text: str) -> str fails { bd.types.DbError } {
+    let j = w5_parse_text(json_text, .Conversion)?
+    let root = match j {
+        W5J.W5JObj(es) => es,
+        _ => { fail bd.types.DbError.new(.Parser, "Error parsing json: no statements array") }
+    }
+    match w5j_field(root.clone(), "error") {
+        .Some(W5J.W5JBool(b)) => {
+            if b {
+                let et = w5j_str_field(root.clone(), "error_type", "")
+                let em = w5j_str_field(root.clone(), "error_message", "")
+                fail bd.types.DbError.new(.Parser, "Error parsing json: ${et}: ${em}")
+            }
+        },
+        _ => {}
+    }
+    let stmts = match w5j_field(root.clone(), "statements") {
+        .Some(W5J.W5JArr(items)) => items,
+        _ => { fail bd.types.DbError.new(.Parser, "Error parsing json: no statements array") }
+    }
+    if stmts.len() == 0 {
+        fail bd.types.DbError.new(.Parser, "Error parsing json: no statements")
+    }
+    let out = ""
+    for i in 0..stmts.len() {
+        if i > 0 { out.push("; ") }
+        let st = match stmts[i].clone() {
+            W5J.W5JObj(es) => es,
+            _ => { fail bd.types.DbError.new(.Parser, "Error parsing json: statement is not an object") }
+        }
+        let node = match w5j_field(st, "node") {
+            .Some(W5J.W5JNull) => {
+                fail bd.types.DbError.new(.Parser, "Error parsing json: no select node found in json")
+            },
+            .Some(n) => n,
+            .None => {
+                fail bd.types.DbError.new(.Parser, "Error parsing json: no select node found in json")
+            }
+        }
+        out.push(w5_deser_node(node)?)
+    }
+    out
+}
+
+// ---- json_serialize_plan (bound plan shape for constant SELECT expressions)
+
+priv fn w5p_type_obj(id: str) -> W5J {
+    w5j_o([
+        ("id".clone(), w5j_s(id.clone())),
+        ("type_info".clone(), W5J.W5JNull)
+    ])
+}
+
+priv fn w5p_dec_type_info(width: u64, scale: u64) -> W5J {
+    let ti = w5j_o([
+        ("type".clone(), w5j_s("DECIMAL_TYPE_INFO".clone())),
+        ("alias".clone(), w5j_s("".clone())),
+        ("extension_info".clone(), W5J.W5JNull),
+        ("width".clone(), w5j_n(width)),
+        ("scale".clone(), w5j_n(scale))
+    ])
+    w5j_o([("id".clone(), w5j_s("DECIMAL".clone())), ("type_info".clone(), ti)])
+}
+
+priv fn w5p_value_obj(type_obj: W5J, is_null: bool, val: W5J) -> W5J {
+    if is_null {
+        return w5j_o([
+            ("type".clone(), type_obj.clone()),
+            ("is_null".clone(), w5j_b(true))
+        ])
+    }
+    w5j_o([
+        ("type".clone(), type_obj.clone()),
+        ("is_null".clone(), w5j_b(false)),
+        ("value".clone(), val.clone())
+    ])
+}
+
+struct W5PB {
+    j: W5J
+    tid: str
+    is_const_int: bool
+    int_val: i64
+    is_const_num: bool
+    num_val: f64
+    loc: u64
+    len: u64
+}
+
+priv fn w5p_bound_const(alias: str, loc: u64, len: u64, tyj: W5J, tid: str, is_null: bool, val: W5J, ci: bool, ival: i64, cn: bool, nval: f64) -> W5PB {
+    let v = w5p_value_obj(tyj, is_null, val)
+    let j = w5j_o([
+        ("expression_class".clone(), w5j_s("BOUND_CONSTANT".clone())),
+        ("type".clone(), w5j_s("VALUE_CONSTANT".clone())),
+        ("alias".clone(), w5j_s(alias.clone())),
+        ("query_location".clone(), w5j_n(loc)),
+        ("query_location_length".clone(), w5j_n(len)),
+        ("value".clone(), v)
+    ])
+    W5PB { j: j, tid: tid.clone(), is_const_int: ci, int_val: ival, is_const_num: cn, num_val: nval, loc: loc, len: len }
+}
+
+/// Signed JSON number (negative plan constants stay signed).
+priv fn w5p_mk_const(alias: str, loc: u64, len: u64, tid: str, ival: i64) -> W5PB {
+    w5p_bound_const(alias, loc, len, w5p_type_obj(tid.clone()), tid.clone(), false, w5j_i(ival), true, ival, false, ival.to_f64())
+}
+
+/// Coerce a bound operand to `target` by inserting (or folding) a cast node.
+priv fn w5p_cast_to(operand: W5PB, target: str, optimize: bool) -> W5PB {
+    if optimize && operand.is_const_int && operand.tid == "INTEGER" && target == "BIGINT" {
+        return w5p_mk_const("".clone(), std.u64.MAX, 0, target.clone(), operand.int_val)
+    }
+    let qpath: Vec<W5J> = Vec.new()
+    qpath.push(w5j_s("__cast".clone()))
+    let qn = w5j_o([("path".clone(), w5j_a(qpath))])
+    let kids: Vec<W5J> = Vec.new()
+    kids.push(operand.j.clone())
+    let atys: Vec<W5J> = Vec.new()
+    atys.push(w5p_type_obj(operand.tid.clone()))
+    let fd = w5j_o([
+        ("try_cast".clone(), w5j_b(false)),
+        ("is_default_cast".clone(), w5j_b(false))
+    ])
+    let j = w5j_o([
+        ("expression_class".clone(), w5j_s("BOUND_FUNCTION".clone())),
+        ("type".clone(), w5j_s("OPERATOR_CAST".clone())),
+        ("alias".clone(), w5j_s("".clone())),
+        ("query_location".clone(), w5j_n(operand.loc)),
+        ("query_location_length".clone(), w5j_n(operand.len)),
+        ("return_type".clone(), w5p_type_obj(target.clone())),
+        ("children".clone(), w5j_a(kids)),
+        ("arguments".clone(), w5j_a(atys)),
+        ("qname".clone(), qn),
+        ("has_serialize".clone(), w5j_b(true)),
+        ("positional_arguments".clone(), w5j_n(1)),
+        ("named_arguments".clone(), w5j_empty_arr()),
+        ("function_data".clone(), fd),
+        ("is_operator".clone(), w5j_b(true))
+    ])
+    W5PB { j: j, tid: target.clone(), is_const_int: false, int_val: 0, is_const_num: false, num_val: 0.0, loc: operand.loc, len: operand.len }
+}
+
+/// Checked integer arithmetic; INTEGER targets also enforce the i32 range.
+priv fn w5p_checked_int(fname: str, vl: i64, vr: i64, ret_tid: str) -> Option<i64> {
+    let res: i64 = 0
+    if fname == "+" {
+        match try std.i64.checked_add(vl, vr) {
+            .Ok(x) => res = x,
+            .Err(_) => return .None
+        }
+    } else if fname == "-" {
+        match try std.i64.checked_sub(vl, vr) {
+            .Ok(x) => res = x,
+            .Err(_) => return .None
+        }
+    } else {
+        match try std.i64.checked_mul(vl, vr) {
+            .Ok(x) => res = x,
+            .Err(_) => return .None
+        }
+    }
+    if ret_tid == "INTEGER" && (res < -2_147_483_648 || res > 2_147_483_647) { return .None }
+    .Some(res)
+}
+
+priv fn w5p_parse_decimal(text: str) -> (u64, u64, i64) fails { bd.types.DbError } {
+    let t = text.trim().clone()
+    let neg = t.len() > 0 && t.byte(0) == '-'
+    let body = if neg { t[1..].clone() } else { t.clone() }
+    let digits = ""
+    let scale: u64 = 0
+    let seen_dot = false
+    for i in 0..body.len() {
+        let c = body.byte(i)
+        if c == '.' { seen_dot = true; continue }
+        if c >= '0' && c <= '9' {
+            digits.push(body[i..i + 1u64])
+            if seen_dot { scale += 1 }
+        } else {
+            w5s_notimpl("Unsupported numeric literal for json_serialize_plan")?
+        }
+    }
+    let mag: i64 = match bd.types.parse_i64_text(digits.clone()) {
+        .Some(x) => x,
+        .None => {
+            w5s_notimpl("Unsupported numeric literal for json_serialize_plan")?
+            0
+        }
+    }
+    let v = if neg { -mag } else { mag }
+    (digits.len(), scale, v)
+}
+
+priv fn w5p_ast_to_bound(ast: W5J, optimize: bool, fold_ok: bool, depth: u64) -> W5PB fails { bd.types.DbError } {
+    if depth > 1000 { w5s_depth_err()? }
+    let entries = match ast.clone() {
+        W5J.W5JObj(es) => es,
+        _ => {
+            w5s_notimpl("Unsupported expression for json_serialize_plan")?
+            Vec.new()
+        }
+    }
+    let cls = w5j_str_field(entries.clone(), "class", "")
+    let alias = w5j_str_field(entries.clone(), "alias", "")
+    let loc = w5j_num_field(entries.clone(), "query_location", std.u64.MAX)
+    let len = w5j_num_field(entries.clone(), "query_location_length", 0)
+    if cls == "CONSTANT" {
+        let lit = match w5j_field(entries.clone(), "literal") {
+            .Some(W5J.W5JObj(ls)) => ls,
+            _ => Vec.new()
+        }
+        let kind = w5j_str_field(lit.clone(), "kind", "")
+        let text = w5j_str_field(lit.clone(), "text", "")
+        if kind == "INTEGER" {
+            let x: i64 = match bd.types.parse_i64_text(text.clone()) {
+                .Some(v) => v,
+                .None => {
+                    w5s_notimpl("Unsupported integer literal for json_serialize_plan")?
+                    0
+                }
+            }
+            let is_i32 = x >= -2_147_483_648 && x <= 2_147_483_647
+            let tid = if is_i32 { "INTEGER".clone() } else { "BIGINT".clone() }
+            return w5p_bound_const(alias, loc, len, w5p_type_obj(tid.clone()), tid.clone(), false, w5j_i(x), true, x, false, x.to_f64())
+        }
+        if kind == "NUMERIC" {
+            let (w, sc, v) = w5p_parse_decimal(text.clone())?
+            let tyj = w5p_dec_type_info(w, sc)
+            return w5p_bound_const(alias, loc, len, tyj, "DECIMAL".clone(), false, w5j_i(v), false, 0, true, 0.0)
+        }
+        if kind == "STRING" {
+            return w5p_bound_const(alias, loc, len, w5p_type_obj("VARCHAR".clone()), "VARCHAR".clone(), false, w5j_s(text.clone()), false, 0, false, 0.0)
+        }
+        if kind == "BOOLEAN" {
+            let b = text == "true"
+            return w5p_bound_const(alias, loc, len, w5p_type_obj("BOOLEAN".clone()), "BOOLEAN".clone(), false, w5j_b(b), false, 0, false, 0.0)
+        }
+        if kind == "NULL_LITERAL" {
+            return w5p_bound_const(alias, loc, len, w5p_type_obj("NULL".clone()), "NULL".clone(), true, W5J.W5JNull, false, 0, false, 0.0)
+        }
+        w5s_notimpl("Unsupported literal kind for json_serialize_plan")?
+    }
+    if cls == "FUNCTION" {
+        let is_op = w5j_bool_field(entries.clone(), "is_operator", false)
+        let fname = w5j_str_field(entries.clone(), "function_name", "")
+        if !is_op || !(fname == "+" || fname == "-" || fname == "*") {
+            w5s_notimpl("Unsupported function for json_serialize_plan")?
+        }
+        let args = match w5j_field(entries.clone(), "arguments") {
+            .Some(W5J.W5JArr(xs)) => xs,
+            _ => Vec.new()
+        }
+        if args.len() != 2 { w5s_notimpl("Unsupported function for json_serialize_plan")? }
+        let a0 = match w5j_field(match args[0].clone() { W5J.W5JObj(es) => es, _ => Vec.new() }, "expression") {
+            .Some(e) => e,
+            .None => {
+                w5s_notimpl("Unsupported function for json_serialize_plan")?
+                W5J.W5JNull
+            }
+        }
+        let a1 = match w5j_field(match args[1].clone() { W5J.W5JObj(es) => es, _ => Vec.new() }, "expression") {
+            .Some(e) => e,
+            .None => {
+                w5s_notimpl("Unsupported function for json_serialize_plan")?
+                W5J.W5JNull
+            }
+        }
+        let l0 = w5p_ast_to_bound(a0, optimize, true, depth + 1u64)?
+        let r0 = w5p_ast_to_bound(a1, optimize, true, depth + 1u64)?
+        let l_int = l0.tid == "INTEGER" || l0.tid == "BIGINT"
+        let r_int = r0.tid == "INTEGER" || r0.tid == "BIGINT"
+        if l_int && r_int {
+            let ret_tid = if l0.tid == "INTEGER" && r0.tid == "INTEGER" { "INTEGER".clone() } else { "BIGINT".clone() }
+            let lp = if l0.tid != ret_tid { w5p_cast_to(l0, ret_tid.clone(), optimize) } else { l0 }
+            let rp = if r0.tid != ret_tid { w5p_cast_to(r0, ret_tid.clone(), optimize) } else { r0 }
+            if lp.is_const_int && rp.is_const_int && (optimize || fold_ok) {
+                match w5p_checked_int(fname.clone(), lp.int_val, rp.int_val, ret_tid.clone()) {
+                    .Some(res) => {
+                        if optimize {
+                            return w5p_mk_const(alias.clone(), std.u64.MAX, 0, ret_tid.clone(), res)
+                        }
+                        return w5p_mk_const(alias.clone(), loc, len, ret_tid.clone(), res)
+                    },
+                    .None => {}
+                }
+            }
+            let qpath: Vec<W5J> = Vec.new()
+            qpath.push(w5j_s("system".clone()))
+            qpath.push(w5j_s("main".clone()))
+            qpath.push(w5j_s(fname.clone()))
+            let qn = w5j_o([("path".clone(), w5j_a(qpath))])
+            let kids: Vec<W5J> = Vec.new()
+            kids.push(lp.j.clone())
+            kids.push(rp.j.clone())
+            let atys: Vec<W5J> = Vec.new()
+            atys.push(w5p_type_obj(ret_tid.clone()))
+            atys.push(w5p_type_obj(ret_tid.clone()))
+            let j = w5j_o([
+                ("expression_class".clone(), w5j_s("BOUND_FUNCTION".clone())),
+                ("type".clone(), w5j_s("BOUND_FUNCTION".clone())),
+                ("alias".clone(), w5j_s(alias.clone())),
+                ("query_location".clone(), w5j_n(loc)),
+                ("query_location_length".clone(), w5j_n(len)),
+                ("return_type".clone(), w5p_type_obj(ret_tid.clone())),
+                ("children".clone(), w5j_a(kids)),
+                ("arguments".clone(), w5j_a(atys)),
+                ("qname".clone(), qn),
+                ("has_serialize".clone(), w5j_b(false)),
+                ("positional_arguments".clone(), w5j_n(2)),
+                ("named_arguments".clone(), w5j_empty_arr()),
+                ("is_operator".clone(), w5j_b(true))
+            ])
+            return W5PB { j: j, tid: ret_tid.clone(), is_const_int: false, int_val: 0, is_const_num: false, num_val: 0.0, loc: loc, len: len }
+        }
+        w5s_notimpl("Unsupported function arguments for json_serialize_plan")?
+    }
+    w5s_notimpl("Unsupported expression for json_serialize_plan")?
+    W5PB { j: W5J.W5JNull, tid: "NULL".clone(), is_const_int: false, int_val: 0, is_const_num: false, num_val: 0.0, loc: 0, len: 0 }
+}
+
+priv fn w5p_stmt_plan(stmt: W5J, optimize: bool) -> W5J fails { bd.types.DbError } {
+    let st_es = match stmt.clone() { W5J.W5JObj(es) => es, _ => Vec.new() }
+    let node = match w5j_field(st_es, "node") {
+        .Some(n) => n,
+        .None => {
+            w5s_notimpl("Unsupported statement for json_serialize_plan")?
+            W5J.W5JNull
+        }
+    }
+    let entries = match node.clone() { W5J.W5JObj(es) => es, _ => Vec.new() }
+    let ty = w5j_str_field(entries.clone(), "type", "")
+    if ty != "SELECT_NODE" { w5s_notimpl("Unsupported statement for json_serialize_plan")? }
+    // Only constant SELECTs without FROM/clauses are in the supported subset.
+    let from_ok = match w5j_field(entries.clone(), "from_table") {
+        .Some(W5J.W5JObj(fs)) => w5j_str_field(fs, "type", "") == "EMPTY",
+        _ => false
+    }
+    if !from_ok { w5s_notimpl("json_serialize_plan only supports constant SELECT expressions without FROM")? }
+    match w5j_field(entries.clone(), "where_clause") {
+        .Some(W5J.W5JNull) => {},
+        .None => {},
+        _ => { w5s_notimpl("json_serialize_plan only supports SELECT expressions without WHERE")? }
+    }
+    match w5j_field(entries.clone(), "modifiers") {
+        .Some(W5J.W5JArr(ms)) => if ms.len() > 0 { w5s_notimpl("json_serialize_plan does not support ORDER BY/LIMIT yet")? },
+        _ => {}
+    }
+    let sel = match w5j_field(entries.clone(), "select_list") {
+        .Some(W5J.W5JArr(xs)) => xs,
+        _ => Vec.new()
+    }
+    let exprs: Vec<W5J> = Vec.new()
+    for e in sel {
+        let b = w5p_ast_to_bound(e, optimize, false, 0)?
+        exprs.push(b.j.clone())
+    }
+    let kids: Vec<W5J> = Vec.new()
+    kids.push(w5j_o([
+        ("type".clone(), w5j_s("LOGICAL_DUMMY_SCAN".clone())),
+        ("children".clone(), w5j_empty_arr()),
+        ("table_index".clone(), w5j_n(0))
+    ]))
+    w5j_o([
+        ("type".clone(), w5j_s("LOGICAL_PROJECTION".clone())),
+        ("children".clone(), w5j_a(kids)),
+        ("table_index".clone(), w5j_n(1)),
+        ("expressions".clone(), w5j_a(exprs))
+    ])
+}
+
+pub fn w5_ser_plan_impl(sql: str, sn: bool, se: bool, sd: bool, fmt: bool, optimize: bool) -> str fails { bd.types.DbError } {
+    let stmts = match try w5s_parse_script(sql.clone()) {
+        .Ok(s) => s,
+        .Err(e) => {
+            let errj = w5s_err_json(e.format())
+            return w5_ser(errj)
+        }
+    }
+    let plans: Vec<W5J> = Vec.new()
+    for st in stmts {
+        let pl = match try w5p_stmt_plan(st.clone(), optimize) {
+            .Ok(p) => p,
+            .Err(e) => {
+                let errj = w5s_err_json(e.format())
+                return w5_ser(errj)
+            }
+        }
+        plans.push(pl)
+    }
+    let root = w5j_o([
+        ("error".clone(), w5j_b(false)),
+        ("plans".clone(), w5j_a(plans))
+    ])
+    let filt = w5_j_filter(root, sn, se, sd)
+    if fmt { w5_ser_pretty(filt, 0) } else { w5_ser(filt) }
+}
+
+
+priv fn w5_sql_flags(nm: str, args: Vec<bd.types.Value>, is_plan: bool) -> (str, bool, bool, bool, bool, bool) fails { bd.types.DbError } {
+    let sql = text_of(args[0].clone())
+    let sn = false
+    let se = false
+    let sd = false
+    let fmt = false
+    let opt = false
+    let i: u64 = 1
+    while i + 1 < args.len() {
+        let fname = text_of(args[i].clone())
+        let fval = args[i + 1u64].clone().as_bool() ?? false
+        let ftype = args[i + 1u64].clone()
+        if !(ftype is .Bool || ftype is .Null) {
+            fail bd.types.DbError.new(.Binder, "No function matches the given name and argument types '${nm}(...)'. You might need to add explicit type casts.")
+        }
+        match fname {
+            "skip_null" => sn = fval,
+            "skip_empty" => se = fval,
+            "skip_default" => sd = fval,
+            "format" => fmt = fval,
+            "optimize" => {
+                if !is_plan { fail bd.types.DbError.new(.Binder, "No function matches the given name and argument types '${nm}(...)'. You might need to add explicit type casts.") }
+                opt = fval
+            },
+            _ => fail bd.types.DbError.new(.Binder, "No function matches the given name and argument types '${nm}(...)'. You might need to add explicit type casts.")
+        }
+        i += 2u64
+    }
+    (sql, sn, se, sd, fmt, opt)
+}
+
 pub fn w5_ext_eval(nm: str, args: Vec<bd.types.Value>, arg_types: Vec<bd.types.LogicalType>, ret_ty: bd.types.LogicalType) -> bd.types.Value needs { std.sys.Fs } fails { bd.types.DbError } {
     let allow_multi = w5_multi_allowed(nm, ret_ty.clone())
     let a0ty = arg_types.get_cloned(0) ?? bd.types.LogicalType.Null
@@ -2619,6 +5379,26 @@ pub fn w5_ext_eval(nm: str, args: Vec<bd.types.Value>, arg_types: Vec<bd.types.L
                 args[0].clone()
             }
         }
+        "from_json" | "from_json_strict" | "json_transform" | "json_transform_strict" => {
+            let strict = nm == "from_json_strict" || nm == "json_transform_strict"
+            let jtext = w5_arg_jsonish(args[0].clone())
+            let root = w5_parse_text(jtext, .InvalidInput)?
+            let structure = w5_arg_jsonish(args[1].clone())
+            let ty = w5_struct_ty(structure)?
+            w5_json_to_val(root, ty, strict)?
+        },
+        "json_serialize_sql" => {
+            let (sql, sn, se, sd, fmt, _opt) = w5_sql_flags(nm.clone(), args.clone(), false)?
+            .Text(w5_ser_sql_impl(sql, sn, se, sd, fmt)?)
+        },
+        "json_serialize_plan" => {
+            let (sql, sn, se, sd, fmt, opt) = w5_sql_flags(nm.clone(), args.clone(), true)?
+            .Text(w5_ser_plan_impl(sql, sn, se, sd, fmt, opt)?)
+        },
+        "json_deserialize_sql" => {
+            let s = w5_arg_jsonish(args[0].clone())
+            .Text(w5_deser_sql_text(s)?)
+        },
         _ => fail bd.types.DbError.new(.Catalog, "Scalar Function with name \"$nm\" does not exist!")
     }
 }
