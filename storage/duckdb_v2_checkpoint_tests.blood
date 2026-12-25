@@ -1,0 +1,403 @@
+/// P5 checkpoint orchestration tests: pair replay through the writer + WAL writer,
+/// header iteration increment, WAL removal, no-op/zero-byte WAL oracle behavior,
+/// identity/iteration validation, unsupported state, and malformed-input safety.
+namespace bd.storage
+
+priv fn ckpt_write(path: str, data: Vec<u8>) needs { std.sys.Fs } fails { bd.types.DbError } {
+    let r: Result<(), std.sys.IoError> = try std.sys.Fs.write(path, data)
+    match r {
+        .Ok(_) => {}
+        .Err(_) => fail bd.types.DbError.new(.Io, "cannot write $path")
+    }
+}
+
+priv fn ckpt_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { bd.types.DbError } {
+    let raw: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch { std.sys.IoError { .. } => fail bd.types.DbError.new(.Io, "cannot read $path") }
+    raw
+}
+
+priv fn ckpt_exists(path: str) -> bool needs { std.sys.Fs } {
+    let er: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(path)
+    match er {
+        .Ok(b) => b
+        .Err(_) => false
+    }
+}
+
+priv fn ckpt_err_path(path: str) -> str needs { std.sys.Fs } {
+    try {
+        duckdb_v2_checkpoint(path)?
+        ""
+    } catch { e => e.format() }
+}
+
+priv fn ckpt_err_pair(db: [u8], wal: [u8]) -> str {
+    try {
+        let _ = duckdb_v2_checkpoint_pair(db, wal)?
+        ""
+    } catch { e => e.format() }
+}
+
+priv fn ckpt_copy(data: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(data)
+    b.into_vec()
+}
+
+priv fn ckpt_base_table() -> bd.types.Table fails { bd.types.DbError } {
+    let schema = bd.types.Schema { fields: [
+        bd.types.Field.new("a", .Integer),
+        bd.types.Field.new("b", .Varchar),
+    ] }
+    let t = bd.types.Table.new("t", schema)
+    let r0: Vec<bd.types.Value> = [bd.types.Value.Int(1), bd.types.Value.Text("a")]
+    let r1: Vec<bd.types.Value> = [bd.types.Value.Int(2), bd.types.Value.Text("b")]
+    let r2: Vec<bd.types.Value> = [bd.types.Value.Int(3), bd.types.Value.Text("c")]
+    t.push_row(r0)?
+    t.push_row(r1)?
+    t.push_row(r2)?
+    t
+}
+
+priv fn ckpt_dml_ops() -> Vec<Dck2WalTxOp> {
+    let ops: Vec<Dck2WalTxOp> = Vec.new()
+    let ins: Vec<Vec<bd.types.Value>> = Vec.new()
+    let r3: Vec<bd.types.Value> = [bd.types.Value.Int(4), bd.types.Value.Text("d")]
+    let r4: Vec<bd.types.Value> = [bd.types.Value.Int(5), bd.types.Value.Null]
+    ins.push(r3)
+    ins.push(r4)
+    ops.push(Dck2WalTxOp.Insert(ins))
+    let del_ids: Vec<i64> = [1]
+    ops.push(Dck2WalTxOp.Delete(del_ids))
+    let upd_ids: Vec<i64> = [0, 2, 3]
+    let upd_vals: Vec<bd.types.Value> = [
+        bd.types.Value.Text("A-upd"),
+        bd.types.Value.Null,
+        bd.types.Value.Text("D-upd"),
+    ]
+    ops.push(Dck2WalTxOp.Update { column: 1, row_ids: upd_ids, values: upd_vals })
+    let upd_ids2: Vec<i64> = [4]
+    let upd_vals2: Vec<bd.types.Value> = [bd.types.Value.Int(50)]
+    ops.push(Dck2WalTxOp.Update { column: 0, row_ids: upd_ids2, values: upd_vals2 })
+    ops
+}
+
+test "duckdb v2 checkpoint pair replays committed wal and increments iteration" {
+    provide { std.sys.Host } {
+        let t: bd.types.Table = ckpt_base_table()?
+        let db: Vec<u8> = duckdb_v2_build(t, 16384)?
+        let f0 = dck2_open(db.view_of())?
+        assert f0.db.iteration == 1
+        let wal: Vec<u8> = duckdb_v2_wal_commit(db.view_of(), "t", ckpt_dml_ops())?
+        let out: Vec<u8> = duckdb_v2_checkpoint_pair(db.view_of(), wal.view_of())?
+        let f1 = dck2_open(out.view_of())?
+        assert f1.db.iteration == 2
+        assert f1.db.alloc == 16384
+        assert f1.db.storage_compat == 69
+        assert dck2_verify_all_blocks(out.view_of(), f1)? == f1.db.block_count
+
+        let path: str = "tests/fixtures/out_v2_checkpoint_pair.duckdb"
+        ckpt_write(path.clone(), out)?
+        assert duckdb_list_tables(path.clone())? == ["t"]
+        let s = duckdb_table_schema(path.clone(), "t")?
+        assert s.names() == ["a", "b"]
+        assert s.fields[0].ty is .Integer
+        assert s.fields[1].ty is .Varchar
+        let r = read_duckdb(path, "t")?
+        assert r.row_count() == 4
+        assert r.value(0, 0) is .Int(1)
+        assert r.value(0, 1) is .Text("A-upd")
+        assert r.value(1, 0) is .Int(3)
+        assert r.value(1, 1) is .Null
+        assert r.value(2, 0) is .Int(4)
+        assert r.value(2, 1) is .Text("D-upd")
+        assert r.value(3, 0) is .Int(50)
+        assert r.value(3, 1) is .Null
+    }
+}
+
+test "duckdb v2 checkpoint path removes wal writes iter+1 and checkpoints again" {
+    provide { std.sys.Host } {
+        let t: bd.types.Table = ckpt_base_table()?
+        let db: Vec<u8> = duckdb_v2_build(t, 16384)?
+        let wal: Vec<u8> = duckdb_v2_wal_commit(db.view_of(), "t", ckpt_dml_ops())?
+        let path: str = "tests/fixtures/out_v2_checkpoint_once.duckdb"
+        let wal_path: str = "${path}.wal"
+        let stale: str = "${path}.wal.checkpoint"
+        let junk: Vec<u8> = std.bytes.of_str("stale-checkpoint-marker")
+        ckpt_write(path.clone(), db)?
+        ckpt_write(wal_path.clone(), wal)?
+        ckpt_write(stale.clone(), junk)?
+        duckdb_v2_checkpoint(path.clone())?
+        assert !ckpt_exists(wal_path.clone())
+        assert !ckpt_exists(stale.clone())
+        let raw1: Vec<u8> = ckpt_read(path.clone())?
+        let f1 = dck2_open(raw1.view_of())?
+        assert f1.db.iteration == 2
+        let r1 = read_duckdb(path.clone(), "t")?
+        assert r1.row_count() == 4
+        assert r1.value(2, 1) is .Text("D-upd")
+
+        let ops: Vec<Dck2WalTxOp> = Vec.new()
+        let ins: Vec<Vec<bd.types.Value>> = Vec.new()
+        let r6: Vec<bd.types.Value> = [bd.types.Value.Int(6), bd.types.Value.Text("six")]
+        ins.push(r6)
+        ops.push(Dck2WalTxOp.Insert(ins))
+        let wal2: Vec<u8> = duckdb_v2_wal_commit(raw1.view_of(), "t", ops)?
+        ckpt_write(wal_path.clone(), wal2)?
+        duckdb_v2_checkpoint(path.clone())?
+        assert !ckpt_exists(wal_path.clone())
+        assert !ckpt_exists(stale)
+        let raw2: Vec<u8> = ckpt_read(path.clone())?
+        let f2 = dck2_open(raw2.view_of())?
+        assert f2.db.iteration == 3
+        let r2 = read_duckdb(path, "t")?
+        assert r2.row_count() == 5
+        assert r2.value(4, 0) is .Int(6)
+        assert r2.value(4, 1) is .Text("six")
+    }
+}
+
+test "duckdb v2 checkpoint no wal and zero byte wal match oracle no-op" {
+    provide { std.sys.Host } {
+        let t: bd.types.Table = ckpt_base_table()?
+        let db: Vec<u8> = duckdb_v2_build(t, 16384)?
+        let no_wal: str = "tests/fixtures/out_v2_checkpoint_nowal.duckdb"
+        ckpt_write(no_wal.clone(), db.clone())?
+        duckdb_v2_checkpoint(no_wal.clone())?
+        let after_no: Vec<u8> = ckpt_read(no_wal.clone())?
+        assert after_no == db
+        let stale: str = "${no_wal}.wal.checkpoint"
+        let junk: Vec<u8> = std.bytes.of_str("stale")
+        ckpt_write(stale.clone(), junk.clone())?
+        duckdb_v2_checkpoint(no_wal)?
+        // Oracle leaves a stale .wal.checkpoint untouched when the WAL is missing.
+        assert ckpt_exists(stale.clone())
+        assert ckpt_read(stale)? == junk
+
+        let zero: str = "tests/fixtures/out_v2_checkpoint_zerowal.duckdb"
+        let z_wal: str = "${zero}.wal"
+        let z_stale: str = "${zero}.wal.checkpoint"
+        let empty: Vec<u8> = Vec.new()
+        ckpt_write(zero.clone(), db.clone())?
+        ckpt_write(z_wal.clone(), empty)?
+        ckpt_write(z_stale.clone(), std.bytes.of_str("stale"))?
+        duckdb_v2_checkpoint(zero.clone())?
+        assert !ckpt_exists(z_wal)
+        // Oracle removes the 0-byte WAL but leaves a stale .wal.checkpoint untouched.
+        assert ckpt_exists(z_stale.clone())
+        assert ckpt_read(z_stale)? == std.bytes.of_str("stale")
+        let after_zero: Vec<u8> = ckpt_read(zero)?
+        assert after_zero == db
+    }
+}
+
+test "duckdb v2 checkpoint clean marker with no pending entries is a no-rewrite no-op" {
+    provide { std.sys.Host } {
+        let db: Vec<u8> = ckpt_read("tests/fixtures/v20/wal_overlay_clean.duckdb")?
+        let wal: Vec<u8> = ckpt_read("tests/fixtures/v20/wal_overlay_clean.duckdb.wal")?
+        let f0 = dck2_open(db.view_of())?
+        assert f0.db.iteration == 2
+        let pair: Vec<u8> = duckdb_v2_checkpoint_pair(db.view_of(), wal.view_of())?
+        assert pair == db
+        let path: str = "tests/fixtures/out_v2_checkpoint_clean.duckdb"
+        let wal_path: str = "${path}.wal"
+        let ckpt_path: str = "${path}.wal.checkpoint"
+        ckpt_write(path.clone(), db.clone())?
+        ckpt_write(wal_path.clone(), wal)?
+        duckdb_v2_checkpoint(path.clone())?
+        assert !ckpt_exists(wal_path)
+        assert !ckpt_exists(ckpt_path)
+        let after: Vec<u8> = ckpt_read(path)?
+        assert after == db
+        let f1 = dck2_open(after.view_of())?
+        assert f1.db.iteration == 2
+    }
+}
+
+test "duckdb v2 checkpoint verifies wal identity and iteration" {
+    provide { std.sys.Host } {
+        let t: bd.types.Table = ckpt_base_table()?
+        let db: Vec<u8> = duckdb_v2_build(t, 16384)?
+        let wal: Vec<u8> = duckdb_v2_wal_commit(db.view_of(), "t", ckpt_dml_ops())?
+        let w = dck2_wal_parse(wal.view_of())?
+        let path: str = "tests/fixtures/out_v2_checkpoint_badheader.duckdb"
+        let wp: str = "${path}.wal"
+        ckpt_write(path.clone(), db)?
+
+        let bad_id: Vec<u8> = wal.clone()
+        let id_pos: u64 = w.header.header_size - 21
+        bad_id[id_pos] = 9u8
+        ckpt_write(wp.clone(), bad_id)?
+        let e1 = ckpt_err_path(path.clone())
+        assert e1.contains("does not match database file")
+
+        let bad_iter: Vec<u8> = wal.clone()
+        let it_pos: u64 = w.header.header_size - 3
+        bad_iter[it_pos] = 7u8
+        ckpt_write(wp, bad_iter)?
+        let e2 = ckpt_err_path(path)
+        assert e2.contains("checkpoint iteration does not match the database file")
+    }
+}
+
+test "duckdb v2 checkpoint rejects unsupported multi-table state cleanly" {
+    provide { std.sys.Host } {
+        let t: bd.types.Table = ckpt_base_table()?
+        let db: Vec<u8> = duckdb_v2_build(t, 16384)?
+        let f = dck2_open(db.view_of())?
+        let cols: Vec<Dck2WalColumnSpec> = [
+            Dck2WalColumnSpec { name: "x", ty: bd.types.LogicalType.Integer },
+        ]
+        let entries: Vec<Dck2WalWriteEntry> = [
+            Dck2WalWriteEntry.Begin,
+            Dck2WalWriteEntry.CreateTable { name: "nt", columns: cols },
+            Dck2WalWriteEntry.Commit,
+        ]
+        let wal: Vec<u8> = duckdb_v2_wal_build(db.view_of(), entries, f.db.iteration)?
+        let err = ckpt_err_pair(db.view_of(), wal.view_of())
+        assert err.contains("not supported")
+    }
+}
+
+test "duckdb v2 checkpoint rejects base catalog schemas beyond main" {
+    provide { std.sys.Host } {
+        // Oracle base fixture: CREATE SCHEMA s1 + main/base_t + s1/base_s.
+        let db: Vec<u8> = ckpt_read("tests/fixtures/v20/wal_overlay_cat.duckdb")?
+        let f = dck2_open(db.view_of())?
+        let entries: Vec<Dck2WalWriteEntry> = [
+            Dck2WalWriteEntry.Begin,
+            Dck2WalWriteEntry.Commit,
+        ]
+        let wal: Vec<u8> = duckdb_v2_wal_build(db.view_of(), entries, f.db.iteration)?
+        let w = dck2_wal_parse(wal.view_of())?
+        let cat = dck2_parse_catalog(db.view_of(), f)?
+        let st = dck2_wal_state_from_catalog(cat, w.clone())
+        assert st.schemas.len() == 1
+        assert st.schemas[0] == ["s1"]
+        let err = ckpt_err_pair(db.view_of(), wal.view_of())
+        assert err.contains("schemas is not supported")
+    }
+}
+
+test "duckdb v2 checkpoint preserves schema and types through wal replay" {
+    provide { std.sys.Host } {
+        let schema = bd.types.Schema { fields: [
+            bd.types.Field.new("a", .Integer),
+            bd.types.Field.new("big", .BigInt),
+            bd.types.Field.new("name", .Varchar),
+            bd.types.Field.new("score", .Double),
+            bd.types.Field.new("ok", .Boolean),
+            bd.types.Field.new("d", .Date),
+            bd.types.Field.new("ts", .Timestamp),
+            bd.types.Field.new("price", .Decimal { width: 10, scale: 2 }),
+        ] }
+        let t = bd.types.Table.new("wide", schema)
+        let p1 = bd.types.Decimal128.parse("12.34", 10, 2) ?? bd.types.Decimal128 { value: bd.types.I128.ZERO, width: 10, scale: 2 }
+        let p2 = bd.types.Decimal128.parse("-0.01", 10, 2) ?? bd.types.Decimal128 { value: bd.types.I128.ZERO, width: 10, scale: 2 }
+        let p3 = bd.types.Decimal128.parse("99.99", 10, 2) ?? bd.types.Decimal128 { value: bd.types.I128.ZERO, width: 10, scale: 2 }
+        let r0: Vec<bd.types.Value> = [
+            bd.types.Value.Int(1), bd.types.Value.Int(10000000000), bd.types.Value.Text("alpha"),
+            bd.types.Value.Double(1.5), bd.types.Value.Bool(true), bd.types.Value.Int(18263),
+            bd.types.Value.Int(1577934245000000), bd.types.Value.Decimal(p1),
+        ]
+        let r1: Vec<bd.types.Value> = [
+            bd.types.Value.Int(2), bd.types.Value.Int(-20000000000), bd.types.Value.Text("beta"),
+            bd.types.Value.Double(-2.25), bd.types.Value.Bool(false), bd.types.Value.Int(0),
+            bd.types.Value.Int(946684800000000), bd.types.Value.Decimal(p2),
+        ]
+        t.push_row(r0)?
+        t.push_row(r1)?
+        let db: Vec<u8> = duckdb_v2_build(t, 16384)?
+        let ops: Vec<Dck2WalTxOp> = Vec.new()
+        let ins: Vec<Vec<bd.types.Value>> = Vec.new()
+        let r2: Vec<bd.types.Value> = [
+            bd.types.Value.Int(3), bd.types.Value.Int(5), bd.types.Value.Text("gamma"),
+            bd.types.Value.Null, bd.types.Value.Null, bd.types.Value.Null,
+            bd.types.Value.Null, bd.types.Value.Decimal(p3),
+        ]
+        ins.push(r2)
+        ops.push(Dck2WalTxOp.Insert(ins))
+        let del_ids: Vec<i64> = [0]
+        ops.push(Dck2WalTxOp.Delete(del_ids))
+        let upd_ids: Vec<i64> = [1]
+        let upd_vals: Vec<bd.types.Value> = [bd.types.Value.Text("B-upd")]
+        ops.push(Dck2WalTxOp.Update { column: 2, row_ids: upd_ids, values: upd_vals })
+        let wal: Vec<u8> = duckdb_v2_wal_commit(db.view_of(), "wide", ops)?
+        let out: Vec<u8> = duckdb_v2_checkpoint_pair(db.view_of(), wal.view_of())?
+        let path: str = "tests/fixtures/out_v2_checkpoint_types.duckdb"
+        ckpt_write(path.clone(), out)?
+        assert duckdb_list_tables(path.clone())? == ["wide"]
+        let s = duckdb_table_schema(path.clone(), "wide")?
+        assert s.names() == ["a", "big", "name", "score", "ok", "d", "ts", "price"]
+        assert s.fields[0].ty is .Integer
+        assert s.fields[1].ty is .BigInt
+        assert s.fields[2].ty is .Varchar
+        assert s.fields[3].ty is .Double
+        assert s.fields[4].ty is .Boolean
+        assert s.fields[5].ty is .Date
+        assert s.fields[6].ty is .Timestamp
+        match s.fields[7].ty {
+            .Decimal { width, scale } => assert width == 10 && scale == 2,
+            _ => assert false
+        }
+        let r = read_duckdb(path, "wide")?
+        assert r.row_count() == 2
+        assert r.value(0, 0) is .Int(2)
+        assert r.value(0, 2) is .Text("B-upd")
+        assert r.value(1, 0) is .Int(3)
+        match r.value(1, 7) {
+            .Decimal(d) => assert bd.types.I128.eq(d.value, bd.types.I128.from_i64(9999)),
+            _ => assert false
+        }
+    }
+}
+
+test "duckdb v2 checkpoint hostile malformed db and wal never trap" {
+    provide { std.sys.Host } {
+        let t: bd.types.Table = ckpt_base_table()?
+        let db: Vec<u8> = duckdb_v2_build(t, 16384)?
+        let wal: Vec<u8> = duckdb_v2_wal_commit(db.view_of(), "t", ckpt_dml_ops())?
+
+        let empty: Vec<u8> = Vec.new()
+        let e_empty_db = ckpt_err_pair(empty.view_of(), wal.view_of())
+        assert e_empty_db.len() > 0
+        let e_empty_wal = ckpt_err_pair(db.view_of(), empty.view_of())
+        assert e_empty_wal == ""
+
+        let short_db: Vec<u8> = ckpt_copy(db[0..4096])
+        let e_short = ckpt_err_pair(short_db.view_of(), wal.view_of())
+        assert e_short.len() > 0
+
+        let garbage: Vec<u8> = std.bytes.of_str("not a duckdb wal at all")
+        let e_garbage = ckpt_err_pair(db.view_of(), garbage.view_of())
+        assert e_garbage.len() > 0
+
+        // Every truncation prefix and a spread of byte mutations must return cleanly.
+        let cut: u64 = 1
+        while cut < wal.len() {
+            let _ = ckpt_err_pair(db.view_of(), wal[0..cut])
+            cut += 7
+        }
+        let mi: u64 = 0
+        for _ in 0..40 {
+            let bad: Vec<u8> = wal.clone()
+            bad[mi] = bad[mi] ^ 0x5a
+            let _ = ckpt_err_pair(db.view_of(), bad.view_of())
+            mi += 3
+        }
+        let bad_db: Vec<u8> = db.clone()
+        bad_db[0] = 0u8
+        let e_bad_db = ckpt_err_pair(bad_db.view_of(), wal.view_of())
+        assert e_bad_db.len() > 0
+
+        let path = "tests/fixtures/out_v2_checkpoint_hostile.duckdb"
+        ckpt_write(path.clone(), std.bytes.of_str("garbage"))?
+        let e_path = ckpt_err_path(path.clone())
+        assert e_path.len() > 0
+        let e_missing = ckpt_err_path("tests/fixtures/out_v2_checkpoint_missing.duckdb")
+        assert e_missing.len() > 0
+    }
+}

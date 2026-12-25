@@ -1,0 +1,286 @@
+/// P5 checkpoint orchestration: fold a checkpointed v2 base DB plus its sibling
+/// `.wal` into a fresh checkpointed `.duckdb` image and remove the WAL.
+///
+/// Oracle evidence (DuckDB 2.0.1, probed 2026-12-25):
+/// - CHECKPOINT with pending committed WAL entries writes a new active DB header
+///   iteration = pre-checkpoint iteration + 1 (the writer's header is seeded with
+///   iteration 1, so a writer-produced pair checkpoints to iteration 2), removes
+///   `PATH.wal`, removes a stale `PATH.wal.checkpoint` sibling, and creates no
+///   `.wal.checkpoint` file of its own.
+/// - A no-op CHECKPOINT (no WAL or a 0-byte WAL) leaves the DB bytes/iteration
+///   unchanged, removes only a 0-byte WAL, and leaves a stale `PATH.wal.checkpoint`
+///   untouched. Checkpoint has no WAL pending.
+/// - A clean-checkpoint-marker WAL with no post-marker entries leaves the DB
+///   bytes/iteration unchanged (no rewrite) and removes `PATH.wal`; DuckDB
+///   recovery also removes a stale `PATH.wal.checkpoint` (promoting it over
+///   `.wal`, which this module does not do).
+///
+/// shortcut: one table in schema `main`, writer-supported column types, one row
+/// group (<=122880 rows); unsupported catalog objects/types fail with a clean
+/// NotImplemented/InvalidInput DbError, never a partial checkpoint. Upgrade when
+/// the v2 writer supports multi-table catalogs/views/sequences/types/indexes.
+/// shortcut: checkpoint compacts deleted-row holes densely via
+/// Dck2WalTable.to_table (DuckDB preserves physical row ids + delete masks on a
+/// pure DELETE+CHECKPOINT, while a pending-DML checkpoint compacts densely);
+/// row ids in the output are only stable until a later WAL is replayed. Upgrade
+/// when delete-mask writing and future-WAL rowid fidelity are supported.
+namespace bd.storage
+
+priv fn dck_ckpt_err(msg: str) -> bd.types.DbError {
+    bd.types.DbError.new(.InvalidInput, "duckdb_v2_checkpoint: $msg")
+}
+
+priv fn dck_ckpt_unimpl(msg: str) -> bd.types.DbError {
+    bd.types.DbError.new(.NotImplemented, "duckdb_v2_checkpoint: $msg")
+}
+
+priv fn dck_ckpt_put_u64(mut v: Vec<u8>, off: u64, x: u64) {
+    let i: u64 = 0
+    while i < 8 {
+        v[off + i] = ((x >> (i * 8)) & 255).to_u8()
+        i += 1
+    }
+}
+
+/// Stamp the active copy-1 DB header with the post-checkpoint iteration and
+/// refresh its checksum. The writer's copy 2 is iteration 0 / stale.
+priv fn dck_ckpt_patch_header(mut out: Vec<u8>, iteration: u64) {
+    dck_ckpt_put_u64(mut out, 4096 + 8, iteration)
+    let c: u64 = dck2_checksum(out.view_of()[4096 + 8..4096 + 4096])
+    dck_ckpt_put_u64(mut out, 4096, c)
+}
+
+priv fn dck_ckpt_exists(path: str) -> bool needs { std.sys.Fs } {
+    let er: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(path)
+    match er {
+        .Ok(b) => b
+        .Err(_) => false
+    }
+}
+
+priv fn dck_ckpt_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { bd.types.DbError } {
+    let raw: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch { std.sys.IoError { .. } => Vec.new() }
+    if raw.is_empty() {
+        fail bd.types.DbError.new(.Io, "duckdb_v2_checkpoint: cannot read '$path'")
+    }
+    raw
+}
+
+priv fn dck_ckpt_remove(path: str) needs { std.sys.Fs } fails { bd.types.DbError } {
+    let r: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path)
+    match r {
+        .Ok(_) => {}
+        .Err(_) => fail bd.types.DbError.new(.Io, "duckdb_v2_checkpoint: cannot remove '$path'")
+    }
+}
+
+priv fn dck_ckpt_remove_if_exists(path: str) needs { std.sys.Fs } fails { bd.types.DbError } {
+    if !dck_ckpt_exists(path.clone()) {
+        return
+    }
+    dck_ckpt_remove(path.clone())?
+}
+
+priv fn dck_ckpt_id_matches(wal: Dck2Wal, data: [u8]) -> bool {
+    let h: Dck2WalHeader = wal.header.clone()
+    if !h.has_db_id || h.db_id.len() != 16 || data.len() < 140 {
+        return false
+    }
+    for i in 0..16 {
+        if data[124 + i] != h.db_id[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// A pending WAL's field 103 must equal the base DB iteration; a clean-checkpoint
+/// marker WAL accepts the pre-checkpoint iteration (db_iteration - 1), matching
+/// the committed reader's overlay rules.
+priv fn dck_ckpt_iter_ok(wal: Dck2Wal, f: Dck2File) -> bool {
+    let h: Dck2WalHeader = wal.header.clone()
+    if !h.has_checkpoint_iteration {
+        return true
+    }
+    let di: u64 = f.db.iteration
+    let wi: u64 = h.checkpoint_iteration
+    if dck2_wal_checkpoint_clean(wal.clone(), f.db.meta_block) {
+        wi == di || (di > 0 && wi + 1 == di)
+    } else {
+        wi == di
+    }
+}
+
+/// First committed entry not already represented in the base DB.
+priv fn dck_ckpt_start(wal: Dck2Wal, f: Dck2File) -> u64 {
+    if !dck2_wal_checkpoint_clean(wal.clone(), f.db.meta_block) {
+        return 0
+    }
+    let ckoff: u64 = match wal.checkpoint_offset {
+        .Some(o) => o
+        .None => 0
+    }
+    let i: u64 = 0
+    while i < wal.entries.len() {
+        if wal.entries[i].offset > ckoff {
+            return i
+        }
+        i += 1
+    }
+    wal.entries.len()
+}
+
+/// True when a clean-checkpoint marker leaves no pending state beyond the base
+/// DB: no entries follow the marker (a tolerated trailing WAL_FLUSH is a no-op).
+priv fn dck_ckpt_nothing_pending(wal: Dck2Wal, f: Dck2File) -> bool {
+    if !dck2_wal_checkpoint_clean(wal.clone(), f.db.meta_block) {
+        return false
+    }
+    let start: u64 = dck_ckpt_start(wal.clone(), f)
+    let i: u64 = start
+    while i < wal.entries.len() {
+        if wal.entries[i].wtype != 100 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Build the checkpointed DB image for an in-memory base DB + WAL pair.
+/// An empty WAL means no pending state (matches DuckDB's 0-byte WAL behavior):
+/// the base image is returned unchanged.
+pub fn duckdb_v2_checkpoint_pair(db_bytes: [u8], wal_bytes: [u8]) -> Vec<u8> fails { bd.types.DbError } {
+    let f: Dck2File = dck2_open(db_bytes)?
+    if wal_bytes.len() == 0 {
+        let copy = std.bytes.Bytes.new()
+        copy.push_bytes(db_bytes)
+        return copy.into_vec()
+    }
+    let wal: Dck2Wal = dck2_wal_parse(wal_bytes)?
+    if !dck_ckpt_id_matches(wal.clone(), db_bytes) {
+        fail bd.types.DbError.new(.Io, "duckdb_v2_checkpoint: WAL does not match database file")
+    }
+    if !dck_ckpt_iter_ok(wal.clone(), f.clone()) {
+        let wi: u64 = wal.header.checkpoint_iteration
+        fail bd.types.DbError.new(.Io, "duckdb_v2_checkpoint: checkpoint iteration does not match the database file (file ${f.db.iteration}, WAL $wi)")
+    }
+    // A clean-checkpoint marker already reflected in the base DB means there is
+    // nothing to apply: DuckDB's CHECKPOINT leaves the DB untouched.
+    if dck_ckpt_nothing_pending(wal.clone(), f.clone()) {
+        let copy = std.bytes.Bytes.new()
+        copy.push_bytes(db_bytes)
+        return copy.into_vec()
+    }
+    let base_cat: Dck2Catalog = if f.db.meta_block == std.u64.MAX || f.db.block_count == 0 {
+        Dck2Catalog { entries: Vec.new() }
+    } else {
+        dck2_parse_catalog(db_bytes, f.clone())?
+    }
+    let st: Dck2WalState = dck2_wal_state_from_catalog(base_cat.clone(), wal.clone())
+    // Seed physical base rows (including deleted holes) so WAL row ids line up.
+    let ti_cursor: u64 = 0
+    for ei in 0..base_cat.entries.len() {
+        let e: Dck2Entry = base_cat.entries[ei].clone()
+        if e.catalog_type == 1 {
+            match e.info {
+                .Table(ti) => {
+                    let rows: Vec<Option<Vec<bd.types.Value>>> = dck_load_base_rows(db_bytes, f.clone(), ti)?
+                    if ti_cursor < st.tables.len() {
+                        st.tables[ti_cursor].rows = rows
+                    }
+                    ti_cursor += 1
+                }
+                _ => {}
+            }
+        }
+    }
+    let start: u64 = dck_ckpt_start(wal.clone(), f.clone())
+    let st2: Dck2WalState = dck2_wal_replay_over(move st, wal.clone(), start, false)?
+
+    // Unsupported catalog state (including base schemas beyond main) fails before
+    // table-count checks so it can never be silently dropped by the rebuild.
+    let extra: u64 = st2.schemas.len()
+    for i in 0..st2.views.len() {
+        if !st2.views[i].dropped { extra += 1 }
+    }
+    for i in 0..st2.sequences.len() {
+        if !st2.sequences[i].dropped { extra += 1 }
+    }
+    for i in 0..st2.types.len() {
+        if !st2.types[i].dropped { extra += 1 }
+    }
+    for i in 0..st2.macros.len() {
+        if !st2.macros[i].dropped { extra += 1 }
+    }
+    for i in 0..st2.indexes.len() {
+        if !st2.indexes[i].dropped { extra += 1 }
+    }
+    if extra > 0 {
+        fail dck_ckpt_unimpl("checkpoint of views/sequences/types/macros/indexes/schemas is not supported")
+    }
+
+    let live_idx: i64 = -1
+    let live_count: u64 = 0
+    for i in 0..st2.tables.len() {
+        if !st2.tables[i].dropped {
+            live_count += 1
+            live_idx = i.to_i64()
+        }
+    }
+    if live_count == 0 {
+        fail dck_ckpt_unimpl("no table to checkpoint")
+    }
+    if live_count > 1 {
+        fail dck_ckpt_unimpl("checkpoint of $live_count tables is not supported (writer supports one table)")
+    }
+    let tbl: Dck2WalTable = st2.tables[live_idx.to_u64()].clone()
+    if tbl.qname.len() >= 2 && tbl.qname[tbl.qname.len() - 2] != "main" {
+        fail dck_ckpt_unimpl("checkpoint of table '${tbl.name}' outside schema main is not supported")
+    }
+    // shortcut: dense compaction drops deleted-row holes/row ids (see module note).
+    let table: bd.types.Table = tbl.to_table()?
+    if f.db.iteration == std.u64.MAX {
+        fail dck_ckpt_err("checkpoint iteration overflow")
+    }
+    let next_iter: u64 = f.db.iteration + 1
+    let out: Vec<u8> = duckdb_v2_build(table, f.db.alloc)?
+    dck_ckpt_patch_header(mut out, next_iter)
+    out
+}
+
+/// Checkpoint `path` (base DB) + `path.wal` (committed WAL state) into a fresh
+/// atomically-replaced `path`, then remove the WAL. Missing WAL or a 0-byte WAL
+/// is DuckDB's no-op checkpoint: the DB is left untouched, a 0-byte WAL is
+/// removed, and a stale `.wal.checkpoint` is left untouched. A real WAL
+/// checkpoint removes the WAL and a stale `.wal.checkpoint`; when the pair has
+/// nothing to apply (clean marker, no post-marker entries) the DB is not
+/// rewritten.
+pub fn duckdb_v2_checkpoint(path: str) needs { std.sys.Fs } fails { bd.types.DbError } {
+    let raw: Vec<u8> = dck_ckpt_read(path.clone())?
+    let _ = dck2_open(raw.view_of())?
+    let wal_path: str = "${path}.wal"
+    let ckpt_path: str = "${path}.wal.checkpoint"
+    if !dck_ckpt_exists(wal_path.clone()) {
+        return
+    }
+    let wal_raw: Vec<u8> = try {
+        std.sys.Fs.read(wal_path.clone())?
+    } catch { std.sys.IoError { .. } => fail bd.types.DbError.new(.Io, "duckdb_v2_checkpoint: cannot read '$wal_path'") }
+    if wal_raw.len() == 0 {
+        dck_ckpt_remove(wal_path)?
+        return
+    }
+    let out: Vec<u8> = duckdb_v2_checkpoint_pair(raw.view_of(), wal_raw.view_of())?
+    if out != raw {
+        let wr: Result<(), std.sys.IoError> = try std.sys.Fs.write_durable(path.clone(), out.view_of(), .Stable)
+        match wr {
+            .Ok(_) => {}
+            .Err(_) => fail bd.types.DbError.new(.Io, "duckdb_v2_checkpoint: cannot write '$path'")
+        }
+    }
+    dck_ckpt_remove(wal_path)?
+    dck_ckpt_remove_if_exists(ckpt_path)?
+}
