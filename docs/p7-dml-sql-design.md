@@ -406,3 +406,108 @@ item. F/G/H can interleave with P3 as long as `exec` arm boundaries are respecte
 - P2 ledger cross-refs: ST-21/24/25/27/28/29/30/34, QG-01..17/26, EX-15, CT-01/03/06/09,
   P2 §0 (audit corrections), §4.5-4.9, §6.3 (failmap).
 - slt baseline: `docs/v20-p0-slt.md` (356/573; CI gate `pass >= 356`).
+
+---
+
+## 8. Slice B implementation: ON CONFLICT / OR REPLACE / OR IGNORE (P7-04)
+
+Status: **landed** (2026-12-25) in `planner/plan.blood`, `planner/bind.blood`
+(INSERT/on-conflict sections only), `exec/exec.blood`, `planner/planner_tests.blood`,
+`exec/exec_tests.blood`, `tests/cases_p7.py`.
+
+### 8.1 Oracle probe matrix (DuckDB 2.0.1, Python API)
+
+| Probe | 2.0.1 behavior |
+|---|---|
+| ON CONFLICT/OR-* on table without PK/UNIQUE | explicit target → Binder `The specified columns as conflict target are not referenced by a UNIQUE/PRIMARY KEY CONSTRAINT or INDEX`; bare target/OR REPLACE/OR IGNORE → Binder `There are no UNIQUE/PRIMARY KEY constraints that refer to this table, specify ON CONFLICT columns manually` |
+| Unknown target column | Binder `Table "t" does not have a column with name "z"` (with suggestion line) |
+| `ON CONFLICT ON CONSTRAINT name` | NotImplemented `ON CONSTRAINT conflict target is not supported yet` (both existing and missing names) |
+| Target `WHERE` after columns | Binder `ON CONFLICT WHERE clause is only supported in DO UPDATE SET ... WHERE ...` + second line about partial indexes; validated after target-key resolution |
+| Target matches key | Order-insensitive (`(b,a)` matches PK(a,b)); duplicate target columns collapse (`(a,a)` matches PK(a)); partial composite target is rejected |
+| Bare DO UPDATE / OR REPLACE with multiple unique keys | Binder `Conflict target has to be provided for a DO UPDATE operation when the table has multiple UNIQUE/PRIMARY KEY constraints` (OR REPLACE reports the same) |
+| Bare DO NOTHING / OR IGNORE with multiple keys | Allowed; conflicts on any key skip |
+| Targeted conflict + conflict on another unique key | Non-target unique violation errors `Duplicate key "b: 10" violates unique constraint.` (DO NOTHING does **not** swallow it) |
+| DO NOTHING / OR IGNORE skipped row | Count `0`; omitted from RETURNING |
+| DO UPDATE | Count `1`; RETURNING shows updated row; SET expressions evaluate simultaneously against old target row; unqualified names prefer target row, `excluded.*` / `t.*` accepted case-insensitively; assignments may change the key and then re-validate uniqueness |
+| DO UPDATE `... WHERE` | Evaluated per conflicting row against target + excluded; false skips (Count `0`, RETURNING empty, table unchanged) |
+| Multi-row incoming, duplicate key | First incoming row per conflict key wins for DO UPDATE/DO NOTHING/OR REPLACE; Count counts affected rows (e.g. update + insert = `2`) |
+| Multi-row DO UPDATE key change | Probes/validates against the pre-statement snapshot, not earlier mutated rows: existing `(1,10)`, incoming `(1,20),(11,30) ON CONFLICT (a) DO UPDATE SET a=11` → `Constraint Error: PRIMARY KEY or UNIQUE constraint violation: duplicate key "11"` (composite `"9, 9"`); collision with an untouched existing row stays detailed `Duplicate key "a: 2" violates primary key constraint.`; assigning any key column marks the row for the bulk message, while a non-key update leaves the old index entry detailed |
+| OR REPLACE subset column list | Existing `(1,10,100)`, `INSERT OR REPLACE INTO t(a,b) VALUES (1,20)` → `(1,20,100)` (omitted columns copied from the replaced row); new rows get NULL for omitted columns; duplicate incoming keys keep the first row |
+| Table named `excluded` | `excluded.col` in DO UPDATE SET/WHERE → `Binder Error: Ambiguous reference to table "excluded" (use: excluded or main.excluded)`; unqualified SET and `DO NOTHING` still work |
+| RETURNING failure atomicity | A failing RETURNING expression (e.g. `RETURNING CAST('x' AS INT)`) leaves constrained INSERT / ON CONFLICT / OR REPLACE unchanged, matching non-key INSERT |
+| DO UPDATE subquery | Scalar/IN/EXISTS subqueries in DO UPDATE SET or WHERE → `Binder Error: DO UPDATE SET clause cannot contain a subquery` |
+| Sentinel type name | Quoted `CREATE TYPE "\x1fbd:constraints" AS ENUM ('x')` is a normal user type before/after `CREATE TABLE ... PRIMARY KEY` and cannot corrupt key labels; duplicate keys still report `Constraint Error` |
+| Missing target/SET column | Binder errors append `Did you mean: "a", "b", ...`; duplicate-key errors use the `Constraint Error` kind |
+| OR REPLACE | Deletes conflicting row(s), inserts new row; Count `1`; RETURNING returns inserted row; duplicate incoming keys keep first |
+| OR IGNORE | Skips conflicting rows on any key, returns inserted rows/COUNT |
+| NULL unique key | Does not conflict (`UNIQUE`, multiple NULL rows insert; ON CONFLICT treats NULL key as non-conflicting) |
+| Plain INSERT into PK/UNIQUE table | Single-row existing conflict: `Duplicate key "a: 1" violates primary key constraint.` or `... violates unique constraint.`; same-batch duplicate: `PRIMARY KEY or UNIQUE constraint violation: duplicate key "2"` (composite `"1, 1"`); statement atomic |
+| `CREATE TABLE` constraints | Column `PRIMARY KEY`/`UNIQUE` and table `PRIMARY KEY(...)`/`UNIQUE(...)` accepted (2.0.1 also accepts named constraints; ON CONSTRAINT still NotImplemented) |
+
+### 8.2 Design taken
+
+- `plan.blood`: `TableKey` (columns + primary flag), `ConflictPlan` (`target: Vec<u64>` +
+  `ConflictAction::{DoNothing, DoUpdate{assignments, where_}, Replace, Ignore}`), and
+  `keys`/`conflict` fields on `Statement.CreateTable`/`Statement.Insert` (defaulted so
+  callers stay source-compatible). Target indices are table-column indices; conflict
+  SET/WHERE expressions use flat slots `0..w-1` = old target row, `w..2w-1` = excluded row.
+- Constraints storage: old `types.Table` has no constraint slot (and `types` is outside
+  this slice's ownership), so the binder emits `TableKey`s on `CreateTable` and exec
+  persists them as labels in a sentinel `Catalog.enums` entry (`\u{0}bd:constraints`,
+  NUL-prefixed so quoted SQL type names such as `"\x1fbd:constraints"` are ordinary
+  user types and cannot collide/leak). Drop table removes labels; rename table rewrites
+  them; drop column clears that table's labels (indices would shift). `shortcut: sentinel
+  enum metadata, replace with types.Table constraints when P2 CT-03 lands on the in-memory
+  catalog`.
+- Binder (`bind_conflict`): validates target columns/key match, bare/multi-key rules,
+  target-WHERE, ON CONSTRAINT NotImplemented; builds conflict scope as target source +
+  `excluded` source with target columns registered as `using_cols` so unqualified names
+  resolve to the target row while `excluded.x` resolves to the incoming row. Supports
+  single and tuple assignments and WHERE expressions, casts to target column types.
+  DO UPDATE SET/WHERE reject subqueries (`DO UPDATE SET clause cannot contain a subquery`);
+  a table named `excluded` rejects `excluded.<col>` as ambiguous; unknown target/SET
+  columns append `Did you mean:` suggestions; `Statement.Insert.omitted` carries target
+  indices left out by an explicit column list for OR REPLACE.
+- Exec (`run_insert_with_keys`): row-major working copy, commits atomically at end;
+  linear conflict scan (`shortcut: linear conflict probe, P5 ART index makes it O(log n)`);
+  incoming conflict-key dedupe (first wins); DO NOTHING/IGNORE/REPLACE/DO UPDATE with
+  WHERE + excluded evaluation. DO UPDATE probes a pre-statement snapshot plus earlier
+  inserted rows, so earlier key-changing updates are not seen as conflicts; OR REPLACE
+  copies omitted columns from the replaced row; constraint validation after mutations
+  emits `Constraint Error` with the detailed message when either colliding row is an
+  untouched existing row and the bulk `PRIMARY KEY or UNIQUE constraint violation`
+  message when both are inserted/new or one had its key columns assigned in this
+  statement; RETURNING evaluates over affected post-write rows
+  BEFORE the catalog batch is committed (a failing RETURNING expression leaves the table
+  unchanged); Count = affected rows. Plain inserts into constrained tables go through the
+  same atomic validation path.
+- Deferred (not slice B): UPDATE/DELETE uniqueness enforcement, NOT NULL/PK-null checks,
+  CHECK/FK/default/generated column constraints, `ON CONSTRAINT` (2.0.1 itself returns
+  NotImplemented), separate conflict-target `WHERE`/partial indexes (2.0.1 rejects).
+- Goldens: 52 `p7_oc_*`/`p7_pk_*`/`p7_unique_*` cases plus 2 updated OR-Replace/Ignore
+  guards, and 17 P7-B review-fix cases in `tests/cases_p7.py` (OR REPLACE subsets,
+  snapshot key collisions and bulk/detailed message rules, excluded ambiguity, DO UPDATE
+  subquery rejection, RETURNING atomicity, sentinel quoted type), all validated with
+  `tests/parity_v02.py --check-duckdb` on 2.0.1.
+
+### 8.3 Slice B gates
+
+Isolated snapshot (`HEAD 08bd588` + owned files `planner/bind.blood`,
+`planner/plan.blood`, `exec/exec.blood`, `planner/planner_tests.blood`,
+`exec/exec_tests.blood`, `tests/cases_p7.py`, `types/types.blood` (ErrorKind only),
+docs + `tests/fixtures/out.csv`; sibling in-flight cli/storage worktree edits,
+`gen/MANIFEST`, `.git`/`.blood` excluded):
+
+- `blood check` → ok
+- `blood test types` → 85/85 passed
+- `blood test parser` → 137/137 passed
+- `blood test planner` → 77/77 passed
+- `blood test exec` → 87/87 passed
+- `blood build cli -o bloodduck-bin` → ok
+- `python3 tests/parity.py` → 139 cases, exit 0 (138 passed + 1 known 2.0.1 XFAIL)
+- `python3 tests/parity_v02.py --check-duckdb` → 1613/1613 cases valid on 2.0.1
+- `python3 tests/parity_v02.py` → 1613/1613 passed, exit 0
+- `python3 tests/robustness.py` → 270/270 checks passed (37 finding checks, 181
+  mutated-file smoke, 51 malformed-SQL smoke)
+- Hostile DML sweep (59 ON CONFLICT/OR-* malformed/edge queries against snapshot binary)
+  → 59/59 clean, 0 traps/crashes
