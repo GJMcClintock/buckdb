@@ -72,6 +72,27 @@ except ModuleNotFoundError as _exc:
         raise
 else:
     CASES_V02.extend(getattr(_mod9a, "CASES", []))
+try:
+    _modp7 = importlib.import_module("cases_p7")
+except ModuleNotFoundError as _exc:
+    if _exc.name != "cases_p7":
+        raise
+else:
+    CASES_V02.extend(getattr(_modp7, "CASES", []))
+try:
+    _mod9c = importlib.import_module("cases_w9c")
+except ModuleNotFoundError as _exc:
+    if _exc.name != "cases_w9c":
+        raise
+else:
+    CASES_V02.extend(getattr(_mod9c, "CASES", []))
+try:
+    _modw7f = importlib.import_module("cases_w7_files")
+except ModuleNotFoundError as _exc:
+    if _exc.name != "cases_w7_files":
+        raise
+else:
+    CASES_V02.extend(getattr(_modw7f, "CASES", []))
 
 
 # ---------------------------------------------------------------- case helpers

@@ -1,0 +1,831 @@
+/// W7 file/IO table functions: glob, read_text, read_blob, sniff_csv and parquet
+/// footer metadata (DuckDB 2.0.1 probe-backed). Filesystem-only helpers live here;
+/// CSV/Parquet/DuckDB readers are invoked from the planner so this package keeps
+/// its existing dependency set.
+namespace bd.functions
+
+// ---------------------------------------------------------------------------
+// Name/schema registry.
+
+pub fn w7_files_exists(nm: str) -> bool {
+    match nm {
+        "glob" | "read_text" | "read_blob" | "sniff_csv" | "read_csv_auto"
+        | "read_parquet" | "parquet_scan" | "parquet_metadata" | "parquet_schema"
+        | "parquet_kv_metadata" | "parquet_file_metadata" | "parquet_page_index"
+        | "parquet_bloom_probe" | "parquet_full_metadata" | "read_duckdb"
+        | "repeat_row" | "query" | "query_table" => true,
+        _ => false
+    }
+}
+
+/// Names implemented in this lane; the rest fail with honest NotImplemented.
+pub fn w7_files_supported(nm: str) -> bool {
+    match nm {
+        "glob" | "read_text" | "read_blob" | "sniff_csv" | "read_csv_auto"
+        | "read_parquet" | "parquet_scan" | "parquet_kv_metadata"
+        | "parquet_file_metadata" | "read_duckdb" | "query" | "query_table" => true,
+        _ => false
+    }
+}
+
+pub fn w7_files_schema(nm: str) -> Option<bd.types.Schema> {
+    match nm {
+        "glob" => .Some(bd.types.Schema { fields: [
+            bd.types.Field.new("file", .Varchar)
+        ] }),
+        "read_text" => .Some(w7_file_schema(.Varchar)),
+        "read_blob" => .Some(w7_file_schema(.Blob)),
+        "sniff_csv" => .Some(w7_sniff_schema()),
+        "parquet_file_metadata" => .Some(w7_pq_file_schema()),
+        "parquet_kv_metadata" => .Some(bd.types.Schema { fields: [
+            bd.types.Field.new("file_name", .Varchar),
+            bd.types.Field.new("key", .Blob),
+            bd.types.Field.new("value", .Blob)
+        ] }),
+        _ => .None
+    }
+}
+
+priv fn w7_file_schema(content_ty: bd.types.LogicalType) -> bd.types.Schema {
+    bd.types.Schema { fields: [
+        bd.types.Field.new("filename", .Varchar),
+        bd.types.Field.new("content", content_ty),
+        bd.types.Field.new("size", .BigInt),
+        bd.types.Field.new("last_modified", .TimestampTz)
+    ] }
+}
+
+priv fn w7_sniff_col_struct() -> bd.types.LogicalType {
+    .Struct([
+        bd.types.Field.new("name", .Varchar),
+        bd.types.Field.new("type", .Varchar)
+    ])
+}
+
+priv fn w7_sniff_schema() -> bd.types.Schema {
+    bd.types.Schema { fields: [
+        bd.types.Field.new("Delimiter", .Varchar),
+        bd.types.Field.new("Quote", .Varchar),
+        bd.types.Field.new("Escape", .Varchar),
+        bd.types.Field.new("NewLineDelimiter", .Varchar),
+        bd.types.Field.new("Comment", .Varchar),
+        bd.types.Field.new("SkipRows", .UBigInt),
+        bd.types.Field.new("HasHeader", .Boolean),
+        bd.types.Field.new("Columns", .List(Box.new(w7_sniff_col_struct()))),
+        bd.types.Field.new("DateFormat", .Varchar),
+        bd.types.Field.new("TimestampFormat", .Varchar),
+        bd.types.Field.new("UserArguments", .Varchar),
+        bd.types.Field.new("Prompt", .Varchar)
+    ] }
+}
+
+priv fn w7_pq_file_schema() -> bd.types.Schema {
+    bd.types.Schema { fields: [
+        bd.types.Field.new("file_name", .Varchar),
+        bd.types.Field.new("created_by", .Varchar),
+        bd.types.Field.new("num_rows", .BigInt),
+        bd.types.Field.new("num_row_groups", .BigInt),
+        bd.types.Field.new("format_version", .BigInt),
+        bd.types.Field.new("encryption_algorithm", .Varchar),
+        bd.types.Field.new("footer_signing_key_metadata", .Varchar),
+        bd.types.Field.new("file_size_bytes", .UBigInt),
+        bd.types.Field.new("footer_size", .UBigInt),
+        bd.types.Field.new("column_orders", .List(Box.new(.Varchar)))
+    ] }
+}
+
+// ---------------------------------------------------------------------------
+// Glob/path expansion.
+
+priv fn w7f_is_wild(c: u8) -> bool {
+    c == '*' || c == '?' || c == '[' || c == ']'
+}
+
+priv fn w7f_has_wild(s: str) -> bool {
+    for i in 0..s.len() {
+        if w7f_is_wild(s.byte(i)) { return true }
+    }
+    false
+}
+
+priv fn w7f_glob_match(pat: str, text: str) -> bool {
+    let p: u64 = 0
+    let t: u64 = 0
+    let star_p: i64 = -1
+    let star_t: u64 = 0
+    while t < text.len() {
+        if p < pat.len() && (pat.byte(p) == text.byte(t) || pat.byte(p) == '?' || pat.byte(p) == '[') {
+            if pat.byte(p) == '[' {
+                // shortcut: character classes match one char; ranges are handled by literal set below.
+                let close: u64 = p + 1
+                let found = false
+                while close < pat.len() && pat.byte(close) != ']' { close += 1 }
+                if close < pat.len() {
+                    let c = text.byte(t)
+                    let k: u64 = p + 1
+                    while k < close {
+                        if k + 2 < close && pat.byte(k + 1) == '-' {
+                            if c >= pat.byte(k) && c <= pat.byte(k + 2) { found = true }
+                            k += 3
+                        } else {
+                            if c == pat.byte(k) { found = true }
+                            k += 1
+                        }
+                    }
+                    if found { p = close + 1; t += 1 } else {
+                        if star_p >= 0 {
+                            p = star_p.to_u64()
+                            star_t += 1
+                            t = star_t
+                            p += 1
+                        } else { return false }
+                    }
+                } else { return false }
+            } else { p += 1; t += 1 }
+        } else if p < pat.len() && pat.byte(p) == '*' {
+            star_p = p.to_i64()
+            star_t = t
+            p += 1
+        } else if star_p >= 0 {
+            p = star_p.to_u64() + 1
+            star_t += 1
+            t = star_t
+        } else {
+            return false
+        }
+    }
+    while p < pat.len() && pat.byte(p) == '*' { p += 1 }
+    p == pat.len()
+}
+
+priv fn w7f_split_segs(p: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let start: u64 = 0
+    for i in 0..p.len() {
+        if p.byte(i) == '/' {
+            if i > start { out.push(p[start..i].clone()) }
+            start = i + 1
+        }
+    }
+    if start < p.len() { out.push(p[start..p.len()].clone()) }
+    out
+}
+
+priv fn w7f_join(dir: str, name: str) -> str {
+    if dir.is_empty() { return name.clone() }
+    if dir == "/" { return "/${name}" }
+    "${dir}/${name}"
+}
+
+priv fn w7f_list_dir(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    let d = if dir.is_empty() { "." } else { dir.clone() }
+    let r: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.list(d)?)
+    } catch { e => .Err(e) }
+    match r {
+        .Ok(v) => v,
+        .Err(_) => Vec.new()
+    }
+}
+
+priv fn w7f_walk(dir: str, segs: Vec<str>, idx: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if idx >= segs.len() { return }
+    let seg = segs[idx].clone()
+    let last = idx + 1 == segs.len()
+    let entries = w7f_list_dir(dir.clone())
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if w7f_glob_match(seg.clone(), e.name.clone()) {
+            let full = w7f_join(dir.clone(), e.name.clone())
+            if last {
+                if e.kind is .File { out.push(full) }
+            } else if e.kind is .Dir || seg == "**" {
+                if e.kind is .Dir { w7f_walk(full, segs.clone(), idx + 1, mut out) }
+            }
+        }
+    }
+}
+
+priv fn w7f_find_pattern(p: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    if !w7f_has_wild(p.clone()) {
+        let ok = try {
+            let st = std.sys.Fs.stat(p.clone())?
+            st.kind is .File
+        } catch { _ => false }
+        if ok { out.push(p.clone()) }
+        return out
+    }
+    let segs = w7f_split_segs(p.clone())
+    let abs = p.starts_with("/")
+    let first_wild: u64 = segs.len()
+    let fw: u64 = 0
+    let found_wild = false
+    for i in 0..segs.len() {
+        if !found_wild && w7f_has_wild(segs[i].clone()) {
+            fw = i
+            found_wild = true
+        }
+    }
+    let base: str = if !found_wild {
+        "".clone()
+    } else if fw == 0 {
+        if abs { "/".clone() } else { "".clone() }
+    } else {
+        let b = if abs { "/".clone() } else { "".clone() }
+        for i in 0..fw {
+            if b == "/" || b.is_empty() { b.push(segs[i].clone()) } else { b.push("/"); b.push(segs[i].clone()) }
+        }
+        b
+    }
+    let tail: Vec<str> = Vec.new()
+    if found_wild {
+        for i in fw..segs.len() { tail.push(segs[i].clone()) }
+    } else {
+        tail.push("**".clone())
+    }
+    let walk_base = if abs && fw == 0 { "".clone() } else { base.clone() }
+    // For absolute patterns the first segment was stripped by split; rebuild dir.
+    if abs && fw == 0 {
+        out.clear()
+        w7f_walk("/".clone(), tail.clone(), 0, mut out)
+    } else if base.is_empty() && !abs {
+        out.clear()
+        w7f_walk("".clone(), tail.clone(), 0, mut out)
+    } else {
+        out.clear()
+        w7f_walk(base.clone(), tail.clone(), 0, mut out)
+    }
+    out
+}
+
+/// Expand literal paths/globs in input order (each pattern's matches sorted).
+pub fn w7_files_expand(patterns: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    for i in 0..patterns.len() {
+        let m = w7f_find_pattern(patterns[i].clone())
+        for j in 0..m.len() { out.push(m[j].clone()) }
+    }
+    out
+}
+
+pub fn w7_glob_table(patterns: Vec<str>) -> bd.types.Table needs { std.sys.Fs } {
+    let t = bd.types.Table.new("glob", w7_files_schema("glob") ?? bd.types.Schema.empty())
+    let files = w7_files_expand(patterns)
+    for i in 0..files.len() {
+        let row: Vec<bd.types.Value> = [.Text(files[i].clone())]
+        let _ = try { t.push_row(row)?; true } catch { _ => false }
+    }
+    t
+}
+
+// ---------------------------------------------------------------------------
+// read_text / read_blob.
+
+priv fn w7f_mtime_micros(path: str) -> Option<i64> needs { std.sys.Fs } {
+    let r: Option<i64> = try {
+        let st = std.sys.Fs.stat(path.clone())?
+        .Some(st.modified.ns / 1000)
+    } catch { _ => .None }
+    r
+}
+
+priv fn w7f_char_text(c: u8) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(c)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+pub fn w7_read_text_table(patterns: Vec<str>) -> bd.types.Table needs { std.sys.Fs } fails { bd.types.DbError } {
+    let t = bd.types.Table.new("read_text", w7_file_schema(.Varchar))
+    let files = w7_files_expand(patterns)
+    for i in 0..files.len() {
+        let p = files[i].clone()
+        let raw: Option<Vec<u8>> = try {
+            .Some(std.sys.Fs.read(p.clone())?)
+        } catch { _ => .None }
+        let rv = match raw { .Some(x) => x, .None => continue }
+        let valid = try { std.bytes.validate_utf8(rv.view_of())?; true } catch { _ => false }
+        if !valid {
+            fail bd.types.DbError.new(.InvalidInput, "read_text: could not read content of file '${p}' as valid UTF-8 encoded text. You may want to use read_blob instead.")
+        }
+        let txt = std.text.from_utf8_lossy(rv.view_of())
+        let mt = w7f_mtime_micros(p.clone())
+        let lm: bd.types.Value = match mt { .Some(x) => .Int(x), .None => .Null }
+        let size = rv.len().to_i64()
+        let row: Vec<bd.types.Value> = [.Text(p.clone()), .Text(txt), .Int(size), lm]
+        let _ = try { t.push_row(row)?; true } catch { _ => false }
+    }
+    t
+}
+
+pub fn w7_read_blob_table(patterns: Vec<str>) -> bd.types.Table needs { std.sys.Fs } {
+    let t = bd.types.Table.new("read_blob", w7_file_schema(.Blob))
+    let files = w7_files_expand(patterns)
+    for i in 0..files.len() {
+        let p = files[i].clone()
+        let raw: Option<Vec<u8>> = try {
+            .Some(std.sys.Fs.read(p.clone())?)
+        } catch { _ => .None }
+        let rv = match raw { .Some(x) => x, .None => continue }
+        let mt = w7f_mtime_micros(p.clone())
+        let lm: bd.types.Value = match mt { .Some(x) => .Int(x), .None => .Null }
+        let size = rv.len().to_i64()
+        let row: Vec<bd.types.Value> = [.Text(p.clone()), .Blob(rv.clone()), .Int(size), lm]
+        let _ = try { t.push_row(row)?; true } catch { _ => false }
+    }
+    t
+}
+
+// ---------------------------------------------------------------------------
+// Minimal CSV sniffer (delimiter/header/type inference for common files).
+
+pub struct W7CsvSniff {
+    pub delim: str
+    /// Single-byte delimiter for splitting; 0 when the delimiter is empty or multi-byte.
+    pub delim_byte: u8
+    pub quote: u8
+    pub escape: u8
+    pub has_header: bool
+    pub names: Vec<str>
+    pub types: Vec<str>
+}
+
+priv fn w7f_strip_cr(s: str) -> str {
+    if s.ends_with("\r") { s[0..s.len() - 1].clone() } else { s.clone() }
+}
+
+priv fn w7f_split_row(line: str, delim: u8, quote: u8) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let cur = std.bytes.Bytes.new()
+    let inq = false
+    let i: u64 = 0
+    while i <= line.len() {
+        if inq {
+            if i >= line.len() {
+                out.push(std.text.from_utf8_lossy(cur.view_of()))
+                cur.clear()
+                return out
+            }
+            let c = line.byte(i)
+            if quote != 0 && c == quote {
+                if i + 1 < line.len() && line.byte(i + 1) == quote {
+                    cur.push_byte(quote)
+                    i += 2
+                } else {
+                    inq = false
+                    i += 1
+                }
+            } else {
+                cur.push_byte(c)
+                i += 1
+            }
+        } else {
+            if i >= line.len() || (delim != 0 && line.byte(i) == delim) {
+                out.push(std.text.from_utf8_lossy(cur.view_of()))
+                cur.clear()
+                i += 1
+                if i > line.len() { return out }
+            } else {
+                let c = line.byte(i)
+                if quote != 0 && c == quote && cur.is_empty() {
+                    inq = true
+                    i += 1
+                } else {
+                    cur.push_byte(c)
+                    i += 1
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn w7f_count_byte(line: str, b: u8) -> u64 {
+    let n: u64 = 0
+    for i in 0..line.len() {
+        if line.byte(i) == b { n += 1 }
+    }
+    n
+}
+
+priv fn w7f_detect_delim(text: str) -> u8 {
+    let lines = text.lines()
+    let first = ""
+    for i in 0..lines.len() {
+        let ln = w7f_strip_cr(lines[i].clone())
+        if !ln.trim().is_empty() { first = ln; break }
+    }
+    let cands: [u8] = [',', ';', '\t', '|']
+    let best: u8 = 44u8
+    let bestn: u64 = 0
+    for i in 0..cands.len() {
+        let n = w7f_count_byte(first.clone(), cands[i])
+        if n > bestn {
+            bestn = n
+            best = cands[i]
+        }
+    }
+    best
+}
+
+priv fn w7f_num_like(s: str) -> bool {
+    let t = s.trim()
+    if t.is_empty() { return false }
+    let ok_i = try { let _ = std.num.parse_i64(t.clone())?; true } catch { _ => false }
+    if ok_i { return true }
+    let ok_f = try { let _ = std.num.parse_f64(t.clone())?; true } catch { _ => false }
+    ok_f
+}
+
+priv fn w7f_is_bool_text(s: str) -> bool {
+    let t = s.trim().lower()
+    t == "true" || t == "false" || t == "t" || t == "f" || t == "yes" || t == "no"
+}
+
+priv fn w7f_infer_type(values: Vec<str>) -> str {
+    let any = false
+    let all_i = true
+    let all_f = true
+    let all_b = true
+    for i in 0..values.len() {
+        let s = values[i].trim()
+        if s.is_empty() { continue }
+        any = true
+        let is_i = try { let _ = std.num.parse_i64(s.clone())?; true } catch { _ => false }
+        if !is_i { all_i = false }
+        let is_f = try { let _ = std.num.parse_f64(s.clone())?; true } catch { _ => false }
+        if !is_f { all_f = false }
+        if !w7f_is_bool_text(s) { all_b = false }
+    }
+    if !any { return "VARCHAR".clone() }
+    if all_i { return "BIGINT".clone() }
+    if all_b { return "BOOLEAN".clone() }
+    if all_f { return "DOUBLE".clone() }
+    "VARCHAR".clone()
+}
+
+pub fn w7_sniff_csv_info(path: str, delim_ov: Option<str>, quote_ov: Option<u8>,
+    escape_ov: Option<u8>, header_ov: Option<bool>, sample_size: i64)
+    -> W7CsvSniff needs { std.sys.Fs } fails { bd.types.DbError } {
+    let raw_bytes = try {
+        std.sys.Fs.read(path.clone())?
+    } catch { _ => fail bd.types.DbError.new(.Io, "No files found that match the pattern \"${path}\"") }
+    let valid_utf8 = try { std.bytes.validate_utf8(raw_bytes.view_of())?; true } catch { _ => false }
+    let has_nul = false
+    for i in 0..raw_bytes.len() {
+        if raw_bytes[i] == 0u8 { has_nul = true; break }
+    }
+    if !valid_utf8 || has_nul {
+        fail bd.types.DbError.new(.InvalidInput, "Error when sniffing file \"${path}\".")
+    }
+    let raw = std.text.from_utf8_lossy(raw_bytes.view_of())
+    if raw.is_empty() {
+        let delim_s = match delim_ov.clone() { .Some(d) => d, .None => ",".clone() }
+        let db = if delim_s.len() == 1 { delim_s.byte(0) } else { 0u8 }
+        let q = match quote_ov { .Some(x) => x, .None => 0u8 }
+        let e = match escape_ov { .Some(x) => x, .None => q }
+        let hh = match header_ov { .Some(h) => h, .None => false }
+        return W7CsvSniff { delim: delim_s, delim_byte: db, quote: q, escape: e,
+            has_header: hh, names: ["column0".clone()], types: ["VARCHAR".clone()] }
+    }
+    let lim = if sample_size > 0 && sample_size.to_u64() < raw.len() { raw[0..sample_size.to_u64()].clone() } else { raw.clone() }
+    let quote: u8 = match quote_ov {
+        .Some(q) => q,
+        .None => if lim.contains("\"") { 34u8 } else { 0u8 }
+    }
+    let escape: u8 = match escape_ov {
+        .Some(e) => e,
+        .None => quote
+    }
+    let delim_s = match delim_ov.clone() {
+        .Some(d) => d,
+        .None => w7f_char_text(w7f_detect_delim(lim.clone()))
+    }
+    let delim: u8 = if delim_s.len() == 1 { delim_s.byte(0) } else { 0u8 }
+    let lines = lim.lines()
+    let rows: Vec<Vec<str>> = Vec.new()
+    for i in 0..lines.len() {
+        let ln = w7f_strip_cr(lines[i].clone())
+        if ln.is_empty() { continue }
+        // shortcut: sniffer reads physical lines; quoted embedded newlines are not stitched.
+        rows.push(w7f_split_row(ln, delim, quote))
+    }
+    let has_header = match header_ov {
+        .Some(h) => h,
+        .None => {
+            if rows.len() < 2 { true } else {
+                let any_num = false
+                let r0 = rows[0]
+                for i in 0..r0.len() {
+                    if w7f_num_like(r0[i].clone()) { any_num = true }
+                }
+                !any_num
+            }
+        }
+    }
+    let nrows = rows.len()
+    let ncols: u64 = if nrows > 0 { rows[0].len() } else { 0 }
+    let names: Vec<str> = Vec.new()
+    for c in 0..ncols {
+        if has_header {
+            names.push(rows[0][c].trim().clone())
+        } else {
+            names.push("column${c}".clone())
+        }
+    }
+    let first_data: u64 = if has_header { 1 } else { 0 }
+    let types: Vec<str> = Vec.new()
+    for c in 0..ncols {
+        let vals: Vec<str> = Vec.new()
+        for r in first_data..nrows {
+            if c < rows[r].len() { vals.push(rows[r][c].clone()) }
+        }
+        types.push(w7f_infer_type(vals))
+    }
+    W7CsvSniff { delim: delim_s, delim_byte: delim, quote: quote, escape: escape,
+        has_header: has_header, names: names, types: types }
+}
+
+priv fn w7f_single_quote(c: u8) -> str {
+    "'${w7f_char_text(c)}'"
+}
+
+pub fn w7_sniff_csv_table(path: str, info: W7CsvSniff, delim_given: bool,
+    quote_given: bool, escape_given: bool, header_given: bool, user_args: str)
+    -> bd.types.Table {
+    let t = bd.types.Table.new("sniff_csv", w7_sniff_schema())
+    let delim_s = info.delim.clone()
+    let quote_s = if info.quote == 0 { "(empty)".clone() } else { w7f_char_text(info.quote) }
+    let esc_s = if info.escape == 0 { "(empty)".clone() } else { w7f_char_text(info.escape) }
+    let cols: Vec<bd.types.Value> = Vec.new()
+    for i in 0..info.names.len() {
+        let ty = if i < info.types.len() { info.types[i].clone() } else { "VARCHAR".clone() }
+        cols.push(.Struct([.Text(info.names[i].clone()), .Text(ty)]))
+    }
+    // Build the probe prompt: detected options not overridden first, user args last.
+    let p = "FROM read_csv('${path}', auto_detect=false"
+    if !delim_given { p.push(", delim=${w7f_single_quote(info.delim_byte)}") }
+    if !quote_given { p.push(", quote=${if info.quote == 0 { "''".clone() } else { w7f_single_quote(info.quote) }}") }
+    if !escape_given { p.push(", escape=${if info.escape == 0 { "''".clone() } else { w7f_single_quote(info.escape) }}") }
+    p.push(", new_line='\\n', skip=0, comment=''")
+    if !header_given { p.push(", header=${if info.has_header { "true" } else { "false" }}") }
+    p.push(", columns={")
+    for i in 0..info.names.len() {
+        if i > 0 { p.push(", ") }
+        let ty = if i < info.types.len() { info.types[i].clone() } else { "VARCHAR".clone() }
+        p.push("'${info.names[i]}': '${ty}'")
+    }
+    p.push("}")
+    if !user_args.is_empty() { p.push(", ${user_args}") }
+    p.push(");")
+    let ua: bd.types.Value = if user_args.is_empty() { .Null } else { .Text(user_args.clone()) }
+    let row: Vec<bd.types.Value> = [
+        .Text(delim_s), .Text(quote_s), .Text(esc_s), .Text("\\n".clone()),
+        .Text("(empty)".clone()), .UInt(0), .Bool(info.has_header), .List(cols),
+        .Null, .Null, ua, .Text(p)
+    ]
+    let _ = try { t.push_row(row)?; true } catch { _ => false }
+    t
+}
+
+// ---------------------------------------------------------------------------
+// Minimal Parquet footer (Thrift compact) reader for file/kv metadata tables.
+
+priv struct W7TCur { p: u64 }
+
+priv struct W7TF {
+    wt: u64
+    id: i64
+}
+
+priv fn w7t_err(msg: str) -> bd.types.DbError {
+    bd.types.DbError.new(.InvalidInput, "parquet metadata: $msg")
+}
+
+priv fn w7t_varint(d: [u8], mut c: W7TCur) -> u64 fails { bd.types.DbError } {
+    let out: u64 = 0
+    let sh: u64 = 0
+    loop {
+        if c.p >= d.len() { fail w7t_err("truncated varint") }
+        let b: u8 = d[c.p]
+        c.p += 1
+        out = out | ((b & 0x7f).to_u64() << sh)
+        if (b & 0x80) == 0 { return out }
+        sh += 7
+        if sh > 56 { fail w7t_err("varint too long") }
+    }
+}
+
+priv fn w7t_zig(v: u64) -> i64 {
+    let n: i64 = (v >> 1).to_i64()
+    n ^ -((v & 1).to_i64())
+}
+
+priv fn w7t_field(d: [u8], mut c: W7TCur, mut last: i64) -> W7TF fails { bd.types.DbError } {
+    if c.p >= d.len() { fail w7t_err("truncated field") }
+    let b: u8 = d[c.p]
+    c.p += 1
+    if b == 0 { return W7TF { wt: 0, id: 0 } }
+    let wt: u64 = (b & 0x0f).to_u64()
+    let delta: i64 = ((b >> 4) & 0x0f).to_i64()
+    let id: i64 = if delta == 0 { w7t_zig(w7t_varint(d, mut c)?) } else { last + delta }
+    last = id
+    W7TF { wt: wt, id: id }
+}
+
+priv fn w7t_bin(d: [u8], mut c: W7TCur) -> str fails { bd.types.DbError } {
+    let n = w7t_varint(d, mut c)?
+    if n > d.len() - c.p { fail w7t_err("truncated binary") }
+    let out = std.text.from_utf8_lossy(d[c.p..c.p + n])
+    c.p += n
+    out
+}
+
+priv fn w7t_skip(d: [u8], mut c: W7TCur, wt: u64, depth: u64) fails { bd.types.DbError } {
+    if depth > 32 { fail w7t_err("skip depth") }
+    if wt == 1 || wt == 2 { return }
+    if wt == 3 || wt == 4 || wt == 5 || wt == 6 { let _ = w7t_varint(d, mut c)?; return }
+    if wt == 7 { c.p += 8; if c.p > d.len() { fail w7t_err("truncated double") }; return }
+    if wt == 8 {
+        let n = w7t_varint(d, mut c)?
+        if n > d.len() - c.p { fail w7t_err("truncated binary") }
+        c.p += n
+        return
+    }
+    if wt == 9 || wt == 10 {
+        if c.p >= d.len() { fail w7t_err("truncated list") }
+        let h = d[c.p]
+        c.p += 1
+        let mut_size: u64 = (h >> 4).to_u64()
+        let et: u64 = (h & 0x0f).to_u64()
+        if mut_size == 15 { mut_size = w7t_varint(d, mut c)? }
+        for _ in 0..mut_size { w7t_skip(d, mut c, et, depth + 1)? }
+        return
+    }
+    if wt == 11 {
+        let n = w7t_varint(d, mut c)?
+        if n == 0 { return }
+        if c.p >= d.len() { fail w7t_err("truncated map") }
+        let kv = d[c.p]
+        c.p += 1
+        let kt: u64 = (kv >> 4).to_u64()
+        let vt: u64 = (kv & 0x0f).to_u64()
+        for _ in 0..n {
+            w7t_skip(d, mut c, kt, depth + 1)?
+            w7t_skip(d, mut c, vt, depth + 1)?
+        }
+        return
+    }
+    if wt == 12 {
+        let last: i64 = 0
+        loop {
+            let fh = w7t_field(d, mut c, mut last)?
+            if fh.wt == 0 { return }
+            w7t_skip(d, mut c, fh.wt, depth + 1)?
+        }
+    }
+    fail w7t_err("unknown wire type")
+}
+
+priv fn w7t_skip_field(d: [u8], mut c: W7TCur, wt: u64) fails { bd.types.DbError } {
+    if wt == 1 || wt == 2 { return }
+    w7t_skip(d, mut c, wt, 0)?
+}
+
+pub struct W7PqFooter {
+    pub version: i64
+    pub num_rows: i64
+    pub num_row_groups: u64
+    pub created_by: Option<str>
+    pub kvs: Vec<(str, Option<str>)>
+    pub column_order_count: u64
+    pub footer_size: u64
+    pub file_size: u64
+}
+
+priv fn w7t_parse_kv(d: [u8], mut c: W7TCur) -> (str, Option<str>) fails { bd.types.DbError } {
+    let key = "".clone()
+    let val: Option<str> = .None
+    let last: i64 = 0
+    loop {
+        let fh = w7t_field(d, mut c, mut last)?
+        if fh.wt == 0 { return (key, val) }
+        if fh.id == 1 { key = w7t_bin(d, mut c)? }
+        else if fh.id == 2 { val = .Some(w7t_bin(d, mut c)?) }
+        else { w7t_skip_field(d, mut c, fh.wt)? }
+    }
+}
+
+pub fn w7_parquet_footer(path: str) -> W7PqFooter needs { std.sys.Fs } fails { bd.types.DbError } {
+    let raw = try { std.sys.Fs.read(path.clone())? } catch { _ =>
+        fail bd.types.DbError.new(.Io, "No files found that match the pattern \"${path}\"") }
+    if raw.len() < 12 {
+        fail bd.types.DbError.new(.InvalidInput, "No magic bytes found at end of file '${path}'")
+    }
+    let magic = raw.view_of()
+    if magic[raw.len() - 4] != 'P' || magic[raw.len() - 3] != 'A'
+        || magic[raw.len() - 2] != 'R' || magic[raw.len() - 1] != '1' {
+        fail bd.types.DbError.new(.InvalidInput, "No magic bytes found at end of file '${path}'")
+    }
+    let flen: u64 = std.bytes.load_u32_le(raw.view_of(), raw.len() - 8).to_u64()
+    if flen + 12 > raw.len() { fail w7t_err("invalid footer length") }
+    let start = raw.len() - 8 - flen
+    let footer: [u8] = raw[start..raw.len() - 8]
+    let c = W7TCur { p: 0 }
+    let last: i64 = 0
+    let version: i64 = 0
+    let num_rows: i64 = 0
+    let num_rg: u64 = 0
+    let created: Option<str> = .None
+    let kvs: Vec<(str, Option<str>)> = Vec.new()
+    let col_orders: u64 = 0
+    loop {
+        let fh = w7t_field(footer, mut c, mut last)?
+        if fh.wt == 0 { break }
+        if fh.id == 1 {
+            version = w7t_zig(w7t_varint(footer, mut c)?)
+        } else if fh.id == 2 {
+            w7t_skip_field(footer, mut c, fh.wt)?
+        } else if fh.id == 3 {
+            num_rows = w7t_zig(w7t_varint(footer, mut c)?)
+        } else if fh.id == 4 {
+            if fh.wt != 9 { fail w7t_err("row_groups not a list") }
+            if c.p >= footer.len() { fail w7t_err("truncated row_groups") }
+            let h = footer[c.p]
+            c.p += 1
+            let mut_n: u64 = (h >> 4).to_u64()
+            let et: u64 = (h & 0x0f).to_u64()
+            if mut_n == 15 { mut_n = w7t_varint(footer, mut c)? }
+            num_rg = mut_n
+            for _ in 0..mut_n { w7t_skip(footer, mut c, et, 0)? }
+        } else if fh.id == 5 {
+            if fh.wt != 9 { fail w7t_err("key_value_metadata not a list") }
+            if c.p >= footer.len() { fail w7t_err("truncated kv") }
+            let h = footer[c.p]
+            c.p += 1
+            let mut_n: u64 = (h >> 4).to_u64()
+            if mut_n == 15 { mut_n = w7t_varint(footer, mut c)? }
+            for _ in 0..mut_n {
+                kvs.push(w7t_parse_kv(footer, mut c)?)
+            }
+        } else if fh.id == 6 {
+            created = .Some(w7t_bin(footer, mut c)?)
+        } else if fh.id == 7 {
+            if fh.wt != 9 { fail w7t_err("column_orders not a list") }
+            if c.p >= footer.len() { fail w7t_err("truncated column_orders") }
+            let h = footer[c.p]
+            c.p += 1
+            let mut_n: u64 = (h >> 4).to_u64()
+            let et: u64 = (h & 0x0f).to_u64()
+            if mut_n == 15 { mut_n = w7t_varint(footer, mut c)? }
+            col_orders = mut_n
+            for _ in 0..mut_n { w7t_skip(footer, mut c, et, 0)? }
+        } else {
+            w7t_skip_field(footer, mut c, fh.wt)?
+        }
+    }
+    let fsize = try {
+        std.sys.Fs.stat(path.clone())?.len
+    } catch { _ => raw.len() }
+    W7PqFooter { version: version, num_rows: num_rows,
+        num_row_groups: num_rg, created_by: created, kvs: kvs,
+        column_order_count: col_orders, footer_size: flen, file_size: fsize }
+}
+
+pub fn w7_parquet_file_metadata_table(paths: Vec<str>) -> bd.types.Table needs { std.sys.Fs } fails { bd.types.DbError } {
+    let t = bd.types.Table.new("parquet_file_metadata", w7_pq_file_schema())
+    for i in 0..paths.len() {
+        let p = paths[i].clone()
+        let f = w7_parquet_footer(p.clone())?
+        let cb: bd.types.Value = match f.created_by { .Some(s) => .Text(s.clone()), .None => .Null }
+        let co: Vec<bd.types.Value> = Vec.new()
+        for _ in 0..f.column_order_count {
+            co.push(.Text("ColumnOrder(TYPE_ORDER=TypeDefinedOrder())".clone()))
+        }
+        let row: Vec<bd.types.Value> = [
+            .Text(p.clone()), cb, .Int(f.num_rows), .Int(f.num_row_groups.to_i64()),
+            .Int(f.version), .Null, .Null, .UInt(f.file_size), .UInt(f.footer_size),
+            .List(co)
+        ]
+        t.push_row(row)?
+    }
+    t
+}
+
+pub fn w7_parquet_kv_metadata_table(paths: Vec<str>) -> bd.types.Table needs { std.sys.Fs } fails { bd.types.DbError } {
+    let t = bd.types.Table.new("parquet_kv_metadata", w7_files_schema("parquet_kv_metadata") ?? bd.types.Schema.empty())
+    for i in 0..paths.len() {
+        let p = paths[i].clone()
+        let f = w7_parquet_footer(p.clone())?
+        for j in 0..f.kvs.len() {
+            let (k, v) = f.kvs[j]
+            let vv: bd.types.Value = match v.clone() { .Some(s) => .Blob(std.bytes.of_str(s)), .None => .Null }
+            let row: Vec<bd.types.Value> = [
+                .Text(p.clone()), .Blob(std.bytes.of_str(k.clone())), vv
+            ]
+            t.push_row(row)?
+        }
+    }
+    t
+}
