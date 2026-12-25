@@ -1,0 +1,393 @@
+# W7 scope — table functions + metadata/introspection + pragma (140 names)
+
+Status: **scope/probe complete; 140 names stay deferred behind shared hooks.**
+W7-owned files touched: `docs/w7-scope.md`, `functions/w7_registry.blood`,
+`functions/w7_ext.blood`, `functions/functions_w7_tests.blood`, `tests/cases_w7.py`.
+No shared files edited; no commit/push.
+
+Oracle: DuckDB **2.0.1** (`/home/garrett/.venvs/duckdb-2.0/bin/python`,
+`duckdb.__version__ == "2.0.1"`). Cross-check queries: live `duckdb_functions()`
+(3,327 raw rows / 932 scalar+macro names) plus the audit dump
+(`docs/audits/duckdb-2.0-missing-functions.md` §2.14–2.16, `duck20_catalog.json`).
+All **140/140** names in the audit list are present in the 2.0.1 catalog.
+
+## 0. Count reconciliation (exact 140-name inventory)
+
+| Bucket | Names | Catalog function_type (unique names) | Catalog rows (audit dump) | New in 2.0 |
+|---|---:|---|---:|---:|
+| Table functions | **54** | table 53 + table_macro 1 (`histogram_values`) | 79 | 14 |
+| Metadata / introspection | **49** | table 47 + table_macro 2 (`duckdb_logs_parsed`, `duckdb_profiling_settings`) | 50 | 13 |
+| Pragma / settings commands | **37** | pragma 37 (+4 names also carry table overloads) | 42 | 0 |
+| **Total unique names** | **140** | table 104, table_macro 3, pragma 37 | 171 | **27** |
+
+- Live `duckdb_functions()` returns **197** rows for these 140 names (parameter-type
+  overload variants); collapsing rows that share name/type/parameter names gives
+  **171** rows — exactly the audit-dump count (131 table + 3 table_macro + 37 pragma).
+- Four names are shared between the pragma and table catalog rows:
+  `disable_profiling`, `enable_profiling`, `force_checkpoint`,
+  `json_execute_serialized_sql` (counted once in the 140; 37 pragma names, 104 unique
+  table-type names).
+- Pragma bucket excludes `version`, which is a scalar+pragma name counted in W2
+  `system_info`; `version()` is already implemented by W2 (`functions/system_ext.blood`).
+- The 27 new-in-2.0 names are the 14 table + 13 metadata names marked **new 2.0** in
+  the tables below; no pragma name is new in 2.0.
+- Signature notation below is from live `duckdb_functions()` (`(param TYPE)`), with
+  `… N more option params` collapsing long option tails; output schemas for zero-arg /
+  simple-arg table functions were probed with `DESCRIBE SELECT * FROM fn(...)` and are
+  listed in §5. Table functions report `return_type = NULL` in 2.0.1 `duckdb_functions()`.
+
+## 1. Scalar feasibility probe (what W7 can implement in wave scalar files)
+
+**Result: 0 of the 140 names are scalar-callable in DuckDB 2.0.1.** Every catalog row
+for the 140 names has `function_type` in `{table, table_macro, pragma}`; there is no
+`scalar` or `macro` row. Probes:
+
+| Probe | DuckDB 2.0.1 result | buckdb today |
+|---|---|---|
+| `SELECT version()` | `v2.0.1` | `v2.0.1` (W2 `system_ext`, core `scalar_exists`) |
+| `SELECT current_schema()` | `main` | `main` (W2) |
+| `SELECT current_catalog(), current_database()` | `memory`, `memory` | same (W2) |
+| `SELECT current_schemas(false)` / `current_schemas(true)` | `[]` / `['main','main','main','pg_catalog']` | same (W2) |
+| `SELECT current_user(), session_user()` | `duckdb`, `duckdb` | same (W2) |
+| `SELECT current_setting('timezone')` | `Etc/UTC` | `Etc/UTC` (W2) |
+| `SELECT current_setting('threads')` | `8` (host CPU count) | Binder/Catalog error: unrecognized configuration parameter (P8 settings gap) |
+| `SELECT current_setting('memory_limit')` | `15.1 GiB` | same P8 gap |
+| `SELECT typeof(1), pg_typeof(1)` | `INTEGER`, `integer` | same (core + W9) |
+| `SELECT pg_typeof(1.5::DECIMAL(10,2))` | `decimal(10,2)` | same (W9) |
+| `SELECT pg_size_pretty(1024), format_type(23,NULL), format_pg_type('DOUBLE','x')` | `1.0 KiB`, `int4`, `float8` | same (W9) |
+| `SELECT map_to_pg_oid('int'), map_type_id_to_pg_oid(13)` | `23`, `23` | same (W9) |
+| `SELECT in_search_path('memory','main'), get_block_size('memory')` | `true`, `0` | same (W2) |
+| `SELECT pg_my_temp_schema(), pg_is_other_temp_schema(1)` | `0`, `false` | same (W9) |
+| `SELECT pragma_version()` | Binder Error: `Function "pragma_version" is a table function but it was used as a scalar function. This function has to be called in a FROM clause (similar to a table).` | Catalog Error: scalar function does not exist |
+| `SELECT duckdb_functions()` | same Binder Error (`duckdb_functions`) | Catalog Error: scalar function does not exist |
+| `SELECT * FROM pragma_version()` | 1 row: `('v2.0.1','8d78114e90','Cyanoptera')` | Catalog Error: Table Function with name pragma_version does not exist |
+| `SELECT * FROM pragma_platform()` / `pragma_user_agent()` | `linux_amd64` / `duckdb/v2.0.1(linux_amd64) python/3.14` | table function absent |
+| `SELECT * FROM pragma_collations()` | 144 rows (`aa`, ...) | table function absent |
+| `PRAGMA version` / `CALL pragma_version()` | executes as table function | parser accepts (`Stmt.Pragma` / `Stmt.Call`); `plan_stmt_raw` returns NotImplemented: `this statement is not implemented yet` |
+
+- **Pure `duckdb_*` scalar functions in 2.0.1: none.** All 38 `duckdb_*` metadata
+  names, 2 metadata table macros, and 9 `pragma_*` wrappers are table/table_macro.
+- **`pragma_*` scalar functions in 2.0.1: none.** All 37 pragma names in the catalog
+  are `function_type = pragma` (four also have table overloads); every `SELECT name()`
+  and plausible-arg scalar probe fails with the table-function Binder Error above.
+- `pg_typeof`-style helpers named in the task are already owned by W9
+  (`pg_typeof`, `format_type`, `format_pg_type`, `map_to_pg_oid`,
+  `map_type_id_to_pg_oid`, `pg_size_pretty`, `pg_is_other_temp_schema`, ...), and
+  `version`/`current_*` by W2/core. W7 must not duplicate or override them.
+- `w7_scalar_exists` therefore claims nothing; `w7_return_type` / `w7_arity_ok` return
+  `.None`; `w7_null_special` is false. The only feasible W7 scalar work today is
+  boundary documentation + regression tests (done in `tests/cases_w7.py` and
+  `functions/functions_w7_tests.blood`).
+
+## 2. Shared needs (exact hooks required before any W7 table/pragma name can land)
+
+1. **Planner table-function hook (`HOOK`)** — `planner/bind.blood` `bind_table_ref`
+   `.TableFunction` currently hardcodes `read_csv`, `read_parquet`,
+   `generate_series`, `range`; everything else fails `Catalog Error: Table Function
+   with name ... does not exist`. Needed: a generic dispatch (e.g. call a
+   `bd.functions.w7_table_*` / registry resolver) returning a relation schema or a
+   new `Node` kind, including table-macro expansion (`histogram_values`,
+   `duckdb_logs_parsed`, `duckdb_profiling_settings`), named/optional args, dynamic
+   SQL `query`/`query_table`, and aliases (`parquet_scan` → `read_parquet`,
+   `pragma_table_info` → catalog).
+2. **Executor table-scan hook (`EXEC`)** — `exec/exec.blood` has no generic
+   table-function execution node (only `ScanFile`, `TableFunction` for
+   generate_series/range at lines ~3883–3905). Needed: materialize table rows for
+   metadata/pragma/file readers, including nested STRUCT/LIST/MAP/BLOB columns
+   (parquet metadata, `duckdb_functions`, `duckdb_types`, ...).
+3. **PRAGMA/CALL statement dispatch (`STMT`)** — `Stmt.Pragma` and `Stmt.Call` are
+   parsed (`parser/parse_stmt.blood:1264`, `:1298`) but `plan_stmt_raw`
+   (`planner/bind.blood:57–338`) has no arms for them and falls into the default
+   `NotImplemented` at line 338. Needed to expose the 37 pragma/settings commands and
+   the `call pragma_*()` form; even a stub should return a deliberate error for
+   unimplemented toggles.
+4. **P2 catalog metadata** — schemas/databases/tables/columns/views/constraints/
+   indexes/sequences/dependencies/functions/types/keywords; `duckdb_tables`,
+   `duckdb_columns`, `duckdb_schemas`, `duckdb_views`, `duckdb_databases`,
+   `duckdb_functions`, `duckdb_types`, `pragma_table_info`, `show*`, `table_info`.
+5. **P5 storage/transactions** — `.duckdb` v2 reader metadata (`read_duckdb`),
+   sequences (`duckdb_sequences`), checkpoint/WAL (`checkpoint`, `force_checkpoint`,
+   `database_size`, `storage_info`, `pragma_storage_info`, `copy_database`).
+6. **P6 formats/IO** — Parquet footer/page-index/bloom metadata (8 names), JSON/NDJSON
+   readers + sniffer (10), CSV sniffer/single-file readers (6), `glob`, `read_text`,
+   `read_blob`, `pg_timezone_names`/ICU data where applicable; Parquet/CSV
+   `read_single_*` and `read_csv_auto`/`sniff_csv` require option plumbing.
+7. **P8 settings/registry/logging** — 37 pragma commands, `duckdb_settings`,
+   `duckdb_extensions`, `duckdb_optimizers`, external resources/grammar extensions,
+   secrets/logging/profiling tables and `current_setting` beyond timezone.
+8. **W5 JSON / W6 histogram** — `json_each`/`json_tree`/`read_json*` need W5 JSON
+   parser/path; `histogram_values` needs W6 `histogram` + table-macro expansion.
+9. **P1/P3** — tzdata/ICU calendars (`pg_timezone_names`, `icu_calendar_names`),
+   memory/temp files/optimizers (`duckdb_memory`, `duckdb_temporary_files`,
+   `duckdb_optimizers`), vector fixture tables (`test_vector_types`).
+
+## 3. Parallel lane breakdown
+
+All lanes are blocked on `HOOK` (+ `EXEC`/`STMT` for execution/statements), so the
+shared-hook owner lands first; after that, lanes own disjoint name groups and can be
+built in parallel with no file overlap (add lane-owned files if needed; keep W7
+scalar hooks untouched). Suggested order: **0 → 1 → (2/3/5/6) → 4**; metadata and
+file/parquet lanes are the highest leverage for tool compatibility.
+
+| Lane | Names | Scope | Hard dependencies | Status |
+|---|---:|---|---|---|
+| **W7-0** | 0 | scalar feasibility probe / boundary tests | core `scalar.blood` + W2/W9 ownership | **done** (this doc/tests) |
+| **W7-T1** | 8 | Parquet metadata/readers (`parquet_*`) | `HOOK`+`EXEC`; P6 Parquet footer/page-index/bloom; existing `storage.parquet_schema`; nested row renderer | deferred |
+| **W7-T2** | 10 | JSON/NDJSON readers (`json_each`, `json_tree`, `read_json*`, `read_ndjson*`, `read_single_json_file`) | `HOOK`+`EXEC`; W5 JSON parser/path/sniffer; P6 reader | deferred |
+| **W7-T3** | 15 | File IO / table-query (`glob`, `read_text`/`read_blob`, `read_csv_auto`, `sniff_csv`, `read_single_*`, `read_duckdb`, `repeat_row`, `unnest`; Arrow/Python interop) | `HOOK`+`EXEC`; P6 CSV/Parquet/glob/file readers + sniffer; P5 v2 reader; `query`/`query_table` binder; Arrow/Python deferred | deferred |
+| **W7-T4** | 21 | System/admin/query/test (`checkpoint`, logging toggles, external resources, grammar extensions, `query`/`query_table`, `summary`, `seq_scan`, `test_*`, `which_secret`, `pg_timezone_names`, `icu_calendar_names`, `histogram_values`) | `HOOK`+`EXEC`; P5/P8/P1/P3/W6; most can be deliberate stubs/deferred | deferred |
+| **W7-E1** | 21 | Core catalog metadata tables (`duckdb_tables`/`columns`/`schemas`/`views`/`databases`/`functions`/`types`/`settings`/`extensions`/`keywords`/`indexes`/`constraints`/`sequences`/`dependencies`/`table_sample`/`memory`/`optimizers`/`temporary_files`/`variables`/`connection_count`/`approx_database_count`) | `HOOK`+`EXEC`; P2 catalog + P1/P3/P5/P8 metadata sources | deferred |
+| **W7-E2** | 19 | Subsystem/empty-schema metadata tables + 2 table macros (`duckdb_available_metrics`, `duckdb_coordinate_systems`, `duckdb_dialects`, `duckdb_eviction_queues`, `duckdb_extension_repositories`, `duckdb_external_*`, `duckdb_grammar_extensions`, `duckdb_live_query_metrics`, `duckdb_log*`, `duckdb_prepared_statements`, `duckdb_secret*`, `duckdb_triggers`, `duckdb_logs_parsed`, `duckdb_profiling_settings`) | `HOOK`+`EXEC`; mostly empty-schema until P8/P7/P3 subsystems land | deferred |
+| **W7-E3** | 9 | `pragma_*` table wrappers (`pragma_collations`, `pragma_database_size`, `pragma_metadata_info`, `pragma_platform`, `pragma_show`, `pragma_storage_info`, `pragma_table_info`, `pragma_user_agent`, `pragma_version`) | `HOOK`+`EXEC`; P2 catalog + P5/P8; `pragma_version`/`platform`/`user_agent` are constant rows | deferred |
+| **W7-P** | 37 | Pragma/settings commands (`show*`, `table_info`, `database_*`, `storage_info`, `metadata_info`, `collations`, `platform`, `user_agent`, `functions`, toggles, `verify_*`, `extension_versions`, `force_checkpoint`, `add_parquet_key`, `copy_database`, `import_database`, `json_execute_serialized_sql`) | `STMT` (+ `HOOK` for shared table overloads); P8 settings; P5/P6 for checkpoint/copy/parquet key | deferred |
+
+## 4. Per-name inventory, signatures, dependencies
+
+Legend: `HOOK` planner table-function hook, `EXEC` executor table scan, `STMT`
+PRAGMA/CALL statement dispatch; `P2` catalog metadata, `P5` storage/txn, `P6`
+formats/IO, `P8` settings/registry/logging, `P1` types/tzdata, `P3` execution/memory,
+`W5` JSON, `W6` histogram, `W9c` collations. Lane names match §3.
+
+
+## Table functions (54)
+| # | name | type | oracle signature (param type) | new | lane | dependencies |
+|--:|---|---|---|---|---|---|
+| 1 | `parquet_bloom_probe` | table | `(path VARCHAR, column_name VARCHAR, value ANY)<br>(paths ANY[], column_name VARCHAR, value ANY)<br>(path VARIANT, column_name VARCHAR, value ANY)` |  | T1 parquet | P6 parquet footer/bloom; HOOK; EXEC; nested table rows |
+| 2 | `parquet_file_metadata` | table | `(path VARCHAR)<br>(paths ANY[])<br>(path VARIANT)` |  | T1 parquet | P6 parquet footer; HOOK; EXEC; nested table rows |
+| 3 | `parquet_full_metadata` | table | `(path VARCHAR)<br>(paths ANY[])<br>(path VARIANT)` | **new 2.0** | T1 parquet | P6 parquet footer/page-index (2.0-new); HOOK; EXEC |
+| 4 | `parquet_kv_metadata` | table | `(path VARCHAR)<br>(paths ANY[])<br>(path VARIANT)` |  | T1 parquet | P6 parquet footer KV; HOOK; EXEC |
+| 5 | `parquet_metadata` | table | `(path VARCHAR)<br>(paths ANY[])<br>(path VARIANT)` |  | T1 parquet | P6 parquet footer; HOOK; EXEC |
+| 6 | `parquet_page_index` | table | `(path VARCHAR)<br>(paths ANY[])<br>(path VARIANT)` | **new 2.0** | T1 parquet | P6 parquet page index (2.0-new); HOOK; EXEC |
+| 7 | `parquet_scan` | table | `(path VARCHAR, filename ANY, hive_partitioning BOOLEAN, … 19 more option params)<br>(paths ANY[], filename ANY, hive_partitioning BOOLEAN, … 19 more option params)<br>(path VARIANT, filename ANY, hive_partitioning BOOLEAN, … 19 more option params)` |  | T1 parquet | alias of read_parquet (existing); HOOK only |
+| 8 | `parquet_schema` | table | `(path VARCHAR)<br>(paths ANY[])<br>(path VARIANT)` |  | T1 parquet | storage.parquet_schema exists; HOOK; EXEC |
+| 9 | `json_each` | table | `(json VARCHAR)<br>(json VARCHAR, path VARCHAR)<br>(json JSON)<br>(json JSON, path VARCHAR)` |  | T2 json | W5 JSON parser/path; HOOK; EXEC |
+| 10 | `json_tree` | table | `(json VARCHAR)<br>(json VARCHAR, path VARCHAR)<br>(json JSON)<br>(json JSON, path VARCHAR)` |  | T2 json | W5 JSON parser/path; HOOK; EXEC |
+| 11 | `read_json` | table | `(path VARCHAR, filename ANY, hive_partitioning BOOLEAN, … 27 more option params)<br>(paths ANY[], filename ANY, hive_partitioning BOOLEAN, … 27 more option params)<br>(path VARIANT, filename ANY, hive_partitioning BOOLEAN, … 27 more option params)` |  | T2 json | W5 JSON parser/sniffer; P6 reader; HOOK; EXEC |
+| 12 | `read_json_auto` | table | `(path VARCHAR, filename ANY, hive_partitioning BOOLEAN, … 27 more option params)<br>(paths ANY[], filename ANY, hive_partitioning BOOLEAN, … 27 more option params)<br>(path VARIANT, filename ANY, hive_partitioning BOOLEAN, … 27 more option params)` |  | T2 json | W5 JSON parser/sniffer; P6 reader; HOOK; EXEC |
+| 13 | `read_json_objects` | table | `(path VARCHAR, filename ANY, hive_partitioning BOOLEAN, … 11 more option params)<br>(paths ANY[], filename ANY, hive_partitioning BOOLEAN, … 11 more option params)<br>(path VARIANT, filename ANY, hive_partitioning BOOLEAN, … 11 more option params)` |  | T2 json | W5 JSON parser/sniffer; P6 reader; HOOK; EXEC |
+| 14 | `read_json_objects_auto` | table | `(path VARCHAR, filename ANY, hive_partitioning BOOLEAN, … 11 more option params)<br>(paths ANY[], filename ANY, hive_partitioning BOOLEAN, … 11 more option params)<br>(path VARIANT, filename ANY, hive_partitioning BOOLEAN, … 11 more option params)` |  | T2 json | W5 JSON parser/sniffer; P6 reader; HOOK; EXEC |
+| 15 | `read_ndjson` | table | `(path VARCHAR, filename ANY, hive_partitioning BOOLEAN, … 27 more option params)<br>(paths ANY[], filename ANY, hive_partitioning BOOLEAN, … 27 more option params)<br>(path VARIANT, filename ANY, hive_partitioning BOOLEAN, … 27 more option params)` |  | T2 json | W5 JSON parser/sniffer; P6 reader; HOOK; EXEC |
+| 16 | `read_ndjson_auto` | table | `(path VARCHAR, filename ANY, hive_partitioning BOOLEAN, … 27 more option params)<br>(paths ANY[], filename ANY, hive_partitioning BOOLEAN, … 27 more option params)<br>(path VARIANT, filename ANY, hive_partitioning BOOLEAN, … 27 more option params)` |  | T2 json | W5 JSON parser/sniffer; P6 reader; HOOK; EXEC |
+| 17 | `read_ndjson_objects` | table | `(path VARCHAR, filename ANY, hive_partitioning BOOLEAN, … 11 more option params)<br>(paths ANY[], filename ANY, hive_partitioning BOOLEAN, … 11 more option params)<br>(path VARIANT, filename ANY, hive_partitioning BOOLEAN, … 11 more option params)` |  | T2 json | W5 JSON parser/sniffer; P6 reader; HOOK; EXEC |
+| 18 | `read_single_json_file` | table | `(file ANY, maximum_object_size UINTEGER, ignore_errors BOOLEAN, … 18 more option params)` | **new 2.0** | T2 json | W5 JSON parser; P6 single-file reader (2.0-new); HOOK; EXEC |
+| 19 | `arrow_scan` | table | `()` |  | T3 file/query | P6 Arrow/Python bindings absent; defer |
+| 20 | `arrow_scan_dumb` | table | `()` |  | T3 file/query | P6 Arrow/Python bindings absent; defer |
+| 21 | `glob` | table | `(pattern VARCHAR)<br>(pattern ANY[])<br>(pattern VARIANT)` |  | T3 file/query | P6 filesystem glob; HOOK; EXEC |
+| 22 | `pandas_scan` | table | `()` |  | T3 file/query | P6 Arrow/Python bindings absent; defer |
+| 23 | `python_arrow_scan` | table | `()` | **new 2.0** | T3 file/query | P6 Arrow/Python bindings absent; defer |
+| 24 | `python_map_function` | table | `(col0 TABLE)` |  | T3 file/query | P6 Arrow/Python bindings absent; defer |
+| 25 | `read_blob` | table | `(path VARCHAR, allow_empty BOOLEAN)<br>(paths ANY[], allow_empty BOOLEAN)<br>(path VARIANT, allow_empty BOOLEAN)` |  | T3 file/query | P6 file content/metadata; HOOK; EXEC |
+| 26 | `read_csv_auto` | table | `(path VARCHAR, filename ANY, hive_partitioning BOOLEAN, … 53 more option params)<br>(paths ANY[], filename ANY, hive_partitioning BOOLEAN, … 53 more option params)<br>(path VARIANT, filename ANY, hive_partitioning BOOLEAN, … 53 more option params)` |  | T3 file/query | P6 CSV sniffer/dialect options; HOOK; EXEC |
+| 27 | `read_duckdb` | table | `(path VARCHAR, filename ANY, hive_partitioning BOOLEAN, … 9 more option params)<br>(paths ANY[], filename ANY, hive_partitioning BOOLEAN, … 9 more option params)<br>(path VARIANT, filename ANY, hive_partitioning BOOLEAN, … 9 more option params)` | **new 2.0** | T3 file/query | P5 .duckdb v2 reader (2.0-new); HOOK; EXEC |
+| 28 | `read_single_csv_file` | table | `(file ANY, sep VARCHAR, delim VARCHAR, … 44 more option params)` | **new 2.0** | T3 file/query | P6 single-file CSV (2.0-new); HOOK; EXEC |
+| 29 | `read_single_parquet_file` | table | `(file ANY, binary_as_string BOOLEAN, debug_use_openssl BOOLEAN, … 9 more option params)` | **new 2.0** | T3 file/query | P6 single-file parquet (2.0-new); HOOK; EXEC |
+| 30 | `read_text` | table | `(path VARCHAR, allow_empty BOOLEAN)<br>(paths ANY[], allow_empty BOOLEAN)<br>(path VARIANT, allow_empty BOOLEAN)` |  | T3 file/query | P6 file text; HOOK; EXEC |
+| 31 | `repeat_row` | table | `(num_rows BIGINT)` |  | T3 file/query | range-like table source; HOOK; EXEC |
+| 32 | `sniff_csv` | table | `(path VARCHAR, sep VARCHAR, delim VARCHAR, … 54 more option params)` |  | T3 file/query | P6 CSV sniffer; HOOK; EXEC |
+| 33 | `unnest` | table | `(list ANY)` |  | T3 file/query | List/Struct values exist; HOOK; EXEC (list/struct expansion) |
+| 34 | `add_grammar_extension` | table | `(col0 VARCHAR)` | **new 2.0** | T4 sys/admin | P8 grammar extension registry; HOOK; stub/defer |
+| 35 | `checkpoint` | table | `()<br>(database VARCHAR)` |  | T4 sys/admin | P5 WAL/checkpoint; HOOK; EXEC |
+| 36 | `create_external_resource` | table | `(type VARCHAR, params MAP(VARCHAR, VARCHAR), resource_name VARCHAR, handle ANY, teardown_on_failure BOOLEAN, timeout_seconds BIGINT, poll_interval_seconds BIGINT)` | **new 2.0** | T4 sys/admin | P8 external resources; stub/defer |
+| 37 | `deregister_external_resource` | table | `(name VARCHAR)` | **new 2.0** | T4 sys/admin | P8 external resources; stub/defer |
+| 38 | `destroy_external_resource` | table | `(deleter_function VARCHAR, payload ANY)` | **new 2.0** | T4 sys/admin | P8 external resources; stub/defer |
+| 39 | `disable_logging` | table | `()` |  | T4 sys/admin | P8 logging; stub/defer |
+| 40 | `enable_logging` | table | `(level VARCHAR, storage VARCHAR, storage_config ANY, storage_path VARCHAR, storage_normalize BOOLEAN, storage_buffer_size UBIGINT)` |  | T4 sys/admin | P8 logging; stub/defer |
+| 41 | `histogram_values` | table_macro | `(source None, col_name None, bin_count None, technique None)` |  | T4 sys/admin | W6 histogram aggregate; table_macro expansion; defer |
+| 42 | `icu_calendar_names` | table | `()` |  | T4 sys/admin | P1/P3 ICU calendar data; HOOK; EXEC |
+| 43 | `pg_timezone_names` | table | `()` |  | T4 sys/admin | P1 tzdata; HOOK; EXEC |
+| 44 | `query` | table | `(query VARCHAR)` |  | T4 sys/admin | P2 parse/bind dynamic SQL; HOOK; recursion guard |
+| 45 | `query_table` | table | `(table_name VARCHAR)<br>(table_names VARCHAR[])<br>(table_names VARCHAR[], by_name BOOLEAN)<br>(table_name VARCHAR, by_name BOOLEAN)` |  | T4 sys/admin | P2 catalog relation resolve; HOOK |
+| 46 | `register_external_resource` | table | `(type VARCHAR, name VARCHAR, handle MAP(VARCHAR, VARCHAR), uri VARCHAR, attached_db_type VARCHAR, deleter_function VARCHAR)` | **new 2.0** | T4 sys/admin | P8 external resources; stub/defer |
+| 47 | `register_external_resource_type` | table | `(name VARCHAR, kind VARCHAR, create_function VARCHAR, status_function VARCHAR, destroy_function VARCHAR, resolve_function VARCHAR, list_function VARCHAR)` | **new 2.0** | T4 sys/admin | P8 external resources; stub/defer |
+| 48 | `remove_grammar_extension` | table | `(col0 VARCHAR)` | **new 2.0** | T4 sys/admin | P8 grammar extension registry; HOOK; stub/defer |
+| 49 | `seq_scan` | table | `()` |  | T4 sys/admin | P3 internal scan test fixture; not oracle-callable directly; defer |
+| 50 | `summary` | table | `(input TABLE)` |  | T4 sys/admin | P2/P7 plan summary; HOOK; EXEC |
+| 51 | `test_all_types` | table | `(use_large_enum BOOLEAN, use_large_bignum BOOLEAN)` |  | T4 sys/admin | P1/P3 type/vector fixtures; HOOK; EXEC |
+| 52 | `test_vector_types` | table | `(column ANY, all_flat BOOLEAN)` |  | T4 sys/admin | P1/P3 type/vector fixtures; HOOK; EXEC |
+| 53 | `truncate_duckdb_logs` | table | `()` |  | T4 sys/admin | P8 logging; stub/defer |
+| 54 | `which_secret` | table | `(path VARCHAR, type VARCHAR)` |  | T4 sys/admin | P8 secrets; stub/defer |
+
+## Metadata / introspection (49)
+| # | name | type | oracle signature (param type) | new | lane | dependencies |
+|--:|---|---|---|---|---|---|
+| 1 | `duckdb_approx_database_count` | table | `()` |  | M1 catalog | P2 catalog metadata; HOOK; EXEC |
+| 2 | `duckdb_available_metrics` | table | `()` | **new 2.0** | M2 subsystem | P8/P3 metrics subsystem; empty schema/defer |
+| 3 | `duckdb_columns` | table | `()` |  | M1 catalog | P2 catalog metadata; HOOK; EXEC |
+| 4 | `duckdb_connection_count` | table | `()` | **new 2.0** | M1 catalog | P8 session counters (2.0-new); HOOK; EXEC |
+| 5 | `duckdb_constraints` | table | `()` |  | M1 catalog | P2 catalog metadata; HOOK; EXEC |
+| 6 | `duckdb_coordinate_systems` | table | `()` | **new 2.0** | M2 subsystem | P1/P8 CRS registry (2.0-new); empty schema/defer |
+| 7 | `duckdb_databases` | table | `()` |  | M1 catalog | P2 catalog metadata; HOOK; EXEC |
+| 8 | `duckdb_dependencies` | table | `()` |  | M1 catalog | P2 catalog metadata; HOOK; EXEC |
+| 9 | `duckdb_dialects` | table | `()` | **new 2.0** | M2 subsystem | P8 grammar dialect registry (2.0-new); empty schema/defer |
+| 10 | `duckdb_eviction_queues` | table | `()` | **new 2.0** | M2 subsystem | P3/P8 external cache (2.0-new); empty schema/defer |
+| 11 | `duckdb_extension_repositories` | table | `()` | **new 2.0** | M2 subsystem | P8 extension repos (2.0-new); empty schema/defer |
+| 12 | `duckdb_extensions` | table | `()` |  | M1 catalog | P8 static extension registry; HOOK; EXEC |
+| 13 | `duckdb_external_file_cache` | table | `()` |  | M2 subsystem | P6/P8 external cache (2.0-new); empty schema/defer |
+| 14 | `duckdb_external_resource_types` | table | `()` | **new 2.0** | M2 subsystem | P8 external resources (2.0-new); empty schema/defer |
+| 15 | `duckdb_external_resources` | table | `(discover BOOLEAN, type VARCHAR)` | **new 2.0** | M2 subsystem | P8 external resources (2.0-new); empty schema/defer |
+| 16 | `duckdb_functions` | table | `()` |  | M1 catalog | P2/P4 function catalog introspection; HOOK; EXEC |
+| 17 | `duckdb_grammar_extensions` | table | `()` | **new 2.0** | M2 subsystem | P8 grammar extensions (2.0-new); empty schema/defer |
+| 18 | `duckdb_indexes` | table | `()` |  | M1 catalog | P2 catalog metadata; HOOK; EXEC |
+| 19 | `duckdb_keywords` | table | `()` |  | M1 catalog | P2 lexer keyword list; HOOK; EXEC |
+| 20 | `duckdb_live_query_metrics` | table | `()` | **new 2.0** | M2 subsystem | P8/P3 metrics subsystem; empty schema/defer |
+| 21 | `duckdb_log_contexts` | table | `()` |  | M2 subsystem | P8 logging; empty schema/defer |
+| 22 | `duckdb_logs` | table | `(denormalized_table BOOLEAN)` |  | M2 subsystem | P8 logging; empty schema/defer |
+| 23 | `duckdb_memory` | table | `()` |  | M1 catalog | P3 memory/temp files; HOOK; EXEC |
+| 24 | `duckdb_optimizers` | table | `()` |  | M1 catalog | P3 optimizer pass list; HOOK; EXEC |
+| 25 | `duckdb_prepared_statements` | table | `()` |  | M2 subsystem | P3/P7 prepared statements; empty schema/defer |
+| 26 | `duckdb_schemas` | table | `()` |  | M1 catalog | P2 catalog metadata; HOOK; EXEC |
+| 27 | `duckdb_secret_type_parameters` | table | `()` | **new 2.0** | M2 subsystem | P8 secrets; empty schema/defer |
+| 28 | `duckdb_secret_types` | table | `()` |  | M2 subsystem | P8 secrets; empty schema/defer |
+| 29 | `duckdb_secrets` | table | `(redact BOOLEAN)` |  | M2 subsystem | P8 secrets; empty schema/defer |
+| 30 | `duckdb_sequences` | table | `()` |  | M1 catalog | P5 sequences; HOOK; EXEC |
+| 31 | `duckdb_settings` | table | `(debug BOOLEAN, deprecated BOOLEAN, include_all BOOLEAN)` |  | M1 catalog | P8 settings list; HOOK; EXEC |
+| 32 | `duckdb_table_sample` | table | `(table_name VARCHAR)` |  | M1 catalog | P2 catalog metadata; HOOK; EXEC |
+| 33 | `duckdb_tables` | table | `()` |  | M1 catalog | P2 catalog metadata; HOOK; EXEC |
+| 34 | `duckdb_temporary_files` | table | `()` |  | M1 catalog | P3 memory/temp files; HOOK; EXEC |
+| 35 | `duckdb_triggers` | table | `()` | **new 2.0** | M2 subsystem | P7 triggers (2.0-new); empty schema/defer |
+| 36 | `duckdb_types` | table | `()` |  | M1 catalog | P1/P2 type catalog; HOOK; EXEC |
+| 37 | `duckdb_variables` | table | `()` |  | M1 catalog | P8/session variables; HOOK; EXEC |
+| 38 | `duckdb_views` | table | `()` |  | M1 catalog | P2 catalog metadata; HOOK; EXEC |
+| 39 | `duckdb_logs_parsed` | table_macro | `(log_type None)` |  | M2 subsystem | P8 logging; table_macro expansion; defer |
+| 40 | `duckdb_profiling_settings` | table_macro | `()` | **new 2.0** | M2 subsystem | P8 profiling settings; table_macro expansion (2.0-new); defer |
+| 41 | `pragma_collations` | table | `()` |  | M3 pragma tbl | P8/W9c collation list; HOOK; EXEC |
+| 42 | `pragma_database_size` | table | `()` |  | M3 pragma tbl | P5 storage size; P8; HOOK; EXEC |
+| 43 | `pragma_metadata_info` | table | `()<br>(database VARCHAR)` |  | M3 pragma tbl | P5 metadata; HOOK; EXEC |
+| 44 | `pragma_platform` | table | `()` |  | M3 pragma tbl | static platform string; HOOK; EXEC |
+| 45 | `pragma_show` | table | `(table_name VARCHAR)` |  | M3 pragma tbl | P8 settings/P2 relation args; HOOK; EXEC |
+| 46 | `pragma_storage_info` | table | `(table_name VARCHAR, include_segment_info BOOLEAN, loaded_segments_only BOOLEAN)` |  | M3 pragma tbl | P5 storage metadata; HOOK; EXEC |
+| 47 | `pragma_table_info` | table | `(table_name VARCHAR)` |  | M3 pragma tbl | P2 catalog schema args; HOOK; EXEC |
+| 48 | `pragma_user_agent` | table | `()` |  | M3 pragma tbl | static version/platform string; HOOK; EXEC |
+| 49 | `pragma_version` | table | `()` |  | M3 pragma tbl | static v2.0.1/source-id/codename; HOOK; EXEC |
+
+## Pragma / settings commands (37)
+| # | name | type | oracle signature (param type) | new | lane | dependencies |
+|--:|---|---|---|---|---|---|
+| 1 | `add_parquet_key` | pragma | `(key_name VARCHAR, key VARCHAR)` |  | P pragma | P6 parquet keys; STMT; defer |
+| 2 | `collations` | pragma | `()` |  | P pragma | P8/W9c collation list; STMT |
+| 3 | `copy_database` | pragma | `(from_database VARCHAR, to_database VARCHAR)` |  | P pragma | P5 storage copy; P6 import/export; STMT; defer |
+| 4 | `database_list` | pragma | `()` |  | P pragma | P2/P5 catalog; STMT |
+| 5 | `database_size` | pragma | `()` |  | P pragma | P5 storage size; STMT |
+| 6 | `disable_checkpoint_on_shutdown` | pragma | `()` |  | P pragma | P5/P8 settings; STMT |
+| 7 | `disable_object_cache` | pragma | `()` |  | P pragma | P8 settings; STMT |
+| 8 | `disable_optimizer` | pragma | `()` |  | P pragma | P8 settings; P3 optimizer; STMT |
+| 9 | `disable_print_progress_bar` | pragma | `()` |  | P pragma | P8 settings; STMT |
+| 10 | `disable_profile` | pragma | `()` |  | P pragma | P8 profiling settings; STMT; enable/disable_profiling also table overloads (HOOK; EXEC) |
+| 11 | `disable_profiling` | table/pragma | `()` |  | P pragma | P8 profiling settings; STMT; enable/disable_profiling also table overloads (HOOK; EXEC) |
+| 12 | `disable_progress_bar` | pragma | `()` |  | P pragma | P8 settings; STMT |
+| 13 | `disable_verification` | pragma | `()` |  | P pragma | P3/P8 verification/parallel settings; STMT |
+| 14 | `disable_verify_parallelism` | pragma | `()` |  | P pragma | P3/P8 verification/parallel settings; STMT |
+| 15 | `enable_checkpoint_on_shutdown` | pragma | `()` |  | P pragma | P5/P8 settings; STMT |
+| 16 | `enable_object_cache` | pragma | `()` |  | P pragma | P8 settings; STMT |
+| 17 | `enable_optimizer` | pragma | `()` |  | P pragma | P8 settings; P3 optimizer; STMT |
+| 18 | `enable_print_progress_bar` | pragma | `()` |  | P pragma | P8 settings; STMT |
+| 19 | `enable_profile` | pragma | `()` |  | P pragma | P8 profiling settings; STMT; enable/disable_profiling also table overloads (HOOK; EXEC) |
+| 20 | `enable_profiling` | table/pragma | `(metrics VARCHAR, format VARCHAR, coverage VARCHAR, save_location VARCHAR, mode VARCHAR)<br>(metrics VARCHAR[], format VARCHAR, coverage VARCHAR, save_location VARCHAR, mode VARCHAR)<br>()` |  | P pragma | P8 profiling settings; STMT; enable/disable_profiling also table overloads (HOOK; EXEC) |
+| 21 | `enable_progress_bar` | pragma | `()` |  | P pragma | P8 settings; STMT |
+| 22 | `enable_verification` | pragma | `()` |  | P pragma | P3/P8 verification/parallel settings; STMT |
+| 23 | `extension_versions` | pragma | `()` |  | P pragma | P8 extension registry; STMT |
+| 24 | `force_checkpoint` | table/pragma | `()<br>(database VARCHAR)` |  | P pragma | P5 checkpoint; STMT; also table overloads (HOOK; EXEC) |
+| 25 | `functions` | pragma | `()` |  | P pragma | P2/P4 function catalog listing; STMT; alias of duckdb_functions (HOOK) |
+| 26 | `import_database` | pragma | `(path VARCHAR)` |  | P pragma | P6/P5 import; STMT; defer |
+| 27 | `json_execute_serialized_sql` | table/pragma | `(serialized_sql VARCHAR)` |  | P pragma | W5 SQL/plan JSON serialization; P5/P7 exec; STMT; table overload (HOOK) |
+| 28 | `metadata_info` | pragma | `()` |  | P pragma | P5 metadata; STMT; alias of pragma_metadata_info |
+| 29 | `platform` | pragma | `()` |  | P pragma | static platform string; STMT; alias of pragma_platform |
+| 30 | `show` | pragma | `(table_name VARCHAR)` |  | P pragma | P8 settings/P2 relation; STMT |
+| 31 | `show_databases` | pragma | `()` |  | P pragma | P2/P5 catalog; STMT |
+| 32 | `show_tables` | pragma | `()` |  | P pragma | P2 catalog; STMT |
+| 33 | `show_tables_expanded` | pragma | `()` |  | P pragma | P2 catalog; STMT |
+| 34 | `storage_info` | pragma | `(table_name VARCHAR)` |  | P pragma | P5 storage metadata; STMT; alias of pragma_storage_info |
+| 35 | `table_info` | pragma | `(table_name VARCHAR)` |  | P pragma | P2 catalog; STMT; alias of pragma_table_info |
+| 36 | `user_agent` | pragma | `()` |  | P pragma | static user-agent string; STMT; alias of pragma_user_agent |
+| 37 | `verify_parallelism` | pragma | `()` |  | P pragma | P3/P8 verification/parallel settings; STMT |
+
+## 5. Probed table output schemas (zero-arg / simple-arg functions)
+
+`DESCRIBE SELECT * FROM fn(...)` against DuckDB 2.0.1 (parameterised probes use a
+temp table `t(a INTEGER, b VARCHAR)` for `pragma_table_info`/`duckdb_table_sample`;
+`arrow_scan`, `arrow_scan_dumb`, `pandas_scan`, `python_arrow_scan`, `seq_scan` and
+`pragma_show('version')` cannot be described without bind inputs / an existing table).
+These are the output schemas W7 table functions must render; nested columns use the
+existing STRUCT/LIST/MAP renderer where present.
+
+- `checkpoint`: Success BOOLEAN
+- `disable_logging`: Success BOOLEAN
+- `icu_calendar_names`: name VARCHAR
+- `pg_timezone_names`: name VARCHAR, abbrev VARCHAR, utc_offset INTERVAL, is_dst BOOLEAN
+- `truncate_duckdb_logs`: Success BOOLEAN
+- `duckdb_approx_database_count`: approx_count UBIGINT
+- `duckdb_available_metrics`: metric_name VARCHAR, metric_type VARCHAR, description VARCHAR, unit VARCHAR
+- `duckdb_columns`: database_name VARCHAR, database_oid BIGINT, schema_name VARCHAR, schema_oid BIGINT, table_name VARCHAR, table_oid BIGINT, column_name VARCHAR, column_index INTEGER, comment VARCHAR, internal BOOLEAN, column_default VARCHAR, is_nullable BOOLEAN, data_type VARCHAR, data_type_id BIGINT, character_maximum_length INTEGER, numeric_precision INTEGER, numeric_precision_radix INTEGER, numeric_scale INTEGER, tags MAP(VARCHAR, VARCHAR), is_generated BOOLEAN, generation_expression VARCHAR
+- `duckdb_connection_count`: count UBIGINT
+- `duckdb_constraints`: database_name VARCHAR, database_oid BIGINT, schema_name VARCHAR, schema_oid BIGINT, table_name VARCHAR, table_oid BIGINT, constraint_index BIGINT, constraint_type VARCHAR, constraint_text VARCHAR, expression VARCHAR, constraint_column_indexes BIGINT[], constraint_column_names VARCHAR[], constraint_name VARCHAR, referenced_table VARCHAR, referenced_column_names VARCHAR[]
+- `duckdb_coordinate_systems`: database_name VARCHAR, database_oid BIGINT, schema_name VARCHAR, schema_oid BIGINT, crs_oid BIGINT, crs_name VARCHAR, auth_name VARCHAR, auth_code VARCHAR, projjson VARCHAR, wkt2_2019 VARCHAR
+- `duckdb_databases`: database_name VARCHAR, database_oid BIGINT, path VARCHAR, comment VARCHAR, tags MAP(VARCHAR, VARCHAR), internal BOOLEAN, type VARCHAR, readonly BOOLEAN, encrypted BOOLEAN, cipher VARCHAR, options MAP(VARCHAR, VARCHAR)
+- `duckdb_dependencies`: classid BIGINT, objid BIGINT, objsubid INTEGER, refclassid BIGINT, refobjid BIGINT, refobjsubid INTEGER, deptype VARCHAR
+- `duckdb_dialects`: dialect_name VARCHAR
+- `duckdb_eviction_queues`: queue_index BIGINT, queue_type VARCHAR, approximate_size BIGINT, dead_nodes BIGINT, total_insertions BIGINT
+- `duckdb_extension_repositories`: repository_name VARCHAR, prefix VARCHAR, type VARCHAR, key_fingerprints VARCHAR[], public_keys VARCHAR[], host VARCHAR
+- `duckdb_extensions`: extension_name VARCHAR, loaded BOOLEAN, installed BOOLEAN, install_path VARCHAR, description VARCHAR, aliases VARCHAR[], extension_version VARCHAR, install_mode VARCHAR, installed_from VARCHAR, signature_key_fingerprint VARCHAR
+- `duckdb_external_file_cache`: path VARCHAR, nr_bytes BIGINT, location BIGINT, loaded BOOLEAN, spilled BOOLEAN
+- `duckdb_external_resource_types`: name VARCHAR, kind VARCHAR, create_function VARCHAR, status_function VARCHAR, destroy_function VARCHAR, resolve_function VARCHAR, list_function VARCHAR, origin VARCHAR
+- `duckdb_functions`: database_name VARCHAR, database_oid VARCHAR, schema_name VARCHAR, function_name VARCHAR, alias_of VARCHAR, function_type VARCHAR, description VARCHAR, comment VARCHAR, tags MAP(VARCHAR, VARCHAR), return_type VARCHAR, parameters VARCHAR[], parameter_types VARCHAR[], varargs VARCHAR, macro_definition VARCHAR, has_side_effects BOOLEAN, internal BOOLEAN, extension_name VARCHAR, function_oid BIGINT, examples VARCHAR[], stability VARCHAR, categories VARCHAR[]
+- `duckdb_grammar_extensions`: name VARCHAR, description VARCHAR, active BOOLEAN
+- `duckdb_indexes`: database_name VARCHAR, database_oid BIGINT, schema_name VARCHAR, schema_oid BIGINT, index_name VARCHAR, index_oid BIGINT, table_name VARCHAR, table_oid BIGINT, comment VARCHAR, tags MAP(VARCHAR, VARCHAR), is_unique BOOLEAN, is_primary BOOLEAN, expressions VARCHAR, sql VARCHAR
+- `duckdb_keywords`: keyword_name VARCHAR, keyword_category VARCHAR
+- `duckdb_live_query_metrics`: connection_id UBIGINT, metric_name VARCHAR, metric_value VARIANT
+- `duckdb_log_contexts`: context_id UBIGINT, scope VARCHAR, connection_id UBIGINT, transaction_id UBIGINT, query_id UBIGINT, thread_id UBIGINT
+- `duckdb_memory`: tag VARCHAR, memory_usage_bytes BIGINT, temporary_storage_bytes BIGINT
+- `duckdb_optimizers`: name VARCHAR
+- `duckdb_prepared_statements`: name VARCHAR, statement VARCHAR, parameter_types VARCHAR[], result_types VARCHAR[]
+- `duckdb_schemas`: oid BIGINT, database_name VARCHAR, database_oid BIGINT, schema_name VARCHAR, comment VARCHAR, tags MAP(VARCHAR, VARCHAR), internal BOOLEAN, sql VARCHAR, parent_schema VARCHAR, parent_schema_oid BIGINT
+- `duckdb_secret_type_parameters`: type VARCHAR, provider VARCHAR, name VARCHAR, parameter_type VARCHAR, description VARCHAR
+- `duckdb_secret_types`: type VARCHAR, default_provider VARCHAR, extension VARCHAR
+- `duckdb_sequences`: database_name VARCHAR, database_oid BIGINT, schema_name VARCHAR, schema_oid BIGINT, sequence_name VARCHAR, sequence_oid BIGINT, comment VARCHAR, tags MAP(VARCHAR, VARCHAR), temporary BOOLEAN, start_value BIGINT, min_value BIGINT, max_value BIGINT, increment_by BIGINT, cycle BOOLEAN, last_value BIGINT, sql VARCHAR
+- `duckdb_tables`: database_name VARCHAR, database_oid BIGINT, schema_name VARCHAR, schema_oid BIGINT, table_name VARCHAR, table_oid BIGINT, comment VARCHAR, tags MAP(VARCHAR, VARCHAR), internal BOOLEAN, temporary BOOLEAN, has_primary_key BOOLEAN, estimated_size BIGINT, column_count BIGINT, index_count BIGINT, check_constraint_count BIGINT, sql VARCHAR
+- `duckdb_temporary_files`: path VARCHAR, size BIGINT
+- `duckdb_triggers`: database_name VARCHAR, database_oid BIGINT, schema_name VARCHAR, schema_oid BIGINT, trigger_name VARCHAR, trigger_oid BIGINT, table_name VARCHAR, action_timing VARCHAR, event_manipulation VARCHAR, columns VARCHAR[], for_each VARCHAR, comment VARCHAR, tags MAP(VARCHAR, VARCHAR), temporary BOOLEAN, sql VARCHAR
+- `duckdb_types`: database_name VARCHAR, database_oid BIGINT, schema_name VARCHAR, schema_oid BIGINT, type_oid BIGINT, type_name VARCHAR, type_size BIGINT, logical_type VARCHAR, type_category VARCHAR, comment VARCHAR, tags MAP(VARCHAR, VARCHAR), internal BOOLEAN, extension_name VARCHAR, labels VARCHAR[], parameters VARCHAR[], parameter_types VARCHAR[], varargs VARCHAR
+- `duckdb_variables`: name VARCHAR, value VARCHAR, type VARCHAR
+- `duckdb_views`: database_name VARCHAR, database_oid BIGINT, schema_name VARCHAR, schema_oid BIGINT, view_name VARCHAR, view_oid BIGINT, comment VARCHAR, tags MAP(VARCHAR, VARCHAR), internal BOOLEAN, temporary BOOLEAN, column_count BIGINT, sql VARCHAR, is_bound BOOLEAN
+- `duckdb_profiling_settings`: name VARCHAR, value VARCHAR, description VARCHAR
+- `pragma_collations`: collname VARCHAR
+- `pragma_database_size`: database_name VARCHAR, database_size VARCHAR, block_size BIGINT, total_blocks BIGINT, used_blocks BIGINT, free_blocks BIGINT, wal_size VARCHAR, memory_usage VARCHAR, memory_limit VARCHAR
+- `pragma_metadata_info`: block_id BIGINT, total_blocks BIGINT, free_blocks BIGINT, free_list BIGINT[]
+- `pragma_platform`: platform VARCHAR
+- `pragma_user_agent`: user_agent VARCHAR
+- `pragma_version`: library_version VARCHAR, source_id VARCHAR, codename VARCHAR
+- `disable_profiling`: Success BOOLEAN
+- `force_checkpoint`: Success BOOLEAN
+- `pragma_table_info`: cid INTEGER, name VARCHAR, type VARCHAR, notnull BOOLEAN, dflt_value VARCHAR, pk BOOLEAN
+- `duckdb_table_sample`: a INTEGER, b VARCHAR
+
+## 6. Implementation notes / no-code rationale
+
+- `functions/w7_registry.blood` and `functions/w7_ext.blood` stay as the empty
+  scalar hook (all hooks return `.None`/false, `w7_ext_eval` falls back to the Catalog
+  error). Adding scalar claims for any of the 140 names would create false-positive
+  scalar functions in a wave whose oracle catalog has **zero** scalar names.
+- `tests/cases_w7.py` adds oracle-valid boundary cases for the named scalar probes
+  (version/session/current setting/typeof/pg_typeof/metadata helpers) plus two
+  `expect_error` cases proving `pragma_version()` / `duckdb_functions()` are table-only
+  in scalar position; they pass on 2.0.1 and buckdb today and do not claim new names.
+- `functions/functions_w7_tests.blood` embeds the exact 140-name list and asserts
+  `w7_scalar_exists` is false, `w7_arity_ok`/`w7_return_type` are `.None`,
+  `w7_null_special` false, and `w7_eval` returns `.None` for every name; it also
+  asserts the scalar probes remain owned by core/W2/W9 and fallback errors are Catalog.
+- No shared files touched; table/metadata/pragma names stay deferred until the shared
+  needs in §2 land. Exact 140-name evidence is in §4 and the probe script outputs
+  (`w7_catalog.json`, `w7_lists.json`, `w7_sigs.json`, `w7_schemas.json` under
+  `~/.hermes/cache/scratch/`).
+
+## 7. Gate evidence (snapshot `~/.hermes/cache/scratch/w7-snap`)
+
+| Gate | Result |
+|---|---|
+| `blood check functions` | `ok: check` (rc 0) |
+| `BLOOD_NO_VERDICT_CACHE=1 blood test functions` | `listed=0 picked=219 executed=219 passed=219 failed=0 skipped=0 refused=0` (W7 scoped: 3/3 passed) |
+| `blood build cli -o bloodduck-bin` | `ok: built bd.cli.main -> bloodduck-bin` |
+| `python3 tests/parity.py` | `138/139 passed, 1 known xfail` (rc 0; xfail `int_div_mod_by_zero_null`) |
+| `python3 tests/parity_v02.py -k w7_` | `6/6 passed` |
+| `python3 tests/parity_v02.py` | `862/862 passed` |
+| `python3 tests/robustness.py` | `270/270 checks passed` (37 finding, 181 mutated-file, 51 malformed-SQL) |
+| hostile W7 sweep (140 names × scalar/FROM/PRAGMA/CALL + malformed args) | 596 probes, all exit 1 (`Error:`), **0 traps, rc=101 count 0** |
