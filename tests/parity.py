@@ -154,11 +154,52 @@ def run_duckdb(case):
 
 CSV_SENTINEL = "__bloodduck_parity_end__"
 CSV_SENTINEL_SQL = f"SELECT '{CSV_SENTINEL}' AS {CSV_SENTINEL}"
+CSV_START = "__bloodduck_parity_start__"
+CSV_START_SQL = f"SELECT '{CSV_START}' AS {CSV_START}"
+
+
+def split_last_statement(sql):
+    """Split a SQL string into (prefix statements, final statement)."""
+    parts = []
+    buf = []
+    quote = None
+    i = 0
+    while i < len(sql):
+        ch = sql[i]
+        if quote is not None:
+            buf.append(ch)
+            if ch == quote:
+                if i + 1 < len(sql) and sql[i + 1] == quote:
+                    buf.append(sql[i + 1])
+                    i += 1
+                else:
+                    quote = None
+        elif ch == "'" or ch == '"':
+            quote = ch
+            buf.append(ch)
+        elif ch == ";":
+            part = "".join(buf).strip()
+            if part:
+                parts.append(part)
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    part = "".join(buf).strip()
+    if part:
+        parts.append(part)
+    if not parts:
+        return "", sql
+    return "; ".join(parts[:-1]), parts[-1]
 
 
 def run_bloodduck(bin_path, case):
     """Return bloodduck result rows (list of rows of str|None) from CSV output."""
-    stmts = list(case.get("setup", [])) + [case["query"], CSV_SENTINEL_SQL]
+    prefix, last = split_last_statement(case["query"])
+    stmts = list(case.get("setup", []))
+    if prefix:
+        stmts.append(prefix)
+    stmts += [CSV_START_SQL, last, CSV_SENTINEL_SQL]
     sql = "; ".join(stmts)
     p = subprocess.run([bin_path, "--csv", "-c", sql],
                        capture_output=True, text=True, timeout=60)
@@ -168,9 +209,15 @@ def run_bloodduck(bin_path, case):
 
 
 def parse_last_csv_block(text):
-    """Parse the query's CSV result block (before the trailing sentinel)."""
-    # The sentinel marks the end of the query result; don't split on blank lines
-    # because a blank line is also a valid single-column NULL row.
+    """Parse the query's CSV result block (between start marker and sentinel)."""
+    # Setup DML now emits Count blocks, so find the query block by its start marker;
+    # don't split on blank lines because a blank line is also a single-column NULL row.
+    start_block = f"{CSV_START}\n{CSV_START}\n"
+    si = text.rfind(start_block)
+    if si >= 0:
+        text = text[si + len(start_block):]
+        if text.startswith("\n"):
+            text = text[1:]
     text = re.sub(rf"\n?{CSV_SENTINEL}\n{CSV_SENTINEL}\n$", "", text)
     if not text:
         return []

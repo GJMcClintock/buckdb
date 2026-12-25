@@ -76,7 +76,7 @@ Current-state probe summary (`/tmp/p7probe/out_buckdb.txt`, bloodduck-bin):
 | `INSERT ... ON CONFLICT` / `OR IGNORE` | `Parser Error near 'on'` (P2 ST-27) |
 | `INSERT INTO t DEFAULT VALUES` | `Parser Error near 'default'` |
 | `INSERT/DELETE/UPDATE ... RETURNING` | **works** (returning_outcome) |
-| `TRUNCATE TABLE t` | works, batch replaced; returns Done (2.0.1 returns a Count row with the number of truncated rows) |
+| `TRUNCATE TABLE t` | works, batch replaced; returns a `Count` row with the number of truncated rows (0 when empty) |
 | `BEGIN/ROLLBACK` | `Parser Error near 'begin'` (P2 ST-19) |
 | `CREATE SEQUENCE` / `nextval` | parser error / unknown function (P2 ST-03) |
 | `CREATE TABLE t1 AS SELECT 42 WITH NO DATA` | `Parser Error near 'with'` |
@@ -131,7 +131,8 @@ Current-state probe summary (`/tmp/p7probe/out_buckdb.txt`, bloodduck-bin):
 6. **MERGE RETURNING**: `RETURNING merge_action, *` works; `merge_action` ∈
    `UPDATE`/`INSERT`/`DELETE` (out_oracle.txt [merge]).
 7. **TRUNCATE**: single table only (`TRUNCATE a, b` parser error — confirmed again in
-   2.0.1 probe; P2 §0 already corrected this), returns a `Count` row `0`.
+   2.0.1 probe; P2 §0 already corrected this), returns a `Count` row equal to the number
+   of truncated rows (0 when empty).
 8. **`EXCEPT BY NAME`**: `Parser Error: Invalid combination of EXCEPT and BY NAME`
    (UNION/INTERSECT accept BY NAME).
 9. **Recursive views**: `CREATE RECURSIVE VIEW rv(n) AS SELECT 1 UNION ALL SELECT n+1
@@ -142,10 +143,15 @@ Current-state probe summary (`/tmp/p7probe/out_buckdb.txt`, bloodduck-bin):
     (out_oracle2 [txn_abort]); DDL rollback leaves `duckdb_tables()` clean and OIDs are
     not reused (P2 §4.6). `SELECT 1/0` does **not** abort (DuckDB returns `inf`).
 11. **UPDATE FROM multi-match**: with source rows (1,11),(1,12) matching target a=1, the
-    final table holds **b=11** (first match wins in this probe) while
-    `RETURNING t.a, t.b` shows **all three joined rows** (1,11),(1,12),(2,22). First-match
-    semantics may be order-dependent (no ORDER BY guarantee on the join); mark which
-    match wins as **unverified/nondeterministic** — tests must not assert which one.
+    final table holds **b=11** (first source match wins in this probe) while
+    `RETURNING t.a, t.b` shows **all three joined rows** (1,11),(1,12),(2,22). A follow-up
+    probe reversing the source insert order (1,101),(1,100) stored 101, confirming first
+    source-row order for this input. Without RETURNING, `UPDATE ... FROM` returns a
+    `Count` row equal to the number of **joined matches** (3 for 2 target rows, 2 for two
+    single matches, 0 for empty/no match), not distinct target rows. `DELETE ... USING`
+    with duplicate source matches deletes each matched target row once and returns Count
+    equal to the distinct deleted target rows (1 for duplicate source (1,100),(1,101)),
+    and RETURNING emits the deleted target row once.
 12. **`INSERT BY NAME`**: only with a SELECT source (`... BY NAME can only be used when
     inserting from a SELECT statement`); `INSERT INTO t BY NAME (b) SELECT ...` →
     `Binder Error: INSERT BY NAME cannot be combined with an explicit column list`.
@@ -178,8 +184,8 @@ Current-state probe summary (`/tmp/p7probe/out_buckdb.txt`, bloodduck-bin):
 
 | Feature | 2.0.1 observed behavior |
 |---|---|
-| UPDATE FROM | joins target × FROM on WHERE; every joined row returns in RETURNING; one update per target row (first match in probe); `SET (a,b) = (10,20)` tuple form; alias `UPDATE test t SET ...` |
-| DELETE USING | `DELETE FROM t USING s WHERE t.a = s.k` deletes joined matches; RETURNING returns deleted rows |
+| UPDATE FROM | joins target × FROM on WHERE; every joined row returns in RETURNING; one update per target row (first source match in probes); Count row = joined matched rows; `SET (a,b) = (10,20)` tuple form; alias `UPDATE test t SET ...` |
+| DELETE USING | `DELETE FROM t USING s WHERE t.a = s.k` deletes matched target rows once; RETURNING returns deleted rows once; Count row = deleted target rows |
 | MERGE INTO | WHEN MATCHED UPDATE/DELETE, WHEN NOT MATCHED INSERT, WHEN NOT MATCHED BY SOURCE DELETE; RETURNING incl. `merge_action` |
 | ON CONFLICT | target-column or bare; DO NOTHING / DO UPDATE (excluded + qualified refs, WHERE); OR REPLACE/IGNORE; RETURNING empty for skipped |
 | Transactions | BEGIN/COMMIT/ROLLBACK; DDL+DML atomic; nested BEGIN error; abort-on-error; OIDs never reused |
@@ -244,7 +250,7 @@ Legend — files: `Pl/plan`=`planner/plan.blood`, `Pl/bind`=`planner/bind.blood`
 | P7-32 | WINDOW clause / named windows | parse fails | oracle works incl. `OVER (w ORDER BY b)` | P2 QG-11 parse+bind; exec unchanged (existing `run_window` handles specs) | P2 QG-11 | S |
 | P7-33 | Star modifiers / COLUMNS(*) | parse fails | oracle works | P2 QG-08/EX-15 binder expansion (no exec change) | P2 QG-08 | S |
 | P7-34 | CREATE TABLE AS WITH NO DATA / column list | parse fails | oracle: `WITH NO DATA` → 0 rows schema-only; `(col1,col2) AS` renames; typed cols → parser error | P2 ST-25 parse; exec: skip `run_rel` when `with_data=false`, take schema only; CTAS column list = rename projection | P2 ST-25 | S |
-| P7-35 | TRUNCATE shape | works, returns Done | returns a `Count <number of truncated rows>` row; CASCADE parses → NotImplemented | Exec returns `.Rows` with the count of truncated rows (or verify harness doesn't care — slt `statement ok` ignores; check parity harnesses before changing); CASCADE/RESTRICT binder NotImplemented; TRUNCATE records undo (P7-08) | P2 ST-30 | S |
+| P7-35 | TRUNCATE shape | works, returns `Count` row of truncated rows | returns a `Count <number of truncated rows>` row; CASCADE parses → NotImplemented | Exec returns `.Rows` with the count of truncated rows via shared `count_outcome`; CASCADE/RESTRICT binder NotImplemented; TRUNCATE records undo (P7-08) | P2 ST-30 | S |
 | P7-36 | Qualify/order parity nits | QUALIFY accepted without window fn (2.0.1 rejects) | P2 QG-10 | P2 owns binder check; P7 regression-test | P2 QG-10 | S |
 
 ---
@@ -266,12 +272,15 @@ priv fn dml_join(cat, schema, target: Table, sources: Vec<Rel>, cond: Option<Exp
 - Binder gives target rows a hidden `rowid` column (u64) appended to the target schema;
   exec maps rowids back to batch indices. No catalog storage change (rowid = batch index;
   in-memory only, P5 MVCC will replace with real row identifiers).
-- UPDATE: group joined rows by rowid preserving first-match (probe §2.1.11), evaluate
-  assignments against the joined row (source refs visible, matching oracle `SET b = s.b`),
-  keep atomic full-batch rebuild like the current Update arm.
+- UPDATE: group joined rows by rowid preserving first source match (probe §2.1.11),
+  evaluate assignments against the joined row (source refs visible, matching oracle
+  `SET b = s.b`), keep atomic full-batch rebuild like the current Update arm; Count row
+  = joined matched rows.
 - RETURNING on UPDATE FROM evaluates per joined row (probe shows duplicated target rows
-  for multi-match) — matches oracle.
-- DELETE USING: collect matched rowids, split kept/deleted (current Delete arm shape).
+  for multi-match) — matches oracle; unchanged.
+- DELETE USING: collect matched rowids once per target row, split kept/deleted (current
+  Delete arm shape); Count row = distinct deleted target rows (duplicate source matches
+  counted once).
 
 ### 4.2 MERGE (P7-03)
 
@@ -366,15 +375,17 @@ item. F/G/H can interleave with P3 as long as `exec` arm boundaries are respecte
 
 1. **MERGE multiple-match behavior** (same target row matching >1 source row): not
    probed; DuckDB may error. Probe before implementing P7-03.
-2. **UPDATE FROM first-match** (§2.1.11): observed first-match wins, but join order is
-   not guaranteed — do not encode which source row wins in tests; probe with both orders.
+2. **UPDATE FROM first-match** (§2.1.11): probes with both source insertion orders stored
+   the first inserted matching source row; goldens cover both orders (still avoid relying
+   on arbitrary join order beyond these deterministic inputs). Count row = joined matches.
 3. **Typed `PREPARE p(INT) AS`**: oracle probe hit the Python API path
    (`TypeList ... has not been implemented`) — verify via the 2.0.1 CLI/`bloodduck`-style
    harness before matching.
 4. **UNION ALL recursive CTE infinite loop behavior** in 2.0.1 (no depth guard found in
    docs; timeout behavior unverified).
-5. **`TRUNCATE` result row**: 2.0.1 returns a `Count` row holding the number of truncated rows (not always 0); current buckdb returns Done.
-   Verify whether parity/slt harnesses observe this before changing (P7-35).
+5. **`TRUNCATE` result row**: resolved — 2.0.1 returns a `Count` row with the number of
+   truncated rows (0 when empty); bloodduck shares `count_outcome` with DML Count rows
+   (P7-35). Parity harness reads the last query block via start/end markers.
 6. **`LIMIT %` rounding** (ceil vs round) with odd row counts: probe with 5 rows/10%.
 7. **QUALIFY/GROUP BY ALL edge ordering** (duplicate aliases, aggregates mixed with
    plain exprs): P2 QG-09/QG-10 note rules; probe matrix before P7-30 tests.

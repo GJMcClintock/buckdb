@@ -41,6 +41,7 @@ import parity  # noqa: E402
 from parity import (  # noqa: E402
     BLOODDUCK_BIN,
     CSV_SENTINEL_SQL,
+    CSV_START_SQL,
     KNOWN_2_0_DELTAS,
     ORACLE_1_4_PY,
     duckdb_importable,
@@ -48,6 +49,7 @@ from parity import (  # noqa: E402
     norm_expected,
     parse_last_csv_block,
     rows_equal,
+    split_last_statement,
     xfail_enabled,
 )
 
@@ -154,7 +156,12 @@ def run_bloodduck(bin_path, case):
     tmpdir = tempfile.mkdtemp(prefix="bdv02-b-")
     try:
         setup, query = prepare(case, tmpdir)
-        sql = "; ".join(setup + [query, CSV_SENTINEL_SQL])
+        prefix, last = split_last_statement(query)
+        stmts = list(setup)
+        if prefix:
+            stmts.append(prefix)
+        stmts += [CSV_START_SQL, last, CSV_SENTINEL_SQL]
+        sql = "; ".join(stmts)
         p = subprocess.run([bin_path, "--csv", "-c", sql],
                            capture_output=True, text=True, timeout=60)
     finally:

@@ -863,10 +863,11 @@ looks at tables; no existing golden test asserts these messages):
   - RETURNING (if non-empty): evaluate over the **new** row values of matched rows in
     table order, build schema from `ReturnItem.name`/`expr.ty`, return `Outcome.Rows`;
     zero matches -> `.Rows` with 0 rows and the returning schema (verified `UPDATE t SET
-    b='Q' WHERE a=99 RETURNING a,b` -> 0 rows). If returning empty -> `.Done`
-    (DuckDB python returns a `Count` row; we deliberately keep `.Done`, consistent with
-    v0.1; parity harness only reads the final statement's CSV block and DuckDB CLI
-    prints no rows unless RETURNING).
+    b='Q' WHERE a=99 RETURNING a,b` -> 0 rows). If RETURNING is absent, return one
+    `Count` row (BIGINT column named `Count`) holding the number of matched rows,
+    matching DuckDB 2.0.1. For UPDATE ... FROM the Count is the number of joined
+    matches (e.g. 3 when two target rows yield three source matches), not distinct
+    target rows; RETURNING still emits one row per joined match.
   - Type coercion follows existing `Column.push_value`/`cast_value`: e.g. INT column
     assigned double 3.2 -> 3, 3.7 -> 4 (verified rounding); assigning VARCHAR `'7'` to
     INT works -> 7 (verified); assigning text `'abc'` errors.
@@ -881,9 +882,11 @@ looks at tables; no existing golden test asserts these messages):
   is not `Some(true)` (NULL/false both kept — verified `DELETE FROM t WHERE a < 2`
   leaves NULL-a rows). Build kept columns by copy; evaluate RETURNING over **deleted**
   rows (old values) in original order before/while discarding; commit kept columns; if
-  returning non-empty return `Outcome.Rows` (0 rows schema if none deleted), else
-  `.Done`. Row order of remaining rows preserved (verified). DELETE without WHERE
-  deletes all rows (returns 0 rows if returning; `.Done` otherwise).
+  RETURNING is non-empty return `Outcome.Rows` (0 rows schema if none deleted), else
+  return a `Count` row holding the number of deleted rows (each target row counted
+  once even when DELETE USING has duplicate source matches). Row order of remaining
+  rows preserved (verified). DELETE without WHERE deletes all rows (returns 0 rows if
+  returning; Count row otherwise).
 
 **TRUNCATE** (`Stmt.Truncate` -> `Statement.Truncate`):
 - Parser: `TRUNCATE [TABLE] ident` (DuckDB accepts both; verified); AST has no
@@ -892,7 +895,8 @@ looks at tables; no existing golden test asserts these messages):
   missing -> Catalog `Table with name X does not exist!`. Statement.Truncate { table }.
 - Exec: find table; replace its batch with fresh empty columns of the same schema (all
   column vectors cleared, same types/names/width); preserve row order trivially; return
-  `.Done`. Subsequent inserts/selects work against same schema (verified).
+  a `Count` row holding the number of truncated rows (0 for an empty table). Subsequent
+  inserts/selects work against same schema (verified).
 
 **ALTER TABLE** (`Stmt.AlterTable { table, action }` -> `Statement.AlterTable`):
 - AST actions (4): AddColumn, DropColumn, RenameColumn, RenameTable.
@@ -1035,8 +1039,9 @@ names/types against original AST. Also parity view cases exercise it end-to-end.
 - Exec returns `Outcome.Rows(ResultSet { schema, batch })` where schema fields =
   ReturnItem names/types in order, batch columns built by evaluating ReturnItem.expr on
   each affected row (new values for UPDATE; inserted rows for INSERT; old/deleted rows
-  for DELETE) in output order. Empty returning -> `.Done`. Zero affected rows with
-  returning -> `.Rows` with 0 rows and schema (verified for UPDATE/DELETE).
+  for DELETE) in output order. No RETURNING -> one `Count` row (BIGINT) with affected
+  row count. Zero affected rows with returning -> `.Rows` with 0 rows and schema
+  (verified for UPDATE/DELETE).
 - Verified outputs: INSERT `(9,'r') RETURNING a,b` -> `[(9,'r')]`; INSERT omitted
   column `(1) RETURNING a,b` -> `[(1,NULL)]`; INSERT SELECT returning -> inserted rows;
   UPDATE returning matched rows in table order, new values; DELETE returning deleted
@@ -1147,11 +1152,20 @@ reported types; bloodduck's `types` mapping follows existing conventions.
 - UPDATE RHS uses old row values for all assignments (swap works: `(1,2),(3,4)` ->
   `(2,1),(4,3)`); row order preserved; DELETE preserves remaining row order and keeps
   rows whose WHERE is NULL; TRUNCATE preserves schema for later INSERT/SELECT.
-- DuckDB python returns a `Count` result for DML/DDL without RETURNING; bloodduck returns
-  `Done` (no rows) as in v0.1. The parity harness reads only the final CSV block of the
-  query string, so this is compatible; CLI visibly differs from duckdb-python only if
-  someone calls the Python API equivalent (not applicable to bloodduck CLI, which
-  prints rows only for Outcome.Rows).
+- DuckDB 2.0.1 returns one `Count` (BIGINT) row for INSERT/UPDATE/DELETE without
+  RETURNING; bloodduck now matches this. Standalone INSERT/UPDATE/DELETE/UPDATE FROM/
+  DELETE USING report the affected count (UPDATE FROM counts joined matches; DELETE
+  USING counts each deleted target row once). RETURNING rows are unchanged. The parity
+  harness locates the query result block via a start marker because setup DML now also
+  emits Count blocks.
+- Parser: `INSERT ... OVERRIDING {SYSTEM|USER} VALUE` consumes the required VALUE token
+  and reaches the binder's honest `NotImplemented` ("OVERRIDING is not implemented yet");
+  `SERIES` and missing `VALUE` are parser errors. Tuple SET rejects duplicate columns
+  (`Multiple assignments to same column "a"`) and zero-arity RHS (`expected N values,
+  got 0`). Qualified `* EXCLUDE` validates its qualifier and reports missing columns as
+  `Column "z" in EXCLUDE list not found in <table/alias>`; unqualified `*` keeps the
+  `FROM clause` wording. MERGE/PIVOT/CREATE OR REPLACE TABLE/INSERT OR REPLACE|IGNORE
+  guards remain `NotImplemented`.
 
 ---
 
@@ -1345,11 +1359,12 @@ Parallelism summary:
    (`dml_insert_returning`, `dml_update_returning`, `dml_delete_returning`) cannot pass.
    Recommend confirming acceptance. Returning schema names/types must be stable for CSV
    output (aliases honored; `*` expands table columns; qualified star alias validated).
-9. **DML result shape**: DuckDB python returns `Count` rows for DML/DDL without
-   RETURNING; bloodduck returns `Done`. Existing v0.1 behaviour is `Done`; parity harness
-   only compares final CSV block so no golden failure. Do not start printing Count rows
-   unless the CLI contract changes (would add extra CSV blocks in setup queries; harness
-   uses last block so probably safe but unnecessary).
+9. **DML result shape**: DuckDB 2.0.1 returns one `Count` (BIGINT) row for DML without
+   RETURNING; bloodduck now matches this for INSERT/UPDATE/DELETE/UPDATE FROM/DELETE
+   USING/TRUNCATE. Standalone DML reports the affected count (UPDATE FROM = joined
+   matched rows; DELETE USING = each deleted target row once); RETURNING results are
+   unchanged. The parity harness reads the query block between a start marker and the
+   trailing sentinel so setup DML Count blocks do not pollute comparisons.
 10. **ALTER/DEFAULT binding**: default expressions must reject column refs and subqueries
     with DuckDB's messages (binder pre-scan); defaults are cast to target type and
     evaluated once then pushed per row; conversion failure must leave schema/table
@@ -1426,6 +1441,19 @@ Parallelism summary:
   error, UPDATE old-row RHS/atomicity/row order, DELETE NULL-preserving order,
   ALTER ADD default/backfill/cast/last-column errors, view late binding/namespace/error
   messages, and DDL/DML on views errors.
+- P7 DML review fixes: INSERT/UPDATE/DELETE/UPDATE FROM/DELETE USING without RETURNING
+  return a BIGINT `Count` row matching 2.0.1 (INSERT count = inserted; UPDATE = matched;
+  UPDATE FROM = joined matches; DELETE/USING = deleted target rows counted once;
+  TRUNCATE = truncated rows); RETURNING rows unchanged. Probe: UPDATE FROM (2 targets,
+  3 joined matches) -> 3, empty -> 0, first source match wins; DELETE USING duplicate
+  source -> deleted once. RETURNING/qualified-star `EXCLUDE` validates qualifiers and
+  uses `not found in <table/alias>` whereas unqualified `*` keeps `not found in FROM
+  clause`; `SELECT t.* EXCLUDE (z)` reports `in t`, `RETURNING u.* EXCLUDE (x.b)`
+  reports `in u`. Parser consumes required `VALUE` after `OVERRIDING {SYSTEM|USER}` so
+  binding reaches `NotImplemented` ("OVERRIDING is not implemented yet"); SERIES and
+  missing VALUE are parser errors. Tuple SET duplicate-column and zero-arity errors
+  match oracle; MERGE/PIVOT/CREATE OR REPLACE TABLE/INSERT OR REPLACE|IGNORE guards
+  remain `NotImplemented` (all covered by tests/cases_p7.py + planner/exec tests).
 - Parent decisions requested: RETURNING fields, unified subquery Eval vs Semi/Anti,
   Catalog views-as-SQL, JoinConstraint AST shape, Tuple-IN out of scope, view namespace
   checks.
