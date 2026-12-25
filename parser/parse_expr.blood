@@ -1,0 +1,1372 @@
+// Expressions: precedence ladder, literals, calls (§3.4 split).
+// Ladder (low -> tight), mirroring expression.gram:
+// or > and > not > IS-tests > comparison(+ANY/ALL) > BETWEEN/IN/LIKE family >
+// other operators (regex etc) > || > | > & > << >> > + - > * / // % > ^ ** >
+// unary (- + ~) > postfix (! :: AT TIME ZONE [] .) > primary.
+namespace bd.parser
+
+priv fn mk_bin(op: BinaryOp, move l: Expr, move r: Expr) -> Expr {
+    return Expr.Binary { op: op, left: Box.new(l), right: Box.new(r) }
+}
+
+priv fn mk_and(move l: Expr, move r: Expr) -> Expr {
+    return mk_bin(.And, move l, move r)
+}
+
+priv fn mk_is_null(move e: Expr, negated: bool) -> Expr {
+    return Expr.IsNull { arg: Box.new(move e), negated: negated }
+}
+
+/// NULL-safe equality for IS [NOT] DISTINCT FROM / IS TRUE / IS FALSE:
+/// `(a IS NULL AND b IS NULL) OR (a IS NOT NULL AND b IS NOT NULL AND a = b)`.
+priv fn mk_not_distinct(move l: Expr, move r: Expr) -> Expr {
+    let both_null = mk_and(mk_is_null(l.clone(), false), mk_is_null(r.clone(), false))
+    let both_nn = mk_and(mk_is_null(l.clone(), true), mk_is_null(r.clone(), true))
+    let eq = mk_bin(.Eq, move l, move r)
+    let second = mk_and(move both_nn, move eq)
+    return mk_bin(.Or, move both_null, move second)
+}
+
+priv fn mk_fn(name: str, move args: Vec<Expr>) -> Expr {
+    return Expr.Func { name: name.clone(), args: args, distinct: false, star: false, filter: .None, order_by: [], within_group: [] }
+}
+
+priv fn parse_expr(mut p: Parser) -> Expr fails { bd.types.DbError } {
+    enter(mut p, )?
+    let e = parse_or(mut p, )?
+    leave(mut p, )
+    return e
+}
+
+priv fn parse_or(mut p: Parser) -> Expr fails { bd.types.DbError } {
+    let d0 = p.depth
+    let l = parse_and(mut p, )?
+    while at_word(p, "or") {
+        enter(mut p, )?
+        advance(mut p, )
+        let r = parse_and(mut p, )?
+        l = mk_bin(.Or, move l, move r)
+    }
+    p.depth = d0
+    return l
+}
+
+priv fn parse_and(mut p: Parser) -> Expr fails { bd.types.DbError } {
+    let d0 = p.depth
+    let l = parse_not(mut p, )?
+    while at_word(p, "and") {
+        enter(mut p, )?
+        advance(mut p, )
+        let r = parse_not(mut p, )?
+        l = mk_bin(.And, move l, move r)
+    }
+    p.depth = d0
+    return l
+}
+
+priv fn parse_not(mut p: Parser) -> Expr fails { bd.types.DbError } {
+    if at_word(p, "not") {
+        advance(mut p, )
+        if at_word(p, "exists") {
+            advance(mut p, )
+            expect_op(mut p, "(")?
+            let q = parse_query(mut p, )?
+            expect_op(mut p, ")")?
+            return Expr.Exists { query: Box.new(move q), negated: true }
+        }
+        enter(mut p, )?
+        let e = parse_not(mut p, )?
+        leave(mut p, )
+        return Expr.Unary { op: .Not, arg: Box.new(move e) }
+    }
+    return parse_comparison(mut p, )?
+}
+
+/// IS [NOT] TRUE/FALSE/NULL/UNKNOWN, ISNULL, NOTNULL (design EX-06).
+/// Comparison operators, ANY/ALL tails, IS tests and the BETWEEN/IN/LIKE
+/// family share one loop level (operand = parse_concat), like DuckDB's grammar.
+priv fn parse_comparison(mut p: Parser) -> Expr fails { bd.types.DbError } {
+    let d0 = p.depth
+    let l = parse_concat(mut p, )?
+    loop {
+        enter(mut p, )?
+        let op: Option<BinaryOp> = .None
+        if op_at(p, 0, "=") || op_at(p, 0, "==") { op = .Some(.Eq) }
+        if op_at(p, 0, "<>") || op_at(p, 0, "!=") { op = .Some(.NotEq) }
+        if op_at(p, 0, "<") { op = .Some(.Less) }
+        if op_at(p, 0, "<=") { op = .Some(.LessEq) }
+        if op_at(p, 0, ">") { op = .Some(.Greater) }
+        if op_at(p, 0, ">=") { op = .Some(.GreaterEq) }
+        if op is .Some(cmp) {
+            advance(mut p, )
+            if at_word(p, "any") || at_word(p, "some") || at_word(p, "all") {
+                l = parse_any_all_rhs(mut p, move l, cmp)?
+            } else {
+                let r = parse_concat(mut p, )?
+                l = mk_bin(cmp, move l, move r)
+            }
+            p.depth = d0
+            continue
+        }
+        if at_word(p, "isnull") {
+            advance(mut p, )
+            l = mk_is_null(move l, false)
+            p.depth = d0
+            continue
+        }
+        if at_word(p, "notnull") {
+            advance(mut p, )
+            l = mk_is_null(move l, true)
+            p.depth = d0
+            continue
+        }
+        if at_word(p, "is") {
+            advance(mut p, )
+            let negated = false
+            if at_word(p, "not") {
+                advance(mut p, )
+                negated = true
+            }
+            l = parse_is_tail(mut p, move l, negated)?
+            p.depth = d0
+            continue
+        }
+        let neg_like = false
+        if at_word(p, "not") && (word_at(p, 1, "in") || word_at(p, 1, "like") || word_at(p, 1, "ilike") || word_at(p, 1, "between") || word_at(p, 1, "similar") || word_at(p, 1, "glob")) {
+            advance(mut p, )
+            neg_like = true
+        }
+        if at_word(p, "in") {
+            advance(mut p, )
+            l = parse_in_tail(mut p, move l, neg_like)?
+            p.depth = d0
+            continue
+        }
+        if at_word(p, "like") || at_word(p, "ilike") {
+            l = parse_like_tail(mut p, move l, neg_like)?
+            p.depth = d0
+            continue
+        }
+        if at_word(p, "between") {
+            advance(mut p, )
+            l = parse_between_tail(mut p, move l, neg_like)?
+            p.depth = d0
+            continue
+        }
+        if at_word(p, "similar") && word_at(p, 1, "to") {
+            advance(mut p, )
+            advance(mut p, )
+            let pat = parse_concat(mut p, )?
+            // no similar_to function yet: an honest Catalog Error at bind time
+            let args: Vec<Expr> = []
+            args.push(move l)
+            args.push(move pat)
+            l = mk_fn("similar_to_escape".clone(), move args)
+            p.depth = d0
+            continue
+        }
+        if at_word(p, "glob") {
+            advance(mut p, )
+            let pat = parse_concat(mut p, )?
+            let args: Vec<Expr> = []
+            args.push(move l)
+            args.push(move pat)
+            l = mk_fn("glob".clone(), move args)
+            p.depth = d0
+            continue
+        }
+        if neg_like { fail err(p, "expected IN, LIKE, ILIKE, BETWEEN, SIMILAR TO or GLOB after NOT") }
+        break
+    }
+    p.depth = d0
+    return l
+}
+
+/// `left op ANY|SOME|ALL (subquery|expr-list)` (design EX-08/QG-23).
+priv fn parse_any_all_rhs(mut p: Parser, move left: Expr, op: BinaryOp) -> Expr fails { bd.types.DbError } {
+    enter(mut p, )?
+    let quant: AnyAllQuant = if at_word(p, "all") { .All } else { .Any }
+    advance(mut p, )
+    if !op_at(p, 0, "(") { fail err(p, "expected '(' after ANY/ALL") }
+    advance(mut p, )
+    if at_word(p, "select") || at_word(p, "with") || at_word(p, "values") {
+        let q = parse_query(mut p, )?
+        expect_op(mut p, ")")?
+        return Expr.AnyAll { left: Box.new(move left), op: op, quant: quant, rhs: AnyAllRhs.Subquery(q) }
+    }
+    let list: Vec<Expr> = []
+    loop {
+        let e = parse_expr(mut p, )?
+        list.push(move e)
+        if op_at(p, 0, ",") {
+            advance(mut p, )
+            continue
+        }
+        break
+    }
+    expect_op(mut p, ")")?
+    return Expr.AnyAll { left: Box.new(move left), op: op, quant: quant, rhs: AnyAllRhs.List(move list) }
+}
+
+/// IS [NOT] TRUE/FALSE/NULL/UNKNOWN / IS [NOT] DISTINCT FROM tail.
+priv fn parse_is_tail(mut p: Parser, move l: Expr, negated: bool) -> Expr fails { bd.types.DbError } {
+    if at_word(p, "null") {
+        advance(mut p, )
+        return mk_is_null(move l, negated)
+    }
+    if at_word(p, "unknown") {
+        advance(mut p, )
+        return mk_is_null(move l, negated)
+    }
+    if at_word(p, "true") {
+        advance(mut p, )
+        let nd = mk_not_distinct(move l, Expr.Literal(Literal.Bool(true)))
+        if negated { return Expr.Unary { op: .Not, arg: Box.new(move nd) } }
+        return nd
+    }
+    if at_word(p, "false") {
+        advance(mut p, )
+        let nd = mk_not_distinct(move l, Expr.Literal(Literal.Bool(false)))
+        if negated { return Expr.Unary { op: .Not, arg: Box.new(move nd) } }
+        return nd
+    }
+    if at_word(p, "distinct") {
+        advance(mut p, )
+        expect_word(mut p, "from")?
+        let r = parse_concat(mut p, )?
+        let nd = mk_not_distinct(move l, move r)
+        if !negated { return Expr.Unary { op: .Not, arg: Box.new(move nd) } }
+        return nd
+    }
+    fail err(p, "expected NULL, TRUE, FALSE, UNKNOWN or DISTINCT FROM after IS")
+}
+
+/// BETWEEN [ASYMMETRIC], [NOT] IN/LIKE/ILIKE/SIMILAR TO/GLOB, LIKE ... ESCAPE.
+/// LIKE/ILIKE with optional ESCAPE; desugars to the escape-aware functions.
+priv fn parse_like_tail(mut p: Parser, move l: Expr, negated: bool) -> Expr fails { bd.types.DbError } {
+    let ilike = at_word(p, "ilike")
+    advance(mut p, )
+    let pat = parse_concat(mut p, )?
+    if at_word(p, "escape") {
+        advance(mut p, )
+        let esc = parse_concat(mut p, )?
+        let fname = if ilike {
+            if negated { "not_ilike_escape".clone() } else { "ilike_escape".clone() }
+        } else {
+            if negated { "not_like_escape".clone() } else { "like_escape".clone() }
+        }
+        let args: Vec<Expr> = []
+        args.push(move l)
+        args.push(move pat)
+        args.push(move esc)
+        return mk_fn(fname, move args)
+    }
+    return Expr.Like { arg: Box.new(move l), pattern: Box.new(move pat), negated: negated, ilike: ilike }
+}
+
+priv fn parse_between_tail(mut p: Parser, move l: Expr, negated: bool) -> Expr fails { bd.types.DbError } {
+    if at_word(p, "asymmetric") { advance(mut p, ) }
+    let lo = parse_concat(mut p, )?
+    expect_word(mut p, "and")?
+    let hi = parse_concat(mut p, )?
+    return Expr.Between { arg: Box.new(move l), low: Box.new(move lo), high: Box.new(move hi), negated: negated }
+}
+
+priv fn parse_in_tail(mut p: Parser, move arg: Expr, negated: bool) -> Expr fails { bd.types.DbError } {
+    expect_op(mut p, "(")?
+    if at_word(p, "select") || at_word(p, "with") || at_word(p, "values") {
+        let q = parse_query(mut p, )?
+        expect_op(mut p, ")")?
+        return Expr.InSubquery { arg: Box.new(arg), query: Box.new(move q), negated: negated }
+    }
+    let list: Vec<Expr> = []
+    loop {
+        let e = parse_expr(mut p, )?
+        list.push(move e)
+        if op_at(p, 0, ",") {
+            advance(mut p, )
+            continue
+        }
+        break
+    }
+    expect_op(mut p, ")")?
+    return Expr.InList { arg: Box.new(arg), list: move list, negated: negated }
+}
+
+/// Other operators: regex `~`-family, list/array ops, JSON chains, `^@`.
+/// Desugared to scalar functions (missing ones fail with an honest Catalog Error).
+/// String concat || plus the "other operators" level (regex, list, JSON ops).
+priv fn parse_concat(mut p: Parser) -> Expr fails { bd.types.DbError } {
+    let d0 = p.depth
+    let l = parse_bitwise(mut p, )?
+    loop {
+        enter(mut p, )?
+        if op_at(p, 0, "||") {
+            advance(mut p, )
+            let r = parse_bitwise(mut p, )?
+            l = mk_bin(.Concat, move l, move r)
+            p.depth = d0
+            continue
+        }
+        // regex family and LIKE shorthands
+        let is_like: Option<(bool, bool)> = .None
+        if op_at(p, 0, "~~") { is_like = .Some((false, false)) }
+        if op_at(p, 0, "~~*") { is_like = .Some((false, true)) }
+        if op_at(p, 0, "!~~") { is_like = .Some((true, false)) }
+        if op_at(p, 0, "!~~*") { is_like = .Some((true, true)) }
+        if is_like is .Some(lt) {
+            advance(mut p, )
+            let r = parse_bitwise(mut p, )?
+            l = Expr.Like { arg: Box.new(move l), pattern: Box.new(move r), negated: lt.0, ilike: lt.1 }
+            p.depth = d0
+            continue
+        }
+        // other operators desugared to scalar functions
+        let fname: Option<str> = .None
+        let ci = false
+        let swap = false
+        let neg = false
+        if op_at(p, 0, "~") { fname = .Some("regexp_matches".clone()) }
+        if op_at(p, 0, "~*") { fname = .Some("regexp_matches".clone()); ci = true }
+        if op_at(p, 0, "!~*") { fname = .Some("regexp_matches".clone()); neg = true; ci = true }
+        if fname is .None && op_at(p, 0, "!~") { fname = .Some("regexp_matches".clone()); neg = true }
+        if op_at(p, 0, "@>") { fname = .Some("list_has_all".clone()) }
+        if op_at(p, 0, "<@") { fname = .Some("list_has_all".clone()); swap = true }
+        if op_at(p, 0, "&&") { fname = .Some("list_has_overlap".clone()) }
+        if op_at(p, 0, "^@") { fname = .Some("starts_with".clone()) }
+        if op_at(p, 0, "->") { fname = .Some("json_extract".clone()) }
+        if op_at(p, 0, "->>") { fname = .Some("json_extract_string".clone()) }
+        if fname is .None && (op_at(p, 0, "<->") || op_at(p, 0, "<=>") || op_at(p, 0, "@")) {
+            fname = .Some(cur_text(p, ))
+        }
+        if fname is .Some(fn0) {
+            advance(mut p, )
+            let r = parse_bitwise(mut p, )?
+            let args: Vec<Expr> = []
+            if swap {
+                args.push(move r)
+                args.push(move l)
+            } else {
+                args.push(move l)
+                args.push(move r)
+            }
+            if ci { args.push(Expr.Literal(Literal.Text("i".clone()))) }
+            let out = mk_fn(fn0, move args)
+            if neg {
+                l = Expr.Unary { op: .Not, arg: Box.new(move out) }
+            } else {
+                l = move out
+            }
+            p.depth = d0
+            continue
+        }
+        break
+    }
+    p.depth = d0
+    return l
+}
+
+priv fn parse_bitwise(mut p: Parser) -> Expr fails { bd.types.DbError } {
+    let d0 = p.depth
+    let l = parse_add(mut p, )?
+    loop {
+        enter(mut p, )?
+        let fname: Option<str> = .None
+        if op_at(p, 0, "|") { fname = .Some("bit_or".clone()) }
+        if op_at(p, 0, "&") { fname = .Some("bit_and".clone()) }
+        if op_at(p, 0, "<<") { fname = .Some("bitshiftleft".clone()) }
+        if op_at(p, 0, ">>") { fname = .Some("bitshiftright".clone()) }
+        if fname is .Some(fn0) {
+            advance(mut p, )
+            let r = parse_add(mut p, )?
+            let args: Vec<Expr> = []
+            args.push(move l)
+            args.push(move r)
+            l = mk_fn(fn0, move args)
+            p.depth = d0
+            continue
+        }
+        break
+    }
+    p.depth = d0
+    return l
+}
+
+priv fn parse_add(mut p: Parser) -> Expr fails { bd.types.DbError } {
+    let d0 = p.depth
+    let l = parse_mul(mut p, )?
+    loop {
+        if op_at(p, 0, "+") {
+            enter(mut p, )?
+            advance(mut p, )
+            let r = parse_mul(mut p, )?
+            l = mk_bin(.Add, move l, move r)
+            continue
+        }
+        if op_at(p, 0, "-") {
+            enter(mut p, )?
+            advance(mut p, )
+            let r = parse_mul(mut p, )?
+            l = mk_bin(.Sub, move l, move r)
+            continue
+        }
+        break
+    }
+    p.depth = d0
+    return l
+}
+
+priv fn parse_mul(mut p: Parser) -> Expr fails { bd.types.DbError } {
+    let d0 = p.depth
+    let l = parse_pow(mut p, )?
+    loop {
+        if op_at(p, 0, "*") {
+            enter(mut p, )?
+            advance(mut p, )
+            let r = parse_pow(mut p, )?
+            l = mk_bin(.Mul, move l, move r)
+            continue
+        }
+        if op_at(p, 0, "/") {
+            enter(mut p, )?
+            advance(mut p, )
+            let r = parse_pow(mut p, )?
+            l = mk_bin(.Div, move l, move r)
+            continue
+        }
+        if op_at(p, 0, "//") {
+            enter(mut p, )?
+            advance(mut p, )
+            let r = parse_pow(mut p, )?
+            l = mk_bin(.IntDiv, move l, move r)
+            continue
+        }
+        if op_at(p, 0, "%") {
+            enter(mut p, )?
+            advance(mut p, )
+            let r = parse_pow(mut p, )?
+            l = mk_bin(.Mod, move l, move r)
+            continue
+        }
+        break
+    }
+    p.depth = d0
+    return l
+}
+
+/// `^` / `**` exponentiation, desugared to pow() (DuckDB: `2 ^ 3` -> 8.0).
+priv fn parse_pow(mut p: Parser) -> Expr fails { bd.types.DbError } {
+    let d0 = p.depth
+    let l = parse_postfix(mut p, )?
+    while op_at(p, 0, "^") || op_at(p, 0, "**") {
+        enter(mut p, )?
+        advance(mut p, )
+        let r = parse_postfix(mut p, )?
+        let args: Vec<Expr> = []
+        args.push(move l)
+        args.push(move r)
+        l = mk_fn("pow".clone(), move args)
+        p.depth = d0
+    }
+    p.depth = d0
+    return l
+}
+
+priv fn parse_postfix(mut p: Parser) -> Expr fails { bd.types.DbError } {
+    let d0 = p.depth
+    // prefix - + ~ share the postfix level
+    if op_at(p, 0, "-") {
+        advance(mut p, )
+        let arg = parse_postfix(mut p, )?
+        return Expr.Unary { op: .Neg, arg: Box.new(move arg) }
+    }
+    if op_at(p, 0, "+") {
+        advance(mut p, )
+        return parse_postfix(mut p, )?
+    }
+    if op_at(p, 0, "~") {
+        advance(mut p, )
+        let arg = parse_postfix(mut p, )?
+        let args: Vec<Expr> = []
+        args.push(move arg)
+        return mk_fn("bit_not".clone(), move args)
+    }
+    let e = parse_primary(mut p, )?
+    loop {
+        if op_at(p, 0, "::") {
+            enter(mut p, )?
+            advance(mut p, )
+            let ty = parse_type_name(mut p, )?
+            e = Expr.Cast { arg: Box.new(move e), type_name: move ty, try_: false }
+            p.depth = d0
+            continue
+        }
+        if cur_kind(p, ) is .Word && cur_text(p, ) == "at" && word_text_at(p, 1) == "time" && word_text_at(p, 2) == "zone" {
+            enter(mut p, )?
+            advance(mut p, )
+            advance(mut p, )
+            advance(mut p, )
+            let zone = parse_primary(mut p, )?
+            let args: Vec<Expr> = []
+            args.push(move zone)
+            args.push(move e)
+            e = mk_fn("timezone".clone(), move args)
+            p.depth = d0
+            continue
+        }
+        if op_at(p, 0, "!") {
+            advance(mut p, )
+            let args: Vec<Expr> = []
+            args.push(move e)
+            e = mk_fn("factorial".clone(), move args)
+            p.depth = d0
+            continue
+        }
+        if op_at(p, 0, "[") {
+            enter(mut p, )?
+            advance(mut p, )
+            // slice syntax [a:b(:c)] vs plain index
+            if op_at(p, 0, ":") {
+                advance(mut p, )
+                let to: Option<Box<Expr>> = .None
+                if !op_at(p, 0, "]") && !op_at(p, 0, ":") {
+                    let te = parse_expr(mut p, )?
+                    to = .Some(Box.new(move te))
+                }
+                let step: Option<Box<Expr>> = .None
+                if op_at(p, 0, ":") {
+                    advance(mut p, )
+                    if !op_at(p, 0, "]") {
+                        let se = parse_expr(mut p, )?
+                        step = .Some(Box.new(move se))
+                    }
+                }
+                expect_op(mut p, "]")?
+                e = Expr.Slice { base: Box.new(move e), from: .None, to: move to, step: move step }
+                p.depth = d0
+                continue
+            }
+            let first = parse_expr(mut p, )?
+            if op_at(p, 0, ":") {
+                advance(mut p, )
+                let from: Option<Box<Expr>> = .Some(Box.new(move first))
+                let to: Option<Box<Expr>> = .None
+                if !op_at(p, 0, "]") && !op_at(p, 0, ":") {
+                    let te = parse_expr(mut p, )?
+                    to = .Some(Box.new(move te))
+                }
+                let step: Option<Box<Expr>> = .None
+                if op_at(p, 0, ":") {
+                    advance(mut p, )
+                    if !op_at(p, 0, "]") {
+                        let se = parse_expr(mut p, )?
+                        step = .Some(Box.new(move se))
+                    }
+                }
+                expect_op(mut p, "]")?
+                e = Expr.Slice { base: Box.new(move e), from: from, to: move to, step: move step }
+                p.depth = d0
+                continue
+            }
+            expect_op(mut p, "]")?
+            e = Expr.Index { base: Box.new(move e), index: Box.new(move first) }
+            p.depth = d0
+            continue
+        }
+        if op_at(p, 0, ".") && (kind_at(p, 1) is .Word || kind_at(p, 1) is .QIdent) {
+            enter(mut p, )?
+            advance(mut p, )
+            // method call `expr.method(args)` desugars to method(expr, args...)
+            if kind_at(p, 0) is .Word && op_at(p, 1, "(") {
+                let mname = take_ident(mut p, )?
+                expect_op(mut p, "(")?
+                let args: Vec<Expr> = []
+                args.push(move e)
+                if !op_at(p, 0, ")") {
+                    loop {
+                        let nk = cur_kind(p, )
+                        if (nk is .Word || nk is .QIdent) && (op_at(p, 1, ":=") || op_at(p, 1, "=>")) {
+                            let aname = cur_text(p, )
+                            advance(mut p, )
+                            advance(mut p, )
+                            let av = parse_expr(mut p, )?
+                            args.push(Expr.NamedArg { name: move aname, value: Box.new(move av) })
+                        } else {
+                            let a = parse_expr(mut p, )?
+                            args.push(move a)
+                        }
+                        if op_at(p, 0, ",") {
+                            advance(mut p, )
+                            continue
+                        }
+                        break
+                    }
+                }
+                expect_op(mut p, ")")?
+                e = Expr.Func { name: move mname, args: move args, distinct: false, star: false, filter: .None, order_by: [], within_group: [] }
+                p.depth = d0
+                continue
+            }
+            let fld = take_ident(mut p, )?
+            let args: Vec<Expr> = []
+            args.push(move e)
+            args.push(Expr.Literal(Literal.Text(fld)))
+            e = mk_fn("struct_extract".clone(), move args)
+            p.depth = d0
+            continue
+        }
+        break
+    }
+    p.depth = d0
+    return e
+}
+
+priv fn parse_primary(mut p: Parser) -> Expr fails { bd.types.DbError } {
+    let k = cur_kind(p, )
+    if k is .Number || k is .NumberF { return parse_number(mut p, )? }
+    if k is .Str {
+        let t = cur_text(p, )
+        advance(mut p, )
+        return Expr.Literal(Literal.Text(t))
+    }
+    // prepared-statement / positional parameters
+    if k is .Punct {
+        let t = cur_text(p, )
+        if op_at(p, 0, "?") {
+            advance(mut p, )
+            return Expr.Param { index: .None, name: .None }
+        }
+        if t.len() > 1 && t.byte(0) == '$' {
+            advance(mut p, )
+            let idx: Option<u64> = try {
+                let n = std.num.parse_i64(t[1..])?
+                .Some(n.to_u64())
+            } catch { _ => .None }
+            if idx is .Some(v) {
+                return Expr.Param { index: .Some(v), name: .None }
+            }
+            return Expr.Param { index: .None, name: .Some(t[1..].clone()) }
+        }
+        if t.len() > 1 && t.byte(0) == '#' {
+            advance(mut p, )
+            let pn: Option<i64> = try { .Some(std.num.parse_i64(t[1..])?) } catch { _ => .None }
+            if pn is .None { fail err(p, "expected a positional reference number") }
+            if pn is .Some(v) {
+                if v < 1 { fail bd.types.DbError.new(.Parser, "Positional reference node needs to be at least 1") }
+                return Expr.Positional(v.to_u64())
+            }
+            fail err(p, "expected a positional reference number")
+        }
+    }
+    if op_at(p, 0, "[") { return parse_list_literal(mut p, )? }
+    if op_at(p, 0, "{") { return parse_struct_literal(mut p, )? }
+    if k is .Word {
+        let w = cur_text(p, )
+        // MAP { 'k': v, ... } literal (MAP(..) stays an ordinary function call).
+        if w == "map" && op_at(p, 1, "{") {
+            advance(mut p, )
+            return parse_map_literal(mut p, )?
+        }
+        // lambda x, i: body
+        if w == "lambda" {
+            advance(mut p, )
+            let params: Vec<str> = []
+            loop {
+                let pn = take_ident(mut p, )?
+                params.push(move pn)
+                if op_at(p, 0, ",") {
+                    advance(mut p, )
+                    continue
+                }
+                break
+            }
+            expect_op(mut p, ":")?
+            let body = parse_expr(mut p, )?
+            return Expr.Lambda { params: move params, body: Box.new(move body) }
+        }
+        // COLUMNS(*) / COLUMNS('regex')
+        if w == "columns" && op_at(p, 1, "(") {
+            advance(mut p, )
+            advance(mut p, )
+            let args: Vec<Expr> = []
+            if op_at(p, 0, "*") {
+                advance(mut p, )
+                args.push(Expr.Literal(Literal.Text("*".clone())))
+            } else if !op_at(p, 0, ")") {
+                loop {
+                    let e = parse_expr(mut p, )?
+                    args.push(move e)
+                    if op_at(p, 0, ",") {
+                        advance(mut p, )
+                        continue
+                    }
+                    break
+                }
+            }
+            expect_op(mut p, ")")?
+            return Expr.Columns(move args)
+        }
+        // Typed literal: DATE '...', TIME '...', TIMESTAMP '...', INTERVAL '...',
+        // plus TIMESTAMP WITH[OUT] TIME ZONE '...' and the P1b unit/zone names.
+        let w1 = word_text_at(p, 1)
+        let tz_end: u64 = if (w == "timestamp" || w == "time") && (w1 == "with" || w1 == "without") && word_text_at(p, 2) == "time" && word_text_at(p, 3) == "zone" && kind_at(p, 4) is .Str { 4 } else { 0 }
+        if tz_end != 0 {
+            let tn = "${w} ${w1} time zone"
+            advance(mut p, )
+            advance(mut p, )
+            advance(mut p, )
+            advance(mut p, )
+            let t = cur_text(p, )
+            advance(mut p, )
+            return Expr.Cast { arg: Box.new(Expr.Literal(Literal.Text(t))), type_name: move tn, try_: false }
+        }
+        if (w == "date" || w == "time" || w == "timestamp" || w == "interval" || w == "timestamptz" || w == "timetz" || w == "timestamp_s" || w == "timestamp_ms" || w == "timestamp_ns" || w == "timestamptz_ns" || w == "time_ns" || w == "uuid" || w == "bit" || w == "bitstring" || w == "b" || w == "json" || w == "variant" || w == "geometry" || w == "type" || w == "parquet_variant") && kind_at(p, 1) is .Str {
+            advance(mut p, )
+            let t = cur_text(p, )
+            advance(mut p, )
+            let tn: str = if w == "b" { "bit".clone() } else { w }
+            // INTERVAL '1' YEAR: append the unit to the interval text (unit words only)
+            if tn == "interval" && cur_kind(p, ) is .Word && is_interval_unit(cur_text(p, )) {
+                let unit = cur_text(p, )
+                advance(mut p, )
+                let t2 = "${t} ${unit}"
+                return Expr.Cast { arg: Box.new(Expr.Literal(Literal.Text(move t2))), type_name: move tn, try_: false }
+            }
+            return Expr.Cast { arg: Box.new(Expr.Literal(Literal.Text(t))), type_name: move tn, try_: false }
+        }
+        // X'4142' blob hex desugars to from_hex('4142')
+        if w == "x" && kind_at(p, 1) is .Str {
+            advance(mut p, )
+            let t = cur_text(p, )
+            advance(mut p, )
+            let args: Vec<Expr> = []
+            args.push(Expr.Literal(Literal.Text(move t)))
+            return mk_fn("from_hex".clone(), move args)
+        }
+        // E'...' escape string: decode the escape sequences at lex level
+        if w == "e" && kind_at(p, 1) is .Str {
+            advance(mut p, )
+            let t = cur_text(p, )
+            advance(mut p, )
+            let decoded = decode_escape_string(t)?
+            return Expr.Literal(Literal.Text(decoded))
+        }
+        // Numeric INTERVAL literal: INTERVAL 1 DAY -> interval text '1 day'.
+        if w == "interval" && ((kind_at(p, 1) is .Number || kind_at(p, 1) is .NumberF) || ((op_at(p, 1, "-") || op_at(p, 1, "+")) && (kind_at(p, 2) is .Number || kind_at(p, 2) is .NumberF))) {
+            advance(mut p, )
+            let sign = ""
+            if op_at(p, 0, "-") || op_at(p, 0, "+") {
+                sign = cur_text(p, )
+                advance(mut p, )
+            }
+            let num = cur_text(p, )
+            advance(mut p, )
+            if !(cur_kind(p, ) is .Word) || !is_interval_unit(cur_text(p, )) { fail err(p, "expected interval unit") }
+            let unit = cur_text(p, )
+            advance(mut p, )
+            let t = "${sign}${num} ${unit}"
+            return Expr.Cast { arg: Box.new(Expr.Literal(Literal.Text(t))), type_name: move w, try_: false }
+        }
+        if w == "true" {
+            advance(mut p, )
+            return Expr.Literal(Literal.Bool(true))
+        }
+        if w == "false" {
+            advance(mut p, )
+            return Expr.Literal(Literal.Bool(false))
+        }
+        if w == "null" {
+            advance(mut p, )
+            return Expr.Literal(Literal.Null)
+        }
+        if w == "default" {
+            advance(mut p, )
+            return Expr.Default
+        }
+        if w == "case" { return parse_case(mut p, )? }
+        if w == "cast" || w == "try_cast" {
+            let is_try = w == "try_cast"
+            advance(mut p, )
+            expect_op(mut p, "(")?
+            let e = parse_expr(mut p, )?
+            expect_word(mut p, "as")?
+            let ty = parse_type_name(mut p, )?
+            expect_op(mut p, ")")?
+            return Expr.Cast { arg: Box.new(move e), type_name: move ty, try_: is_try }
+        }
+        if w == "exists" {
+            advance(mut p, )
+            expect_op(mut p, "(")?
+            let q = parse_query(mut p, )?
+            expect_op(mut p, ")")?
+            return Expr.Exists { query: Box.new(move q), negated: false }
+        }
+        if is_reserved_expr(w) { fail err(p, "expected an expression") }
+        if w == "array" && op_at(p, 1, "[") {
+            advance(mut p, )
+            advance(mut p, )
+            let items: Vec<Expr> = []
+            if !op_at(p, 0, "]") {
+                loop {
+                    let e = parse_expr(mut p, )?
+                    items.push(move e)
+                    if op_at(p, 0, ",") {
+                        advance(mut p, )
+                        continue
+                    }
+                    break
+                }
+            }
+            expect_op(mut p, "]")?
+            return Expr.List(items)
+        }
+        // ARRAY(SELECT ...) builds a list from a subquery (binder-side).
+        if w == "array" && op_at(p, 1, "(") && (word_at(p, 2, "select") || word_at(p, 2, "with")) {
+            advance(mut p, )
+            advance(mut p, )
+            let q = parse_query(mut p, )?
+            expect_op(mut p, ")")?
+            let args: Vec<Expr> = []
+            args.push(Expr.Subquery(Box.new(move q)))
+            return mk_fn("array".clone(), move args)
+        }
+        if w == "row" && op_at(p, 1, "(") {
+            advance(mut p, )
+            expect_op(mut p, "(")?
+            let items: Vec<Expr> = []
+            if !op_at(p, 0, ")") {
+                loop {
+                    let e = parse_expr(mut p, )?
+                    items.push(move e)
+                    if op_at(p, 0, ",") {
+                        advance(mut p, )
+                        continue
+                    }
+                    break
+                }
+            }
+            expect_op(mut p, ")")?
+            return Expr.Tuple(items)
+        }
+        if op_at(p, 1, "(") { return parse_call(mut p, )? }
+        // qualified function call: schema.func(args)
+        if op_at(p, 1, ".") && op_at(p, 3, "(") {
+            advance(mut p, )
+            advance(mut p, )
+            let fname = take_ident(mut p, )?
+            let name = dot_join(w, fname)?
+            return parse_call_named(mut p, name)?
+        }
+        advance(mut p, )
+        if op_at(p, 0, ".") {
+            advance(mut p, )
+            let col = take_ident(mut p, )?
+            return Expr.Column { table: .Some(move w), name: move col }
+        }
+        return Expr.Column { table: .None, name: move w }
+    }
+    if k is .QIdent {
+        if op_at(p, 1, "(") { return parse_call(mut p, )? }
+        if op_at(p, 1, ".") && op_at(p, 3, "(") {
+            let qname = cur_text(p, )
+            advance(mut p, )
+            advance(mut p, )
+            let fname = take_ident(mut p, )?
+            let name = dot_join(qname, fname)?
+            return parse_call_named(mut p, name)?
+        }
+        let name = cur_text(p, )
+        advance(mut p, )
+        if op_at(p, 0, ".") {
+            advance(mut p, )
+            let col = take_ident(mut p, )?
+            return Expr.Column { table: .Some(move name), name: move col }
+        }
+        return Expr.Column { table: .None, name: move name }
+    }
+    if op_at(p, 0, "(") {
+        advance(mut p, )
+        if at_word(p, "select") || at_word(p, "with") {
+            let q = parse_query(mut p, )?
+            expect_op(mut p, ")")?
+            return Expr.Subquery(Box.new(move q))
+        }
+        if op_at(p, 0, ")") {
+            advance(mut p, )
+            let items: Vec<Expr> = []
+            return Expr.Tuple(items)
+        }
+        let first = parse_expr(mut p, )?
+        if op_at(p, 0, ",") {
+            let items: Vec<Expr> = []
+            items.push(move first)
+            loop {
+                advance(mut p, )
+                let e = parse_expr(mut p, )?
+                items.push(move e)
+                if op_at(p, 0, ",") { continue }
+                break
+            }
+            expect_op(mut p, ")")?
+            return Expr.Tuple(items)
+        }
+        expect_op(mut p, ")")?
+        return first
+    }
+    fail err(p, "expected an expression")
+}
+
+/// Decode E'...' escape sequences: \n \t \r \\ \' \" \0 \b \f \xHH \uHHHH \UHHHHHHHH.
+/// Interval unit keywords usable after INTERVAL literals.
+priv fn is_interval_unit(w: str) -> bool {
+    let lw = lower_ascii(w)
+    return lw == "year" || lw == "years" || lw == "month" || lw == "months" || lw == "week" || lw == "weeks" || lw == "day" || lw == "days" || lw == "hour" || lw == "hours" || lw == "minute" || lw == "minutes" || lw == "second" || lw == "seconds" || lw == "millisecond" || lw == "milliseconds" || lw == "microsecond" || lw == "microseconds" || lw == "quarter" || lw == "quarters" || lw == "decade" || lw == "decades" || lw == "century" || lw == "centuries"
+}
+
+priv fn decode_escape_string(s: str) -> str fails { bd.types.DbError } {
+    let n = s.len()
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        if c != '\\' {
+            b.push_byte(c)
+            i += 1
+            continue
+        }
+        if i + 1 >= n { fail bd.types.DbError.new(.Parser, "syntax error (unterminated escape sequence)") }
+        let d = s.byte(i + 1)
+        i += 2
+        if d == 'n' { b.push_byte('\n') }
+        else if d == 't' { b.push_byte('\t') }
+        else if d == 'r' { b.push_byte('\r') }
+        else if d == 'b' { b.push_byte(8) }
+        else if d == 'f' { b.push_byte(12) }
+        else if d == '\\' { b.push_byte('\\') }
+        else if d == '\'' { b.push_byte('\'') }
+        else if d == '"' { b.push_byte('"') }
+        else if d == '0' { b.push_byte(0) }
+        else if d == 'x' {
+            let hv = parse_hex_n(s, i, 2)
+            if hv is .None { fail bd.types.DbError.new(.Parser, "invalid escape sequence") }
+            let hvv = if hv is .Some(x) { x } else { 0 }
+            b.push_byte(hvv.to_u8())
+            i += 2
+        }
+        else if d == 'u' || d == 'U' {
+            let cnt: u64 = if d == 'u' { 4 } else { 8 }
+            let hv = parse_hex_n(s, i, cnt)
+            if hv is .None { fail bd.types.DbError.new(.Parser, "invalid escape sequence") }
+            let cp = if hv is .Some(x) { x } else { 0 }
+            i += cnt
+            // encode the code point as UTF-8
+            if cp < 0x80 {
+                b.push_byte(cp.to_u8())
+            } else if cp < 0x800 {
+                b.push_byte((0xC0 | (cp >> 6)).to_u8())
+                b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+            } else if cp < 0x10000 {
+                b.push_byte((0xE0 | (cp >> 12)).to_u8())
+                b.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+                b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+            } else {
+                b.push_byte((0xF0 | (cp >> 18)).to_u8())
+                b.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+                b.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+                b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+            }
+        }
+        else {
+            fail bd.types.DbError.new(.Parser, "syntax error (unknown escape sequence)")
+        }
+    }
+    return bytes_to_str(b)?
+}
+
+priv fn parse_hex_n(s: str, at: u64, cnt: u64) -> Option<u64> {
+    let v: u64 = 0
+    for i in 0..cnt {
+        let c = s.byte(at + i)
+        let d: u64 = if c >= '0' && c <= '9' {
+            (c - '0').to_u64()
+        } else if c >= 'a' && c <= 'f' {
+            (c - 'a' + 10).to_u64()
+        } else if c >= 'A' && c <= 'F' {
+            (c - 'A' + 10).to_u64()
+        } else {
+            return .None
+        }
+        v = v * 16 + d
+    }
+    return .Some(v)
+}
+
+/// List literal or list comprehension `[expr FOR x IN list (IF cond)]`.
+priv fn parse_list_literal(mut p: Parser) -> Expr fails { bd.types.DbError } {
+    expect_op(mut p, "[")?
+    if op_at(p, 0, "]") {
+        advance(mut p, )
+        let items: Vec<Expr> = []
+        return Expr.List(items)
+    }
+    let first = parse_expr(mut p, )?
+    if at_word(p, "for") {
+        advance(mut p, )
+        let vars: Vec<str> = []
+        loop {
+            let v = take_ident(mut p, )?
+            vars.push(move v)
+            if op_at(p, 0, ",") {
+                advance(mut p, )
+                continue
+            }
+            break
+        }
+        expect_word(mut p, "in")?
+        let list = parse_expr(mut p, )?
+        let filter: Option<Box<Expr>> = .None
+        if at_word(p, "if") {
+            advance(mut p, )
+            let f = parse_expr(mut p, )?
+            filter = .Some(Box.new(move f))
+        }
+        expect_op(mut p, "]")?
+        return Expr.ListComprehension { expr: Box.new(move first), vars: move vars, list: Box.new(move list), filter: move filter }
+    }
+    let items: Vec<Expr> = []
+    items.push(move first)
+    while op_at(p, 0, ",") {
+        advance(mut p, )
+        let e = parse_expr(mut p, )?
+        items.push(move e)
+    }
+    expect_op(mut p, "]")?
+    return Expr.List(items)
+}
+
+/// `{'a': 1, 'b': 'x'}` desugars to `struct_pack(a := 1, b := 'x')`.
+priv fn parse_struct_literal(mut p: Parser) -> Expr fails { bd.types.DbError } {
+    expect_op(mut p, "{")?
+    let args: Vec<Expr> = []
+    if !op_at(p, 0, "}") {
+        loop {
+            let k = cur_kind(p, )
+            if !(k is .Word || k is .QIdent || k is .Str) { fail err(p, "expected struct field name") }
+            let fname = take_ident(mut p, )?
+            expect_op(mut p, ":")?
+            let val = parse_expr(mut p, )?
+            args.push(Expr.NamedArg { name: move fname, value: Box.new(move val) })
+            if op_at(p, 0, ",") {
+                advance(mut p, )
+                continue
+            }
+            break
+        }
+    }
+    expect_op(mut p, "}")?
+    return Expr.Func { name: "struct_pack".clone(), args: move args, distinct: false, star: false, filter: .None, order_by: [], within_group: [] }
+}
+
+/// `MAP {'a': 1, 'b': 2}` desugars to `map(['a', 'b'], [1, 2])`.
+priv fn parse_map_literal(mut p: Parser) -> Expr fails { bd.types.DbError } {
+    expect_op(mut p, "{")?
+    let keys: Vec<Expr> = []
+    let vals: Vec<Expr> = []
+    if !op_at(p, 0, "}") {
+        loop {
+            let k = parse_expr(mut p, )?
+            expect_op(mut p, ":")?
+            let v = parse_expr(mut p, )?
+            keys.push(move k)
+            vals.push(move v)
+            if op_at(p, 0, ",") {
+                advance(mut p, )
+                continue
+            }
+            break
+        }
+    }
+    expect_op(mut p, "}")?
+    let args: Vec<Expr> = []
+    args.push(Expr.List(move keys))
+    args.push(Expr.List(move vals))
+    return mk_fn("map".clone(), move args)
+}
+
+priv fn parse_number(mut p: Parser) -> Expr fails { bd.types.DbError } {
+    let t = cur_text(p, )
+    let k = cur_kind(p, )
+    advance(mut p, )
+    // integer overflow: keep the decimal text for the planner (BigInt)
+    let oi: Option<i64> = if k is .Number { try { .Some(std.num.parse_i64(t)?) } catch { _ => .None } } else { .None }
+    if oi is .Some(v) { return Expr.Literal(Literal.Int(v)) }
+    if k is .Number { return Expr.Literal(Literal.BigInt(t)) }
+    // Plain decimals keep raw digits for exact DECIMAL typing; exponents stay f64.
+    let has_exp = false
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c == 'e' || c == 'E' { has_exp = true; break }
+    }
+    if !has_exp { return Expr.Literal(Literal.Decimal(t)) }
+    let of: Option<f64> = try { .Some(std.num.parse_f64(t)?) } catch { _ => .None }
+    if of is .Some(v) { return Expr.Literal(Literal.Float(v)) }
+    fail err(p, "invalid number literal")
+}
+
+priv fn parse_call(mut p: Parser) -> Expr fails { bd.types.DbError } {
+    let name = cur_text(p, )
+    advance(mut p, )
+    return parse_call_named(mut p, name)?
+}
+
+priv fn dot_join(a: str, b: str) -> str fails { bd.types.DbError } {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(a)
+    buf.push_str(".")
+    buf.push_str(b)
+    return bytes_to_str(buf)?
+}
+
+priv fn parse_call_named(mut p: Parser, move name: str) -> Expr fails { bd.types.DbError } {
+    expect_op(mut p, "(")?
+    // SQL extract(part FROM expr) desugars to date_part('part', expr).
+    if name == "extract" && word_at(p, 1, "from") {
+        let k = cur_kind(p, )
+        let field: str = if k is .Word || k is .QIdent || k is .Str {
+            let t = cur_text(p, )
+            advance(mut p, )
+            t
+        } else {
+            fail err(p, "expected extract field")
+        }
+        expect_word(mut p, "from")?
+        let e = parse_expr(mut p, )?
+        expect_op(mut p, ")")?
+        let args: Vec<Expr> = []
+        args.push(Expr.Literal(Literal.Text(field)))
+        args.push(move e)
+        return mk_fn("date_part".clone(), move args)
+    }
+    // SUBSTRING(s FROM a [FOR b])
+    if (name == "substring" || name == "substr") && (word_at(p, 1, "from") || word_at(p, 1, "similar")) {
+        let e0 = parse_expr(mut p, )?
+        expect_word(mut p, "from")?
+        let a = parse_expr(mut p, )?
+        let b: Option<Expr> = .None
+        if at_word(p, "for") {
+            advance(mut p, )
+            b = .Some(parse_expr(mut p, )?)
+        }
+        expect_op(mut p, ")")?
+        let args: Vec<Expr> = []
+        args.push(move e0)
+        args.push(move a)
+        if b is .Some(be) { args.push(be) }
+        return mk_fn("substring".clone(), move args)
+    }
+    // POSITION(sub IN str)
+    if name == "position" {
+        // save position and try the `expr IN expr` form; fall back to a plain call
+        let save = p.pos
+        let a: Expr = parse_expr(mut p, )?
+        if at_word(p, "in") {
+            advance(mut p, )
+            let bs = parse_expr(mut p, )?
+            expect_op(mut p, ")")?
+            let args: Vec<Expr> = []
+            args.push(move a)
+            args.push(move bs)
+            return mk_fn("position".clone(), move args)
+        }
+        // not the special form: rewind and parse as an ordinary call
+        p.pos = save
+    }
+    // TRIM([LEADING|TRAILING|BOTH] [chars] FROM s)
+    if name == "trim" && (word_at(p, 1, "leading") || word_at(p, 1, "trailing") || word_at(p, 1, "both")) {
+        let which: str = if word_at(p, 1, "leading") { "leading".clone() } else if word_at(p, 1, "trailing") { "trailing".clone() } else { "both".clone() }
+        advance(mut p, )
+        advance(mut p, )
+        let chars: Option<Expr> = .None
+        if !at_word(p, "from") {
+            chars = .Some(parse_expr(mut p, )?)
+        }
+        expect_word(mut p, "from")?
+        let s = parse_expr(mut p, )?
+        expect_op(mut p, ")")?
+        let fname: str = if which == "leading" { "ltrim".clone() } else if which == "trailing" { "rtrim".clone() } else { "trim".clone() }
+        if chars is .None && which != "both" {
+            fail err(p, "expected characters before FROM")
+        }
+        let args: Vec<Expr> = []
+        args.push(move s)
+        if chars is .Some(c) { args.push(c.clone()) }
+        return mk_fn(fname, move args)
+    }
+    if name == "trim" {
+        // TRIM(chars FROM s)
+        let save = p.pos
+        let first: Expr = parse_expr(mut p, )?
+        if at_word(p, "from") {
+            advance(mut p, )
+            let s = parse_expr(mut p, )?
+            expect_op(mut p, ")")?
+            let args: Vec<Expr> = []
+            args.push(move s)
+            args.push(move first)
+            return mk_fn("trim".clone(), move args)
+        }
+        p.pos = save
+    }
+    // OVERLAY(s PLACING x FROM a [FOR b])
+    if name == "overlay" && word_at(p, 1, "placing") {
+        let s = parse_expr(mut p, )?
+        expect_word(mut p, "placing")?
+        let x = parse_expr(mut p, )?
+        expect_word(mut p, "from")?
+        let a = parse_expr(mut p, )?
+        let args: Vec<Expr> = []
+        args.push(move s)
+        args.push(move x)
+        args.push(move a)
+        if at_word(p, "for") {
+            advance(mut p, )
+            let b = parse_expr(mut p, )?
+            args.push(move b)
+        }
+        expect_op(mut p, ")")?
+        return mk_fn("overlay".clone(), move args)
+    }
+    let distinct = false
+    let star = false
+    let args: Vec<Expr> = []
+    if op_at(p, 0, "*") {
+        advance(mut p, )
+        star = true
+    }
+    if !star && !op_at(p, 0, ")") {
+        if at_word(p, "distinct") {
+            advance(mut p, )
+            distinct = true
+        }
+        loop {
+            let nk = cur_kind(p, )
+            if (nk is .Word || nk is .QIdent) && (op_at(p, 1, ":=") || op_at(p, 1, "=>")) {
+                let aname = cur_text(p, )
+                advance(mut p, )
+                advance(mut p, )
+                let av = parse_expr(mut p, )?
+                args.push(Expr.NamedArg { name: move aname, value: Box.new(move av) })
+            } else {
+                let e = parse_expr(mut p, )?
+                args.push(move e)
+            }
+            if op_at(p, 0, ",") {
+                advance(mut p, )
+                continue
+            }
+            break
+        }
+        // aggregate ORDER BY inside the argument list (design QG-25)
+        if at_word(p, "order") {
+            advance(mut p, )
+            expect_word(mut p, "by")?
+        }
+    }
+    let order_by: Vec<OrderItem> = []
+    if at_word(p, "order") && word_at(p, 1, "by") {
+        advance(mut p, )
+        expect_word(mut p, "by")?
+        loop {
+            let e = parse_expr(mut p, )?
+            let it = parse_order_item_tail(mut p, move e)?
+            order_by.push(move it)
+            if op_at(p, 0, ",") {
+                advance(mut p, )
+                continue
+            }
+            break
+        }
+    }
+    expect_op(mut p, ")")?
+    let within_group: Vec<OrderItem> = []
+    if at_word(p, "within") {
+        advance(mut p, )
+        expect_word(mut p, "group")?
+        expect_op(mut p, "(")?
+        expect_word(mut p, "order")?
+        expect_word(mut p, "by")?
+        loop {
+            let e = parse_expr(mut p, )?
+            let it = parse_order_item_tail(mut p, move e)?
+            within_group.push(move it)
+            if op_at(p, 0, ",") {
+                advance(mut p, )
+                continue
+            }
+            break
+        }
+        expect_op(mut p, ")")?
+    }
+    let filter: Option<Box<Expr>> = .None
+    if at_word(p, "filter") {
+        advance(mut p, )
+        expect_op(mut p, "(")?
+        expect_word(mut p, "where")?
+        let fe = parse_expr(mut p, )?
+        expect_op(mut p, ")")?
+        filter = .Some(Box.new(move fe))
+    }
+    if at_word(p, "over") {
+        if filter is .Some(_) { fail err(p, "FILTER is not supported on window functions") }
+        if distinct { fail err(p, "DISTINCT is not supported on window functions") }
+        advance(mut p, )
+        let over_name: Option<str> = .None
+        let partition_by: Vec<Expr> = []
+        let frame_order: Vec<OrderItem> = []
+        let frame: Option<WindowFrame> = .None
+        if op_at(p, 0, "(") {
+            advance(mut p, )
+            // optional base-window name: OVER (w ORDER BY ...)
+            let k1 = cur_kind(p, )
+            if (k1 is .Word || k1 is .QIdent) && !at_word(p, "partition") && !at_word(p, "order") && !at_word(p, "rows") && !at_word(p, "range") {
+                over_name = .Some(take_ident(mut p, )?)
+            }
+            let (pb, ob, fr) = parse_window_spec(mut p, )?
+            partition_by = pb
+            frame_order = ob
+            frame = fr
+            expect_op(mut p, ")")?
+        } else {
+            // named window reference: OVER w
+            over_name = .Some(take_ident(mut p, )?)
+        }
+        return Expr.Window { name: move name, args: move args, star: star, partition_by: move partition_by, order_by: move frame_order, frame: move frame, over_name: move over_name }
+    }
+    return Expr.Func { name: move name, args: move args, distinct: distinct, star: star, filter: move filter, order_by: move order_by, within_group: move within_group }
+}
+
+priv fn parse_case(mut p: Parser) -> Expr fails { bd.types.DbError } {
+    expect_word(mut p, "case")?
+    let operand: Option<Box<Expr>> = .None
+    if !at_word(p, "when") {
+        let e = parse_expr(mut p, )?
+        operand = .Some(Box.new(move e))
+    }
+    let whens: Vec<(Expr, Expr)> = []
+    while at_word(p, "when") {
+        advance(mut p, )
+        let w = parse_expr(mut p, )?
+        expect_word(mut p, "then")?
+        let r = parse_expr(mut p, )?
+        whens.push((move w, move r))
+    }
+    if whens.len() == 0 { fail err(p, "expected WHEN in CASE") }
+    let else_: Option<Box<Expr>> = .None
+    if at_word(p, "else") {
+        advance(mut p, )
+        let e = parse_expr(mut p, )?
+        else_ = .Some(Box.new(move e))
+    }
+    expect_word(mut p, "end")?
+    return Expr.Case { operand: move operand, whens: move whens, else_: move else_ }
+}

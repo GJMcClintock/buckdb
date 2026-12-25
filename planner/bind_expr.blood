@@ -98,11 +98,168 @@ priv fn agg_match_err(nm: str, bs: Vec<bd.plan.Expr>) fails { bd.types.DbError }
     fail bd.types.DbError.new(.Binder, "No function matches the given name and argument types '${nm}(${agg_type_list(bs)})'. You might need to add explicit type casts.")
 }
 
+// Constant-NULL hints use a NUL-prefixed framing no SQL string literal can
+// collide with: user text containing NUL is never emitted as a hint.
+// "\u{0}S" = scalar NULL, "\u{0}L" = constant NULL list, "\u{0}" = NULL list item.
+const HINT_NULL: str = "\u{0}S"
+const HINT_NULL_LIST: str = "\u{0}L"
+const HINT_LIST_NULL_ITEM: str = "\u{0}"
+
+priv fn text_cast_name(tn: str) -> bool {
+    let ltn = lower_ascii(tn)
+    ltn.starts_with("varchar") || ltn.starts_with("text")
+        || ltn.starts_with("string") || ltn.starts_with("char")
+}
+
+priv fn hint_has_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0 { return true }
+    }
+    false
+}
+
+/// True for a constant NULL, possibly wrapped in casts (CAST(NULL AS VARCHAR)).
+priv fn null_constant_expr(e: bd.parser.Expr) -> bool {
+    match e {
+        .Literal(.Null) => true,
+        .Cast { arg, type_name, .. } => {
+            if lower_ascii(type_name).ends_with("[]") { return false }
+            null_constant_expr(arg.view())
+        }
+        _ => false
+    }
+}
+
+priv fn scalar_text_hint(e: bd.parser.Expr) -> Option<str> {
+    match e {
+        .Literal(.Text(s)) => {
+            if hint_has_nul(s.clone()) { return .None }
+            .Some(s.clone())
+        }
+        .Literal(.Int(v)) => .Some(std.text.show(v)),
+        .Literal(.BigInt(s)) => .Some(s.clone()),
+        .Literal(.Decimal(s)) => .Some(s.clone()),
+        .Literal(.Float(v)) => .Some(std.text.show(v)),
+        .Literal(.Bool(b)) => .Some(if b { "true".clone() } else { "false".clone() }),
+        .Unary { op: .Neg, arg } => {
+            match scalar_text_hint(arg.view()) {
+                .Some(s) => {
+                    let out = "-"
+                    out.push(s)
+                    .Some(out)
+                }
+                .None => .None
+            }
+        }
+        .Cast { arg, type_name, .. } => {
+            let ltn = lower_ascii(type_name)
+            if ltn.ends_with("[]") { return .None }
+            if !text_cast_name(type_name) { return .None }
+            scalar_text_hint(arg.view())
+        }
+        .Binary { op: .Concat, left, right } => {
+            match (scalar_text_hint(left.view()), scalar_text_hint(right.view())) {
+                (.Some(a), .Some(b)) => {
+                    let out = a.clone()
+                    out.push(b)
+                    .Some(out)
+                }
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+/// Length-prefixed encoding of a constant VARCHAR[] part-list so item
+/// boundaries survive commas inside part names ("10:year,month"); a NUL byte
+/// marks a NULL entry.
+priv fn text_list_hint(args: Vec<bd.parser.Expr>) -> Option<str> {
+    let out = ""
+    for a in args {
+        if null_constant_expr(a.clone()) {
+            out.push(HINT_LIST_NULL_ITEM.clone())
+            continue
+        }
+        match scalar_text_hint(a) {
+            .Some(s) => {
+                out.push("${s.len()}:")
+                out.push(s)
+            }
+            .None => return .None
+        }
+    }
+    .Some(out)
+}
+
+priv fn list_hint_of(e: bd.parser.Expr) -> Option<str> {
+    match e {
+        .List(items) => text_list_hint(items.clone()),
+        .Func { name, args, .. } => {
+            if lower_ascii(name.clone()) == "list_value" {
+                text_list_hint(args.clone())
+            } else {
+                .None
+            }
+        }
+        .Cast { arg, type_name, .. } => {
+            let ltn = lower_ascii(type_name)
+            if !ltn.ends_with("[]") { return .None }
+            if null_constant_expr(arg.get().clone()) {
+                return .Some(HINT_NULL_LIST.clone())
+            }
+            list_hint_of(arg.get().clone())
+        }
+        .Binary { op: .Concat, left, right } => {
+            match (list_hint_of(left.view()), list_hint_of(right.view())) {
+                (.Some(a), .Some(b)) => {
+                    let out = a.clone()
+                    out.push(b)
+                    .Some(out)
+                }
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
 priv fn text_literal_of(e: bd.parser.Expr) -> Option<str> {
     match e {
-        .Literal(.Text(s)) => .Some(s.clone()),
+        .Literal(.Text(s)) => {
+            if hint_has_nul(s.clone()) { return .None }
+            .Some(s.clone())
+        }
+        .Literal(.Null) => .None,
+        .Cast { arg, type_name, .. } => {
+            let ltn = lower_ascii(type_name)
+            if ltn.ends_with("[]") {
+                if null_constant_expr(arg.get().clone()) {
+                    return .Some(HINT_NULL_LIST.clone())
+                }
+                return list_hint_of(arg.get().clone())
+            }
+            if null_constant_expr(arg.get().clone()) {
+                // Text keys (struct_extract/union_extract/datepart) keep the
+                // HEAD NULL result; non-text typed NULLs (timestamps) still
+                // need a hint to resolve the constant-NULL overload.
+                if text_cast_name(type_name) { return .None }
+                return .Some(HINT_NULL.clone())
+            }
+            scalar_text_hint(arg.get().clone())
+        }
+        .List(items) => text_list_hint(items.clone()),
+        .Func { name, args, .. } => {
+            if lower_ascii(name.clone()) == "list_value" {
+                text_list_hint(args.clone())
+            } else {
+                .None
+            }
+        }
         .Binary { op: .Concat, left, right } => {
-            match (text_literal_of(left.view()), text_literal_of(right.view())) {
+            // Concat binds as VARCHAR in this engine, so list concatenation is
+            // not a list hint here (avoids leaking the internal encoding).
+            match (scalar_text_hint(left.view()), scalar_text_hint(right.view())) {
                 (.Some(a), .Some(b)) => {
                     let out = a.clone()
                     out.push(b)
@@ -322,6 +479,31 @@ priv fn ast_has_agg(e: bd.parser.Expr) -> bool {
         }
         .Index { base, index } => ast_has_agg(base.view()) || ast_has_agg(index.view()),
         .NamedArg { value, .. } => ast_has_agg(value.view()),
+        .Param { .. } => false
+        .Positional(_) => false
+        .Default => false
+        .Columns(args) => {
+            for a in args {
+                if ast_has_agg(a) { return true }
+            }
+            false
+        }
+        .Lambda { body, .. } => ast_has_agg(body.view())
+        .Slice { base, .. } => ast_has_agg(base.view())
+        .ListComprehension { expr, list, .. } => ast_has_agg(expr.view()) || ast_has_agg(list.view())
+        .AnyAll { left, rhs, .. } => {
+            if ast_has_agg(left.view()) { return true }
+            match rhs {
+                .Subquery(_) => false
+                .List(list) => {
+                    for a in list {
+                        if ast_has_agg(a) { return true }
+                    }
+                    false
+                }
+            }
+        }
+        .Collate { arg, .. } => ast_has_agg(arg.view()),
     }
 }
 
@@ -338,6 +520,40 @@ pub fn ast_default_flags(e: bd.parser.Expr) -> (bool, bool) {
         .Cast { arg, .. } => ast_default_flags(arg.view()),
         .IsNull { arg, .. } => ast_default_flags(arg.view()),
         .Like { arg, pattern, .. } => ast_flags_merge(ast_default_flags(arg.view()), ast_default_flags(pattern.view())),
+        .Param { .. } => (false, false)
+        .Positional(_) => (false, false)
+        .Default => (false, false)
+        .Columns(args) => {
+            let out = (false, false)
+            for a in args {
+                out = ast_flags_merge(out, ast_default_flags(a))
+            }
+            out
+        }
+        .Lambda { body, .. } => ast_default_flags(body.view())
+        .Slice { base, from, to, step } => {
+            let out = ast_default_flags(base.view())
+            let out = if from is .Some(f) { ast_flags_merge(out, ast_default_flags(f.view())) } else { out }
+            let out = if to is .Some(t) { ast_flags_merge(out, ast_default_flags(t.view())) } else { out }
+            if step is .Some(s) { ast_flags_merge(out, ast_default_flags(s.view())) } else { out }
+        }
+        .ListComprehension { expr, list, filter, .. } => {
+            let out = ast_flags_merge(ast_default_flags(expr.view()), ast_default_flags(list.view()))
+            if filter is .Some(f) { ast_flags_merge(out, ast_default_flags(f.view())) } else { out }
+        }
+        .AnyAll { left, rhs, .. } => {
+            let out = ast_default_flags(left.view())
+            match rhs {
+                .Subquery(_) => out
+                .List(list) => {
+                    for a in list {
+                        out = ast_flags_merge(out, ast_default_flags(a))
+                    }
+                    out
+                }
+            }
+        }
+        .Collate { arg, .. } => ast_default_flags(arg.view()),
         .Between { arg, low, high, .. } => ast_flags_merge(ast_default_flags(arg.view()), ast_flags_merge(ast_default_flags(low.view()), ast_default_flags(high.view()))),
         .Func { args, filter, .. } => {
             let hs = false
@@ -606,6 +822,27 @@ pub fn ast_render(e: bd.parser.Expr) -> str {
             out
         }
         .Index { base, index } => "${ast_render(base.view())}[${ast_render(index.view())}]"
+        .Param { index, name } => {
+            if index is .Some(v) {
+                let s = "$"
+                s.push("${v}")
+                return s
+            }
+            if name is .Some(nm) {
+                let s = "$"
+                s.push(nm)
+                return s
+            }
+            "?".clone()
+        }
+        .Positional(n) => "#${n}"
+        .Default => "DEFAULT".clone()
+        .Columns(_) => "COLUMNS(...)".clone()
+        .Lambda { .. } => "lambda ...".clone()
+        .Slice { .. } => "[...]".clone()
+        .ListComprehension { .. } => "[... FOR ...]".clone()
+        .AnyAll { .. } => "ANY/ALL".clone()
+        .Collate { arg, collation } => "${ast_render(arg.view())} COLLATE ${collation}"
         .NamedArg { name, value } => "${name} := ${ast_render(value.view())}"
     }
 }
@@ -2016,6 +2253,13 @@ priv fn bind_expr_go(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog,
             }
             let rt0 = bd.functions.scalar_return_type_lit(nm, arg_types, arg_lits)?
             let rt = rt0
+            // NULL extract keys produce a NULL-typed NULL (DuckDB 2.0.1).
+            if (nm == "struct_extract" || nm == "union_extract") && expanded.len() == 2 {
+                match expanded.get_view(1) {
+                    .Some(ke) => if null_constant_expr(ke.clone()) { rt = .Null },
+                    .None => {}
+                }
+            }
             if nm == "coalesce" || nm == "ifnull" || nm == "greatest" || nm == "least" || nm == "if" {
                 let start: u64 = if nm == "if" { 1 } else { 0 }
                 let ut = bd.types.LogicalType.Null
@@ -2034,7 +2278,8 @@ priv fn bind_expr_go(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog,
                 ty: rt.clone()
             }
         }
-        .Window { name, args, star, partition_by, order_by, frame } => {
+        .Window { name, args, star, partition_by, order_by, frame, over_name } => {
+            if over_name is .Some(_) { fail bd.types.DbError.new(.NotImplemented, "named window references (WINDOW clause / OVER w) are not implemented yet") }
             let nm = lower_ascii(name)
             if clause == "WINDOW" {
                 fail bd.types.DbError.new(.Binder, "window function calls cannot be nested")
@@ -2345,6 +2590,15 @@ priv fn bind_expr_go(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog,
             }
         }
         .NamedArg { .. } => fail bd.types.DbError.new(.NotImplemented, "named arguments are not implemented yet"),
+        .Param { .. } => fail bd.types.DbError.new(.NotImplemented, "prepared statement parameters are not implemented yet"),
+        .Positional(_) => fail bd.types.DbError.new(.NotImplemented, "positional references (#n) are not implemented yet"),
+        .Default => fail bd.types.DbError.new(.Binder, "DEFAULT can only appear in INSERT VALUES or UPDATE SET"),
+        .Columns(_) => fail bd.types.DbError.new(.NotImplemented, "COLUMNS(*) is not implemented yet"),
+        .Lambda { .. } => fail bd.types.DbError.new(.NotImplemented, "lambda expressions are not implemented yet"),
+        .Slice { .. } => fail bd.types.DbError.new(.NotImplemented, "list slicing is not implemented yet"),
+        .ListComprehension { .. } => fail bd.types.DbError.new(.NotImplemented, "list comprehensions are not implemented yet"),
+        .AnyAll { .. } => fail bd.types.DbError.new(.NotImplemented, "ANY/ALL quantified comparisons are not implemented yet"),
+        .Collate { .. } => fail bd.types.DbError.new(.NotImplemented, "COLLATE is not implemented yet"),
     }
 }
 
