@@ -1,0 +1,437 @@
+/// W6-E window lane: cume_dist, percent_rank, rank_dense, nth_value, fill.
+/// Owned by the W6-E builder; edit only this file.
+namespace bd.functions
+
+/// True when `nm` is one of this lane's window-only names.
+pub fn w6e_window_known(nm: str) -> bool {
+    match nm {
+        "cume_dist" | "percent_rank" | "rank_dense" | "nth_value" | "fill" => true,
+        _ => false
+    }
+}
+
+/// Arity rule for a lane window name; None when `nm` is not this lane's name.
+pub fn w6e_window_arity_ok(nm: str, argc: u64) -> Option<bool> {
+    match nm {
+        "cume_dist" | "percent_rank" | "rank_dense" => .Some(argc == 0),
+        "nth_value" => .Some(argc == 2),
+        "fill" => .Some(argc == 1),
+        _ => .None
+    }
+}
+
+/// Result type for a lane window name over its bound arg types.
+pub fn w6e_window_return_type(nm: str, arg_types: Vec<bd.types.LogicalType>) -> Option<bd.types.LogicalType> {
+    match nm {
+        "cume_dist" | "percent_rank" => .Some(.Double),
+        "rank_dense" => .Some(.BigInt),
+        "nth_value" | "fill" => {
+            let t = arg_types.get_cloned(0) ?? .Null
+            .Some(t)
+        },
+        _ => .None
+    }
+}
+
+/// Row peers under ORDER BY: equal key tuples, with NULL equal to NULL.
+priv fn w6e_peer_eq(skv: [Vec<bd.types.Value>], a: u64, b: u64) -> bool {
+    for k in 0..skv.len() {
+        let x = skv[k][a].clone()
+        let y = skv[k][b].clone()
+        if x is .Null && y is .Null { continue }
+        if x is .Null || y is .Null { return false }
+        match bd.types.Value.compare(x, y) {
+            .Some(o) => if !(o is .Equal) { return false },
+            .None => return false
+        }
+    }
+    true
+}
+
+priv fn w6e_eval_rank(nm: str, plen: u64, skv: [Vec<bd.types.Value>]) -> Vec<bd.types.Value> {
+    let out: Vec<bd.types.Value> = Vec.with_capacity(plen)
+    for _ in 0..plen {
+        out.push(bd.types.Value.Null)
+    }
+    let dense: i64 = 0
+    let pos: u64 = 0
+    while pos < plen {
+        let end: u64 = pos
+        while end + 1 < plen && w6e_peer_eq(skv, end, end + 1) {
+            end += 1
+        }
+        dense += 1
+        for i in pos..=end {
+            if nm == "cume_dist" {
+                out[i] = bd.types.Value.Double((end + 1).to_f64() / plen.to_f64())
+            } else if nm == "percent_rank" {
+                let pr: f64 = if plen <= 1 { 0.0 } else { pos.to_f64() / (plen - 1).to_f64() }
+                out[i] = bd.types.Value.Double(pr)
+            } else {
+                out[i] = bd.types.Value.Int(dense)
+            }
+        }
+        pos = end + 1
+    }
+    out
+}
+
+/// nth_value(expr, n): frame-relative 1-based row, RESPECT NULLS, out of range -> NULL.
+priv fn w6e_eval_nth(
+    plen: u64,
+    fstart: [u64],
+    fend: [u64],
+    fempty: [bool],
+    arg_vals: [Vec<bd.types.Value>],
+) -> Vec<bd.types.Value> fails { bd.types.DbError } {
+    let out: Vec<bd.types.Value> = Vec.with_capacity(plen)
+    for _ in 0..plen {
+        out.push(bd.types.Value.Null)
+    }
+    if arg_vals.len() < 2 {
+        fail bd.types.DbError.new(.Internal, "nth_value requires two arguments")
+    }
+    for pos in 0..plen {
+        if fempty[pos] { continue }
+        let nv = arg_vals[1][pos].clone()
+        if nv is .Null { continue }
+        let n = nv.as_i64() ?? 0
+        if n <= 0 { continue }
+        let offset = (n - 1).to_u64()
+        let target = fstart[pos] + offset
+        if target <= fend[pos] {
+            out[pos] = arg_vals[0][target].clone()
+        }
+    }
+    out
+}
+
+priv fn w6e_is_fill_val_type(t: bd.types.LogicalType) -> bool {
+    match t {
+        .TinyInt | .SmallInt | .Integer | .BigInt | .HugeInt
+        | .UTinyInt | .USmallInt | .UInteger | .UBigInt | .UHugeInt
+        | .Float | .Double | .Decimal { .. }
+        | .Date | .Time | .TimeNs | .TimeTz
+        | .Timestamp | .TimestampS | .TimestampMs | .TimestampNs | .TimestampTz | .TimestampTzNs => true,
+        _ => false
+    }
+}
+
+/// True when a value can anchor a FILL gap (non-null and finite).
+priv fn w6e_fill_anchor(v: bd.types.Value) -> bool {
+    match v {
+        .Null => false,
+        .Double(x) => std.f64.is_finite(x),
+        _ => true
+    }
+}
+
+priv fn w6e_fill_slope(t: f64, t0: f64, t1: f64) -> f64 {
+    let den = t1 - t0
+    if den == 0.0 { return 0.0 }
+    let num = t - t0
+    if !std.f64.is_finite(den) {
+        let a0 = std.f64.abs(t0)
+        let a1 = std.f64.abs(t1)
+        let scale = if a0 > a1 { a0 } else { a1 }
+        let n2 = t / scale - t0 / scale
+        let d2 = t1 / scale - t0 / scale
+        if d2 == 0.0 { return 0.0 }
+        return n2 / d2
+    }
+    num / den
+}
+
+/// Raw-integer FILL result: fma interior clamped to the anchors, half-even
+/// offset extrapolation (DuckDB FillInterpolateFunc<T> integral path).
+priv fn w6e_fill_int(y0r: i64, y1r: i64, slope: f64) -> Option<i64> {
+    if slope < 0.0 || slope > 1.0 {
+        let lo = y0r
+        let hi = y1r
+        let d = slope
+        if lo > hi {
+            let tmp = lo
+            lo = hi
+            hi = tmp
+            d = 1.0 - d
+        }
+        let delta = hi.to_f64() - lo.to_f64()
+        let off_f = if d < 0.0 {
+            std.f64.round_ties_even(delta * (-d))
+        } else {
+            std.f64.round_ties_even(delta * d)
+        }
+        if !std.f64.is_finite(off_f) || off_f < 0.0 || off_f >= 9_223_372_036_854_775_808.0 {
+            return .None
+        }
+        let off = off_f.to_i64()
+        let res = if d < 0.0 {
+            try std.i64.checked_sub(lo, off)
+        } else {
+            try std.i64.checked_add(lo, off)
+        }
+        return match res {
+            .Ok(v) => .Some(v),
+            .Err(_) => .None
+        }
+    }
+    let y0d = y0r.to_f64()
+    let y1d = y1r.to_f64()
+    let yf = std.f64.fma(y1d - y0d, slope, y0d)
+    let lo = if y0d < y1d { y0d } else { y1d }
+    let hi = if y0d < y1d { y1d } else { y0d }
+    let r = if yf <= lo { lo } else if yf >= hi { hi } else { std.f64.trunc(yf) }
+    .Some(r.to_i64())
+}
+
+priv fn w6e_fill_value_int(x: f64, ty: bd.types.LogicalType) -> bd.types.Value {
+    match ty {
+        .Float | .Double => bd.types.Value.Double(x),
+        .HugeInt => bd.types.hugeint_from_i64(x.to_i64()),
+        .UHugeInt => bd.types.Value.UHugeInt(bd.types.U128.from_u64(x.to_u64())),
+        .UTinyInt | .USmallInt | .UInteger | .UBigInt => bd.types.Value.UInt(x.to_u64()),
+        .TinyInt | .SmallInt | .Integer | .BigInt | .Date | .Time | .TimeNs | .TimeTz
+        | .Timestamp | .TimestampS | .TimestampMs | .TimestampNs | .TimestampTz | .TimestampTzNs
+        => bd.types.Value.Int(x.to_i64()),
+        _ => bd.types.Value.Null
+    }
+}
+
+/// Value at a NULL row from anchors a (earlier position) and b.
+priv fn w6e_fill_from(
+    pos: u64,
+    a: u64,
+    b: u64,
+    skv: [Vec<bd.types.Value>],
+    vals: Vec<bd.types.Value>,
+    ty: bd.types.LogicalType,
+) -> bd.types.Value {
+    let tv = skv[0][pos].clone()
+    if tv is .Null { return bd.types.Value.Null }
+    let t = tv.as_f64() ?? 0.0
+    let t0 = skv[0][a].as_f64() ?? 0.0
+    let t1 = skv[0][b].as_f64() ?? 0.0
+    let slope = w6e_fill_slope(t, t0, t1)
+    if ty is .Float || ty is .Double {
+        let y0 = vals[a].as_f64() ?? 0.0
+        let y1 = vals[b].as_f64() ?? 0.0
+        return bd.types.Value.Double(y0 + (y1 - y0) * slope)
+    }
+    if ty.is_decimal() {
+        let width: u8 = 38
+        match ty.clone() {
+            .Decimal { width: w, scale: _ } => { width = w },
+            _ => {}
+        }
+        let scale = ty.decimal_scale()
+        if width <= 18 {
+            let y0r = match vals[a].clone() {
+                .Decimal(d) => bd.types.I128.to_i64(d.value) ?? 0,
+                _ => 0
+            }
+            let y1r = match vals[b].clone() {
+                .Decimal(d) => bd.types.I128.to_i64(d.value) ?? 0,
+                _ => 0
+            }
+            match w6e_fill_int(y0r, y1r, slope) {
+                .Some(v) => {
+                    let lim = bd.types.pow10_i64(width)
+                    if v >= lim || v <= -lim { return bd.types.Value.Null }
+                    return bd.types.Value.Decimal(bd.types.Decimal128 {
+                        value: bd.types.I128.from_i64(v),
+                        width: width,
+                        scale: scale
+                    })
+                },
+                .None => return bd.types.Value.Null
+            }
+        }
+        let y0d = match vals[a].clone() {
+            .Decimal(d) => bd.types.I128.to_f64(d.value),
+            _ => 0.0
+        }
+        let y1d = match vals[b].clone() {
+            .Decimal(d) => bd.types.I128.to_f64(d.value),
+            _ => 0.0
+        }
+        let yv = std.f64.trunc(y0d + (y1d - y0d) * slope).to_i64()
+        return bd.types.Value.Decimal(bd.types.Decimal128 {
+            value: bd.types.I128.from_i64(yv),
+            width: width,
+            scale: scale
+        })
+    }
+    if ty is .HugeInt {
+        let y0d = vals[a].as_f64() ?? 0.0
+        let y1d = vals[b].as_f64() ?? 0.0
+        let yv = std.f64.trunc(y0d + (y1d - y0d) * slope).to_i64()
+        return bd.types.hugeint_from_i64(yv)
+    }
+    if ty is .UHugeInt {
+        let y0d = vals[a].as_f64() ?? 0.0
+        let y1d = vals[b].as_f64() ?? 0.0
+        let yv = std.f64.trunc(y0d + (y1d - y0d) * slope)
+        return bd.types.Value.UHugeInt(bd.types.U128.from_u64(yv.to_u64()))
+    }
+    if ty.is_unsigned() {
+        let y0i = vals[a].as_i64()
+        let y1i = vals[b].as_i64()
+        if y0i is .Some(v0) && y1i is .Some(v1) {
+            match w6e_fill_int(v0, v1, slope) {
+                .Some(v) => return bd.types.Value.UInt(v.to_u64()),
+                .None => return bd.types.Value.Null
+            }
+        }
+        let y0d = vals[a].as_f64() ?? 0.0
+        let y1d = vals[b].as_f64() ?? 0.0
+        return w6e_fill_value_int(std.f64.trunc(y0d + (y1d - y0d) * slope), ty)
+    }
+    let y0r = vals[a].as_i64() ?? 0
+    let y1r = vals[b].as_i64() ?? 0
+    match w6e_fill_int(y0r, y1r, slope) {
+        .Some(v) => match ty {
+            .TinyInt | .SmallInt | .Integer | .BigInt | .Date | .Time | .TimeNs | .TimeTz
+            | .Timestamp | .TimestampS | .TimestampMs | .TimestampNs | .TimestampTz | .TimestampTzNs
+            => bd.types.Value.Int(v),
+            _ => bd.types.Value.Null
+        },
+        .None => bd.types.Value.Null
+    }
+}
+
+/// fill(expr) OVER (ORDER BY key): linear interpolation/extrapolation over the
+/// single numeric/temporal order key; frames are ignored (whole partition).
+priv fn w6e_eval_fill(
+    plen: u64,
+    skv: [Vec<bd.types.Value>],
+    arg_vals: [Vec<bd.types.Value>],
+    arg_types: Vec<bd.types.LogicalType>,
+) -> Vec<bd.types.Value> fails { bd.types.DbError } {
+    if skv.len() != 1 {
+        fail bd.types.DbError.new(.Binder, "FILL functions must have only one ORDER BY expression")
+    }
+    if arg_vals.len() < 1 {
+        fail bd.types.DbError.new(.Internal, "fill requires one argument")
+    }
+    let ty = arg_types.get_cloned(0) ?? .Null
+    if !w6e_is_fill_val_type(ty.clone()) {
+        fail bd.types.DbError.new(.Binder, "FILL argument must support subtraction")
+    }
+    for k in 0..skv[0].len() {
+        let kv = skv[0][k].clone()
+        if kv is .Null { continue }
+        if kv.as_f64() is .None {
+            fail bd.types.DbError.new(.Binder, "FILL ordering must support subtraction")
+        }
+    }
+    let vals = arg_vals[0].clone()
+    let out: Vec<bd.types.Value> = Vec.with_capacity(plen)
+    for p in 0..plen {
+        out.push(vals[p].clone())
+    }
+    // Sorted NULL order keys sit at one end, so non-null-key rows are one
+    // contiguous range; NULL-key rows are never anchors and are never filled.
+    let vbeg: u64 = 0
+    let found = false
+    for p in 0..plen {
+        if !(skv[0][p] is .Null) {
+            vbeg = p
+            found = true
+            break
+        }
+    }
+    if !found { return out }
+    let vend: u64 = plen
+    let q2: u64 = plen
+    while q2 > 0 {
+        q2 -= 1
+        if !(skv[0][q2] is .Null) {
+            vend = q2 + 1
+            break
+        }
+    }
+    let prev: Vec<i64> = Vec.with_capacity(plen)
+    let next: Vec<i64> = Vec.with_capacity(plen)
+    for _ in 0..plen {
+        prev.push(-1)
+        next.push(-1)
+    }
+    let last: i64 = -1
+    for p in vbeg..vend {
+        prev[p] = last
+        if w6e_fill_anchor(vals[p].clone()) { last = p.to_i64() }
+    }
+    last = -1
+    let q: u64 = vend
+    while q > vbeg {
+        q -= 1
+        next[q] = last
+        if w6e_fill_anchor(vals[q].clone()) { last = q.to_i64() }
+    }
+    let first: i64 = -1
+    let second: i64 = -1
+    let lastv: i64 = -1
+    let secondlast: i64 = -1
+    for p in vbeg..vend {
+        if !w6e_fill_anchor(vals[p].clone()) { continue }
+        if first < 0 {
+            first = p.to_i64()
+        } else if second < 0 {
+            second = p.to_i64()
+        }
+        if lastv >= 0 { secondlast = lastv }
+        lastv = p.to_i64()
+    }
+    for pos in vbeg..vend {
+        if !(vals[pos] is .Null) { continue }
+        let l = prev[pos]
+        let r = next[pos]
+        let a: i64 = -1
+        let b: i64 = -1
+        if l >= 0 && r >= 0 {
+            a = l
+            b = r
+        } else if l < 0 && r >= 0 {
+            if first >= 0 && second >= 0 {
+                a = first
+                b = second
+            } else if first >= 0 {
+                a = first
+                b = first
+            }
+        } else if l >= 0 && r < 0 {
+            if secondlast >= 0 && lastv >= 0 {
+                a = secondlast
+                b = lastv
+            } else if lastv >= 0 {
+                a = lastv
+                b = lastv
+            }
+        }
+        if a >= 0 && b >= 0 {
+            out[pos] = w6e_fill_from(pos, a.to_u64(), b.to_u64(), skv, vals.clone(), ty.clone())
+        } else {
+            out[pos] = bd.types.Value.Null
+        }
+    }
+    out
+}
+
+/// Evaluate one window partition in sorted order; None when unclaimed.
+pub fn w6e_window_eval(
+    nm: str,
+    plen: u64,
+    skv: [Vec<bd.types.Value>],
+    fstart: [u64],
+    fend: [u64],
+    fempty: [bool],
+    arg_vals: [Vec<bd.types.Value>],
+    arg_types: Vec<bd.types.LogicalType>,
+) -> Option<Vec<bd.types.Value>> fails { bd.types.DbError } {
+    match nm {
+        "cume_dist" | "percent_rank" | "rank_dense" => .Some(w6e_eval_rank(nm, plen, skv)),
+        "nth_value" => .Some(w6e_eval_nth(plen, fstart, fend, fempty, arg_vals)?),
+        "fill" => .Some(w6e_eval_fill(plen, skv, arg_vals, arg_types)?),
+        _ => .None
+    }
+}

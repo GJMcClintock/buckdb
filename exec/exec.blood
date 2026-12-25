@@ -1036,6 +1036,16 @@ priv fn eval(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Expr, co
                     let a = eval(cat, outer, left.view(), cols, row)?
                     let b = eval(cat, outer, right.view(), cols, row)?
                     if a is .Null || b is .Null { return .Null }
+                    let lty = left.view().ty.clone()
+                    let rty = right.view().ty.clone()
+                    let is_list = res_ty is .List(_) || res_ty is .Array(_, _)
+                        || lty is .List(_) || lty is .Array(_, _)
+                        || rty is .List(_) || rty is .Array(_, _)
+                    if is_list {
+                        let vals: Vec<bd.types.Value> = [a, b]
+                        let tys: Vec<bd.types.LogicalType> = [lty, rty]
+                        return bd.functions.eval_scalar_typed_rt("list_concat".clone(), vals, tys, res_ty)?
+                    }
                     let out = value_text(a)
                     out.push(value_text(b))
                     .Text(out)
@@ -1161,6 +1171,9 @@ priv fn eval(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Expr, co
                     return .Text(cat.timezone.clone())
                 }
                 fail bd.types.DbError.new(.Catalog, "Setting with name \"$sname\" does not exist")
+            }
+            if bd.functions.w9a_should_dispatch(name.clone(), arg_tys.clone()) {
+                return bd.functions.w9a_eval_typed_rt(name, vals, arg_tys, res_ty)?
             }
             bd.functions.eval_scalar_typed_rt(name, vals, arg_tys, res_ty)?
         }
@@ -1989,10 +2002,30 @@ priv fn new_agg_states(aggs: Vec<bd.plan.AggCall>) -> (Vec<bd.functions.AggState
     (states, seen)
 }
 
+priv fn sort_rows_by_keys(cat: bd.types.Catalog, outer: [bd.types.Value], keys: Vec<bd.plan.OrderKey>, cols: [bd.types.Column], nrows: u64) -> Vec<u64> needs { std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let order: Vec<u64> = Vec.with_capacity(nrows)
+    for r in 0..nrows { order.push(r) }
+    if keys.len() == 0 { return order }
+    let kv: Vec<Vec<bd.types.Value>> = Vec.with_capacity(keys.len())
+    for k in 0..keys.len() {
+        let col: Vec<bd.types.Value> = Vec.with_capacity(nrows)
+        for r in 0..nrows {
+            let v = eval(cat, outer, keys[k].expr.clone(), cols, r)?
+            col.push(v)
+        }
+        kv.push(move col)
+    }
+    let kv_ref: [Vec<bd.types.Value>] = kv.view_of()
+    let keys_ref: [bd.plan.OrderKey] = keys.view_of()
+    order.sort_by { a, b => cmp_order_row(kv_ref, keys_ref, a, b) }
+    order
+}
+
 /// Feed one batch of rows into aggregate groups/states.
 priv fn agg_feed(cat: bd.types.Catalog, outer: [bd.types.Value], groups: Vec<bd.plan.Expr>, aggs: Vec<bd.plan.AggCall>, icols_ref: [bd.types.Column], inrows: u64, mut gmap: Map<str, u64>, mut group_vals: Vec<Vec<bd.types.Value>>, mut states: Vec<Vec<bd.functions.AggState>>, mut seen: Vec<Vec<Set<str>>>) -> () needs { std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
     let gcount = groups.len()
     let acount = aggs.len()
+    let row_group: Vec<u64> = Vec.with_capacity(inrows)
     for r in 0..inrows {
         let g: u64 = 0
         if gcount > 0 {
@@ -2017,8 +2050,20 @@ priv fn agg_feed(cat: bd.types.Catalog, outer: [bd.types.Value], groups: Vec<bd.
                 }
             }
         }
-        for a in 0..acount {
-            let ac = aggs[a]
+        row_group.push(g)
+    }
+    for a in 0..acount {
+        let ac = aggs[a]
+        let order: Vec<u64> = if ac.order_by.len() > 0 {
+            sort_rows_by_keys(cat, outer, ac.order_by.clone(), icols_ref, inrows)?
+        } else {
+            let o: Vec<u64> = Vec.with_capacity(inrows)
+            for r in 0..inrows { o.push(r) }
+            o
+        }
+        for oi in 0..order.len() {
+            let r = order[oi]
+            let g = row_group[r]
             let pass = true
             match ac.filter {
                 .Some(fe) => {
@@ -2082,7 +2127,7 @@ priv fn agg_result(schema: bd.types.Schema, groups: Vec<bd.plan.Expr>, aggs: Vec
 /// Leaf Parquet scan behind a simple Filter/Project chain: (path, cols, width).
 priv fn chain_scan(rel: bd.plan.Rel) -> Option<(str, Option<Vec<u64>>, u64)> {
     match rel.node {
-        .ScanFile { path, format, cols } => {
+        .ScanFile { path, format, cols, .. } => {
             if format is .Parquet {
                 .Some((path.clone(), cols.clone(), rel.schema.len()))
             } else {
@@ -2191,6 +2236,10 @@ priv fn run_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box
     let p_rgs: u64 = 0
     let p_rows: u64 = 0
     let p_sel: u64 = 0
+    let has_order = false
+    for a in 0..aggs.len() {
+        if aggs[a].order_by.len() > 0 { has_order = true }
+    }
     let out = new_cols(schema)
     let gmap: Map<str, u64> = Map.new()
     let group_vals: Vec<Vec<bd.types.Value>> = Vec.new()
@@ -2240,7 +2289,7 @@ priv fn run_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box
                         .None => {}
                     }
                 }
-                let usable = ok && post_ok
+                let usable = ok && post_ok && !has_order
                 if usable {
                     for k in 0..ncols {
                         if pred_want[k] && !want[k] { usable = false }
@@ -2298,20 +2347,43 @@ priv fn run_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box
                 }
             }
             if !did_fast {
+                // shortcut: ordered aggregates buffer every row across row groups in memory, so
+                // ORDER BY inside an aggregate sorts globally; upgrade to a streaming k-way merge
+                // if ordered aggregates over huge Parquet files matter.
+                let acc: Vec<bd.types.Column> = Vec.new()
+                let acc_rows: u64 = 0
                 for rg in 0..nrg {
                     let t0 = if prof { std.sys.Clock.now() } else { 0u64 }
                     let (icols, inrows) = run_chain_rg(cat, outer, input.view(), src, rg, want_ref)?
                     let t1 = if prof { std.sys.Clock.now() } else { 0u64 }
                     p_pred += t1 - t0
                     if inrows > 0 {
-                        let icols_ref: [bd.types.Column] = icols.view_of()
-                        agg_feed(cat, outer, groups.clone(), aggs.clone(), icols_ref, inrows, mut gmap, mut group_vals, mut states, mut seen)?
+                        if has_order {
+                            if acc.len() == 0 {
+                                for k in 0..icols.len() {
+                                    acc.push(bd.types.Column.new(icols[k].ty()))
+                                }
+                            }
+                            for k in 0..icols.len() {
+                                for r in 0..inrows {
+                                    push_typed(mut acc[k], icols[k].get(r))?
+                                }
+                            }
+                            acc_rows += inrows
+                        } else {
+                            let icols_ref: [bd.types.Column] = icols.view_of()
+                            agg_feed(cat, outer, groups.clone(), aggs.clone(), icols_ref, inrows, mut gmap, mut group_vals, mut states, mut seen)?
+                        }
                     }
                     let t2 = if prof { std.sys.Clock.now() } else { 0u64 }
                     p_agg += t2 - t1
                     p_rgs += 1
                     p_rows += inrows
                     p_sel += inrows
+                }
+                if has_order && acc_rows > 0 {
+                    let acc_ref: [bd.types.Column] = acc.view_of()
+                    agg_feed(cat, outer, groups.clone(), aggs.clone(), acc_ref, acc_rows, mut gmap, mut group_vals, mut states, mut seen)?
                 }
                 if prof {
                     prof_write("PROFILE aggregate serial rgs=${p_rgs} rows=${p_rows} scan_filter_ns=${p_pred} agg_ns=${p_agg}\n")
@@ -2883,7 +2955,11 @@ priv fn win_bound_offset(cat: bd.types.Catalog, outer: [bd.types.Value], b: bd.p
 priv fn win_offset_i64(v: bd.types.Value) -> i64 fails { bd.types.DbError } {
     match v.as_i64() {
         .Some(x) => x,
-        .None => fail bd.types.DbError.new(.InvalidInput, "window frame offset must be a constant integer")
+        .None => match v {
+            // DuckDB truncates non-integral frame offsets (1.5 PRECEDING == 1).
+            .Double(x) => x.to_i64(),
+            _ => fail bd.types.DbError.new(.InvalidInput, "window frame offset must be a constant integer")
+        }
     }
 }
 
@@ -2930,13 +3006,27 @@ priv fn win_range_peer_eq(skv: [Vec<bd.types.Value>], a: u64, b: u64, utc_only: 
     win_peer_eq(skv, a, b)
 }
 
+priv fn win_sat_add(a: i64, b: i64) -> i64 {
+    match try std.i64.checked_add(a, b) {
+        .Ok(v) => v,
+        .Err(_) => if b < 0 { std.i64.MIN } else { std.i64.MAX }
+    }
+}
+
+priv fn win_sat_sub(a: i64, b: i64) -> i64 {
+    match try std.i64.checked_sub(a, b) {
+        .Ok(v) => v,
+        .Err(_) => if b < 0 { std.i64.MAX } else { std.i64.MIN }
+    }
+}
+
 priv fn win_rows_bound(kind: bd.plan.FrameBoundKind, off: i64, pos: i64, plen: i64, is_start: bool) -> i64 {
     match kind {
         .UnboundedPreceding => if is_start { 0 } else { -1 },
         .UnboundedFollowing => if is_start { plen } else { plen - 1 },
         .CurrentRow => pos,
-        .Preceding => pos - off,
-        .Following => pos + off
+        .Preceding => win_sat_sub(pos, off),
+        .Following => win_sat_add(pos, off)
     }
 }
 
@@ -3169,8 +3259,68 @@ priv fn win_range_bound(kind: bd.plan.FrameBoundKind, off: bd.types.Value, key_t
     }
 }
 
-priv fn win_compute_frames(cat: bd.types.Catalog, outer: [bd.types.Value], f: bd.plan.WindowCall, skv: [Vec<bd.types.Value>], plen: u64) -> (Vec<u64>, Vec<u64>, Vec<bool>) needs { std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+struct WinFrames {
+    start: Vec<u64>
+    end: Vec<u64>
+    empty: Vec<bool>
+    excl: u8
+    peer_s: Vec<u64>
+    peer_e: Vec<u64>
+}
+
+priv fn win_groups_bound(kind: bd.plan.FrameBoundKind, off: i64, grp_start: [u64], grp_end: [u64], grp_of: [u64], pos: u64, plen: u64, is_start: bool) -> i64 {
+    let ng = grp_start.len()
+    let g = grp_of[pos]
+    match kind {
+        .UnboundedPreceding => if is_start { 0 } else { -1 },
+        .UnboundedFollowing => if is_start { plen.to_i64() } else { plen.to_i64() - 1 },
+        .CurrentRow => if is_start { grp_start[g].to_i64() } else { grp_end[g].to_i64() },
+        .Preceding => {
+            let t = win_sat_sub(g.to_i64(), off)
+            if t < 0 {
+                if is_start { 0 } else { -1 }
+            } else {
+                let tu = t.to_u64()
+                if is_start { grp_start[tu].to_i64() } else { grp_end[tu].to_i64() }
+            }
+        }
+        .Following => {
+            let t = win_sat_add(g.to_i64(), off)
+            if t >= ng.to_i64() {
+                if is_start { plen.to_i64() } else { plen.to_i64() - 1 }
+            } else {
+                let tu = t.to_u64()
+                if is_start { grp_start[tu].to_i64() } else { grp_end[tu].to_i64() }
+            }
+        }
+    }
+}
+
+priv fn win_excluded(pos: u64, j: u64, excl: u8, peer_s: [u64], peer_e: [u64]) -> bool {
+    if excl == 0 { return false }
+    if excl == 1 { return j == pos }
+    let ps = peer_s[pos]
+    let pe = peer_e[pos]
+    if excl == 2 { return j >= ps && j <= pe }
+    if j == pos { return false }
+    j >= ps && j <= pe
+}
+
+priv fn win_frame_positions(s: u64, e: u64, pos: u64, excl: u8, peer_s: [u64], peer_e: [u64], argkv: [Vec<bd.types.Value>], argkeys: [bd.plan.OrderKey]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    if s > e { return out }
+    for j in s..=e {
+        if !win_excluded(pos, j, excl, peer_s, peer_e) { out.push(j) }
+    }
+    if argkeys.len() > 0 {
+        out.sort_by { a, b => cmp_order_row(argkv, argkeys, a, b) }
+    }
+    out
+}
+
+priv fn win_compute_frames(cat: bd.types.Catalog, outer: [bd.types.Value], f: bd.plan.WindowCall, skv: [Vec<bd.types.Value>], plen: u64) -> WinFrames needs { std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
     let mode: bd.plan.FrameMode = .Range
+    let excl_code: u8 = 0
     let sb_kind: bd.plan.FrameBoundKind = .UnboundedPreceding
     let sb_off: bd.types.Value = bd.types.Value.Int(0)
     let eb_kind: bd.plan.FrameBoundKind = .CurrentRow
@@ -3179,6 +3329,12 @@ priv fn win_compute_frames(cat: bd.types.Catalog, outer: [bd.types.Value], f: bd
     match f.frame.clone() {
         .Some(fr) => {
             mode = fr.mode
+            excl_code = match fr.exclude {
+                .NoOthers => 0,
+                .CurrentRow => 1,
+                .Group => 2,
+                .Ties => 3
+            }
             let sb = fr.start.clone()
             let eb = fr.end.clone()
             match sb.kind {
@@ -3228,36 +3384,59 @@ priv fn win_compute_frames(cat: bd.types.Catalog, outer: [bd.types.Value], f: bd
     let peer_s: Vec<u64> = Vec.with_capacity(plen)
     let peer_e: Vec<u64> = Vec.with_capacity(plen)
     let key_ty: bd.types.LogicalType = if nkeys > 0 { f.order_by[0].expr.ty } else { .Null }
-    if mode is .Range {
-        // DuckDB: TIMETZ offset frames compare UTC instants; pure peer frames use the full value.
-        let range_off = sb_kind is .Preceding || sb_kind is .Following || eb_kind is .Preceding || eb_kind is .Following
-        let utc_peers = range_off && key_ty is .TimeTz
-        for pos in 0..plen {
-            let a = pos
-            while a > 0 && win_range_peer_eq(skv, a - 1, pos, utc_peers) { a -= 1 }
-            let b = pos
-            while b + 1 < plen && win_range_peer_eq(skv, b + 1, pos, utc_peers) { b += 1 }
-            peer_s.push(a)
-            peer_e.push(b)
-        }
-    } else {
-        for pos in 0..plen {
-            peer_s.push(pos)
-            peer_e.push(pos)
+    // DuckDB: TIMETZ offset frames compare UTC instants; pure peer frames use the full value.
+    let range_off = sb_kind is .Preceding || sb_kind is .Following || eb_kind is .Preceding || eb_kind is .Following
+    let utc_peers = mode is .Range && range_off && key_ty is .TimeTz
+    for pos in 0..plen {
+        let a = pos
+        while a > 0 && win_range_peer_eq(skv, a - 1, pos, utc_peers) { a -= 1 }
+        let b = pos
+        while b + 1 < plen && win_range_peer_eq(skv, b + 1, pos, utc_peers) { b += 1 }
+        peer_s.push(a)
+        peer_e.push(b)
+    }
+    let grp_start: Vec<u64> = Vec.new()
+    let grp_end: Vec<u64> = Vec.new()
+    let grp_of: Vec<u64> = Vec.with_capacity(plen)
+    if mode is .Groups {
+        let gp: u64 = 0
+        while gp < plen {
+            let g = grp_start.len()
+            let ge = peer_e[gp]
+            grp_start.push(gp)
+            grp_end.push(ge)
+            for j in gp..=ge { grp_of.push(g) }
+            gp = ge + 1
         }
     }
+    let grp_start_ref: [u64] = grp_start.view_of()
+    let grp_end_ref: [u64] = grp_end.view_of()
+    let grp_of_ref: [u64] = grp_of.view_of()
     let peer_s_ref: [u64] = peer_s.view_of()
     let peer_e_ref: [u64] = peer_e.view_of()
     let desc = nkeys > 0 && f.order_by[0].desc
     let plen_i = plen.to_i64()
-    let sb_off_i: i64 = if mode is .Rows { win_offset_i64(sb_off.clone())? } else { 0 }
-    let eb_off_i: i64 = if mode is .Rows { win_offset_i64(eb_off.clone())? } else { 0 }
+    let sb_off_i: i64 = if mode is .Rows || mode is .Groups { win_offset_i64(sb_off.clone())? } else { 0 }
+    let eb_off_i: i64 = if mode is .Rows || mode is .Groups { win_offset_i64(eb_off.clone())? } else { 0 }
+    if mode is .Groups {
+        if (sb_kind is .Preceding || sb_kind is .Following) && sb_off_i < 0 {
+            let what = if sb_kind is .Preceding { "PRECEDING" } else { "FOLLOWING" }
+            fail bd.types.DbError.new(.OutOfRange, "Invalid GROUPS ${what} value")
+        }
+        if (eb_kind is .Preceding || eb_kind is .Following) && eb_off_i < 0 {
+            let what = if eb_kind is .Preceding { "PRECEDING" } else { "FOLLOWING" }
+            fail bd.types.DbError.new(.OutOfRange, "Invalid GROUPS ${what} value")
+        }
+    }
     for pos in 0..plen {
         let start_i: i64 = 0
         let end_i: i64 = -1
         if mode is .Rows {
             start_i = win_rows_bound(sb_kind, sb_off_i, pos.to_i64(), plen_i, true)
             end_i = win_rows_bound(eb_kind, eb_off_i, pos.to_i64(), plen_i, false)
+        } else if mode is .Groups {
+            start_i = win_groups_bound(sb_kind, sb_off_i, grp_start_ref, grp_end_ref, grp_of_ref, pos, plen, true)
+            end_i = win_groups_bound(eb_kind, eb_off_i, grp_start_ref, grp_end_ref, grp_of_ref, pos, plen, false)
         } else {
             start_i = win_range_bound(sb_kind, sb_off.clone(), key_ty, skv, peer_s_ref, peer_e_ref, pos, plen, desc, true)?
             end_i = win_range_bound(eb_kind, eb_off.clone(), key_ty, skv, peer_s_ref, peer_e_ref, pos, plen, desc, false)?
@@ -3276,7 +3455,7 @@ priv fn win_compute_frames(cat: bd.types.Catalog, outer: [bd.types.Value], f: bd
             fempty.push(true)
         }
     }
-    (fstart, fend, fempty)
+    WinFrames { start: fstart, end: fend, empty: fempty, excl: excl_code, peer_s: peer_s, peer_e: peer_e }
 }
 
 priv fn win_agg_kind(nm: str, star: bool) -> bd.functions.AggKind {
@@ -3300,7 +3479,11 @@ priv fn win_agg_kind(nm: str, star: bool) -> bd.functions.AggKind {
         "quantile_cont" => .QuantileCont,
         "quantile_disc" => .QuantileDisc,
         "string_agg" | "group_concat" | "listagg" => .StringAgg,
-        _ => .First
+        "list" | "array_agg" => .List,
+        _ => match bd.functions.w6_agg_kind_for(nm.clone()) {
+            .Some(k) => k,
+            .None => .First
+        }
     }
 }
 
@@ -3382,6 +3565,19 @@ priv fn compute_window_col(cat: bd.types.Catalog, cols: [bd.types.Column], inrow
             skv.push(move col)
         }
         let skv_ref: [Vec<bd.types.Value>] = skv.view_of()
+        let narg = f.arg_order_by.len()
+        let argkv: Vec<Vec<bd.types.Value>> = Vec.with_capacity(narg)
+        for k in 0..narg {
+            let col: Vec<bd.types.Value> = Vec.with_capacity(plen)
+            for pos in 0..plen {
+                let trow = srow[pos]
+                let v = eval(cat, outer, f.arg_order_by[k].expr.clone(), cols, trow)?
+                col.push(v)
+            }
+            argkv.push(move col)
+        }
+        let argkv_ref: [Vec<bd.types.Value>] = argkv.view_of()
+        let argkeys_ref: [bd.plan.OrderKey] = f.arg_order_by.view_of()
         if nm == "row_number" {
             for pos in 0..plen {
                 let row = srow[pos]
@@ -3421,6 +3617,7 @@ priv fn compute_window_col(cat: bd.types.Catalog, cols: [bd.types.Column], inrow
                 }
             }
         } else if nm == "lag" || nm == "lead" {
+            let ignore_nulls = f.null_treatment is .Some(true)
             for pos in 0..plen {
                 let row = srow[pos]
                 let off_i: i64 = 1
@@ -3441,42 +3638,150 @@ priv fn compute_window_col(cat: bd.types.Catalog, cols: [bd.types.Column], inrow
                     } else {
                         bd.types.Value.Null
                     }
-                    let p_i = pos.to_i64()
-                    let t: i64 = if nm == "lag" { p_i - off_i } else { p_i + off_i }
-                    if t >= 0 && t < plen.to_i64() {
-                        let trow = srow[t.to_u64()]
-                        let v = eval(cat, outer, f.args[0].clone(), cols, trow)?
-                        res[row] = v
+                    if ignore_nulls {
+                        if off_i == 0 {
+                            res[row] = eval(cat, outer, f.args[0].clone(), cols, row)?
+                        } else {
+                            let dir: i64 = if nm == "lag" { -1 } else { 1 }
+                            let step: i64 = if off_i < 0 { -dir } else { dir }
+                            let need: i64 = if off_i < 0 {
+                                match try std.i64.checked_neg(off_i) {
+                                    .Ok(v) => v,
+                                    .Err(_) => std.i64.MAX
+                                }
+                            } else { off_i }
+                            let idx: i64 = pos.to_i64() + step
+                            let outv: bd.types.Value = defv.clone()
+                            while idx >= 0 && idx < plen.to_i64() {
+                                let trow = srow[idx.to_u64()]
+                                let v = eval(cat, outer, f.args[0].clone(), cols, trow)?
+                                if !(v is .Null) {
+                                    need -= 1
+                                    if need == 0 {
+                                        outv = v
+                                        break
+                                    }
+                                }
+                                idx += step
+                            }
+                            res[row] = outv
+                        }
                     } else {
-                        res[row] = defv
+                        let p_i = pos.to_i64()
+                        let t: i64 = if nm == "lag" { win_sat_sub(p_i, off_i) } else { win_sat_add(p_i, off_i) }
+                        if t >= 0 && t < plen.to_i64() {
+                            let trow = srow[t.to_u64()]
+                            let v = eval(cat, outer, f.args[0].clone(), cols, trow)?
+                            res[row] = v
+                        } else {
+                            res[row] = defv
+                        }
                     }
                 }
             }
         } else {
             let fr = win_compute_frames(cat, outer, f.clone(), skv_ref, plen)?
-            let fstart = fr.0
-            let fend = fr.1
-            let fempty = fr.2
-            if nm == "first_value" {
-                for pos in 0..plen {
-                    let row = srow[pos]
-                    if fempty[pos] {
-                        res[row] = bd.types.Value.Null
-                    } else {
-                        let trow = srow[fstart[pos]]
-                        let v = eval(cat, outer, f.args[0].clone(), cols, trow)?
-                        res[row] = v
+            let fstart: Vec<u64> = fr.start.clone()
+            let fend: Vec<u64> = fr.end.clone()
+            let fempty: Vec<bool> = fr.empty.clone()
+            let excl: u8 = fr.excl
+            let peer_s: Vec<u64> = fr.peer_s.clone()
+            let peer_e: Vec<u64> = fr.peer_e.clone()
+            let fstart_ref: [u64] = fstart.view_of()
+            let fend_ref: [u64] = fend.view_of()
+            let fempty_ref: [bool] = fempty.view_of()
+            let peer_s_ref: [u64] = peer_s.view_of()
+            let peer_e_ref: [u64] = peer_e.view_of()
+            if bd.functions.w6_window_known(nm.clone()) {
+                let arg_vals: Vec<Vec<bd.types.Value>> = Vec.with_capacity(f.args.len())
+                let arg_types: Vec<bd.types.LogicalType> = Vec.with_capacity(f.args.len())
+                for ai in 0..f.args.len() {
+                    let acol: Vec<bd.types.Value> = Vec.with_capacity(plen)
+                    for pos in 0..plen {
+                        let trow = srow[pos]
+                        let av = eval(cat, outer, f.args[ai].clone(), cols, trow)?
+                        acol.push(av)
                     }
+                    arg_types.push(f.args[ai].ty.clone())
+                    arg_vals.push(move acol)
                 }
-            } else if nm == "last_value" {
+                if nm == "nth_value" && (excl != 0 || f.null_treatment is .Some(true) || narg > 0) {
+                    let ignore_nulls = f.null_treatment is .Some(true)
+                    for pos in 0..plen {
+                        let row = srow[pos]
+                        if fempty[pos] {
+                            res[row] = bd.types.Value.Null
+                            continue
+                        }
+                        let nv = arg_vals[1][pos].clone()
+                        if nv is .Null {
+                            res[row] = bd.types.Value.Null
+                            continue
+                        }
+                        let n = nv.as_i64() ?? 0
+                        if n <= 0 {
+                            res[row] = bd.types.Value.Null
+                            continue
+                        }
+                        let positions = win_frame_positions(fstart[pos], fend[pos], pos, excl, peer_s_ref, peer_e_ref, argkv_ref, argkeys_ref)
+                        let k: i64 = 0
+                        let outv: bd.types.Value = .Null
+                        for pi in 0..positions.len() {
+                            let j = positions[pi]
+                            let v = arg_vals[0][j].clone()
+                            if ignore_nulls && v is .Null { continue }
+                            k += 1
+                            if k == n {
+                                outv = v
+                                break
+                            }
+                        }
+                        res[row] = outv
+                    }
+                    continue
+                }
+                let agg_vals_ref: [Vec<bd.types.Value>] = arg_vals.view_of()
+                match bd.functions.w6_window_eval(nm.clone(), plen, skv_ref, fstart_ref, fend_ref, fempty_ref, agg_vals_ref, arg_types)? {
+                    .Some(vals) => {
+                        let vals_ref: [bd.types.Value] = vals.view_of()
+                        for pos in 0..plen {
+                            res[srow[pos]] = vals_ref[pos].clone()
+                        }
+                        continue
+                    }
+                    .None => fail bd.types.DbError.new(.Internal, "W6 window function ${nm} has no evaluator")
+                }
+            }
+            if nm == "first_value" || nm == "first" || nm == "last_value" || nm == "last" {
+                let is_first = nm == "first_value" || nm == "first"
+                let ignore_nulls = f.null_treatment is .Some(true)
                 for pos in 0..plen {
                     let row = srow[pos]
                     if fempty[pos] {
                         res[row] = bd.types.Value.Null
                     } else {
-                        let trow = srow[fend[pos]]
-                        let v = eval(cat, outer, f.args[0].clone(), cols, trow)?
-                        res[row] = v
+                        let positions = win_frame_positions(fstart[pos], fend[pos], pos, excl, peer_s_ref, peer_e_ref, argkv_ref, argkeys_ref)
+                        let outv: bd.types.Value = .Null
+                        if is_first {
+                            for pi in 0..positions.len() {
+                                let j = positions[pi]
+                                let v = eval(cat, outer, f.args[0].clone(), cols, srow[j])?
+                                if ignore_nulls && v is .Null { continue }
+                                outv = v
+                                break
+                            }
+                        } else {
+                            let pi = positions.len()
+                            while pi > 0 {
+                                pi -= 1
+                                let j = positions[pi]
+                                let v = eval(cat, outer, f.args[0].clone(), cols, srow[j])?
+                                if ignore_nulls && v is .Null { continue }
+                                outv = v
+                                break
+                            }
+                        }
+                        res[row] = outv
                     }
                 }
             } else {
@@ -3486,9 +3791,9 @@ priv fn compute_window_col(cat: bd.types.Catalog, cols: [bd.types.Column], inrow
                     let st = bd.functions.AggState.new(kind, arg_ty)
                     let row = srow[pos]
                     if !fempty[pos] {
-                        let s = fstart[pos]
-                        let e = fend[pos]
-                        for j in s..=e {
+                        let positions = win_frame_positions(fstart[pos], fend[pos], pos, excl, peer_s_ref, peer_e_ref, argkv_ref, argkeys_ref)
+                        for pi in 0..positions.len() {
+                            let j = positions[pi]
                             let trow = srow[j]
                             let v: bd.types.Value = if f.args.len() > 0 {
                                 eval(cat, outer, f.args[0].clone(), cols, trow)?
@@ -3880,11 +4185,11 @@ priv fn run_rel_m(cat: bd.types.Catalog, rel: bd.plan.Rel, outer: [bd.types.Valu
             let n = cat.tables[idx].batch.len()
             (out, n)
         }
-        .ScanFile { path, format, cols } => {
+        .ScanFile { path, format, cols, read_opts } => {
             let nm = path.clone()
             match format {
                 .Csv => {
-                    let tbl = bd.storage.read_csv(nm)?
+                    let tbl = bd.storage.read_csv_options(nm, read_opts.clone())?
                     let n = tbl.row_count()
                     (tbl.into_columns(), n)
                 }
@@ -4432,12 +4737,12 @@ pub fn execute(mut catalog: bd.types.Catalog, stmt: bd.plan.Statement) -> bd.typ
             catalog.add_enum(bd.types.EnumType.new(nm, labels))
             .Done
         }
-        .Copy { query, path, format, header } => {
+        .Copy { query, path, format, header, write_opts } => {
             let sc = query.schema.clone()
             let (cols, _n) = run_rel(catalog, query)?
             let b = make_batch(cols)
             match format {
-                .Csv => bd.storage.write_csv_options(path, sc, b, header)?,
+                .Csv => bd.storage.write_csv_full(path, sc, b, write_opts.clone())?,
                 .Parquet => bd.storage.write_parquet(path, sc, b)?,
             }
             // .Done: parity harness assumes setup statements emit no CSV block.

@@ -65,6 +65,13 @@ for _wave in range(3, 10):
             raise
         continue
     CASES_V02.extend(getattr(_mod, "CASES", []))
+try:
+    _mod9a = importlib.import_module("cases_w9a")
+except ModuleNotFoundError as _exc:
+    if _exc.name != "cases_w9a":
+        raise
+else:
+    CASES_V02.extend(getattr(_mod9a, "CASES", []))
 
 
 # ---------------------------------------------------------------- case helpers

@@ -1,0 +1,710 @@
+/// W6-D aggregate lane: bit aggregates / Kahan sums / aggregate macros.
+/// Owned by the W6-D builder; edit only this file.
+/// Names (10): bit_and, bit_or, bit_xor, bitstring_agg, kahan_sum, sumkahan,
+/// geomean, geometric_mean, wavg, weighted_avg.
+namespace bd.functions
+
+const W6D_ID_BIT_AND: u64 = 700_001
+const W6D_ID_BIT_OR: u64 = 700_002
+const W6D_ID_BIT_XOR: u64 = 700_003
+const W6D_ID_BITSTRING_AGG: u64 = 700_004
+const W6D_ID_KAHAN_SUM: u64 = 700_005
+const W6D_ID_GEOMEAN: u64 = 700_006
+const W6D_ID_WAVG: u64 = 700_007
+
+/// DuckDB rejects explicit bitstring ranges whose span reaches 1e9.
+const W6D_BSA_RANGE_LIMIT: u64 = 1_000_000_000
+
+/// True when `id` is one of this lane's `AggKind::Ext(id)` ids.
+pub fn w6d_owns_id(id: u64) -> bool {
+    id >= W6D_ID_BIT_AND && id <= W6D_ID_WAVG
+}
+
+/// Name registration: lowercase SQL name -> AggKind (usually `.Ext(id)`).
+pub fn w6d_kind_for(nm: str) -> Option<AggKind> {
+    match nm {
+        "bit_and" => .Some(.Ext(W6D_ID_BIT_AND)),
+        "bit_or" => .Some(.Ext(W6D_ID_BIT_OR)),
+        "bit_xor" => .Some(.Ext(W6D_ID_BIT_XOR)),
+        "bitstring_agg" => .Some(.Ext(W6D_ID_BITSTRING_AGG)),
+        "kahan_sum" | "sumkahan" => .Some(.Ext(W6D_ID_KAHAN_SUM)),
+        "geomean" | "geometric_mean" => .Some(.Ext(W6D_ID_GEOMEAN)),
+        "wavg" | "weighted_avg" => .Some(.Ext(W6D_ID_WAVG)),
+        _ => .None
+    }
+}
+
+/// Arity rule for a lane name; None when `nm` is not this lane's name.
+pub fn w6d_arity_ok(nm: str, argc: u64) -> Option<bool> {
+    match nm {
+        "bit_and" | "bit_or" | "bit_xor" | "kahan_sum" | "sumkahan" => .Some(argc == 1),
+        // 2-arg bitstring_agg has no DuckDB overload; 3-arg is validated (and
+        // deferred) in w6d_validate so the range errors still match.
+        "bitstring_agg" => .Some(argc == 1 || argc == 3),
+        // Macro names: wrong arities are reported by w6d_validate with DuckDB's
+        // "Macro ... does not support the supplied arguments" text. 0-arg stays
+        // false because validate_agg_args indexes bound_args[0].
+        "geomean" | "geometric_mean" | "wavg" | "weighted_avg" => .Some(argc >= 1),
+        _ => .None
+    }
+}
+
+/// Result type for a lane-owned `AggKind::Ext(id)`.
+pub fn w6d_return_type(id: u64, arg_ty: bd.types.LogicalType) -> Option<bd.types.LogicalType> {
+    match id {
+        W6D_ID_BIT_AND | W6D_ID_BIT_OR | W6D_ID_BIT_XOR => {
+            // DuckDB resolves bit_and(NULL) to BIGINT.
+            if arg_ty is .Null { return .Some(.BigInt) }
+            .Some(arg_ty.clone())
+        },
+        W6D_ID_BITSTRING_AGG => .Some(.Bit),
+        W6D_ID_KAHAN_SUM | W6D_ID_GEOMEAN | W6D_ID_WAVG => .Some(.Double),
+        _ => .None
+    }
+}
+
+priv fn w6d_ty_list(ts: Vec<bd.types.LogicalType>) -> str {
+    let out = ""
+    for i in 0..ts.len() {
+        if i > 0 { out.push(", ") }
+        out.push(ts[i].name())
+    }
+    out
+}
+
+priv fn w6d_no_match(nm: str, ts: Vec<bd.types.LogicalType>) fails { bd.types.DbError } {
+    fail bd.types.DbError.new(.Binder, "No function matches the given name and argument types '${nm}(${w6d_ty_list(ts)})'. You might need to add explicit type casts.")
+}
+
+priv fn w6d_macro_arity(nm: str) fails { bd.types.DbError } {
+    fail bd.types.DbError.new(.Binder, "Macro ${nm}() does not support the supplied arguments. You might need to add explicit type casts.")
+}
+
+priv fn w6d_bit_ty_ok(t: bd.types.LogicalType) -> bool {
+    t is .Null || t is .Bit || t.is_integer()
+}
+
+priv fn w6d_num_ok(t: bd.types.LogicalType) -> bool {
+    t is .Null || t.is_numeric()
+}
+
+/// Signed 128-bit view of an integer value; None for non-integers or values
+/// above INT128 max (UHUGEINT).
+priv fn w6d_i128_of(v: bd.types.Value) -> Option<bd.types.I128> {
+    match v {
+        .Int(x) => .Some(bd.types.I128.from_i64(x)),
+        .UInt(x) => .Some(bd.types.I128.from_u64(x)),
+        .HugeInt { hi, lo } => .Some(bd.types.I128.from_halves(hi, lo)),
+        .UHugeInt(u) => {
+            if bd.types.U128.high_u64(u) > 0x7fff_ffff_ffff_ffffu64 { return .None }
+            .Some(bd.types.I128.from_halves(bd.types.U128.high_u64(u).to_i64(), bd.types.U128.low_u64(u)))
+        },
+        .BigNum(b) => bd.types.Bignum.to_i128(b),
+        _ => .None
+    }
+}
+
+/// Unsigned 128-bit view of an integer value; None for negative values.
+priv fn w6d_u128_of(v: bd.types.Value) -> Option<bd.types.U128> {
+    match v {
+        .UInt(x) => .Some(bd.types.U128.from_u64(x)),
+        .UHugeInt(u) => .Some(u),
+        .Int(x) => if x >= 0 { .Some(bd.types.U128.from_u64(x.to_u64())) } else { .None },
+        .HugeInt { hi, lo } => {
+            if hi < 0 { return .None }
+            .Some(bd.types.U128.from_halves(hi.to_u64(), lo))
+        },
+        _ => .None
+    }
+}
+
+/// Binder validation for lane names; no-op when `nm` is not this lane's.
+pub fn w6d_validate(nm: str, kind: AggKind, arg_types: Vec<bd.types.LogicalType>, consts: Vec<Option<bd.types.Value>>) fails { bd.types.DbError } {
+    let _ = kind
+    let n = arg_types.len()
+    let a0 = arg_types.get_cloned(0) ?? bd.types.LogicalType.Null
+    match nm {
+        "bit_and" | "bit_or" | "bit_xor" => {
+            if !w6d_bit_ty_ok(a0) { w6d_no_match(nm, arg_types.clone())? }
+        },
+        "kahan_sum" | "sumkahan" => {
+            if !w6d_num_ok(a0) { w6d_no_match(nm, arg_types.clone())? }
+        },
+        "geomean" | "geometric_mean" => {
+            if n != 1 { w6d_macro_arity(nm)? }
+            // DuckDB expands geomean to exp(avg(ln(x))), so the binder error
+            // names ln().
+            if !w6d_num_ok(a0) {
+                fail bd.types.DbError.new(.Binder, "No function matches the given name and argument types 'ln(${a0.name()})'. You might need to add explicit type casts.")
+            }
+        },
+        "wavg" | "weighted_avg" => {
+            if n != 2 { w6d_macro_arity(nm)? }
+            let a1 = arg_types.get_cloned(1) ?? bd.types.LogicalType.Null
+            // DuckDB expands wavg to sum(x*y)/sum(...), so the binder error
+            // names *() (or sum(INTERVAL) when x*y binds to INTERVAL).
+            if !w6d_num_ok(a0) || !w6d_num_ok(a1) {
+                if a0 is .Interval && (a1 is .Null || a1.is_numeric()) {
+                    fail bd.types.DbError.new(.Binder, "No function matches the given name and argument types 'sum(INTERVAL)'. You might need to add explicit type casts.")
+                }
+                fail bd.types.DbError.new(.Binder, "No function matches the given name and argument types '*(${a0.name()}, ${a1.name()})'. You might need to add explicit type casts.")
+            }
+        },
+        "bitstring_agg" => {
+            if !(a0 is .Null || a0.is_integer()) { w6d_no_match(nm, arg_types.clone())? }
+            if n == 3 {
+                let a1 = arg_types.get_cloned(1) ?? bd.types.LogicalType.Null
+                let a2 = arg_types.get_cloned(2) ?? bd.types.LogicalType.Null
+                if !(a1 is .Null || a1.is_integer()) || !(a2 is .Null || a2.is_integer()) {
+                    w6d_no_match(nm, arg_types.clone())?
+                }
+                let c1: Option<bd.types.Value> = consts.get_cloned(1) ?? .None
+                let c2: Option<bd.types.Value> = consts.get_cloned(2) ?? .None
+                if c1 is .None {
+                    fail bd.types.DbError.new(.Binder, "The \"min\" argument in function \"bitstring_agg\" must be a constant expression")
+                }
+                if c2 is .None {
+                    fail bd.types.DbError.new(.Binder, "The \"max\" argument in function \"bitstring_agg\" must be a constant expression")
+                }
+                let v1 = c1 ?? .Null
+                let v2 = c2 ?? .Null
+                if v1 is .Null || v2 is .Null {
+                    fail bd.types.DbError.new(.Binder, "Could not retrieve required statistics. Alternatively, try by providing the statistics explicitly: BITSTRING_AGG(col, min, max) ")
+                }
+                let mn_opt = w6d_i128_of(v1.clone())
+                let mx_opt = w6d_i128_of(v2.clone())
+                match mn_opt {
+                    .Some(mn) => {
+                        match mx_opt {
+                            .Some(mx) => {
+                                if bd.types.I128.gt(mn, mx) {
+                                    fail bd.types.DbError.new(.InvalidInput, "Invalid explicit bitstring range: Minimum (${bd.types.I128.format(mn)}) > maximum (${bd.types.I128.format(mx)})")
+                                }
+                                let span = bd.types.I128.sub(mx, mn)?
+                                if bd.types.I128.ge(span, bd.types.I128.from_u64(W6D_BSA_RANGE_LIMIT)) {
+                                    fail bd.types.DbError.new(.OutOfRange, "The range between min and max value (${bd.types.I128.format(mn)} <-> ${bd.types.I128.format(mx)}) is too large for bitstring aggregation")
+                                }
+                            },
+                            .None => {
+                                fail bd.types.DbError.new(.OutOfRange, "The range between min and max value (${v1.format(.Varchar)} <-> ${v2.format(.Varchar)}) is too large for bitstring aggregation")
+                            }
+                        }
+                    },
+                    .None => {
+                        fail bd.types.DbError.new(.OutOfRange, "The range between min and max value (${v1.format(.Varchar)} <-> ${v2.format(.Varchar)}) is too large for bitstring aggregation")
+                    }
+                }
+                // shortcut: AggCall carries only arg/arg2, so max cannot reach
+                // the state; 3-arg bitstring_agg stays deferred until the plan
+                // carries a third argument.
+                fail bd.types.DbError.new(.NotImplemented, "bitstring_agg(x, min, max) is deferred: AggCall carries only two arguments, so max cannot reach the aggregate state")
+            }
+        },
+        _ => {}
+    }
+}
+
+priv fn w6d_bytes_str(b: std.bytes.Bytes) -> str fails { bd.types.DbError } {
+    try { return b.to_str()? } catch { std.Malformed { .. } => fail bd.types.DbError.new(.Internal, "invalid UTF-8 in bit string") }
+}
+
+priv fn w6d_i64_op(id: u64, a: i64, b: i64) -> i64 {
+    if id == W6D_ID_BIT_AND { a & b } else if id == W6D_ID_BIT_OR { a | b } else { a ^ b }
+}
+
+priv fn w6d_u64_op(id: u64, a: u64, b: u64) -> u64 {
+    if id == W6D_ID_BIT_AND { a & b } else if id == W6D_ID_BIT_OR { a | b } else { a ^ b }
+}
+
+priv fn w6d_bit_op_name(id: u64) -> str {
+    if id == W6D_ID_BIT_AND { "AND".clone() } else if id == W6D_ID_BIT_OR { "OR".clone() } else { "XOR".clone() }
+}
+
+/// Combine two non-null integer values with the lane's bitwise op.
+priv fn w6d_bit_combine(id: u64, a: bd.types.Value, b: bd.types.Value) -> bd.types.Value fails { bd.types.DbError } {
+    match a {
+        .Int(x) => match b {
+            .Int(y) => .Int(w6d_i64_op(id, x, y)),
+            _ => fail bd.types.DbError.new(.Internal, "bit aggregate mixed integer kinds")
+        },
+        .UInt(x) => match b {
+            .UInt(y) => .UInt(w6d_u64_op(id, x, y)),
+            _ => fail bd.types.DbError.new(.Internal, "bit aggregate mixed integer kinds")
+        },
+        .HugeInt { hi: h1, lo: l1 } => match b {
+            .HugeInt { hi: h2, lo: l2 } => .HugeInt { hi: w6d_i64_op(id, h1, h2), lo: w6d_u64_op(id, l1, l2) },
+            _ => fail bd.types.DbError.new(.Internal, "bit aggregate mixed integer kinds")
+        },
+        .UHugeInt(u1) => match b {
+            .UHugeInt(u2) => {
+                let (h1, l1) = bd.types.U128.split(u1)
+                let (h2, l2) = bd.types.U128.split(u2)
+                .UHugeInt(bd.types.U128.from_halves(w6d_u64_op(id, h1, h2), w6d_u64_op(id, l1, l2)))
+            },
+            _ => fail bd.types.DbError.new(.Internal, "bit aggregate mixed integer kinds")
+        },
+        _ => fail bd.types.DbError.new(.Internal, "bit aggregate on non-integer value")
+    }
+}
+
+priv fn w6d_bit_step(mut s: AggState, id: u64, v: bd.types.Value) fails { bd.types.DbError } {
+    if v is .Text(t) {
+        // BIT values are stored as '0'/'1' text; the width is preserved.
+        if !s.has {
+            s.best = v.clone()
+            s.has = true
+            return
+        }
+        let cur = match s.best.clone() {
+            .Text(x) => x,
+            _ => fail bd.types.DbError.new(.Internal, "bit aggregate state lost its BIT value")
+        }
+        if cur.len() != t.len() {
+            fail bd.types.DbError.new(.InvalidInput, "Cannot ${w6d_bit_op_name(id)} bit strings of different sizes")
+        }
+        let b = std.bytes.Bytes.with_capacity(cur.len())
+        for i in 0..cur.len() {
+            let a0 = cur.byte(i) == '1'
+            let b0 = t.byte(i) == '1'
+            let r = if id == W6D_ID_BIT_AND { a0 && b0 } else if id == W6D_ID_BIT_OR { a0 || b0 } else { a0 != b0 }
+            b.push_byte(if r { '1' } else { '0' })
+        }
+        s.best = .Text(w6d_bytes_str(b)?)
+        return
+    }
+    if !s.has {
+        s.best = v.clone()
+        s.has = true
+        return
+    }
+    s.best = w6d_bit_combine(id, s.best.clone(), v)?
+}
+
+/// Feed one row to a lane-owned Ext state.
+pub fn w6d_step(mut s: AggState, id: u64, v: bd.types.Value) fails { bd.types.DbError } {
+    if v is .Null { return }
+    match id {
+        W6D_ID_BIT_AND | W6D_ID_BIT_OR | W6D_ID_BIT_XOR => {
+            w6d_bit_step(mut s, id, v)?
+        },
+        W6D_ID_BITSTRING_AGG => {
+            s.vals.push(v.clone())
+            s.count += 1
+        },
+        W6D_ID_KAHAN_SUM => {
+            // Neumaier compensated sum; DuckDB's kahan_sum matches this on
+            // finite, inf and NaN inputs (GetSum returns sum when non-finite).
+            let x = v.as_f64() ?? 0.0
+            let sum = s.ext_sums[0]
+            let corr = s.ext_sums[1]
+            let t = sum + x
+            let c = if std.f64.abs(sum) >= std.f64.abs(x) {
+                corr + ((sum - t) + x)
+            } else {
+                corr + ((x - t) + sum)
+            }
+            s.ext_sums[0] = t
+            s.ext_sums[1] = c
+            s.count += 1
+        },
+        W6D_ID_GEOMEAN => {
+            // DuckDB macro: exp(avg(ln(x))).
+            let x = v.as_f64() ?? 0.0
+            s.ext_sums[0] += std.f64.ln(x)
+            s.count += 1
+        },
+        _ => fail bd.types.DbError.new(.NotImplemented, "W6-D aggregate kind ${id} has no step implementation")
+    }
+}
+
+priv fn w6d_get_den_i128(s: AggState) -> bd.types.I128 {
+    match s.hsum.clone() {
+        .HugeInt { hi, lo } => bd.types.I128.from_halves(hi, lo),
+        _ => bd.types.I128.ZERO
+    }
+}
+
+priv fn w6d_set_den_i128(mut s: AggState, x: bd.types.I128) {
+    s.hsum = bd.types.Value.HugeInt { hi: bd.types.I128.high_i64(x), lo: bd.types.I128.low_u64(x) }
+}
+
+priv fn w6d_get_den_big(s: AggState) -> bd.types.Bignum {
+    match s.ext_map.lookup("den".clone()) {
+        .Some(v) => match v {
+            .BigNum(b) => b.clone(),
+            _ => bd.types.Bignum.zero()
+        },
+        .None => bd.types.Bignum.zero()
+    }
+}
+
+priv fn w6d_set_den_big(mut s: AggState, b: bd.types.Bignum) {
+    s.ext_map.insert("den".clone(), .BigNum(b.clone()))
+}
+
+priv fn w6d_i128_add(a: bd.types.I128, b: bd.types.I128) -> bd.types.I128 fails { bd.types.DbError } {
+    match try bd.types.I128.add(a, b) {
+        .Ok(r) => r,
+        .Err(_) => fail bd.types.DbError.new(.OutOfRange, "Overflow in HUGEINT addition: ${bd.types.I128.format(a)} + ${bd.types.I128.format(b)}")
+    }
+}
+
+priv fn w6d_signed_name(ty: bd.types.LogicalType) -> str {
+    match ty {
+        .TinyInt => "INT8".clone(),
+        .SmallInt => "INT16".clone(),
+        .Integer => "INT32".clone(),
+        .BigInt => "INT64".clone(),
+        _ => "INT128".clone()
+    }
+}
+
+priv fn w6d_unsigned_name(ty: bd.types.LogicalType) -> str {
+    match ty {
+        .UTinyInt => "UINT8".clone(),
+        .USmallInt => "UINT16".clone(),
+        .UInteger => "UINT32".clone(),
+        .UBigInt => "UINT64".clone(),
+        _ => "UINT128".clone()
+    }
+}
+
+priv fn w6d_unsigned_max(ty: bd.types.LogicalType) -> u64 {
+    match ty {
+        .UTinyInt => 255u64,
+        .USmallInt => 65535u64,
+        .UInteger => 4294967295u64,
+        _ => 18446744073709551615u64
+    }
+}
+
+priv fn w6d_signed_range_ok(x: bd.types.I128, ty: bd.types.LogicalType) -> bool {
+    match ty {
+        .TinyInt => bd.types.I128.ge(x, bd.types.I128.from_i64(-128)) && bd.types.I128.le(x, bd.types.I128.from_i64(127)),
+        .SmallInt => bd.types.I128.ge(x, bd.types.I128.from_i64(-32768)) && bd.types.I128.le(x, bd.types.I128.from_i64(32767)),
+        .Integer => bd.types.I128.ge(x, bd.types.I128.from_i64(-2147483648)) && bd.types.I128.le(x, bd.types.I128.from_i64(2147483647)),
+        .BigInt => bd.types.I128.ge(x, bd.types.I128.from_i64(std.i64.MIN)) && bd.types.I128.le(x, bd.types.I128.from_i64(std.i64.MAX)),
+        _ => true
+    }
+}
+
+/// DECIMAL width DuckDB uses when multiplying a DECIMAL by this integer type.
+priv fn w6d_int_dec_width(ty: bd.types.LogicalType) -> u8 {
+    match ty {
+        .TinyInt | .UTinyInt => 3u8,
+        .SmallInt | .USmallInt => 5u8,
+        .Integer | .UInteger => 10u8,
+        .BigInt => 19u8,
+        .UBigInt => 20u8,
+        .HugeInt | .UHugeInt => 38u8,
+        _ => 18u8
+    }
+}
+
+priv fn w6d_dec_of(v: bd.types.Value, ty: bd.types.LogicalType) -> bd.types.Decimal128 {
+    match v {
+        .Decimal(d) => d,
+        .Int(x) => bd.types.Decimal128 { value: bd.types.I128.from_i64(x), width: w6d_int_dec_width(ty), scale: 0 },
+        .UInt(x) => bd.types.Decimal128 { value: bd.types.I128.from_u64(x), width: w6d_int_dec_width(ty), scale: 0 },
+        .HugeInt { hi, lo } => bd.types.Decimal128 { value: bd.types.I128.from_halves(hi, lo), width: w6d_int_dec_width(ty), scale: 0 },
+        .UHugeInt(u) => bd.types.Decimal128 { value: bd.types.I128.from_halves(bd.types.U128.high_u64(u).to_i64(), bd.types.U128.low_u64(u)), width: w6d_int_dec_width(ty), scale: 0 },
+        _ => bd.types.Decimal128 { value: bd.types.I128.ZERO, width: 18, scale: 0 }
+    }
+}
+
+priv fn w6d_big_of(v: bd.types.Value) -> bd.types.Bignum {
+    match v {
+        .BigNum(b) => b.clone(),
+        .Int(x) => bd.types.Bignum.from_i64(x),
+        .UInt(x) => bd.types.Bignum.from_u64(x),
+        .HugeInt { hi, lo } => bd.types.Bignum.from_i128(bd.types.I128.from_halves(hi, lo)),
+        .UHugeInt(u) => bd.types.Bignum.from_u128(u),
+        .Decimal(d) => bd.types.Bignum.from_i128(d.value),
+        _ => bd.types.Bignum.zero()
+    }
+}
+
+/// True when the DOUBLE value should take the FLOAT (f32 product) path.
+/// A FLOAT value widened to f64 is always f32-representable, but so are "nice"
+/// DOUBLEs (0.5, 1.5); a widened FLOAT usually has a long shortest repr
+/// (0.1f -> 0.10000000149011612), so short reprs are treated as DOUBLE.
+priv fn w6d_is_f32(w: bd.types.Value) -> bool {
+    let y = w.as_f64() ?? 0.0
+    if bd.types.f32_round(y) != y { return false }
+    let s = std.text.show(y)
+    let digits: u64 = 0
+    let seen_nonzero = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 'e' || c == 'E' { break }
+        if c == '.' { continue }
+        if c == '-' || c == '+' { continue }
+        if c == '0' && !seen_nonzero { continue }
+        if c != '0' { seen_nonzero = true }
+        digits += 1
+    }
+    digits > 7u64
+}
+
+/// wavg compute mode: 0 f64, 1 f32, 2 integer, 3 decimal, 4 bignum, 5 uhugeint.
+priv fn w6d_wavg_mode(xt: bd.types.LogicalType, v: bd.types.Value, w: bd.types.Value) -> u64 {
+    let w_is_dec = w is .Decimal
+    let w_is_big = w is .BigNum
+    let w_is_uhuge = w is .UHugeInt
+    let w_is_dbl = w is .Double
+    let v_is_dec = v is .Decimal
+    let v_is_big = v is .BigNum
+    let v_is_uhuge = v is .UHugeInt
+    if xt is .Double { return 0u64 }
+    if xt is .Float {
+        if w_is_dbl && !w6d_is_f32(w) { return 0u64 }
+        return 1u64
+    }
+    if xt is .Decimal || v_is_dec {
+        if w_is_dec || w is .Int || w is .UInt || w is .HugeInt { return 3u64 }
+        if w_is_dbl { return if w6d_is_f32(w) { 1u64 } else { 0u64 } }
+        return 0u64
+    }
+    if xt is .Bignum || v_is_big || w_is_big {
+        if w_is_dbl { return if w6d_is_f32(w) { 1u64 } else { 0u64 } }
+        if w_is_dec { return 0u64 }
+        return 4u64
+    }
+    if xt is .UHugeInt || v_is_uhuge {
+        if w_is_dbl { return if w6d_is_f32(w) { 1u64 } else { 0u64 } }
+        if w_is_dec { return 0u64 }
+        if w is .Int || w is .HugeInt { return 0u64 }
+        return 5u64
+    }
+    if xt.is_integer() {
+        if w_is_dec { return 3u64 }
+        if w_is_dbl { return if w6d_is_f32(w) { 1u64 } else { 0u64 } }
+        if w_is_big { return 4u64 }
+        // UHUGEINT mixed with a signed integer widens to DOUBLE in DuckDB.
+        if w_is_uhuge { return 0u64 }
+        return 2u64
+    }
+    0u64
+}
+
+priv fn w6d_wavg_int(mut s: AggState, v: bd.types.Value, w: bd.types.Value) fails { bd.types.DbError } {
+    let xt = s.arg_ty.clone()
+    if xt.is_unsigned() && (w is .UInt || w is .UHugeInt) {
+        let a = w6d_u128_of(v.clone()) ?? fail bd.types.DbError.new(.Conversion, "cannot multiply ${v.type_name()} as ${xt.name()}")
+        let b = w6d_u128_of(w.clone()) ?? fail bd.types.DbError.new(.Conversion, "cannot multiply ${w.type_name()} as ${xt.name()}")
+        let prod = match try bd.types.U128.mul(a, b) {
+            .Ok(p) => p,
+            .Err(_) => fail bd.types.DbError.new(.OutOfRange, "Overflow in multiplication of ${w6d_unsigned_name(xt)} (${bd.types.U128.format(a)} * ${bd.types.U128.format(b)})!")
+        }
+        let pmax = w6d_unsigned_max(xt)
+        let pu = match bd.types.U128.to_u64(prod) {
+            .Some(x) => x,
+            .None => fail bd.types.DbError.new(.OutOfRange, "Overflow in multiplication of ${w6d_unsigned_name(xt)} (${bd.types.U128.format(a)} * ${bd.types.U128.format(b)})!")
+        }
+        if pu > pmax {
+            fail bd.types.DbError.new(.OutOfRange, "Overflow in multiplication of ${w6d_unsigned_name(xt)} (${bd.types.U128.format(a)} * ${bd.types.U128.format(b)})!")
+        }
+        let wi = bd.types.I128.from_u64(bd.types.U128.to_u64(b) ?? 0u64)
+        s.dsum128 = w6d_i128_add(s.dsum128, bd.types.I128.from_u64(pu))?
+        let den = w6d_get_den_i128(s)
+        w6d_set_den_i128(mut s, w6d_i128_add(den, wi)?)
+        return
+    }
+    let a = w6d_i128_of(v.clone()) ?? fail bd.types.DbError.new(.Conversion, "cannot multiply ${v.type_name()} as ${xt.name()}")
+    let b = w6d_i128_of(w.clone()) ?? fail bd.types.DbError.new(.Conversion, "cannot multiply ${w.type_name()} as ${xt.name()}")
+    let mul_name = if w is .HugeInt { "INT128".clone() } else { w6d_signed_name(xt) }
+    let prod = match try bd.types.I128.mul(a, b) {
+        .Ok(p) => p,
+        .Err(_) => fail bd.types.DbError.new(.OutOfRange, "Overflow in multiplication of ${mul_name} (${bd.types.I128.format(a)} * ${bd.types.I128.format(b)})!")
+    }
+    // shortcut: the product is range-checked against arg0's type; mixed-width
+    // integer pairs (e.g. INTEGER * BIGINT) use the wider DuckDB common type.
+    // A HUGEINT weight always widens the common type to at least HUGEINT.
+    if !xt.is_unsigned() && !(w is .HugeInt) && !w6d_signed_range_ok(prod, xt) {
+        fail bd.types.DbError.new(.OutOfRange, "Overflow in multiplication of ${w6d_signed_name(xt)} (${bd.types.I128.format(a)} * ${bd.types.I128.format(b)})!")
+    }
+    s.dsum128 = w6d_i128_add(s.dsum128, prod)?
+    let den = w6d_get_den_i128(s)
+    w6d_set_den_i128(mut s, w6d_i128_add(den, b)?)
+}
+
+priv fn w6d_dec_mul_width(a: bd.types.Decimal128, b: bd.types.Decimal128) -> u8 {
+    let rs_i: u64 = a.scale.to_u64() + b.scale.to_u64()
+    let wsum: u64 = a.width.to_u64() + b.width.to_u64()
+    let wmax: u8 = if a.width >= b.width { a.width } else { b.width }
+    if wsum > 18u64 && wmax <= 18u8 && rs_i < 18u64 { return 18u8 }
+    if wsum > 38u64 { return 38u8 }
+    wsum.to_u8()
+}
+
+priv fn w6d_wavg_dec(mut s: AggState, v: bd.types.Value, w: bd.types.Value) fails { bd.types.DbError } {
+    let vd = w6d_dec_of(v.clone(), s.arg_ty.clone())
+    let wd = w6d_dec_of(w.clone(), .Null)
+    let rs_i: u64 = vd.scale.to_u64() + wd.scale.to_u64()
+    if rs_i > 38u64 {
+        fail bd.types.DbError.new(.OutOfRange, "Needed scale ${rs_i} to accurately represent the multiplication result, but this is out of range of the DECIMAL type. Max scale is 38")
+    }
+    let prod = match try bd.types.Decimal128.mul(vd, wd) {
+        .Ok(p) => p,
+        .Err(_) => {
+            let rw = w6d_dec_mul_width(vd, wd)
+            fail bd.types.DbError.new(.OutOfRange, "Overflow in multiplication of DECIMAL(${rw}) (${bd.types.I128.format(vd.value)} * ${bd.types.I128.format(wd.value)}). You might want to add an explicit cast to a decimal with a smaller scale.")
+        }
+    }
+    s.dsum128 = w6d_i128_add(s.dsum128, prod.value)?
+    let den = w6d_get_den_i128(s)
+    w6d_set_den_i128(mut s, w6d_i128_add(den, wd.value)?)
+    s.ext_flags = (s.ext_flags & ~(0xFFu64 << 8u64)) | (wd.scale.to_u64() << 8u64)
+}
+
+priv fn w6d_wavg_big(mut s: AggState, v: bd.types.Value, w: bd.types.Value) fails { bd.types.DbError } {
+    let a = w6d_big_of(v.clone())
+    let b = w6d_big_of(w.clone())
+    let prod = bd.types.Bignum.mul(a, b.clone())
+    s.bsum = bd.types.Bignum.add(s.bsum.clone(), prod)
+    let den = w6d_get_den_big(s)
+    w6d_set_den_big(mut s, bd.types.Bignum.add(den, b))
+}
+
+priv fn w6d_wavg_uhuge(mut s: AggState, v: bd.types.Value, w: bd.types.Value) fails { bd.types.DbError } {
+    let a = w6d_u128_of(v.clone()) ?? fail bd.types.DbError.new(.Conversion, "cannot multiply ${v.type_name()} as UHUGEINT")
+    let b = w6d_u128_of(w.clone()) ?? fail bd.types.DbError.new(.Conversion, "cannot multiply ${w.type_name()} as UHUGEINT")
+    let prod = match try bd.types.U128.mul(a, b) {
+        .Ok(p) => p,
+        .Err(_) => fail bd.types.DbError.new(.OutOfRange, "Overflow in multiplication of UINT128 (${bd.types.U128.format(a)} * ${bd.types.U128.format(b)})!")
+    }
+    s.ext_sums[0] += bd.types.U128.to_f64(prod)
+    s.ext_sums[1] += bd.types.U128.to_f64(b)
+}
+
+/// Feed a two-argument row to a lane-owned Ext state (wavg/weighted_avg).
+pub fn w6d_step_pair(mut s: AggState, id: u64, v: bd.types.Value, w: bd.types.Value) fails { bd.types.DbError } {
+    if id != W6D_ID_WAVG {
+        fail bd.types.DbError.new(.NotImplemented, "W6-D aggregate kind ${id} has no step_pair implementation")
+    }
+    // DuckDB macro: sum(x*y) / sum(CASE WHEN x IS NOT NULL THEN y ELSE 0 END).
+    if v is .Null {
+        // x NULL contributes 0 to the denominator (so the sum is 0, not NULL).
+        s.ext_flags |= 2u64
+        return
+    }
+    if w is .Null { return }
+    let mode = w6d_wavg_mode(s.arg_ty.clone(), v.clone(), w.clone())
+    s.ext_flags = (s.ext_flags & ~(7u64 << 2u64)) | (mode << 2u64)
+    s.ext_flags |= 3u64
+    if mode == 2u64 {
+        w6d_wavg_int(mut s, v, w)?
+    } else if mode == 3u64 {
+        w6d_wavg_dec(mut s, v, w)?
+    } else if mode == 4u64 {
+        w6d_wavg_big(mut s, v, w)?
+    } else if mode == 5u64 {
+        w6d_wavg_uhuge(mut s, v, w)?
+    } else if mode == 1u64 {
+        let x = bd.types.f32_round(v.as_f64() ?? 0.0)
+        let y = bd.types.f32_round(w.as_f64() ?? 0.0)
+        s.ext_sums[0] += bd.types.f32_round(x * y)
+        s.ext_sums[1] += y
+    } else {
+        let x = v.as_f64() ?? 0.0
+        let y = w.as_f64() ?? 0.0
+        s.ext_sums[0] += x * y
+        s.ext_sums[1] += y
+    }
+}
+
+priv fn w6d_bitstring_finish(s: AggState) -> bd.types.Value fails { bd.types.DbError } {
+    if s.vals.len() == 0 { return .Null }
+    let first = s.vals[0].clone()
+    let unsigned = first is .UInt || first is .UHugeInt
+    if unsigned {
+        let mn = w6d_u128_of(first) ?? bd.types.U128.ZERO
+        let mx = mn
+        for v in s.vals {
+            let x = w6d_u128_of(v.clone()) ?? bd.types.U128.ZERO
+            if bd.types.U128.lt(x, mn) { mn = x }
+            if bd.types.U128.gt(x, mx) { mx = x }
+        }
+        let span = bd.types.U128.sub(mx, mn)?
+        if bd.types.U128.ge(span, bd.types.U128.from_u64(W6D_BSA_RANGE_LIMIT)) {
+            fail bd.types.DbError.new(.OutOfRange, "The range between min and max value (${bd.types.U128.format(mn)} <-> ${bd.types.U128.format(mx)}) is too large for bitstring aggregation")
+        }
+        let width = bd.types.U128.to_u64(bd.types.U128.add(span, bd.types.U128.ONE)?) ?? 0u64
+        let b = std.bytes.Bytes.new()
+        b.resize(width, '0')
+        for v in s.vals {
+            let x = w6d_u128_of(v.clone()) ?? bd.types.U128.ZERO
+            let idx = bd.types.U128.to_u64(bd.types.U128.sub(x, mn)?) ?? 0u64
+            if idx < width { b.set(idx, '1') }
+        }
+        return .Text(w6d_bytes_str(b)?)
+    }
+    let mn = w6d_i128_of(first) ?? bd.types.I128.ZERO
+    let mx = mn
+    for v in s.vals {
+        let x = w6d_i128_of(v.clone()) ?? bd.types.I128.ZERO
+        if bd.types.I128.lt(x, mn) { mn = x }
+        if bd.types.I128.gt(x, mx) { mx = x }
+    }
+    let span = bd.types.I128.sub(mx, mn)?
+    if bd.types.I128.ge(span, bd.types.I128.from_u64(W6D_BSA_RANGE_LIMIT)) {
+        fail bd.types.DbError.new(.OutOfRange, "The range between min and max value (${bd.types.I128.format(mn)} <-> ${bd.types.I128.format(mx)}) is too large for bitstring aggregation")
+    }
+    let width = bd.types.I128.to_u64(bd.types.I128.add(span, bd.types.I128.ONE)?) ?? 0u64
+    let b = std.bytes.Bytes.new()
+    b.resize(width, '0')
+    for v in s.vals {
+        let x = w6d_i128_of(v.clone()) ?? bd.types.I128.ZERO
+        let idx = bd.types.I128.to_u64(bd.types.I128.sub(x, mn)?) ?? 0u64
+        if idx < width { b.set(idx, '1') }
+    }
+    .Text(w6d_bytes_str(b)?)
+}
+
+priv fn w6d_wavg_finish(s: AggState) -> bd.types.Value fails { bd.types.DbError } {
+    let has_num = (s.ext_flags & 1u64) != 0u64
+    let has_den = (s.ext_flags & 2u64) != 0u64
+    if !has_num || !has_den { return .Null }
+    let mode = (s.ext_flags >> 2u64) & 7u64
+    if mode == 2u64 {
+        let num = s.dsum128
+        let den = w6d_get_den_i128(s)
+        return .Double(bd.types.I128.to_f64(num) / bd.types.I128.to_f64(den))
+    }
+    if mode == 3u64 {
+        let num = s.dsum128
+        let den = w6d_get_den_i128(s)
+        let sy: u8 = ((s.ext_flags >> 8u64) & 0xFFu64).to_u8()
+        let sx: u8 = if s.arg_ty.is_decimal() { s.arg_ty.decimal_scale() } else { 0u8 }
+        let num_scale: u8 = sx + sy
+        let num_f = bd.types.Decimal128.to_f64(bd.types.Decimal128 { value: num, width: 38, scale: num_scale })
+        let den_f = bd.types.Decimal128.to_f64(bd.types.Decimal128 { value: den, width: 38, scale: sy })
+        return .Double(num_f / den_f)
+    }
+    if mode == 4u64 {
+        let num = s.bsum.clone()
+        let den = w6d_get_den_big(s)
+        return .Double(bd.types.Bignum.to_f64(num) / bd.types.Bignum.to_f64(den))
+    }
+    .Double(s.ext_sums[0] / s.ext_sums[1])
+}
+
+/// Finish a lane-owned Ext state.
+pub fn w6d_finish(s: AggState, id: u64) -> bd.types.Value fails { bd.types.DbError } {
+    match id {
+        W6D_ID_BIT_AND | W6D_ID_BIT_OR | W6D_ID_BIT_XOR => if s.has { s.best.clone() } else { .Null },
+        W6D_ID_BITSTRING_AGG => w6d_bitstring_finish(s)?,
+        W6D_ID_KAHAN_SUM => {
+            if s.count == 0 { return .Null }
+            let sum = s.ext_sums[0]
+            if std.f64.is_nan(sum) || std.f64.is_infinite(sum) { return .Double(sum) }
+            .Double(sum + s.ext_sums[1])
+        },
+        W6D_ID_GEOMEAN => {
+            if s.count == 0 { return .Null }
+            .Double(std.f64.exp(s.ext_sums[0] / s.count.to_f64()))
+        },
+        W6D_ID_WAVG => w6d_wavg_finish(s)?,
+        _ => fail bd.types.DbError.new(.NotImplemented, "W6-D aggregate kind ${id} has no finish implementation")
+    }
+}

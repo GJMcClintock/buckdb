@@ -321,7 +321,6 @@ priv fn plan_stmt_raw(stmt: bd.parser.Stmt, catalog: bd.types.Catalog) -> Statem
             Statement.CreateType { name: name.clone(), labels: labels.clone() }
         }
         .Copy { query, target, format, header, options, columns } => {
-            if options.len() > 0 { fail bd.types.DbError.new(.NotImplemented, "COPY with extra options is not implemented yet") }
             if columns.len() > 0 { fail bd.types.DbError.new(.NotImplemented, "COPY column lists are not implemented yet") }
             let rel = bind_query(query, catalog, ctx)?
             let path = target.clone()
@@ -333,7 +332,18 @@ priv fn plan_stmt_raw(stmt: bd.parser.Stmt, catalog: bd.types.Catalog) -> Statem
                 .Some(h) => h,
                 .None => true
             }
-            Statement.Copy { query: rel, path: path, format: fmt, header: hdr }
+            let wopts = bd.storage.CsvWriteOptions { header: hdr }
+            if options.len() > 0 {
+                if fmt is .Parquet {
+                    fail bd.types.DbError.new(.NotImplemented, "COPY with extra options is not implemented yet")
+                }
+                for i in 0..options.len() {
+                    let oname = options[i].0.clone()
+                    let oval = options[i].1.clone()
+                    apply_write_opt(mut wopts, oname, oval, rel.schema.clone())?
+                }
+            }
+            Statement.Copy { query: rel, path: path, format: fmt, header: hdr, write_opts: wopts }
         }
         _ => fail bd.types.DbError.new(.NotImplemented, "this statement is not implemented yet")
     }
@@ -568,6 +578,7 @@ priv fn prune_frame(f: WindowFrame, mut need: Vec<bool>, mut outer: Vec<bool>) -
         mode: f.mode
         start: prune_bound(f.start, mut need, mut outer)
         end: prune_bound(f.end, mut need, mut outer)
+        exclude: f.exclude
     }
 }
 
@@ -670,13 +681,13 @@ priv fn prune_rel(rel: bd.plan.Rel, need_out: Vec<bool>) -> (bd.plan.Rel, Vec<bo
     let outer: Vec<bool> = Vec.new()
     let node: Node = match rel.node {
         .Scan { table } => Node.Scan { table: table.clone() },
-        .ScanFile { path, format, cols: _ } => {
+        .ScanFile { path, format, cols: _, read_opts } => {
             let w = need_part(need_out, 0, schema.len())
             let cols: Vec<u64> = Vec.with_capacity(schema.len())
             for i in 0..w.len() {
                 if w[i] { cols.push(i) }
             }
-            Node.ScanFile { path: path.clone(), format: format, cols: .Some(cols) }
+            Node.ScanFile { path: path.clone(), format: format, cols: .Some(cols), read_opts: read_opts.clone() }
         },
         .TableFunction { name, args, inclusive } => {
             let no_need: Vec<bool> = Vec.new()
@@ -750,12 +761,22 @@ priv fn prune_rel(rel: bd.plan.Rel, need_out: Vec<bool>) -> (bd.plan.Rel, Vec<bo
                     .Some(fe) => .Some(prune_expr(fe, mut need_in, mut outer)),
                     .None => .None
                 }
+                let out_ord: Vec<OrderKey> = Vec.with_capacity(ac.order_by.len())
+                for j in 0..ac.order_by.len() {
+                    let ok = ac.order_by[j].clone()
+                    out_ord.push(OrderKey {
+                        expr: prune_expr(ok.expr, mut need_in, mut outer)
+                        desc: ok.desc
+                        nulls_first: ok.nulls_first
+                    })
+                }
                 out_aggs.push(AggCall {
                     kind: ac.kind
                     arg: arg
                     arg2: arg2
                     distinct: ac.distinct
                     filter: filter
+                    order_by: out_ord
                     ty: ac.ty.clone()
                     name: ac.name.clone()
                 })
@@ -851,6 +872,15 @@ priv fn prune_rel(rel: bd.plan.Rel, need_out: Vec<bool>) -> (bd.plan.Rel, Vec<bo
                         nulls_first: ok.nulls_first
                     })
                 }
+                let out_arg_ord: Vec<OrderKey> = Vec.with_capacity(wc.arg_order_by.len())
+                for j in 0..wc.arg_order_by.len() {
+                    let ok = wc.arg_order_by[j].clone()
+                    out_arg_ord.push(OrderKey {
+                        expr: prune_expr(ok.expr, mut need_in, mut outer)
+                        desc: ok.desc
+                        nulls_first: ok.nulls_first
+                    })
+                }
                 let out_frame: Option<WindowFrame> = match wc.frame {
                     .Some(fr) => .Some(prune_frame(fr, mut need_in, mut outer)),
                     .None => .None
@@ -862,6 +892,8 @@ priv fn prune_rel(rel: bd.plan.Rel, need_out: Vec<bool>) -> (bd.plan.Rel, Vec<bo
                     partition_by: out_part
                     order_by: out_ord
                     frame: out_frame
+                    arg_order_by: out_arg_ord
+                    null_treatment: wc.null_treatment
                     ty: wc.ty.clone()
                 })
             }
@@ -894,11 +926,12 @@ priv fn prune_stmt(move stmt: Statement) -> Statement {
             source: prune_query_rel(source)
             returning: returning
         },
-        .Copy { query, path, format, header } => Statement.Copy {
+        .Copy { query, path, format, header, write_opts } => Statement.Copy {
             query: prune_query_rel(query)
             path: path.clone()
             format: format
             header: header
+            write_opts: write_opts.clone()
         },
         other => other
     }
@@ -1197,11 +1230,239 @@ priv fn apply_ordinality(base: Rel, oname: str) -> Rel {
         partition_by: parts
         order_by: ords
         frame: .None
+        arg_order_by: []
+        null_treatment: .None
         ty: .BigInt
     })
     Rel {
         schema: bd.types.Schema { fields: fields }
         node: Node.Window { input: Box.new(base.clone()), funcs: funcs }
+    }
+}
+
+// ------------------------------------------------------------ CSV option binding
+
+priv fn opt_str(v: bd.parser.Expr, optname: str) -> str fails { bd.types.DbError } {
+    match v {
+        .Literal(.Text(s)) => s.clone(),
+        .Literal(.Int(n)) => "${n}",
+        _ => fail bd.types.DbError.new(.InvalidInput, "Could not cast value to named parameter \"${optname}\" of type VARCHAR")
+    }
+}
+
+priv fn opt_bool(v: bd.parser.Expr, optname: str) -> bool fails { bd.types.DbError } {
+    match v {
+        .Literal(.Bool(b)) => b,
+        .Literal(.Int(n)) => {
+            if n == 0 {
+                false
+            } else if n == 1 {
+                true
+            } else {
+                fail bd.types.DbError.new(.InvalidInput, "Could not cast value ${n} to named parameter \"${optname}\" of type BOOLEAN")
+            }
+        },
+        .Literal(.Text(s)) => {
+            let t = s.trim().lower()
+            if t == "true" || t == "1" {
+                true
+            } else if t == "false" || t == "0" {
+                false
+            } else {
+                fail bd.types.DbError.new(.InvalidInput, "Could not cast value '${s}' to named parameter \"${optname}\" of type BOOLEAN: Could not convert string '${s}' to BOOL")
+            }
+        },
+        _ => fail bd.types.DbError.new(.InvalidInput, "Could not cast value to named parameter \"${optname}\" of type BOOLEAN")
+    }
+}
+
+priv fn opt_delim(v: bd.parser.Expr, optname: str) -> u8 fails { bd.types.DbError } {
+    let s = opt_str(v, optname)?
+    if s.is_empty() { return ',' }
+    s.byte(0)
+}
+
+/// Empty disables the char (quote/escape); >1 byte matches DuckDB's error.
+priv fn opt_char(v: bd.parser.Expr, optname: str) -> u8 fails { bd.types.DbError } {
+    let s = opt_str(v, optname)?
+    if s.is_empty() { return 0u8 }
+    if s.len() > 1 {
+        fail bd.types.DbError.new(.InvalidInput, "The ${optname} option cannot exceed a size of 1 byte.")
+    }
+    s.byte(0)
+}
+
+priv fn opt_skip_text(t: str, msg: str) -> u64 fails { bd.types.DbError } {
+    let n: Option<i64> = try { .Some(std.num.parse_i64(t.trim())?) } catch { _ => .None }
+    match n {
+        .Some(x) => if x < 0 { fail bd.types.DbError.new(.InvalidInput, msg.clone()) } else { x.to_u64() },
+        .None => fail bd.types.DbError.new(.InvalidInput, msg.clone())
+    }
+}
+
+priv fn opt_skip(v: bd.parser.Expr, optname: str) -> u64 fails { bd.types.DbError } {
+    let msg = "skip_rows option from read_csv scanner, must be equal or higher than 0"
+    match v {
+        .Literal(.Int(n)) => if n < 0 { fail bd.types.DbError.new(.InvalidInput, msg.clone()) } else { n.to_u64() },
+        .Literal(.BigInt(t)) => opt_skip_text(t.clone(), msg)?,
+        .Literal(.Text(t)) => opt_skip_text(t.clone(), msg)?,
+        _ => fail bd.types.DbError.new(.InvalidInput, "Could not cast value to named parameter \"${optname}\" of type BIGINT")
+    }
+}
+
+priv fn opt_columns(v: bd.parser.Expr, catalog: bd.types.Catalog) -> Vec<(str, bd.types.LogicalType)> fails { bd.types.DbError } {
+    match v {
+        .Func { name, args, .. } => {
+            if name != "struct_pack" {
+                fail bd.types.DbError.new(.Binder, "read_csv columns requires a struct as input")
+            }
+            let out: Vec<(str, bd.types.LogicalType)> = []
+            for i in 0..args.len() {
+                let av = args.get_view(i)
+                if av is .Some(ae) {
+                    match ae {
+                        .NamedArg { name: fname, value } => {
+                            let tn = opt_str(value.view().to_owned(), "columns")?
+                            let ty = resolve_type_catalog(tn, catalog.clone())?
+                            out.push((fname.clone(), ty))
+                        }
+                        _ => fail bd.types.DbError.new(.Binder, "read_csv columns requires a struct as input")
+                    }
+                }
+            }
+            out
+        }
+        _ => fail bd.types.DbError.new(.Binder, "read_csv columns requires a struct as input")
+    }
+}
+
+priv fn opt_types(v: bd.parser.Expr, catalog: bd.types.Catalog) -> Vec<bd.types.LogicalType> fails { bd.types.DbError } {
+    match v {
+        .List(items) => {
+            let out: Vec<bd.types.LogicalType> = []
+            for i in 0..items.len() {
+                let iv = items.get_view(i)
+                if iv is .Some(ie) {
+                    let tn = opt_str(ie, "types")?
+                    out.push(resolve_type_catalog(tn, catalog.clone())?)
+                }
+            }
+            out
+        }
+        _ => fail bd.types.DbError.new(.Binder, "read_csv \"types\" requires a struct or list as input")
+    }
+}
+
+priv fn apply_read_opt(mut o: bd.storage.CsvReadOptions, name: str, v: bd.parser.Expr, catalog: bd.types.Catalog) fails { bd.types.DbError } {
+    let nm = lower_ascii(name.clone())
+    match nm {
+        "delim" | "delimiter" => { o.delim = opt_delim(v, nm.clone())? },
+        "quote" => { o.quote = opt_char(v, "quote".clone())? },
+        "escape" => { o.escape = opt_char(v, "escape".clone())? },
+        "header" => { o.header = .Some(opt_bool(v, "header".clone())?) },
+        "nullstr" => { o.nullstr = opt_str(v, "nullstr".clone())? },
+        "skip" => { o.skip = opt_skip(v, "skip".clone())? },
+        "columns" => { o.columns = opt_columns(v, catalog.clone())? },
+        "types" => { o.types = opt_types(v, catalog.clone())? },
+        "allow_quoted_nulls" => { o.allow_quoted_nulls = opt_bool(v, "allow_quoted_nulls".clone())? },
+        "ignore_errors" => { o.ignore_errors = opt_bool(v, "ignore_errors".clone())? },
+        "auto_detect" => { o.auto_detect = opt_bool(v, "auto_detect".clone())? },
+        "dateformat" => { o.dateformat = opt_str(v, "dateformat".clone())? },
+        "timestampformat" => { o.timestampformat = opt_str(v, "timestampformat".clone())? },
+        _ => fail bd.types.DbError.new(.Binder, "Invalid named parameter \"${name}\" for function read_csv")
+    }
+}
+
+priv fn opt_force_name(e: bd.parser.Expr) -> Option<str> {
+    match e {
+        .Literal(.Text(s)) => .Some(s.clone()),
+        .Column { name, .. } => .Some(name.clone()),
+        _ => .None
+    }
+}
+
+priv fn mark_force_quote(mut out: Vec<bool>, schema: bd.types.Schema, name: str) fails { bd.types.DbError } {
+    match find_column(schema, name.clone()) {
+        .Some(idx) => { out[idx] = true },
+        .None => fail bd.types.DbError.new(.Binder, "\"force_quote\" expected to find ${name}, but it was not found in the table")
+    }
+}
+
+priv fn opt_force_quote(v: bd.parser.Expr, schema: bd.types.Schema) -> Vec<bool> fails { bd.types.DbError } {
+    let n = schema.fields.len()
+    let out: Vec<bool> = Vec.with_capacity(n)
+    for _i in 0..n { out.push(false) }
+    match v {
+        .Literal(.Text(s)) => {
+            if s == "*" {
+                for i in 0..n { out[i] = true }
+            } else {
+                mark_force_quote(mut out, schema.clone(), s.clone())?
+            }
+        },
+        .Column { name, .. } => mark_force_quote(mut out, schema.clone(), name.clone())?,
+        .List(items) => {
+            for i in 0..items.len() {
+                let iv = items.get_view(i)
+                if iv is .Some(ie) {
+                    match opt_force_name(ie) {
+                        .Some(nm) => {
+                            if nm == "*" {
+                                for j in 0..n { out[j] = true }
+                            } else {
+                                mark_force_quote(mut out, schema.clone(), nm)?
+                            }
+                        }
+                        .None => fail bd.types.DbError.new(.Binder, "force_quote requires column names")
+                    }
+                }
+            }
+        },
+        _ => fail bd.types.DbError.new(.Binder, "force_quote requires column names")
+    }
+    out
+}
+
+priv fn write_val(val: Option<bd.parser.Expr>, name: str) -> bd.parser.Expr fails { bd.types.DbError } {
+    match val {
+        .Some(v) => v.clone(),
+        .None => fail bd.types.DbError.new(.Binder, "Option \"${name}\" requires a value")
+    }
+}
+
+priv fn apply_write_opt(mut o: bd.storage.CsvWriteOptions, name: str, val: Option<bd.parser.Expr>, schema: bd.types.Schema) fails { bd.types.DbError } {
+    let nm = lower_ascii(name.clone())
+    match nm {
+        "force_not_null" => fail bd.types.DbError.new(.InvalidInput, "Option \"force_not_null\" is not supported for writing - only for reading"),
+        "delimiter" | "delim" => {
+            let v = write_val(val, name.clone())?
+            o.delim = opt_delim(v, "delimiter".clone())?
+        },
+        "quote" => {
+            let v = write_val(val, name.clone())?
+            o.quote = opt_char(v, "quote".clone())?
+        },
+        "escape" => {
+            let v = write_val(val, name.clone())?
+            o.escape = opt_char(v, "escape".clone())?
+        },
+        "nullstr" => {
+            let v = write_val(val, name.clone())?
+            o.nullstr = opt_str(v, "nullstr".clone())?
+        },
+        "dateformat" => {
+            let v = write_val(val, name.clone())?
+            o.dateformat = opt_str(v, "dateformat".clone())?
+        },
+        "timestampformat" => {
+            let v = write_val(val, name.clone())?
+            o.timestampformat = opt_str(v, "timestampformat".clone())?
+        },
+        "force_quote" => {
+            let v = write_val(val, name.clone())?
+            o.force_quote = opt_force_quote(v, schema.clone())?
+        },
+        _ => fail bd.types.DbError.new(.NotImplemented, "Unrecognized option \"${name}\" for csv")
     }
 }
 
@@ -1655,16 +1916,29 @@ priv fn bind_table_ref(r: bd.parser.TableRef, catalog: bd.types.Catalog, ctx: Ct
             if !is_csv && !is_pq {
                 fail bd.types.DbError.new(.Catalog, "Table Function with name ${name} does not exist")
             }
-            if args.len() != 1 {
-                fail bd.types.DbError.new(.Binder, "Table function ${nm} requires a single string path argument")
-            }
             let path_opt: Option<str> = .None
-            let a0 = args.get_view(0)
-            if a0 is .Some(ae) {
-                match ae {
-                    .Literal(.Text(s)) => { path_opt = .Some(s.clone()) }
-                    _ => {}
+            let pos_count: u64 = 0
+            let ropts = bd.storage.CsvReadOptions {}
+            for i in 0..args.len() {
+                let a0 = args.get_view(i)
+                if a0 is .Some(ae) {
+                    match ae {
+                        .NamedArg { name: oname, value } => {
+                            if !is_csv {
+                                fail bd.types.DbError.new(.Binder, "Table function ${nm} does not support named arguments")
+                            }
+                            apply_read_opt(mut ropts, oname.clone(), value.view().to_owned(), catalog.clone())?
+                        },
+                        .Literal(.Text(s)) => {
+                            pos_count += 1
+                            if pos_count == 1 { path_opt = .Some(s.clone()) }
+                        },
+                        _ => { pos_count += 1 }
+                    }
                 }
+            }
+            if pos_count != 1 {
+                fail bd.types.DbError.new(.Binder, "Table function ${nm} requires a single string path argument")
             }
             let path: str = match path_opt {
                 .Some(p) => p,
@@ -1673,7 +1947,10 @@ priv fn bind_table_ref(r: bd.parser.TableRef, catalog: bd.types.Catalog, ctx: Ct
             let sch = bd.types.Schema.empty()
             let fmt = FileFormat.Csv
             if is_csv {
-                let t = bd.storage.read_csv(path.clone())?
+                if !ropts.auto_detect && ropts.columns.is_empty() {
+                    fail bd.types.DbError.new(.Binder, "read_csv requires columns to be specified through the 'columns' option. Use read_csv_auto or set read_csv(..., AUTO_DETECT=TRUE) to automatically guess columns.")
+                }
+                let t = bd.storage.read_csv_options(path.clone(), ropts.clone())?
                 sch = t.schema.clone()
                 fmt = .Csv
             } else {
@@ -1688,7 +1965,7 @@ priv fn bind_table_ref(r: bd.parser.TableRef, catalog: bd.types.Catalog, ctx: Ct
                 }
                 sch = bd.types.Schema { fields: rfields }
             }
-            let base = Rel { schema: sch.clone(), node: Node.ScanFile { path: path.clone(), format: fmt, cols: .None } }
+            let base = Rel { schema: sch.clone(), node: Node.ScanFile { path: path.clone(), format: fmt, cols: .None, read_opts: ropts.clone() } }
             let rel = if ordinality {
                 let oname = if columns.len() > sch.fields.len() { columns[sch.fields.len()].clone() } else { "ordinality".clone() }
                 apply_ordinality(base, oname)
@@ -1780,6 +2057,21 @@ priv fn subst_frame_bound(b: bd.parser.FrameBound, items: Vec<ProjItem>) -> bd.p
     }
 }
 
+priv fn subst_order_items(ois: Vec<bd.parser.OrderItem>, items: Vec<ProjItem>) -> Vec<bd.parser.OrderItem> {
+    let out: Vec<bd.parser.OrderItem> = []
+    for i in 0..ois.len() {
+        let ov = ois.get_view(i)
+        if ov is .Some(oi) {
+            out.push(bd.parser.OrderItem {
+                expr: subst_aliases(oi.expr.clone(), items)
+                desc: oi.desc
+                nulls_first: oi.nulls_first
+            })
+        }
+    }
+    out
+}
+
 priv fn subst_aliases(e: bd.parser.Expr, items: Vec<ProjItem>) -> bd.parser.Expr {
     match e {
         .Param { index, name } => bd.parser.Expr.Param { index: index.clone(), name: name.clone() }
@@ -1841,7 +2133,7 @@ priv fn subst_aliases(e: bd.parser.Expr, items: Vec<ProjItem>) -> bd.parser.Expr
             left: Box.new(subst_aliases(left.view(), items))
             right: Box.new(subst_aliases(right.view(), items))
         }
-        .Func { name, args, distinct, star, filter } => {
+        .Func { name, args, distinct, star, filter, order_by, within_group } => {
             let nargs: Vec<bd.parser.Expr> = []
             for i in 0..args.len() {
                 let av = args.get_view(i)
@@ -1857,11 +2149,11 @@ priv fn subst_aliases(e: bd.parser.Expr, items: Vec<ProjItem>) -> bd.parser.Expr
                 distinct: distinct
                 star: star
                 filter: nf
-                order_by: []
-                within_group: []
+                order_by: subst_order_items(order_by, items)
+                within_group: subst_order_items(within_group, items)
             }
         }
-        .Window { name, args, star, partition_by, order_by, frame, over_name } => {
+        .Window { name, args, star, partition_by, order_by, frame, over_name, nulls, arg_order_by } => {
             let nargs: Vec<bd.parser.Expr> = []
             for i in 0..args.len() {
                 let av = args.get_view(i)
@@ -1872,22 +2164,13 @@ priv fn subst_aliases(e: bd.parser.Expr, items: Vec<ProjItem>) -> bd.parser.Expr
                 let pv = partition_by.get_view(i)
                 if pv is .Some(p) { nparts.push(subst_aliases(p, items)) }
             }
-            let norder: Vec<bd.parser.OrderItem> = []
-            for i in 0..order_by.len() {
-                let ov = order_by.get_view(i)
-                if ov is .Some(oi) {
-                    norder.push(bd.parser.OrderItem {
-                        expr: subst_aliases(oi.expr.clone(), items)
-                        desc: oi.desc
-                        nulls_first: oi.nulls_first
-                    })
-                }
-            }
+            let norder: Vec<bd.parser.OrderItem> = subst_order_items(order_by, items)
+            let narg_order: Vec<bd.parser.OrderItem> = subst_order_items(arg_order_by, items)
             let nframe: Option<bd.parser.WindowFrame> = .None
             if frame is .Some(fr) {
                 let ns = subst_frame_bound(fr.start.clone(), items)
                 let ne = subst_frame_bound(fr.end.clone(), items)
-                nframe = .Some(bd.parser.WindowFrame { mode: fr.mode, start: move ns, end: move ne })
+                nframe = .Some(bd.parser.WindowFrame { mode: fr.mode, start: move ns, end: move ne, exclude: fr.exclude })
             }
             bd.parser.Expr.Window {
                 name: name.clone()
@@ -1897,6 +2180,8 @@ priv fn subst_aliases(e: bd.parser.Expr, items: Vec<ProjItem>) -> bd.parser.Expr
                 order_by: norder
                 frame: nframe
                 over_name: over_name.clone()
+                nulls: nulls
+                arg_order_by: narg_order
             }
         }
         .Cast { arg, type_name, try_ } => bd.parser.Expr.Cast {
@@ -1982,10 +2267,10 @@ priv fn proj_name(e: bd.parser.Expr, alias: Option<str>) -> str {
         .Some(a) => a.clone(),
         .None => match e {
             .Column { name, .. } => name.clone(),
-            .Func { name, args, distinct, star, .. } => {
+            .Func { name, args, distinct, star, order_by, within_group, .. } => {
                 let nm = lower_ascii(name)
                 if is_agg_name(nm) {
-                    agg_display_name(nm, star || (nm == "count" && args.len() == 0), distinct, args)
+                    agg_display_name(nm, star || (nm == "count" && args.len() == 0), distinct, args, order_by, within_group)
                 } else {
                     ast_render(e)
                 }

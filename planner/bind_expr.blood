@@ -70,7 +70,7 @@ priv fn agg_kind_for(nm: str) -> Option<bd.functions.AggKind> {
         "quantile_disc" => .Some(.QuantileDisc),
         "string_agg" | "group_concat" | "listagg" => .Some(.StringAgg),
         "list" | "array_agg" => .Some(.List),
-        _ => .None
+        _ => bd.functions.w6_agg_kind_for(lower_ascii(nm))
     }
 }
 
@@ -81,21 +81,17 @@ priv fn agg_arity_ok(nm: str, argc: u64) -> bool {
         "sum" | "avg" | "min" | "max" | "first" | "count" | "count_if" | "bool_and" | "bool_or"
         | "stddev" | "stddev_samp" | "stddev_pop" | "variance" | "var_samp" | "var_pop"
         | "median" | "list" | "array_agg" => argc == 1,
-        _ => false
+        _ => bd.functions.w6_agg_arity_ok(lower_ascii(nm), argc) ?? false
     }
-}
-
-priv fn agg_type_list(bs: Vec<bd.plan.Expr>) -> str {
-    let out = ""
-    for i in 0..bs.len() {
-        if i > 0 { out.push(", ") }
-        out.push(bs[i].ty.name())
-    }
-    out
 }
 
 priv fn agg_match_err(nm: str, bs: Vec<bd.plan.Expr>) fails { bd.types.DbError } {
-    fail bd.types.DbError.new(.Binder, "No function matches the given name and argument types '${nm}(${agg_type_list(bs)})'. You might need to add explicit type casts.")
+    let out = ""
+    for i in 0..bs.len() {
+        if i > 0 { out.push(", ") }
+        out.push(w9a_operand_name(bs[i].clone()))
+    }
+    fail bd.types.DbError.new(.Binder, "No function matches the given name and argument types '${nm}(${out})'. You might need to add explicit type casts.")
 }
 
 // Constant-NULL hints use a NUL-prefixed framing no SQL string literal can
@@ -366,11 +362,51 @@ priv fn validate_quantile_param(nm: str, ast_args: Vec<bd.parser.Expr>, bound_ar
     }
 }
 
+/// True when `e` references no input columns, outer refs, subqueries or windows.
+priv fn expr_is_const(e: bd.plan.Expr) -> bool {
+    match e.kind {
+        .Literal(_) => true,
+        .Column(_) => false,
+        .OuterRef(_) => false,
+        .WindowRef(_) => false,
+        .ScalarSubquery { .. } => false,
+        .InSubquery { .. } => false,
+        .Exists { .. } => false,
+        .Unary { arg, .. } => expr_is_const(arg.view().clone()),
+        .Binary { left, right, .. } => expr_is_const(left.view().clone()) && expr_is_const(right.view().clone()),
+        .Func { args, .. } => {
+            for i in 0..args.len() {
+                if !expr_is_const(args[i].clone()) { return false }
+            }
+            true
+        }
+        .Cast { arg, .. } => expr_is_const(arg.view().clone()),
+        .Case { whens, else_ } => {
+            for i in 0..whens.len() {
+                if !expr_is_const(whens[i].0.clone()) || !expr_is_const(whens[i].1.clone()) { return false }
+            }
+            match else_ {
+                .Some(ee) => expr_is_const(ee.view().clone()),
+                .None => true
+            }
+        }
+        .IsNull { arg, .. } => expr_is_const(arg.view().clone()),
+        .InList { arg, list, .. } => {
+            if !expr_is_const(arg.view().clone()) { return false }
+            for i in 0..list.len() {
+                if !expr_is_const(list[i].clone()) { return false }
+            }
+            true
+        }
+        .Like { arg, pattern, .. } => expr_is_const(arg.view().clone()) && expr_is_const(pattern.view().clone())
+    }
+}
+
 priv fn validate_agg_args(nm: str, kind: bd.functions.AggKind, ast_args: Vec<bd.parser.Expr>, bound_args: Vec<bd.plan.Expr>) fails { bd.types.DbError } {
     if !agg_arity_ok(nm, bound_args.len()) {
         agg_match_err(nm, bound_args)?
     }
-    let a0ty = bound_args[0].ty
+    let a0ty: bd.types.LogicalType = if bound_args.len() > 0 { bound_args[0].ty } else { .Null }
     let a0null = a0ty is .Null
     match kind {
         .CountIf | .BoolAnd | .BoolOr => {
@@ -402,6 +438,25 @@ priv fn validate_agg_args(nm: str, kind: bd.functions.AggKind, ast_args: Vec<bd.
         }
         _ => {}
     }
+    let arg_types: Vec<bd.types.LogicalType> = Vec.with_capacity(bound_args.len())
+    let consts: Vec<Option<bd.types.Value>> = Vec.with_capacity(bound_args.len())
+    for i in 0..bound_args.len() {
+        arg_types.push(bound_args[i].ty.clone())
+        let c: Option<bd.types.Value> = match bound_args[i].kind.clone() {
+            .Literal(v) => .Some(v),
+            _ => {
+                // W6-A only checks presence for the group_concat/listagg separator;
+                // accept any constant expression (CAST(NULL AS VARCHAR), ',' || '|').
+                if kind is .StringAgg && i == 1 && expr_is_const(bound_args[i].clone()) {
+                    .Some(.Text("".clone()))
+                } else {
+                    .None
+                }
+            }
+        }
+        consts.push(move c)
+    }
+    bd.functions.w6_agg_validate(nm, kind, arg_types, consts)?
 }
 
 priv fn ast_has_agg(e: bd.parser.Expr) -> bool {
@@ -726,7 +781,7 @@ pub fn ast_render(e: bd.parser.Expr) -> str {
             let r = ast_render(right.view())
             "(${l} ${bin_op_text(op)} ${r})"
         }
-        .Func { name, args, distinct, star, filter } => {
+        .Func { name, args, distinct, star, filter, order_by, within_group } => {
             let nm = lower_ascii(name)
             let out = "${nm}("
             if distinct { out.push("DISTINCT ") }
@@ -738,7 +793,16 @@ pub fn ast_render(e: bd.parser.Expr) -> str {
                 if av is .Some(a) { out.push(ast_render(a)) }
                 i += 1
             }
+            if order_by.len() > 0 {
+                out.push(" ORDER BY ")
+                out.push(ast_render_order_items(order_by))
+            }
             out.push(")")
+            if within_group.len() > 0 {
+                out.push(" WITHIN GROUP (ORDER BY ")
+                out.push(ast_render_order_items(within_group))
+                out.push(")")
+            }
             if filter is .Some(f) {
                 out.push(" FILTER (WHERE ")
                 out.push(ast_render(f.view()))
@@ -746,7 +810,7 @@ pub fn ast_render(e: bd.parser.Expr) -> str {
             }
             out
         }
-        .Window { name, args, star, .. } => {
+        .Window { name, args, star, nulls, arg_order_by, .. } => {
             let nm = lower_ascii(name)
             let out = "${nm}("
             if star { out.push("*") }
@@ -756,6 +820,15 @@ pub fn ast_render(e: bd.parser.Expr) -> str {
                 let av = args.get_view(i)
                 if av is .Some(a) { out.push(ast_render(a)) }
                 i += 1
+            }
+            if arg_order_by.len() > 0 {
+                out.push(" ORDER BY ")
+                out.push(ast_render_order_items(arg_order_by))
+            }
+            match nulls {
+                .Some(.Ignore) => out.push(" IGNORE NULLS"),
+                .Some(.Respect) => out.push(" RESPECT NULLS"),
+                .None => {}
             }
             out.push(") OVER (...)")
             out
@@ -847,9 +920,25 @@ pub fn ast_render(e: bd.parser.Expr) -> str {
     }
 }
 
-pub fn agg_display_name(nm: str, star: bool, distinct: bool, args: Vec<bd.parser.Expr>) -> str {
+priv fn ast_render_order_items(ois: Vec<bd.parser.OrderItem>) -> str {
+    let out = ""
+    for i in 0..ois.len() {
+        if i > 0 { out.push(", ") }
+        let ov = ois.get_view(i)
+        if ov is .Some(oi) {
+            out.push(ast_render(oi.expr.clone()))
+            if oi.desc { out.push(" DESC") }
+            if oi.nulls_first is .Some(nf) {
+                if nf { out.push(" NULLS FIRST") } else { out.push(" NULLS LAST") }
+            }
+        }
+    }
+    out
+}
+
+pub fn agg_display_name(nm: str, star: bool, distinct: bool, args: Vec<bd.parser.Expr>, order_by: Vec<bd.parser.OrderItem>, within_group: Vec<bd.parser.OrderItem>) -> str {
     let low = lower_ascii(nm)
-    if low == "count" && (star || args.len() == 0) {
+    if (low == "count" && (star || args.len() == 0)) || low == "count_star" {
         return "count_star()".clone()
     }
     let out = "${low}("
@@ -862,7 +951,16 @@ pub fn agg_display_name(nm: str, star: bool, distinct: bool, args: Vec<bd.parser
         if av is .Some(a) { out.push(ast_render(a)) }
         i += 1
     }
+    if order_by.len() > 0 {
+        out.push(" ORDER BY ")
+        out.push(ast_render_order_items(order_by))
+    }
     out.push(")")
+    if within_group.len() > 0 {
+        out.push(" WITHIN GROUP (ORDER BY ")
+        out.push(ast_render_order_items(within_group))
+        out.push(")")
+    }
     out
 }
 
@@ -1004,6 +1102,12 @@ pub fn agg_same(a: bd.plan.AggCall, b: bd.plan.AggCall) -> bool {
     if a.kind != b.kind || a.distinct != b.distinct { return false }
     if !opt_expr_same(a.arg, b.arg) { return false }
     if !opt_expr_same(a.arg2, b.arg2) { return false }
+    if a.order_by.len() != b.order_by.len() { return false }
+    for i in 0..a.order_by.len() {
+        if a.order_by[i].desc != b.order_by[i].desc { return false }
+        if a.order_by[i].nulls_first != b.order_by[i].nulls_first { return false }
+        if !expr_same(a.order_by[i].expr.clone(), b.order_by[i].expr.clone()) { return false }
+    }
     opt_expr_same(a.filter, b.filter)
 }
 
@@ -1678,6 +1782,211 @@ priv fn operand_type_name(e: bd.plan.Expr) -> str {
     e.ty.name()
 }
 
+/// Display name DuckDB uses in binder errors for a bound operand.
+priv fn w9a_operand_name(e: bd.plan.Expr) -> str {
+    match e.kind.clone() {
+        .Literal(v) => match v {
+            .Text(_) => "STRING_LITERAL".clone(),
+            .Int(_) => if e.ty is .Integer { "INTEGER_LITERAL".clone() } else { e.ty.name() },
+            .Null => "\"NULL\"".clone(),
+            _ => e.ty.name()
+        },
+        _ => e.ty.name()
+    }
+}
+
+priv fn w9a_is_int_lit(e: bd.plan.Expr) -> bool {
+    match e.kind.clone() {
+        .Literal(v) => v is .Int(_) || v is .UInt(_),
+        _ => false
+    }
+}
+
+priv fn w9a_text_lit(e: bd.plan.Expr) -> Option<str> {
+    match e.kind.clone() {
+        .Literal(v) => match v {
+            .Text(s) => .Some(s.clone()),
+            _ => .None
+        },
+        _ => .None
+    }
+}
+
+priv fn w9a_null_const(e: bd.plan.Expr) -> bool {
+    match e.kind.clone() {
+        .Literal(v) => v is .Null,
+        .Cast { arg, .. } => w9a_null_const(arg.view().clone()),
+        _ => false
+    }
+}
+
+priv fn w9a_list_like(t: bd.types.LogicalType) -> bool {
+    t is .List(_) || t is .Array(_, _)
+}
+
+priv fn w9a_list_elem_ty(t: bd.types.LogicalType) -> Option<bd.types.LogicalType> {
+    match t {
+        .List(e) => .Some(e.get()),
+        .Array(e, _) => .Some(e.get()),
+        _ => .None
+    }
+}
+
+/// W9a bit-operator type resolution + DuckDB operator-shaped errors.
+priv fn w9a_bit_override(nm: str, arg_types: Vec<bd.types.LogicalType>, bound_args: Vec<bd.plan.Expr>) -> bd.types.LogicalType fails { bd.types.DbError } {
+    let op = if nm == "bit_not" { "~" } else if nm == "bit_and" { "&" } else if nm == "bit_or" { "|" } else if nm == "bitshiftleft" { "<<" } else { ">>" }
+    if nm == "bit_not" {
+        let t0 = arg_types.get_cloned(0) ?? bd.types.LogicalType.Null
+        if arg_types.len() != 1 { fail bd.types.DbError.new(.Binder, "No function matches the given name and argument types '${op}()'. You might need to add explicit type casts.") }
+        if !(t0.is_integer() || t0 is .Null) {
+            let n0 = match bound_args.get_view(0) { .Some(e) => w9a_operand_name(e.clone()), .None => t0.name() }
+            if t0 is .Varchar {
+                fail bd.types.DbError.new(.Binder, "Could not choose a best candidate function for the function call \"~(${n0})\". In order to select one, please add explicit type casts.")
+            }
+            fail bd.types.DbError.new(.Binder, "No function matches the given name and argument types '~(${n0})'. You might need to add explicit type casts.")
+        }
+        if t0 is .Null { return .BigInt }
+        return t0
+    }
+    let t0 = arg_types.get_cloned(0) ?? bd.types.LogicalType.Null
+    let t1 = arg_types.get_cloned(1) ?? bd.types.LogicalType.Null
+    if arg_types.len() != 2 { fail bd.types.DbError.new(.Binder, "No function matches the given name and argument types '${op}()'. You might need to add explicit type casts.") }
+    let ok0 = t0.is_integer() || t0 is .Null
+    let ok1 = t1.is_integer() || t1 is .Null
+    if ok0 && ok1 {
+        if t0 is .Null && t1 is .Null { return .BigInt }
+        if t0 is .Null { return t1 }
+        if t1 is .Null { return t0 }
+        let l0 = match bound_args.get_view(0) { .Some(e) => w9a_is_int_lit(e.clone()), .None => false }
+        let l1 = match bound_args.get_view(1) { .Some(e) => w9a_is_int_lit(e.clone()), .None => false }
+        if l0 && l1 { return unify_types(t0, t1) }
+        if l0 { return t1 }
+        if l1 { return t0 }
+        return unify_types(t0, t1)
+    }
+    let n0 = match bound_args.get_view(0) { .Some(e) => w9a_operand_name(e.clone()), .None => t0.name() }
+    let n1 = match bound_args.get_view(1) { .Some(e) => w9a_operand_name(e.clone()), .None => t1.name() }
+    let lit0: Option<str> = match bound_args.get_view(0) { .Some(e) => w9a_text_lit(e.clone()), .None => .None }
+    let lit1: Option<str> = match bound_args.get_view(1) { .Some(e) => w9a_text_lit(e.clone()), .None => .None }
+    let txt0 = t0 is .Varchar || t0.is_text()
+    let txt1 = t1 is .Varchar || t1.is_text()
+    // NULL with a string literal still resolves to an integer overload in DuckDB.
+    if t0 is .Null && txt1 && lit1 is .Some(_) { return .BigInt }
+    if t1 is .Null && txt0 && lit0 is .Some(_) { return .BigInt }
+    if txt0 && txt1 && lit0 is .Some(_) && lit1 is .Some(_) {
+        fail bd.types.DbError.new(.Binder, "Could not choose a best candidate function for the function call \"${op}(${n0}, ${n1})\". In order to select one, please add explicit type casts.")
+    }
+    if (txt0 && lit0 is .Some(_) && ok1) || (txt1 && lit1 is .Some(_) && ok0) {
+        let is_shift = nm == "bitshiftleft" || nm == "bitshiftright"
+        // Shift with a string left operand is an ambiguous overload; &/| and a
+        // string right shift operand implicitly cast the literal to INT32.
+        if is_shift && txt0 {
+            fail bd.types.DbError.new(.Binder, "Could not choose a best candidate function for the function call \"${op}(${n0}, ${n1})\". In order to select one, please add explicit type casts.")
+        }
+        let bad = if txt0 { lit0 } else { lit1 }
+        let s = match bad { .Some(x) => x, .None => "" }
+        fail bd.types.DbError.new(.Conversion, "Could not convert string '${s}' to INT32")
+    }
+    fail bd.types.DbError.new(.Binder, "No function matches the given name and argument types '${op}(${n0}, ${n1})'. You might need to add explicit type casts.")
+}
+
+/// W9a distance operator (and list overload) typing; errors use the operator name.
+priv fn w9a_dist_override(nm: str, arg_types: Vec<bd.types.LogicalType>, bound_args: Vec<bd.plan.Expr>) -> Option<bd.types.LogicalType> fails { bd.types.DbError } {
+    if nm != "array_distance" && nm != "array_cosine_distance" { return .None }
+    let sym = if nm == "array_distance" { "<->" } else { "<=>" }
+    let t0 = arg_types.get_cloned(0) ?? bd.types.LogicalType.Null
+    let t1 = arg_types.get_cloned(1) ?? bd.types.LogicalType.Null
+    if t0 is .Array(_, _) && t1 is .Array(_, _) { return .None }
+    let e0 = w9a_list_elem_ty(t0.clone())
+    let e1 = w9a_list_elem_ty(t1.clone())
+    if arg_types.len() == 2 && e0 is .Some(_) && e1 is .Some(_) {
+        let a: bd.types.LogicalType = match e0 { .Some(x) => x, .None => bd.types.LogicalType.Null }
+        let b: bd.types.LogicalType = match e1 { .Some(x) => x, .None => bd.types.LogicalType.Null }
+        if (a.is_numeric() || a is .Null) && (b.is_numeric() || b is .Null) {
+            if a is .Float && b is .Float { return .Some(.Float) }
+            return .Some(.Double)
+        }
+    }
+    let n0 = match bound_args.get_view(0) { .Some(e) => w9a_operand_name(e.clone()), .None => t0.name() }
+    let n1 = match bound_args.get_view(1) { .Some(e) => w9a_operand_name(e.clone()), .None => t1.name() }
+    fail bd.types.DbError.new(.Binder, "No function matches the given name and argument types '${sym}(${n0}, ${n1})'. You might need to add explicit type casts.\n\tCandidate functions:\n\t\"${sym}\"(list1 FLOAT[], list2 FLOAT[]) -> FLOAT\n\t\"${sym}\"(list1 DOUBLE[], list2 DOUBLE[]) -> DOUBLE")
+}
+
+/// W9a struct/map JSON extract and abs(NULL) typing overrides.
+priv fn w9a_direct_override(nm: str, arg_types: Vec<bd.types.LogicalType>) -> Option<bd.types.LogicalType> {
+    if nm == "json_extract" || nm == "json_extract_string" {
+        let a0 = arg_types.get_cloned(0) ?? bd.types.LogicalType.Null
+        if a0 is .Struct(_) || a0 is .Map(_, _) {
+            if nm == "json_extract" { return .Some(.Json) }
+            return .Some(.Varchar)
+        }
+    }
+    if nm == "abs" && arg_types.len() == 1 {
+        let a0 = arg_types.get_cloned(0) ?? bd.types.LogicalType.Null
+        if a0 is .Null { return .Some(.BigInt) }
+    }
+    .None
+}
+
+/// GLOB/SIMILAR TO string predicate validation with operator-shaped errors.
+priv fn w9a_glob_similar_override(nm: str, disp: str, arg_types: Vec<bd.types.LogicalType>, bound_args: Vec<bd.plan.Expr>) -> Option<bd.types.LogicalType> fails { bd.types.DbError } {
+    let n = arg_types.len()
+    let a0 = arg_types.get_cloned(0) ?? bd.types.LogicalType.Null
+    let a1 = arg_types.get_cloned(1) ?? bd.types.LogicalType.Null
+    let ok0 = a0 is .Varchar || a0.is_text() || a0 is .Null
+    let ok1 = a1 is .Varchar || a1.is_text() || a1 is .Null
+    if n == 2 && ok0 && ok1 { return .Some(.Boolean) }
+    let n0 = match bound_args.get_view(0) { .Some(e) => w9a_operand_name(e.clone()), .None => a0.name() }
+    let n1 = match bound_args.get_view(1) { .Some(e) => w9a_operand_name(e.clone()), .None => a1.name() }
+    if n == 2 {
+        fail bd.types.DbError.new(.Binder, "No function matches the given name and argument types '${disp}(${n0}, ${n1})'. You might need to add explicit type casts.")
+    }
+    let _ = nm
+    fail bd.types.DbError.new(.Binder, "No function matches the given name and argument types '${disp}()'. You might need to add explicit type casts.")
+}
+
+/// Operator-named predicate validation for ^@ / @> / && (list and string args).
+priv fn w9a_list_pred_override(nm: str, disp: str, arg_types: Vec<bd.types.LogicalType>, bound_args: Vec<bd.plan.Expr>) -> Option<bd.types.LogicalType> fails { bd.types.DbError } {
+    let n = arg_types.len()
+    let t0 = arg_types.get_cloned(0) ?? bd.types.LogicalType.Null
+    let t1 = arg_types.get_cloned(1) ?? bd.types.LogicalType.Null
+    let n0 = match bound_args.get_view(0) { .Some(e) => w9a_operand_name(e.clone()), .None => t0.name() }
+    let n1 = match bound_args.get_view(1) { .Some(e) => w9a_operand_name(e.clone()), .None => t1.name() }
+    if nm == "starts_with" {
+        let ok0 = t0 is .Varchar || t0.is_text() || t0 is .Null
+        let ok1 = t1 is .Varchar || t1.is_text() || t1 is .Null
+        if n == 2 && ok0 && ok1 { return .Some(.Boolean) }
+        if n == 2 {
+            fail bd.types.DbError.new(.Binder, "No function matches the given name and argument types '${disp}(${n0}, ${n1})'. You might need to add explicit type casts.")
+        }
+        return .None
+    }
+    let list0 = w9a_list_like(t0.clone())
+    let list1 = w9a_list_like(t1.clone())
+    let ok0 = list0 || t0 is .Null
+    let ok1 = list1 || t1 is .Null
+    if n == 2 && ok0 && ok1 {
+        if list0 && list1 {
+            let n0_const = match bound_args.get_view(0) { .Some(e) => w9a_null_const(e.clone()), .None => false }
+            let n1_const = match bound_args.get_view(1) { .Some(e) => w9a_null_const(e.clone()), .None => false }
+            let e0 = w9a_list_elem_ty(t0)
+            let e1 = w9a_list_elem_ty(t1)
+            if e0 is .Some(a) && e1 is .Some(b) {
+                let a_txt = a is .Varchar || a.is_text()
+                let b_txt = b is .Varchar || b.is_text()
+                if !n0_const && !n1_const && a_txt != b_txt && !(a is .Null) && !(b is .Null) {
+                    fail bd.types.DbError.new(.Binder, "Cannot deduce template type 'T' in function: '${disp}(T[], T[]) -> BOOLEAN'\nType 'T' was inferred to be:\n - '${a.name()}', from first occurrence\n - '${b.name()}', which is incompatible with previously inferred type!")
+                }
+            }
+        }
+        return .Some(.Boolean)
+    }
+    if n == 2 {
+        fail bd.types.DbError.new(.Binder, "No function matches the given name and argument types '${disp}(${n0}, ${n1})'. You might need to add explicit type casts.")
+    }
+    .None
+}
+
 pub fn make_binary(op: bd.parser.BinaryOp, l: bd.plan.Expr, r: bd.plan.Expr) -> bd.plan.Expr fails { bd.types.DbError } {
     match op {
         .Div => {
@@ -1750,6 +2059,24 @@ pub fn make_binary(op: bd.parser.BinaryOp, l: bd.plan.Expr, r: bd.plan.Expr) -> 
             }
         }
         .Concat => {
+            let llist = w9a_list_like(l.ty.clone())
+            let rlist = w9a_list_like(r.ty.clone())
+            if llist || rlist {
+                if llist && rlist {
+                    let ty = bd.functions.scalar_return_type("list_concat", [l.ty.clone(), r.ty.clone()])?
+                    return bd.plan.Expr {
+                        kind: .Binary { op: op, left: Box.new(l.clone()), right: Box.new(r.clone()) }
+                        ty: ty
+                    }
+                }
+                if (llist && r.ty is .Null) || (rlist && l.ty is .Null) {
+                    return bd.plan.Expr {
+                        kind: .Binary { op: op, left: Box.new(l.clone()), right: Box.new(r.clone()) }
+                        ty: .Null
+                    }
+                }
+                fail bd.types.DbError.new(.Binder, "Cannot concatenate types ${l.ty.name()} and ${r.ty.name()} - an explicit cast is required")
+            }
             let lc = to_cast(l, .Varchar)
             let rc = to_cast(r, .Varchar)
             bd.plan.Expr {
@@ -1777,6 +2104,26 @@ pub fn make_binary(op: bd.parser.BinaryOp, l: bd.plan.Expr, r: bd.plan.Expr) -> 
             }
         }
         .Add | .Sub | .Mod => {
+            if op is .Add || op is .Sub {
+                let llist = w9a_list_like(l.ty.clone())
+                let rlist = w9a_list_like(r.ty.clone())
+                if llist || rlist {
+                    let opstr = if op is .Add { "+" } else { "-" }
+                    if op is .Sub {
+                        fail bd.types.DbError.new(.Binder, "No function matches the given name and argument types '${opstr}(${w9a_operand_name(l)}, ${w9a_operand_name(r)})'. You might need to add explicit type casts.")
+                    }
+                    let both = llist && rlist
+                    let null_other = if llist { r.ty is .Null } else { l.ty is .Null }
+                    if both || null_other {
+                        let ty = bd.functions.scalar_return_type("list_concat", [l.ty.clone(), r.ty.clone()])?
+                        return bd.plan.Expr {
+                            kind: .Func { name: "list_concat".clone(), args: [l.clone(), r.clone()] }
+                            ty: ty
+                        }
+                    }
+                    fail bd.types.DbError.new(.Binder, "No function matches the given name and argument types '${opstr}(${w9a_operand_name(l)}, ${w9a_operand_name(r)})'. You might need to add explicit type casts.")
+                }
+            }
             if (op is .Add || op is .Sub) && (l.ty is .Interval || r.ty is .Interval) {
                 let rt: bd.types.LogicalType = .Interval
                 let ok = false
@@ -1884,13 +2231,89 @@ priv fn bind_plain(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog, c
     bind_expr_in(e, scope, catalog, ctx, clause, false, gs, mut sink, .None)?
 }
 
+priv fn expr_collect_cols(e: bd.plan.Expr, mut out: Vec<u64>) {
+    match e.kind {
+        .Column(i) => out.push(i),
+        .Literal(_) => {}
+        .Unary { arg, .. } => expr_collect_cols(arg.view().clone(), mut out),
+        .Binary { left, right, .. } => {
+            expr_collect_cols(left.view().clone(), mut out)
+            expr_collect_cols(right.view().clone(), mut out)
+        }
+        .Func { args, .. } => {
+            for i in 0..args.len() { expr_collect_cols(args[i].clone(), mut out) }
+        }
+        .Cast { arg, .. } => expr_collect_cols(arg.view().clone(), mut out),
+        .Case { whens, else_ } => {
+            for i in 0..whens.len() {
+                expr_collect_cols(whens[i].0.clone(), mut out)
+                expr_collect_cols(whens[i].1.clone(), mut out)
+            }
+            match else_ {
+                .Some(ee) => expr_collect_cols(ee.view().clone(), mut out),
+                .None => {}
+            }
+        }
+        .IsNull { arg, .. } => expr_collect_cols(arg.view().clone(), mut out),
+        .InList { arg, list, .. } => {
+            expr_collect_cols(arg.view().clone(), mut out)
+            for i in 0..list.len() { expr_collect_cols(list[i].clone(), mut out) }
+        }
+        .Like { arg, pattern, .. } => {
+            expr_collect_cols(arg.view().clone(), mut out)
+            expr_collect_cols(pattern.view().clone(), mut out)
+        }
+        _ => {}
+    }
+}
+
+priv fn expr_cols_subset(e: bd.plan.Expr, allowed: Vec<u64>) -> bool {
+    match e.kind {
+        .Column(i) => {
+            for k in 0..allowed.len() {
+                if allowed[k] == i { return true }
+            }
+            false
+        }
+        .Literal(_) => true,
+        .Unary { arg, .. } => expr_cols_subset(arg.view().clone(), allowed),
+        .Binary { left, right, .. } => expr_cols_subset(left.view().clone(), allowed.clone()) && expr_cols_subset(right.view().clone(), allowed),
+        .Func { args, .. } => {
+            for i in 0..args.len() {
+                if !expr_cols_subset(args[i].clone(), allowed.clone()) { return false }
+            }
+            true
+        }
+        .Cast { arg, .. } => expr_cols_subset(arg.view().clone(), allowed),
+        .Case { whens, else_ } => {
+            for i in 0..whens.len() {
+                if !expr_cols_subset(whens[i].0.clone(), allowed.clone()) || !expr_cols_subset(whens[i].1.clone(), allowed.clone()) { return false }
+            }
+            match else_ {
+                .Some(ee) => expr_cols_subset(ee.view().clone(), allowed),
+                .None => true
+            }
+        }
+        .IsNull { arg, .. } => expr_cols_subset(arg.view().clone(), allowed),
+        .InList { arg, list, .. } => {
+            if !expr_cols_subset(arg.view().clone(), allowed.clone()) { return false }
+            for i in 0..list.len() {
+                if !expr_cols_subset(list[i].clone(), allowed.clone()) { return false }
+            }
+            true
+        }
+        .Like { arg, pattern, .. } => expr_cols_subset(arg.view().clone(), allowed.clone()) && expr_cols_subset(pattern.view().clone(), allowed),
+        _ => false
+    }
+}
+
 priv fn make_agg_call(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog, ctx: Ctx, alias: Option<str>) -> bd.plan.AggCall needs { std.sys.Fs } fails { bd.types.DbError } {
     match e {
-        .Func { name, args, distinct, star, filter } => {
+        .Func { name, args, distinct, star, filter, order_by, within_group } => {
             let nm = lower_ascii(name)
-            let is_star = star || (nm == "count" && args.len() == 0)
+            let is_star = star || ((nm == "count" || nm == "count_star") && args.len() == 0)
             if is_star {
-                if nm != "count" {
+                if nm != "count" && nm != "count_star" {
                     fail bd.types.DbError.new(.Binder, "No function matches the given name and argument types '${nm}()'. You might need to add explicit type casts.")
                 }
             }
@@ -1915,6 +2338,26 @@ priv fn make_agg_call(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog
                 }
                 validate_agg_args(nm, kind, args.clone(), bound_args.clone())?
             }
+            let ord_items: Vec<bd.parser.OrderItem> = if order_by.len() > 0 { order_by.clone() } else { within_group.clone() }
+            let bound_order: Vec<bd.plan.OrderKey> = Vec.with_capacity(ord_items.len())
+            for oi in ord_items {
+                let sink2: Vec<bd.plan.AggCall> = []
+                let gs2: Vec<Group> = []
+                let oe = bind_expr_in(oi.expr.clone(), scope.clone(), catalog.clone(), ctx.clone(), "NESTED", false, gs2, mut sink2, .None)?
+                let nf: bool = match oi.nulls_first { .Some(b) => b, .None => false }
+                bound_order.push(bd.plan.OrderKey { expr: oe, desc: oi.desc, nulls_first: nf })
+            }
+            if distinct && bound_order.len() > 0 {
+                let allowed: Vec<u64> = Vec.new()
+                for i in 0..bound_args.len() {
+                    expr_collect_cols(bound_args[i].clone(), mut allowed)
+                }
+                for i in 0..bound_order.len() {
+                    if !expr_cols_subset(bound_order[i].expr.clone(), allowed.clone()) {
+                        fail bd.types.DbError.new(.Binder, "In a DISTINCT aggregate, ORDER BY expressions must appear in the argument list")
+                    }
+                }
+            }
             let arg_ty: bd.types.LogicalType = if bound_args.len() > 0 { bound_args[0].ty } else { .Null }
             let arg_opt: Option<bd.plan.Expr> = if bound_args.len() > 0 { .Some(bound_args[0].clone()) } else { .None }
             let arg2_opt: Option<bd.plan.Expr> = if bound_args.len() > 1 { .Some(bound_args[1].clone()) } else { .None }
@@ -1926,7 +2369,7 @@ priv fn make_agg_call(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog
             let ty = bd.functions.agg_return_type(kind, arg_ty)
             let aname: str = match alias {
                 .Some(al) => al.clone(),
-                .None => agg_display_name(nm, is_star, distinct, args)
+                .None => agg_display_name(nm, is_star, distinct, args, order_by, within_group)
             }
             bd.plan.AggCall {
                 kind: kind
@@ -1934,6 +2377,7 @@ priv fn make_agg_call(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog
                 arg2: move arg2_opt
                 distinct: distinct
                 filter: move filt
+                order_by: bound_order
                 ty: ty
                 name: move aname
             }
@@ -2048,7 +2492,8 @@ priv fn bind_expr_go(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog,
         .Binary { op, left, right } => {
             let l = bind_expr_go(left.view(), scope, catalog, ctx, clause, agg_mode, groups, mut aggs, mut wins, .None)?
             let r = bind_expr_go(right.view(), scope, catalog, ctx, clause, agg_mode, groups, mut aggs, mut wins, .None)?
-            if is_arith_op(op) && (l.ty.is_text() || r.ty.is_text()) {
+            if is_arith_op(op) && (l.ty.is_text() || r.ty.is_text())
+                && !(w9a_list_like(l.ty.clone()) || w9a_list_like(r.ty.clone())) {
                 fail bd.types.DbError.new(.Binder, "Could not choose a best candidate function for the function call \"${bin_op_text(op)}(${l.ty.name()}, ${r.ty.name()})\"")
             }
             if (op is .Eq || op is .NotEq || op is .Less || op is .LessEq || op is .Greater || op is .GreaterEq) && ((l.ty is .Time && r.ty is .Timestamp) || (l.ty is .Timestamp && r.ty is .Time)) {
@@ -2056,7 +2501,7 @@ priv fn bind_expr_go(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog,
             }
             make_binary(op, l, r)?
         }
-        .Func { name, args, distinct, star, filter } => {
+        .Func { name, args, distinct, star, filter, order_by, within_group } => {
             let nm = lower_ascii(name)
             if nm == "grouping" {
                 if !agg_mode {
@@ -2104,7 +2549,10 @@ priv fn bind_expr_go(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog,
                 }
                 return acc
             }
-            if is_agg_name(nm) {
+            // `&`/`|` desugar to bit_and/bit_or, which W6-D also registers as
+            // 1-arg aggregates; a 2-arg call is the scalar operator.
+            let op_scalar = (nm == "bit_and" || nm == "bit_or") && args.len() == 2 && bd.functions.w9a_scalar_exists(nm)
+            if is_agg_name(nm) && !op_scalar {
                 if !agg_mode {
                     if clause == "WHERE" {
                         fail bd.types.DbError.new(.Binder, "aggregate functions are not allowed in WHERE")
@@ -2131,11 +2579,21 @@ priv fn bind_expr_go(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog,
                 if !found { aggs.push(move cand) }
                 return bd.plan.Expr { kind: .Column(groups.len() + ctx.flag_cols + use_idx), ty: aty }
             }
-            if !bd.functions.scalar_exists(nm) {
+            if within_group.len() > 0 {
+                fail bd.types.DbError.new(.Parser, "Unknown ordered aggregate \"${name.clone()}\".")
+            }
+            if !bd.functions.scalar_exists(nm) && !bd.functions.w9a_scalar_exists(nm) && nm != "@" {
                 fail bd.types.DbError.new(.Catalog, "Scalar Function with name ${nm} does not exist")
             }
-            if filter is .Some(_) {
-                fail bd.types.DbError.new(.Binder, "FILTER clause can only be used with aggregate functions")
+            if distinct || filter is .Some(_) || order_by.len() > 0 {
+                if nm != "ifnull" {
+                    if nm == "coalesce" || nm == "nullif" {
+                        let tok = if distinct { "DISTINCT" } else if filter is .Some(_) { "FILTER" } else { "ORDER" }
+                        fail bd.types.DbError.new(.Parser, "syntax error at or near \"${tok}\"")
+                    }
+                    let kind = if nm == "if" { "Macro Function" } else { "Scalar Function" }
+                    fail bd.types.DbError.new(.InvalidInput, "Function \"${nm}\" is a ${kind}. \"DISTINCT\", \"FILTER\", and \"ORDER BY\" are only applicable to window and aggregate functions.")
+                }
             }
             if star {
                 fail bd.types.DbError.new(.Binder, "Invalid use of * in function ${nm}")
@@ -2271,7 +2729,31 @@ priv fn bind_expr_go(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog,
                     }
                 }
             }
-            let rt0 = bd.functions.scalar_return_type_lit(nm, arg_types, arg_lits)?
+            if nm == "@" {
+                let n0 = match bound_args.get_view(0) { .Some(e) => w9a_operand_name(e.clone()), .None => "\"NULL\"".clone() }
+                let n1 = match bound_args.get_view(1) { .Some(e) => w9a_operand_name(e.clone()), .None => "\"NULL\"".clone() }
+                fail bd.types.DbError.new(.Binder, "No function matches the given name and argument types '@(${n0}, ${n1})'. You might need to add explicit type casts.")
+            }
+            let op_disp: str = if nm == "glob" { "~~~".clone() } else if nm == "similar_to_escape" { "regexp_full_match".clone() } else if nm == "starts_with" { "^@".clone() } else if nm == "list_has_all" { "@>".clone() } else if nm == "list_has_any" { "&&".clone() } else { nm.clone() }
+            let w9a_ov: Option<bd.types.LogicalType> = if bd.functions.w9a_scalar_exists(nm) {
+                if nm == "glob" || nm == "similar_to_escape" {
+                    w9a_glob_similar_override(nm, op_disp.clone(), arg_types.clone(), bound_args.clone())?
+                } else {
+                    .Some(w9a_bit_override(nm, arg_types.clone(), bound_args.clone())?)
+                }
+            } else if nm == "starts_with" || nm == "list_has_all" || nm == "list_has_any" {
+                w9a_list_pred_override(nm, op_disp.clone(), arg_types.clone(), bound_args.clone())?
+            } else {
+                w9a_direct_override(nm, arg_types.clone())
+            }
+            let dist_ov: Option<bd.types.LogicalType> = w9a_dist_override(nm, arg_types.clone(), bound_args.clone())?
+            let rt0: bd.types.LogicalType = match w9a_ov {
+                .Some(t) => t,
+                .None => match dist_ov {
+                    .Some(t) => t,
+                    .None => bd.functions.scalar_return_type_lit(nm, arg_types, arg_lits)?
+                }
+            }
             let rt = rt0
             // NULL extract keys produce a NULL-typed NULL (DuckDB 2.0.1).
             if (nm == "struct_extract" || nm == "union_extract") && expanded.len() == 2 {
@@ -2298,7 +2780,7 @@ priv fn bind_expr_go(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog,
                 ty: rt.clone()
             }
         }
-        .Window { name, args, star, partition_by, order_by, frame, over_name } => {
+        .Window { name, args, star, partition_by, order_by, frame, over_name, nulls, arg_order_by } => {
             if over_name is .Some(_) { fail bd.types.DbError.new(.NotImplemented, "named window references (WINDOW clause / OVER w) are not implemented yet") }
             let nm = lower_ascii(name)
             if clause == "WINDOW" {
@@ -2319,7 +2801,7 @@ priv fn bind_expr_go(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog,
             if clause != "SELECT" && clause != "QUALIFY" && clause != "ORDER BY" {
                 fail bd.types.DbError.new(.Binder, "window functions are not allowed in ${clause}")
             }
-            let known = nm == "row_number" || nm == "rank" || nm == "dense_rank" || nm == "ntile" || nm == "lag" || nm == "lead" || nm == "first_value" || nm == "last_value" || agg_kind_for(nm) is .Some(_)
+            let known = nm == "row_number" || nm == "rank" || nm == "dense_rank" || nm == "ntile" || nm == "lag" || nm == "lead" || nm == "first_value" || nm == "last_value" || agg_kind_for(nm) is .Some(_) || bd.functions.w6_window_known(nm.clone())
             if !known {
                 fail bd.types.DbError.new(.Binder, "Window function with name ${name} does not exist")
             }
@@ -2334,11 +2816,30 @@ priv fn bind_expr_go(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog,
                 ok_args = !star && args.len() == 1
             } else if nm == "count" {
                 ok_args = (star && args.len() == 0) || (!star && args.len() == 1)
+            } else if nm == "count_star" {
+                ok_args = args.len() == 0
+            } else if bd.functions.w6_window_known(nm.clone()) && agg_kind_for(nm.clone()) is .None {
+                ok_args = !star && (bd.functions.w6_window_arity_ok(nm.clone(), args.len()) ?? false)
             } else {
                 ok_args = !star && agg_arity_ok(nm, args.len())
             }
             if !ok_args {
                 fail bd.types.DbError.new(.Binder, "No function matches the given name and argument types '${nm}()'. You might need to add explicit type casts.")
+            }
+            let nt: Option<bool> = match nulls {
+                .Some(.Ignore) => .Some(true),
+                .Some(.Respect) => .Some(false),
+                .None => .None
+            }
+            if nulls is .Some(_) {
+                let nt_ok = nm == "first" || nm == "last" || nm == "first_value" || nm == "last_value"
+                    || nm == "lag" || nm == "lead" || nm == "nth_value"
+                if !nt_ok {
+                    if agg_kind_for(nm) is .Some(_) {
+                        fail bd.types.DbError.new(.Binder, "RESPECT/IGNORE NULLS is not supported for windowed aggregates")
+                    }
+                    fail bd.types.DbError.new(.Binder, "RESPECT/IGNORE NULLS is not supported for the window function \"${nm}\"")
+                }
             }
             let bound_args: Vec<bd.plan.Expr> = []
             for ai in 0..args.len() {
@@ -2359,11 +2860,17 @@ priv fn bind_expr_go(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog,
                 let nf: bool = match oi.nulls_first { .Some(b) => b, .None => false }
                 bound_order.push(bd.plan.OrderKey { expr: oe, desc: oi.desc, nulls_first: nf })
             }
+            let bound_arg_order: Vec<bd.plan.OrderKey> = Vec.with_capacity(arg_order_by.len())
+            for oi in arg_order_by {
+                let oe = bind_expr_go(oi.expr.clone(), scope.clone(), catalog.clone(), ctx.clone(), "WINDOW", agg_mode, groups.clone(), mut aggs, mut wins, .None)?
+                let nf: bool = match oi.nulls_first { .Some(b) => b, .None => false }
+                bound_arg_order.push(bd.plan.OrderKey { expr: oe, desc: oi.desc, nulls_first: nf })
+            }
             let bound_frame: Option<bd.plan.WindowFrame> = .None
             if frame is .Some(fr) {
                 let sb = bind_window_bound(fr.start.clone(), catalog.clone(), ctx.clone())?
                 let eb = bind_window_bound(fr.end.clone(), catalog.clone(), ctx.clone())?
-                let mode: bd.plan.FrameMode = if fr.mode is .Rows { .Rows } else { .Range }
+                let mode: bd.plan.FrameMode = if fr.mode is .Rows { .Rows } else if fr.mode is .Range { .Range } else { .Groups }
                 if mode is .Range {
                     let has_off = sb.offset is .Some(_) || eb.offset is .Some(_)
                     if has_off {
@@ -2375,7 +2882,13 @@ priv fn bind_expr_go(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog,
                         validate_range_offset(kty, eb.offset.clone())?
                     }
                 }
-                bound_frame = .Some(bd.plan.WindowFrame { mode: mode, start: move sb, end: move eb })
+                let excl: bd.plan.FrameExclude = match fr.exclude {
+                    .NoOthers => .NoOthers,
+                    .CurrentRow => .CurrentRow,
+                    .Group => .Group,
+                    .Ties => .Ties
+                }
+                bound_frame = .Some(bd.plan.WindowFrame { mode: mode, start: move sb, end: move eb, exclude: excl })
             }
             let arg_ty: bd.types.LogicalType = if bound_args.len() > 0 { bound_args[0].ty.clone() } else { .Null }
             let out_ty: bd.types.LogicalType = .Null
@@ -2388,6 +2901,15 @@ priv fn bind_expr_go(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog,
                 }
             } else if nm == "first_value" || nm == "last_value" {
                 out_ty = arg_ty.clone()
+            } else if bd.functions.w6_window_known(nm.clone()) && agg_kind_for(nm.clone()) is .None {
+                let arg_types: Vec<bd.types.LogicalType> = Vec.with_capacity(bound_args.len())
+                for ai in 0..bound_args.len() {
+                    arg_types.push(bound_args[ai].ty.clone())
+                }
+                match bd.functions.w6_window_return_type(nm.clone(), arg_types) {
+                    .Some(t) => out_ty = t,
+                    .None => fail bd.types.DbError.new(.Internal, "missing return type for window function ${nm}")
+                }
             } else {
                 let kind: bd.functions.AggKind = if nm == "count" && (star || args.len() == 0) {
                     .CountStar
@@ -2410,6 +2932,8 @@ priv fn bind_expr_go(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog,
                 partition_by: bound_parts
                 order_by: bound_order
                 frame: bound_frame
+                arg_order_by: bound_arg_order
+                null_treatment: nt
                 ty: out_ty.clone()
             })
             bd.plan.Expr { kind: .WindowRef(idx), ty: out_ty }

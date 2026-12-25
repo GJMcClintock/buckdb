@@ -66,8 +66,9 @@ and the implemented ladder):
 ```
 OR < AND < NOT < IS-tests/ISNULL/NOTNULL < comparison (= <> < <= > >=, + ANY/ALL)
   < [NOT] IN / [NOT] BETWEEN / [NOT] LIKE/ILIKE/SIMILAR TO/GLOB
-  < "other operators": ~ ~* !~ !~* ~~ ~~* !~~ !~~* ~~~ @> <@ && ^@ -> ->> <-> <=> @>
-  < ||  < | < & < << >> < + - < * / // % < ^ ** < unary (- + ~ !) < postfix (:: [] .)
+  < "other operators" (regex/LIKE/GLOB/JSON-extract): ~~ ~~* !~~ !~~* ~~~ ~ ~* !~ !~* ->
+  < || @> <@ && ^@ <-> <=> ->>   (one shared left-assoc level)
+  < | & << >> < unary ~ @ < + - < * / // % < ^ ** < unary (- +) < postfix (:: [] .)
 ```
 
 Verified binding facts:
@@ -76,11 +77,18 @@ Verified binding facts:
   `(2^3)^2`); `-2 ** 2` → 4.0 (unary binds tighter than pow). buckdb's `parse_pow`
   loop is left-assoc and `parse_postfix` handles unary → **same, no change needed**.
 - `**` result DOUBLE (`typeof(2 ** 3)` → DOUBLE); `2 ** -1` → 0.5 (no negative-exponent error).
-- **"other operators" bind tighter than comparison but looser than `||`:**
-  `'abc' ~ 'b' = TRUE` → True (regex result compared); `[1,2] && [2,3] IS TRUE` → True.
-  `'abc' ^@ 'a' = TRUE` → True.
-- The `~`-family sits at the same level as `@>`/`&&`/`->`: chains are left-folded
-  (`->` chains work: `'{"a":{"b":2}}' -> '$.a' -> '$.b'` → `2`).
+- **`||` shares one left-assoc level with `@> <@ && ^@ <-> <=> ->>`** (verified with
+  `json_serialize_sql` in both operand orders plus value probes): `[1] @> [1] || [2]`
+  → Binder Error `Cannot concatenate types BOOLEAN and INTEGER[] - an explicit cast
+  is required` (parses `([1] @> [1]) || [2]`); `[1] || [2] @> [1]` → True;
+  `'abc' ^@ 'a' || 'b'` → `'trueb'`; `'{"a":1}' ->> 'a' || 'x'` → `'1x'`;
+  `'x' || '{"a":1}' ->> 'a'` → Malformed JSON (parses `('x' || '{"a":1}') ->> 'a'`).
+- **Regex/LIKE/GLOB and `->` bind looser than `||` but tighter than comparison:**
+  `'ab' ~~ 'a' || 'b'` → True (parses `'ab' ~~ ('a' || 'b')`);
+  `'{"a":{"b":2}}' -> '$.a' || '.b'` → `'2'`; `'{"a":1}' -> 'a' || 'x'` → NULL;
+  `'abc' ~ 'b' = TRUE` → True; `[1,2] && [2,3] IS TRUE` → True.
+- The `~`-family shares the regex/LIKE/GLOB level: chains are left-folded and `->`
+  chains work (`'{"a":{"b":2}}' -> '$.a' -> '$.b'` → `2`).
 - `IS DISTINCT FROM` / `IS NOT DISTINCT FROM` sit at the IS-tests level:
   `1 IS DISTINCT FROM NULL` → True; `NULL IS DISTINCT FROM NULL` → False;
   `(1,NULL) IS DISTINCT FROM (1,NULL)` → False (NULL-safe recursively);
@@ -92,9 +100,10 @@ Verified binding facts:
 
 ### buckdb current parser state (`parser/parse_expr.blood`)
 
-Ladder is already P2-complete and level-for-level equivalent to the above:
-`parse_comparison` (cmp + IS + IN/BETWEEN/LIKE/SIMILAR/GLOB) → `parse_concat`
-(`||` + regex/list/JSON "other operators") → `parse_bitwise` (`|`, `&`, `<<`, `>>`
+Ladder is level-for-level equivalent to the above:
+`parse_comparison` (cmp + IS + IN/BETWEEN/LIKE/SIMILAR/GLOB) → `parse_other`
+(regex/LIKE/GLOB/`~`/`->`) → `parse_concat` (`||` + `@> <@ && ^@ <-> <=> ->>`
+in one left-assoc loop) → `parse_bitwise` (`|`, `&`, `<<`, `>>`
 desugared to `bit_or`/`bit_and`/`bitshiftleft`/`bitshiftright`) → `parse_add` →
 `parse_mul` → `parse_pow` (`^`, `**` → `pow`) → `parse_postfix` (unary `- + ~`,
 `::`, `AT TIME ZONE`, `[]`, postfix `!` → `factorial`).
@@ -110,7 +119,7 @@ Exact current desugar table (buckdb → function):
 | `^@` | `starts_with(a, b)` | ✅ works |
 | `->` `->>` | `json_extract` / `json_extract_string` | ✅ parses+binds for JSON/VARCHAR; struct/map overloads missing (binder error) |
 | `<->` `<=>` | function call with **literal name** `"<->"` / `"<=>"` | ❌ Catalog Error — should desugar to `array_distance` / `array_cosine_distance` |
-| `@` (binary position, line 339) | function call named `"@"` | ❌ Catalog Error — DuckDB `@` is **unary** `abs`; the binary fallback in `parse_concat` should be removed |
+| `@` (binary position, parse_other) | function call named `"@"` | ❌ Catalog Error — DuckDB `@` is **unary** `abs`; the binary fallback should be removed |
 | `|` `&` `<<` `>>` | `bit_or` / `bit_and` / `bitshiftleft` / `bitshiftright` | ✅ parses; ❌ none of the four scalar functions exist (Catalog Error) |
 | `^` `**` | `pow(a, b)` | ✅ works |
 | `!` postfix | `factorial(a)` | ✅ works |
