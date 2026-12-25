@@ -1181,4 +1181,23 @@ CASES_V02 = [
     {"name": "err_unknown_function",
      "query": "SELECT frobnicate_v02(1)",
      "expect_error": "frobnicate_v02"},
+
+    # ================================================================== P6 CSV options
+    # The P6 CSV dialect options (delimiter/quote/escape/nullstr/header/columns/types/
+    # skip/dateformat/timestampformat/allow_quoted_nulls/ignore_errors/auto_detect) live
+    # in bd.storage.read_csv_options / write_csv_full; SQL-level read_csv/COPY named
+    # args are not wired yet (planner/parser lanes), so these cases pin the
+    # default-dialect paths the SQL surface exercises today.
+    {"name": "p6_csv_roundtrip_quotes",
+     "setup": ["COPY (SELECT 'a,b' AS s UNION ALL SELECT 'say \"hi\"' UNION ALL SELECT 'plain') TO '{TMP}/p6sp.csv' (HEADER)"],
+     "query": "SELECT s FROM read_csv('{TMP}/p6sp.csv') ORDER BY s",
+     "order_sensitive": True},
+    {"name": "p6_csv_roundtrip_nulls",
+     "setup": ["COPY (SELECT 1 AS i, 'x' AS s UNION ALL SELECT 2, NULL) TO '{TMP}/p6n.csv' (HEADER)"],
+     "query": "SELECT i, s FROM read_csv('{TMP}/p6n.csv') ORDER BY i",
+     "order_sensitive": True},
+    {"name": "p6_csv_roundtrip_typed_inference",
+     "setup": ["COPY (SELECT 7 AS i, 2.5 AS d, true AS b, 'z' AS s UNION ALL SELECT -3, -0.25, false, 'w') TO '{TMP}/p6t.csv' (HEADER)"],
+     "query": "SELECT i, d, b, s FROM read_csv('{TMP}/p6t.csv') ORDER BY i",
+     "order_sensitive": True},
 ]
