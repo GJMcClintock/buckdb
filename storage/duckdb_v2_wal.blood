@@ -1,0 +1,2200 @@
+/// DuckDB v2 (.duckdb storage version 69) WAL reader/replayer (P5 S5 slice):
+/// WAL header (k=98/101/102/103), entry framing (size+checksum) and entry decode,
+/// committed-boundary replay onto in-memory catalog/table state, checkpoint marker
+/// and inventory metadata. Unencrypted WAL version 2 only (DuckDB 2.0.1).
+namespace bd.storage
+
+priv const WAL_TERM: u64 = 65535
+priv const WAL_MIN_BYTES: u64 = 4
+// DuckDB DataChunks are bounded by STANDARD_VECTOR_SIZE (2048); capping keeps
+// crafted constant-vector replication from allocating unbounded row counts.
+priv const WAL_MAX_CHUNK_ROWS: u64 = 2048
+// Probed 2.0.1 TIMETZ int64 layout: high bits = local micros, low 24 bits =
+// 57599 - offset_secs (57599 = 16h - 1s, the max legal offset boundary bias).
+priv const WAL_TIMETZ_OFFSET_BASE: i64 = 57599
+
+// WALType enum (src/include/duckdb/common/enums/wal_type.hpp at v2.0.1).
+priv const WAL_T_CREATE_TABLE: u64 = 1
+priv const WAL_T_DROP_TABLE: u64 = 2
+priv const WAL_T_CREATE_SCHEMA: u64 = 3
+priv const WAL_T_DROP_SCHEMA: u64 = 4
+priv const WAL_T_CREATE_VIEW: u64 = 5
+priv const WAL_T_DROP_VIEW: u64 = 6
+priv const WAL_T_CREATE_SEQUENCE: u64 = 8
+priv const WAL_T_DROP_SEQUENCE: u64 = 9
+priv const WAL_T_SEQUENCE_VALUE: u64 = 10
+priv const WAL_T_CREATE_MACRO: u64 = 11
+priv const WAL_T_DROP_MACRO: u64 = 12
+priv const WAL_T_CREATE_TYPE: u64 = 13
+priv const WAL_T_DROP_TYPE: u64 = 14
+priv const WAL_T_ALTER_INFO: u64 = 20
+priv const WAL_T_CREATE_TABLE_MACRO: u64 = 21
+priv const WAL_T_DROP_TABLE_MACRO: u64 = 22
+priv const WAL_T_CREATE_INDEX: u64 = 23
+priv const WAL_T_DROP_INDEX: u64 = 24
+priv const WAL_T_USE_TABLE: u64 = 25
+priv const WAL_T_INSERT_TUPLE: u64 = 26
+priv const WAL_T_DELETE_TUPLE: u64 = 27
+priv const WAL_T_UPDATE_TUPLE: u64 = 28
+priv const WAL_T_ROW_GROUP_DATA: u64 = 29
+priv const WAL_T_CREATE_TRIGGER: u64 = 30
+priv const WAL_T_DROP_TRIGGER: u64 = 31
+priv const WAL_T_WAL_VERSION: u64 = 98
+priv const WAL_T_CHECKPOINT: u64 = 99
+priv const WAL_T_WAL_FLUSH: u64 = 100
+
+priv fn wal_err(msg: str) -> bd.types.DbError {
+    bd.types.DbError.new(.Conversion, "DuckDB v2 WAL: $msg")
+}
+
+priv fn wal_unimpl(msg: str) -> bd.types.DbError {
+    bd.types.DbError.new(.NotImplemented, "DuckDB v2 WAL: $msg")
+}
+
+pub fn dck2_wal_type_name(wtype: u64) -> str {
+    match wtype {
+        1 => "CREATE_TABLE"
+        2 => "DROP_TABLE"
+        3 => "CREATE_SCHEMA"
+        4 => "DROP_SCHEMA"
+        5 => "CREATE_VIEW"
+        6 => "DROP_VIEW"
+        8 => "CREATE_SEQUENCE"
+        9 => "DROP_SEQUENCE"
+        10 => "SEQUENCE_VALUE"
+        11 => "CREATE_MACRO"
+        12 => "DROP_MACRO"
+        13 => "CREATE_TYPE"
+        14 => "DROP_TYPE"
+        20 => "ALTER_INFO"
+        21 => "CREATE_TABLE_MACRO"
+        22 => "DROP_TABLE_MACRO"
+        23 => "CREATE_INDEX"
+        24 => "DROP_INDEX"
+        25 => "USE_TABLE"
+        26 => "INSERT_TUPLE"
+        27 => "DELETE_TUPLE"
+        28 => "UPDATE_TUPLE"
+        29 => "ROW_GROUP_DATA"
+        30 => "CREATE_TRIGGER"
+        31 => "DROP_TRIGGER"
+        98 => "WAL_VERSION"
+        99 => "CHECKPOINT"
+        100 => "WAL_FLUSH"
+        _ => "WAL_TYPE_$wtype"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wire helpers.
+
+priv fn wal_need(buf: [u8], c: Dck2Cur, n: u64) fails { bd.types.DbError } {
+    if c.p > buf.len() || n > buf.len() - c.p {
+        fail wal_err("truncated payload (need $n bytes at ${c.p}, have ${buf.len()})")
+    }
+}
+
+priv fn wal_blob(buf: [u8], mut c: Dck2Cur) -> Vec<u8> fails { bd.types.DbError } {
+    let n: u64 = dck2_var(buf, mut c)?
+    wal_need(buf, c, n)?
+    let start: u64 = c.p
+    c.p += n
+    let out: Vec<u8> = Vec.new()
+    out.push_bytes(buf[start..start + n])
+    out
+}
+
+priv fn wal_str(buf: [u8], mut c: Dck2Cur) -> str fails { bd.types.DbError } {
+    let n: u64 = dck2_var(buf, mut c)?
+    wal_need(buf, c, n)?
+    let start: u64 = c.p
+    c.p += n
+    let chunk: [u8] = buf[start..start + n]
+    if !std.bytes.is_valid_utf8(chunk) {
+        fail wal_err("invalid UTF-8 string in WAL payload")
+    }
+    std.text.from_utf8_lossy(chunk)
+}
+
+priv fn wal_list_str(buf: [u8], mut c: Dck2Cur) -> Vec<str> fails { bd.types.DbError } {
+    let n: u64 = dck2_var(buf, mut c)?
+    if c.p > buf.len() || n > buf.len() - c.p {
+        fail wal_err("truncated string list (count $n at ${c.p})")
+    }
+    let out: Vec<str> = Vec.with_capacity(n)
+    for _ in 0..n {
+        out.push(wal_str(buf, mut c)?)
+    }
+    out
+}
+
+priv fn wal_parse_qname(buf: [u8], mut c: Dck2Cur) -> Vec<str> fails { bd.types.DbError } {
+    let path: Vec<str> = Vec.new()
+    let seen: bool = false
+    loop {
+        let f: u64 = dck2_u16(buf, mut c)?
+        if f == WAL_TERM {
+            if !seen {
+                fail wal_err("QualifiedName is missing path (field 100)")
+            }
+            return path
+        }
+        if f == 100 {
+            path = wal_list_str(buf, mut c)?
+            seen = true
+        } else {
+            fail wal_err("QualifiedName: unexpected field $f")
+        }
+    }
+    path
+}
+
+priv fn wal_push_var(mut v: Vec<u8>, x: u64) {
+    let n: u64 = x
+    loop {
+        let b: u64 = n & 127
+        n = n >> 7
+        if n != 0 {
+            v.push((b | 128).to_u8())
+        } else {
+            v.push(b.to_u8())
+            return
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LogicalType wire parser (same shapes as S2; compact copy so this module stays additive).
+
+struct Dck2WalLtRaw {
+    tid: u64
+    info_type: u64
+    width: u64
+    scale: u64
+    labels: Vec<str>
+    child_names: Vec<str>
+    children: Vec<Dck2WalLtRaw>
+    size: u64
+}
+
+priv fn wal_lt_new() -> Dck2WalLtRaw {
+    Dck2WalLtRaw {
+        tid: 0
+        info_type: 0
+        width: 0
+        scale: 0
+        labels: Vec.new()
+        child_names: Vec.new()
+        children: Vec.new()
+        size: 0
+    }
+}
+
+priv fn wal_parse_value(buf: [u8], mut c: Dck2Cur) -> bd.types.Value fails { bd.types.DbError } {
+    let lt: Dck2WalLtRaw = wal_lt_new()
+    let is_null: bool = false
+    let has_val: bool = false
+    let scalar: bd.types.Value = bd.types.Value.Null
+    loop {
+        let f: u64 = dck2_u16(buf, mut c)?
+        if f == WAL_TERM { break }
+        if f == 100 {
+            lt = wal_lt_parse(buf, mut c, 0)?
+        } else if f == 101 {
+            is_null = dck2_u8(buf, mut c)? != 0
+        } else if f == 102 {
+            if is_null {
+                let _ = dck2_var(buf, mut c)?
+            } else {
+                scalar = wal_parse_scalar_value(buf, mut c, lt.clone())?
+                has_val = true
+            }
+        } else {
+            fail wal_unimpl("Value: field $f is not supported")
+        }
+    }
+    if is_null || !has_val { return bd.types.Value.Null }
+    scalar
+}
+
+priv fn wal_timetz_decode(raw: i64) -> i64 {
+    let local_us: i64 = raw >> 24
+    let off: i64 = WAL_TIMETZ_OFFSET_BASE - (raw & 16_777_215)
+    bd.types.timetz_pack(local_us, off.to_i32())
+}
+
+priv fn wal_parse_scalar_value(buf: [u8], mut c: Dck2Cur, lt: Dck2WalLtRaw) -> bd.types.Value fails { bd.types.DbError } {
+    let tid: u64 = lt.tid
+    if tid == 24 || tid == 25 {
+        return bd.types.Value.Text(wal_str(buf, mut c)?)
+    }
+    if tid == 10 {
+        return bd.types.Value.Bool(dck2_u8(buf, mut c)? != 0)
+    }
+    if tid == 34 {
+        return bd.types.Value.Int(wal_timetz_decode(dck2_svar(buf, mut c)?))
+    }
+    if (tid >= 11 && tid <= 20) || (tid >= 32 && tid <= 35) {
+        return bd.types.Value.Int(dck2_svar(buf, mut c)?)
+    }
+    if tid >= 28 && tid <= 31 {
+        return bd.types.Value.UInt(dck2_var(buf, mut c)?)
+    }
+    if tid == 22 {
+        let f: f32 = std.f32.from_bits(dck2_u32(buf, mut c)?.to_u32())
+        return bd.types.Value.Double(f.to_f64())
+    }
+    if tid == 23 {
+        return bd.types.Value.Double(std.f64.from_bits(dck2_u64(buf, mut c)?))
+    }
+    if tid == 21 {
+        if lt.width == 0 || lt.width > 18 {
+            fail wal_unimpl("Value: DECIMAL width ${lt.width} is not supported")
+        }
+        let v: i64 = dck2_svar(buf, mut c)?
+        let d: bd.types.Decimal128 = bd.types.Decimal128 {
+            value: bd.types.I128.from_i64(v)
+            width: lt.width.to_u8()
+            scale: lt.scale.to_u8()
+        }
+        return bd.types.Value.Decimal(d)
+    }
+    if tid == 50 {
+        let hi: i64 = dck2_svar(buf, mut c)?
+        let lo: u64 = dck2_var(buf, mut c)?
+        return bd.types.Value.HugeInt { hi: hi, lo: lo }
+    }
+    fail wal_unimpl("Value: logical type id $tid is not supported")
+}
+
+priv fn wal_lt_child_pair(buf: [u8], mut c: Dck2Cur, depth: u64, mut dst: Dck2WalLtRaw) fails { bd.types.DbError } {
+    let name: str = ""
+    let child: Dck2WalLtRaw = wal_lt_new()
+    loop {
+        let pf: u64 = dck2_u16(buf, mut c)?
+        if pf == WAL_TERM { break }
+        if pf == 0 {
+            name = wal_str(buf, mut c)?
+        } else if pf == 1 {
+            child = wal_lt_parse(buf, mut c, depth)?
+        } else {
+            fail wal_unimpl("LogicalTypeInfo child pair: field $pf is not supported")
+        }
+    }
+    dst.child_names.push(name)
+    dst.children.push(child)
+}
+
+priv fn wal_lt_children(buf: [u8], mut c: Dck2Cur, depth: u64, mut dst: Dck2WalLtRaw) fails { bd.types.DbError } {
+    let n: u64 = dck2_var(buf, mut c)?
+    if c.p > buf.len() || n > buf.len() - c.p {
+        fail wal_err("truncated LogicalTypeInfo child list")
+    }
+    for _ in 0..n {
+        wal_lt_child_pair(buf, mut c, depth, mut dst)?
+    }
+}
+
+priv fn wal_lt_info_field(buf: [u8], mut c: Dck2Cur, depth: u64, f: u64, mut dst: Dck2WalLtRaw) fails { bd.types.DbError } {
+    if f == 100 {
+        dst.info_type = dck2_var(buf, mut c)?
+        return
+    }
+    if f == 101 {
+        let _ = wal_str(buf, mut c)?
+        return
+    }
+    if f == 103 {
+        fail wal_unimpl("LogicalTypeInfo: extension_info (field 103) is not supported")
+    }
+    if f == 200 {
+        if dst.info_type == 2 {
+            dst.width = dck2_var(buf, mut c)?
+        } else if dst.info_type == 3 {
+            let _ = wal_str(buf, mut c)?
+        } else if dst.info_type == 4 || dst.info_type == 9 || dst.info_type == 10 {
+            let ch: Dck2WalLtRaw = wal_lt_parse(buf, mut c, depth + 1)?
+            dst.children.push(ch)
+            dst.child_names.push("")
+        } else if dst.info_type == 5 {
+            wal_lt_children(buf, mut c, depth + 1, mut dst)?
+        } else if dst.info_type == 6 {
+            let _ = dck2_var(buf, mut c)?
+        } else if dst.info_type == 11 {
+            let _ = wal_parse_value(buf, mut c)?
+        } else if dst.info_type == 12 {
+            let _ = wal_str(buf, mut c)?
+        } else if dst.info_type == 13 {
+            fail wal_unimpl("LogicalTypeInfo: coordinate reference system is not supported")
+        } else {
+            fail wal_unimpl("LogicalTypeInfo: field 200 for info type ${dst.info_type} is not supported")
+        }
+        return
+    }
+    if f == 201 {
+        if dst.info_type == 2 {
+            dst.scale = dck2_var(buf, mut c)?
+        } else if dst.info_type == 6 {
+            let n: u64 = dck2_var(buf, mut c)?
+            if c.p > buf.len() || n > buf.len() - c.p {
+                fail wal_err("truncated ENUM label list")
+            }
+            for _ in 0..n {
+                dst.labels.push(wal_str(buf, mut c)?)
+            }
+        } else if dst.info_type == 9 {
+            dst.size = dck2_var(buf, mut c)?
+        } else if dst.info_type == 10 {
+            let _ = dck2_var(buf, mut c)?
+        } else {
+            fail wal_unimpl("LogicalTypeInfo: field 201 for info type ${dst.info_type} is not supported")
+        }
+        return
+    }
+    fail wal_unimpl("LogicalTypeInfo: field $f is not supported")
+}
+
+priv fn wal_lt_parse(buf: [u8], mut c: Dck2Cur, depth: u64) -> Dck2WalLtRaw fails { bd.types.DbError } {
+    if depth > 128 {
+        fail wal_err("logical type nesting too deep")
+    }
+    let r: Dck2WalLtRaw = wal_lt_new()
+    loop {
+        let f: u64 = dck2_u16(buf, mut c)?
+        if f == WAL_TERM { return r }
+        if f == 100 {
+            r.tid = dck2_var(buf, mut c)?
+        } else if f == 101 {
+            let present: u64 = dck2_u8(buf, mut c)?
+            if present != 0 {
+                loop {
+                    let inf_f: u64 = dck2_u16(buf, mut c)?
+                    if inf_f == WAL_TERM { break }
+                    wal_lt_info_field(buf, mut c, depth, inf_f, mut r)?
+                }
+            }
+        } else {
+            fail wal_unimpl("LogicalType: field $f is not supported")
+        }
+    }
+    r
+}
+
+priv fn wal_lt_map(r: Dck2WalLtRaw, depth: u64) -> bd.types.LogicalType fails { bd.types.DbError } {
+    if depth > 128 {
+        fail wal_err("logical type nesting too deep")
+    }
+    let tid: u64 = r.tid
+    if tid == 10 { return bd.types.LogicalType.Boolean }
+    if tid == 11 { return bd.types.LogicalType.TinyInt }
+    if tid == 12 { return bd.types.LogicalType.SmallInt }
+    if tid == 13 { return bd.types.LogicalType.Integer }
+    if tid == 14 { return bd.types.LogicalType.BigInt }
+    if tid == 15 { return bd.types.LogicalType.Date }
+    if tid == 16 { return bd.types.LogicalType.Time }
+    if tid == 17 { return bd.types.LogicalType.TimestampS }
+    if tid == 18 { return bd.types.LogicalType.TimestampMs }
+    if tid == 19 { return bd.types.LogicalType.Timestamp }
+    if tid == 20 { return bd.types.LogicalType.TimestampNs }
+    if tid == 21 {
+        if r.width == 0 || r.width > 38 {
+            fail wal_err("DECIMAL width ${r.width} is out of range")
+        }
+        if r.scale > r.width {
+            fail wal_err("DECIMAL scale ${r.scale} exceeds width ${r.width}")
+        }
+        return bd.types.LogicalType.Decimal { width: r.width.to_u8(), scale: r.scale.to_u8() }
+    }
+    if tid == 22 { return bd.types.LogicalType.Float }
+    if tid == 23 { return bd.types.LogicalType.Double }
+    if tid == 24 || tid == 25 { return bd.types.LogicalType.Varchar }
+    if tid == 26 { return bd.types.LogicalType.Blob }
+    if tid == 27 { return bd.types.LogicalType.Interval }
+    if tid == 28 { return bd.types.LogicalType.UTinyInt }
+    if tid == 29 { return bd.types.LogicalType.USmallInt }
+    if tid == 30 { return bd.types.LogicalType.UInteger }
+    if tid == 31 { return bd.types.LogicalType.UBigInt }
+    if tid == 32 { return bd.types.LogicalType.TimestampTz }
+    if tid == 33 { return bd.types.LogicalType.TimestampTzNs }
+    if tid == 34 { return bd.types.LogicalType.TimeTz }
+    if tid == 35 { return bd.types.LogicalType.TimeNs }
+    if tid == 36 { return bd.types.LogicalType.Bit }
+    if tid == 39 { return bd.types.LogicalType.Bignum }
+    if tid == 49 { return bd.types.LogicalType.UHugeInt }
+    if tid == 50 { return bd.types.LogicalType.HugeInt }
+    if tid == 54 { return bd.types.LogicalType.Uuid }
+    if tid == 60 { return bd.types.LogicalType.Geometry }
+    if tid == 100 {
+        let fields: Vec<bd.types.Field> = Vec.new()
+        for i in 0..r.children.len() {
+            let cty: bd.types.LogicalType = wal_lt_map(r.children[i].clone(), depth + 1)?
+            fields.push(bd.types.Field.new(r.child_names[i].clone(), cty))
+        }
+        return bd.types.LogicalType.Struct(fields)
+    }
+    if tid == 101 {
+        if r.children.len() == 0 {
+            fail wal_err("LIST logical type is missing child type")
+        }
+        let cty: bd.types.LogicalType = wal_lt_map(r.children[0].clone(), depth + 1)?
+        return bd.types.LogicalType.List(Box.new(cty))
+    }
+    if tid == 104 {
+        let labels: Vec<str> = Vec.new()
+        for i in 0..r.labels.len() {
+            labels.push(r.labels[i].clone())
+        }
+        return bd.types.LogicalType.Enum { name: "", labels: labels }
+    }
+    if tid == 108 {
+        if r.children.len() == 0 {
+            fail wal_err("ARRAY logical type is missing child type")
+        }
+        let cty: bd.types.LogicalType = wal_lt_map(r.children[0].clone(), depth + 1)?
+        return bd.types.LogicalType.Array(Box.new(cty), r.size)
+    }
+    if tid == 109 { return bd.types.LogicalType.Variant }
+    if tid == 110 {
+        let tys: Vec<bd.types.LogicalType> = Vec.new()
+        for i in 0..r.children.len() {
+            tys.push(wal_lt_map(r.children[i].clone(), depth + 1)?)
+        }
+        return bd.types.LogicalType.Tuple(tys)
+    }
+    fail wal_unimpl("logical type id $tid is not supported")
+}
+
+// ---------------------------------------------------------------------------
+// Public model.
+
+pub struct Dck2WalHeader {
+    pub wal_type: u64
+    pub version: u64
+    pub db_id: Vec<u8>
+    pub has_db_id: bool
+    pub checkpoint_iteration: u64
+    pub has_checkpoint_iteration: bool
+    pub header_size: u64
+}
+
+pub struct Dck2WalSeqValue {
+    pub qname: Vec<str>
+    pub usage_count: u64
+    pub counter: i64
+    pub has_last_value: bool
+    pub last_value: i64
+}
+
+pub struct Dck2WalChunk {
+    pub rows: u64
+    pub types: Vec<bd.types.LogicalType>
+    pub columns: Vec<Vec<bd.types.Value>>
+}
+
+pub struct Dck2WalUpdate {
+    pub column_indexes: Vec<u64>
+    pub chunk: Dck2WalChunk
+}
+
+pub enum Dck2WalEntryInfo {
+    CreateTable(Dck2Entry)
+    DropTable(Vec<str>)
+    CreateSchema(Vec<str>)
+    DropSchema(Vec<str>)
+    CreateView(Dck2Entry)
+    DropView(Vec<str>)
+    CreateSequence(Dck2Entry)
+    DropSequence(Vec<str>)
+    SequenceValue(Dck2WalSeqValue)
+    CreateMacro(Dck2Entry)
+    DropMacro(Vec<str>)
+    CreateType(Dck2Entry)
+    DropType(Vec<str>)
+    CreateIndex(Dck2Entry)
+    DropIndex(Vec<str>)
+    UseTable(Vec<str>)
+    InsertTuple(Dck2WalChunk)
+    DeleteTuple(Dck2WalChunk)
+    UpdateTuple(Dck2WalUpdate)
+    RowGroupData(u64)
+    Checkpoint(Dck2MetaPtr)
+    WalFlush
+    Opaque(u64)
+}
+
+pub struct Dck2WalEntry {
+    pub offset: u64
+    pub payload_offset: u64
+    pub size: u64
+    pub checksum: u64
+    pub wtype: u64
+    pub info: Dck2WalEntryInfo
+}
+
+pub struct Dck2WalInventory {
+    pub total_bytes: u64
+    pub header_bytes: u64
+    pub entry_count: u64
+    pub committed_entries: u64
+    pub flush_count: u64
+    pub catalog_count: u64
+    pub insert_count: u64
+    pub delete_count: u64
+    pub update_count: u64
+    pub row_group_data_count: u64
+    pub use_table_count: u64
+    pub checkpoint_count: u64
+}
+
+pub struct Dck2Wal {
+    pub header: Dck2WalHeader
+    pub entries: Vec<Dck2WalEntry>
+    pub committed_entries: u64
+    pub last_flush_end: u64
+    pub checkpoint_marker: Option<Dck2MetaPtr>
+    pub checkpoint_offset: Option<u64>
+    pub checkpoint_at_end: bool
+    pub torn: bool
+    pub torn_offset: u64
+    pub inventory: Dck2WalInventory
+}
+
+// ---------------------------------------------------------------------------
+// Chunk / vector decode.
+
+struct Dck2WalVecRaw {
+    constant: bool
+    has_validity: bool
+    validity: Vec<u8>
+    has_data: bool
+    data: Vec<u8>
+    has_strings: bool
+    length_data: Vec<u8>
+    byte_data: Vec<u8>
+}
+
+priv fn wal_vec_new() -> Dck2WalVecRaw {
+    Dck2WalVecRaw {
+        constant: false
+        has_validity: false
+        validity: Vec.new()
+        has_data: false
+        data: Vec.new()
+        has_strings: false
+        length_data: Vec.new()
+        byte_data: Vec.new()
+    }
+}
+
+priv fn wal_parse_vector(buf: [u8], mut c: Dck2Cur) -> Dck2WalVecRaw fails { bd.types.DbError } {
+    let r: Dck2WalVecRaw = wal_vec_new()
+    loop {
+        let f: u64 = dck2_u16(buf, mut c)?
+        if f == WAL_TERM { return r }
+        if f == 90 {
+            r.constant = true
+            let _ = dck2_var(buf, mut c)?
+        } else if f == 100 {
+            r.has_validity = dck2_u8(buf, mut c)? != 0
+        } else if f == 101 {
+            r.validity = wal_blob(buf, mut c)?
+        } else if f == 102 {
+            r.data = wal_blob(buf, mut c)?
+            r.has_data = true
+        } else if f == 107 {
+            let _ = dck2_var(buf, mut c)?
+        } else if f == 108 {
+            r.length_data = wal_blob(buf, mut c)?
+            r.has_strings = true
+        } else if f == 109 {
+            r.byte_data = wal_blob(buf, mut c)?
+            r.has_strings = true
+        } else if f == 103 {
+            fail wal_unimpl("nested vector children (field 103) are not supported")
+        } else if f == 99 {
+            fail wal_unimpl("GEOMETRY vector serialization (field 99) is not supported")
+        } else {
+            fail wal_unimpl("DataChunk vector: field $f is not supported")
+        }
+    }
+    r
+}
+
+priv fn wal_hex_nib(n: u8) -> str {
+    match n {
+        0 => "0",
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        5 => "5",
+        6 => "6",
+        7 => "7",
+        8 => "8",
+        9 => "9",
+        10 => "a",
+        11 => "b",
+        12 => "c",
+        13 => "d",
+        14 => "e",
+        _ => "f",
+    }
+}
+
+// UUID vector bytes are a little-endian signed hugeint: reverse to canonical
+// byte order and flip the sign bit (probed against 2.0.1 UUIDs).
+priv fn wal_format_uuid(data: [u8], at: u64) -> str {
+    let out = ""
+    for i in 0..16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { out.push("-") }
+        let x = data[at + 15 - i] ^ (if i == 0 { 128u8 } else { 0u8 })
+        out.push(wal_hex_nib(x >> 4))
+        out.push(wal_hex_nib(x & 15))
+    }
+    out
+}
+
+priv fn wal_fixed_width(ty: bd.types.LogicalType) -> i64 {
+    match ty {
+        .Boolean | .TinyInt | .UTinyInt => 1,
+        .SmallInt | .USmallInt => 2,
+        .Integer | .UInteger | .Date | .Float => 4,
+        .BigInt | .UBigInt | .Time | .TimeNs | .TimeTz | .Timestamp | .TimestampS
+        | .TimestampMs | .TimestampNs | .TimestampTz | .TimestampTzNs | .Double => 8,
+        .Decimal { width, .. } => {
+            if width <= 4 { 2 } else if width <= 9 { 4 } else if width <= 18 { 8 } else { 16 }
+        }
+        .Enum { .. } => 1,
+        .HugeInt | .UHugeInt | .Uuid | .Interval => 16,
+        _ => -1
+    }
+}
+
+priv fn wal_read_fixed(data: [u8], at: u64, ty: bd.types.LogicalType) -> bd.types.Value fails { bd.types.DbError } {
+    match ty {
+        .Boolean => bd.types.Value.Bool(data[at] != 0),
+        .TinyInt => {
+            let b: i64 = data[at].to_i64()
+            bd.types.Value.Int(if b >= 128 { b - 256 } else { b })
+        }
+        .SmallInt => bd.types.Value.Int(std.bytes.load_i16_le(data, at).to_i64()),
+        .Integer | .Date => bd.types.Value.Int(std.bytes.load_i32_le(data, at).to_i64()),
+        .BigInt | .Time | .TimeNs | .Timestamp | .TimestampS | .TimestampMs
+        | .TimestampNs | .TimestampTz | .TimestampTzNs => bd.types.Value.Int(std.bytes.load_i64_le(data, at)),
+        .TimeTz => bd.types.Value.Int(wal_timetz_decode(std.bytes.load_i64_le(data, at))),
+        .UTinyInt => bd.types.Value.UInt(data[at].to_u64()),
+        .USmallInt => bd.types.Value.UInt(std.bytes.load_u16_le(data, at).to_u64()),
+        .UInteger => bd.types.Value.UInt(std.bytes.load_u32_le(data, at).to_u64()),
+        .UBigInt => bd.types.Value.UInt(std.bytes.load_u64_le(data, at)),
+        .Float => {
+            let v: f32 = std.f32.from_bits(std.bytes.load_u32_le(data, at))
+            bd.types.Value.Double(v.to_f64())
+        }
+        .Double => bd.types.Value.Double(std.f64.from_bits(std.bytes.load_u64_le(data, at))),
+        .Decimal { width, scale } => {
+            let iv: bd.types.I128 = if width <= 4 {
+                bd.types.I128.from_i64(std.bytes.load_i16_le(data, at).to_i64())
+            } else if width <= 9 {
+                bd.types.I128.from_i64(std.bytes.load_i32_le(data, at).to_i64())
+            } else if width <= 18 {
+                bd.types.I128.from_i64(std.bytes.load_i64_le(data, at))
+            } else {
+                let chunk: [u8] = data[at..at + 16]
+                bd.types.I128.from_le_signed(chunk)?
+            }
+            bd.types.Value.Decimal(bd.types.Decimal128 { value: iv, width: width, scale: scale })
+        }
+        .Enum { .. } => bd.types.Value.Int(data[at].to_i64()),
+        .HugeInt => {
+            let lo: u64 = std.bytes.load_u64_le(data, at)
+            let hi: i64 = std.bytes.load_i64_le(data, at + 8)
+            bd.types.Value.HugeInt { hi: hi, lo: lo }
+        }
+        .UHugeInt => {
+            let lo: u64 = std.bytes.load_u64_le(data, at)
+            let hi: u64 = std.bytes.load_u64_le(data, at + 8)
+            bd.types.Value.UHugeInt(bd.types.U128.from_halves(hi, lo))
+        }
+        .Uuid => bd.types.Value.Text(wal_format_uuid(data, at)),
+        .Interval => {
+            let months: i32 = std.bytes.load_i32_le(data, at)
+            let days: i32 = std.bytes.load_i32_le(data, at + 4)
+            let micros: i64 = std.bytes.load_i64_le(data, at + 8)
+            bd.types.Value.Interval { months: months, days: days, micros: micros }
+        }
+        _ => fail wal_unimpl("fixed value type ${ty.name()} is not supported")
+    }
+}
+
+priv fn wal_read_string(data: [u8], at: u64, n: u64, ty: bd.types.LogicalType) -> bd.types.Value fails { bd.types.DbError } {
+    let chunk: [u8] = data[at..at + n]
+    if ty is .Blob {
+        let out: Vec<u8> = Vec.new()
+        out.push_bytes(chunk)
+        return bd.types.Value.Blob(out)
+    }
+    if !std.bytes.is_valid_utf8(chunk) {
+        fail wal_err("invalid UTF-8 in VARCHAR vector value")
+    }
+    bd.types.Value.Text(std.text.from_utf8_lossy(chunk))
+}
+
+priv fn wal_decode_vector(v: Dck2WalVecRaw, ty: bd.types.LogicalType, rows: u64) -> Vec<bd.types.Value> fails { bd.types.DbError } {
+    if rows > WAL_MAX_CHUNK_ROWS {
+        fail wal_err("DataChunk row count $rows exceeds DuckDB vector size $WAL_MAX_CHUNK_ROWS")
+    }
+    let count: u64 = if v.constant { 1 } else { rows }
+    if v.constant && rows == 0 {
+        return Vec.new()
+    }
+    let vals: Vec<bd.types.Value> = Vec.with_capacity(count)
+    let width: i64 = wal_fixed_width(ty.clone())
+    if width > 0 {
+        if !v.has_data {
+            fail wal_err("vector for ${ty.name()} has no data (field 102)")
+        }
+        let w: u64 = width.to_u64()
+        let dbuf: [u8] = v.data.view_of()
+        if w > 0 && count > dbuf.len() / w {
+            fail wal_err("fixed vector data truncated (need ${count} x $w bytes, have ${dbuf.len()})")
+        }
+        for i in 0..count {
+            vals.push(wal_read_fixed(dbuf, i * w, ty.clone())?)
+        }
+    } else if ty is .Varchar || ty is .Blob {
+        if !v.has_strings {
+            fail wal_err("VARCHAR vector missing length/byte data (fields 108/109)")
+        }
+        if count > v.length_data.len() / 4 {
+            fail wal_err("VARCHAR length data truncated (rows $count)")
+        }
+        let lbuf: [u8] = v.length_data.view_of()
+        let bbuf: [u8] = v.byte_data.view_of()
+        let off: u64 = 0
+        for i in 0..count {
+            let n: u64 = std.bytes.load_u32_le(lbuf, i * 4).to_u64()
+            if off > bbuf.len() || n > bbuf.len() - off {
+                fail wal_err("VARCHAR byte data truncated at row $i")
+            }
+            vals.push(wal_read_string(bbuf, off, n, ty.clone())?)
+            off += n
+        }
+    } else {
+        fail wal_unimpl("DataChunk vector type ${ty.name()} is not supported")
+    }
+    if v.has_validity {
+        let vbuf: [u8] = v.validity.view_of()
+        let need: u64 = (count + 7) / 8
+        if vbuf.len() < need {
+            fail wal_err("validity mask truncated (need $need bytes, have ${vbuf.len()})")
+        }
+        for i in 0..count {
+            let bit: u64 = (vbuf[i / 8].to_u64() >> (i % 8)) & 1
+            if bit == 0 {
+                vals[i] = bd.types.Value.Null
+            }
+        }
+    }
+    if v.constant {
+        let out: Vec<bd.types.Value> = Vec.with_capacity(rows)
+        let only: bd.types.Value = if vals.len() > 0 { vals[0].clone() } else { bd.types.Value.Null }
+        for _ in 0..rows {
+            out.push(only.clone())
+        }
+        return out
+    }
+    vals
+}
+
+priv fn wal_parse_chunk(buf: [u8], mut c: Dck2Cur) -> Dck2WalChunk fails { bd.types.DbError } {
+    let rows: u64 = 0
+    let types: Vec<bd.types.LogicalType> = Vec.new()
+    let columns: Vec<Vec<bd.types.Value>> = Vec.new()
+    let seen_rows: bool = false
+    loop {
+        let f: u64 = dck2_u16(buf, mut c)?
+        if f == WAL_TERM {
+            if !seen_rows {
+                fail wal_err("DataChunk missing row count (field 100)")
+            }
+            if columns.len() != types.len() {
+                fail wal_err("DataChunk has ${columns.len()} columns but ${types.len()} types")
+            }
+            return Dck2WalChunk { rows: rows, types: types, columns: columns }
+        }
+        if f == 100 {
+            rows = dck2_var(buf, mut c)?
+            if rows > WAL_MAX_CHUNK_ROWS {
+                fail wal_err("DataChunk row count $rows exceeds DuckDB vector size $WAL_MAX_CHUNK_ROWS")
+            }
+            seen_rows = true
+        } else if f == 101 {
+            let n: u64 = dck2_var(buf, mut c)?
+            if c.p > buf.len() || n > buf.len() - c.p {
+                fail wal_err("DataChunk type list truncated (count $n)")
+            }
+            for _ in 0..n {
+                let raw: Dck2WalLtRaw = wal_lt_parse(buf, mut c, 0)?
+                types.push(wal_lt_map(raw, 0)?)
+            }
+        } else if f == 102 {
+            let n: u64 = dck2_var(buf, mut c)?
+            if c.p > buf.len() || n > buf.len() - c.p {
+                fail wal_err("DataChunk column list truncated (count $n)")
+            }
+            if n > types.len() {
+                fail wal_err("DataChunk column count $n exceeds type count ${types.len()}")
+            }
+            for i in 0..n {
+                let vr: Dck2WalVecRaw = wal_parse_vector(buf, mut c)?
+                columns.push(wal_decode_vector(vr, types[i].clone(), rows)?)
+            }
+        } else {
+            fail wal_unimpl("DataChunk: field $f is not supported")
+        }
+    }
+    Dck2WalChunk { rows: rows, types: types, columns: columns }
+}
+
+// ---------------------------------------------------------------------------
+// CreateInfo decode. Non-table CreateInfos are wrapped as a synthetic one-entry
+// catalog stream and parsed by S2 (reusing view query / macro AST skippers);
+// CREATE_TABLE is parsed here because WAL tables have no catalog table tail.
+
+priv fn wal_skip_dep_list(buf: [u8], mut c: Dck2Cur) fails { bd.types.DbError } {
+    loop {
+        let f: u64 = dck2_u16(buf, mut c)?
+        if f == WAL_TERM { return }
+        if f == 100 {
+            let n: u64 = dck2_var(buf, mut c)?
+            if c.p > buf.len() || n > buf.len() - c.p {
+                fail wal_err("LogicalDependencyList truncated")
+            }
+            for _ in 0..n {
+                loop {
+                    let df: u64 = dck2_u16(buf, mut c)?
+                    if df == WAL_TERM { break }
+                    if df == 100 {
+                        loop {
+                            let ef: u64 = dck2_u16(buf, mut c)?
+                            if ef == WAL_TERM { break }
+                            if ef == 100 {
+                                let _ = dck2_var(buf, mut c)?
+                            } else if ef == 102 || ef == 104 {
+                                let _ = wal_str(buf, mut c)?
+                            } else if ef == 103 {
+                                let _ = wal_list_str(buf, mut c)?
+                            } else {
+                                fail wal_unimpl("CatalogEntryInfo: field $ef is not supported")
+                            }
+                        }
+                    } else if df == 101 {
+                        let _ = wal_str(buf, mut c)?
+                    } else if df == 102 {
+                        loop {
+                            let fl: u64 = dck2_u16(buf, mut c)?
+                            if fl == WAL_TERM { break }
+                            if fl == 100 {
+                                let _ = dck2_u8(buf, mut c)?
+                            } else {
+                                fail wal_unimpl("DependencyDependentFlags: field $fl is not supported")
+                            }
+                        }
+                    } else {
+                        fail wal_unimpl("LogicalDependency: field $df is not supported")
+                    }
+                }
+            }
+        } else {
+            fail wal_unimpl("DependencyList: field $f is not supported")
+        }
+    }
+}
+
+priv fn wal_parse_table_create(buf: [u8], mut c: Dck2Cur) -> Dck2Entry fails { bd.types.DbError } {
+    let etype: u64 = 0
+    let temporary: bool = false
+    let internal: bool = false
+    let on_conflict: u64 = 0
+    let sql: str = ""
+    let extension_name: str = ""
+    let qpath: Vec<str> = Vec.new()
+    let has_qname: bool = false
+    let name: str = ""
+    let columns: Vec<Dck2Column> = Vec.new()
+    loop {
+        let f: u64 = dck2_u16(buf, mut c)?
+        if f == WAL_TERM { break }
+        if f == 100 {
+            etype = dck2_var(buf, mut c)?
+        } else if f == 103 {
+            temporary = dck2_u8(buf, mut c)? != 0
+        } else if f == 104 {
+            internal = dck2_u8(buf, mut c)? != 0
+        } else if f == 105 {
+            on_conflict = dck2_var(buf, mut c)?
+        } else if f == 106 {
+            sql = wal_str(buf, mut c)?
+        } else if f == 107 {
+            fail wal_unimpl("CreateTableInfo comment (field 107) is not supported")
+        } else if f == 108 {
+            fail wal_unimpl("CreateTableInfo tags (field 108) are not supported")
+        } else if f == 109 {
+            wal_skip_dep_list(buf, mut c)?
+        } else if f == 110 {
+            extension_name = wal_str(buf, mut c)?
+        } else if f == 111 {
+            qpath = wal_parse_qname(buf, mut c)?
+            has_qname = true
+        } else if f == 200 {
+            name = wal_str(buf, mut c)?
+        } else if f == 201 {
+            columns = wal_parse_columns(buf, mut c)?
+        } else if f == 202 || f == 203 || f == 204 || f == 205 || f == 206 {
+            fail wal_unimpl("CreateTableInfo: field $f is not supported")
+        } else {
+            fail wal_unimpl("CreateTableInfo: field $f is not supported")
+        }
+    }
+    if etype != 1 {
+        fail wal_err("CREATE_TABLE carries CreateInfo type $etype (expected 1)")
+    }
+    if !has_qname {
+        fail wal_err("CREATE_TABLE is missing qualified_name (field 111)")
+    }
+    let ti: Dck2TableInfo = Dck2TableInfo {
+        name: name
+        columns: columns
+        table_pointer: Dck2MetaPtr { block_pointer: 0, offset: 0 }
+        total_rows: 0
+        index_pointers: Vec.new()
+        index_storage_infos: Vec.new()
+        next_row_id: 0
+    }
+    Dck2Entry {
+        catalog_type: 1
+        ctype: etype
+        temporary: temporary
+        internal: internal
+        on_conflict: on_conflict
+        sql: sql
+        comment: bd.types.Value.Null
+        has_comment: false
+        tags: Vec.new()
+        dependencies: Vec.new()
+        extension_name: extension_name
+        qname: Dck2QualifiedName { path: qpath }
+        info: Dck2EntryInfo.Table(ti)
+    }
+}
+
+priv fn wal_parse_columns(buf: [u8], mut c: Dck2Cur) -> Vec<Dck2Column> fails { bd.types.DbError } {
+    let cols: Vec<Dck2Column> = Vec.new()
+    loop {
+        let f: u64 = dck2_u16(buf, mut c)?
+        if f == WAL_TERM { return cols }
+        if f == 100 {
+            let n: u64 = dck2_var(buf, mut c)?
+            if c.p > buf.len() || n > buf.len() - c.p {
+                fail wal_err("ColumnList truncated (count $n)")
+            }
+            for _ in 0..n {
+                cols.push(wal_parse_column_def(buf, mut c)?)
+            }
+        } else {
+            fail wal_unimpl("ColumnList: field $f is not supported")
+        }
+    }
+    cols
+}
+
+priv fn wal_parse_column_def(buf: [u8], mut c: Dck2Cur) -> Dck2Column fails { bd.types.DbError } {
+    let name: str = ""
+    let raw: Dck2WalLtRaw = wal_lt_new()
+    let has_type: bool = false
+    let category: u64 = 0
+    let compression: u64 = 0
+    loop {
+        let f: u64 = dck2_u16(buf, mut c)?
+        if f == WAL_TERM { break }
+        if f == 100 {
+            name = wal_str(buf, mut c)?
+        } else if f == 101 {
+            raw = wal_lt_parse(buf, mut c, 0)?
+            has_type = true
+        } else if f == 103 {
+            category = dck2_var(buf, mut c)?
+        } else if f == 104 {
+            compression = dck2_var(buf, mut c)?
+        } else if f == 105 {
+            fail wal_unimpl("ColumnDefinition comment (field 105) is not supported")
+        } else if f == 106 {
+            fail wal_unimpl("ColumnDefinition tags (field 106) are not supported")
+        } else {
+            fail wal_unimpl("ColumnDefinition: field $f is not supported")
+        }
+    }
+    if !has_type {
+        fail wal_err("ColumnDefinition '${name}' is missing logical type (field 101)")
+    }
+    let tid: u64 = raw.tid
+    let width: u64 = raw.width
+    let scale: u64 = raw.scale
+    let ty: bd.types.LogicalType = wal_lt_map(raw, 0)?
+    Dck2Column {
+        name: name
+        ty: ty
+        tid: tid
+        width: width
+        scale: scale
+        nullable: true
+        category: category
+        compression: compression
+        comment: bd.types.Value.Null
+        has_comment: false
+        tags: Vec.new()
+    }
+}
+
+priv fn wal_parse_create_via_catalog(payload: [u8], start: u64, etype: u64) -> Dck2Entry fails { bd.types.DbError } {
+    let fake: Vec<u8> = Vec.with_capacity(payload.len() + 12)
+    // catalog root: field 100 count=1
+    fake.push(0x64u8)
+    fake.push(0x00u8)
+    fake.push(0x01u8)
+    // entry: field 99 catalog_type, then field 100 pointer-present=1
+    fake.push(0x63u8)
+    fake.push(0x00u8)
+    wal_push_var(mut fake, etype)
+    fake.push(0x64u8)
+    fake.push(0x00u8)
+    fake.push(0x01u8)
+    fake.push_bytes(payload[start..payload.len()])
+    // one more terminator: root object end (entry end is the WAL payload outer terminator)
+    fake.push(0xffu8)
+    fake.push(0xffu8)
+    let fb: [u8] = fake.view_of()
+    let cat: Dck2Catalog = dck2_parse_catalog_stream(fb)?
+    if cat.entries.len() != 1 {
+        fail wal_err("internal: wrapped CreateInfo parsed ${cat.entries.len()} entries")
+    }
+    let e: Dck2Entry = cat.entries[0].clone()
+    if e.catalog_type != etype {
+        fail wal_err("CreateInfo type ${e.catalog_type} does not match entry type $etype")
+    }
+    e
+}
+
+// ---------------------------------------------------------------------------
+// Entry payload decode.
+
+priv fn wal_is_catalog_type(t: u64) -> bool {
+    ((t >= 1 && t <= 9) || (t >= 11 && t <= 14)) || (t >= 21 && t <= 24) || t == 30 || t == 31
+}
+
+priv fn wal_make_create_entry(move com: Dck2Common, etype: u64, move info: Dck2EntryInfo) -> Dck2Entry {
+    Dck2Entry {
+        catalog_type: etype
+        ctype: com.ctype
+        temporary: com.temporary
+        internal: com.internal
+        on_conflict: com.on_conflict
+        sql: com.sql
+        comment: com.comment
+        has_comment: com.has_comment
+        tags: com.tags
+        dependencies: com.dependencies
+        extension_name: com.extension_name
+        qname: Dck2QualifiedName { path: com.qname_path }
+        info: info
+    }
+}
+
+/// Non-table CreateInfo payloads shared with S2's catalog details. The WAL wrapper
+/// adds an extra trailing field after the CreateInfo object for INDEX (field 102,
+/// IndexStorageInfo) and MACRO (field 210) that has no catalog-entry meaning here;
+/// parse/validate it where known, otherwise require the outer WAL terminator.
+priv fn wal_parse_non_table_create(payload: [u8], mut c: Dck2Cur, etype: u64) -> Dck2Entry fails { bd.types.DbError } {
+    let (com, first) = dck2_parse_common(payload, mut c)?
+    if com.ctype != etype {
+        fail wal_err("CreateInfo type ${com.ctype} does not match entry type $etype")
+    }
+    if !com.has_qname {
+        fail wal_err("CreateInfo is missing qualified_name (field 111)")
+    }
+    let info: Dck2EntryInfo = if etype == 3 {
+        Dck2EntryInfo.View(dck2_parse_view_fields(payload, mut c, first)?)
+    } else if etype == 6 {
+        Dck2EntryInfo.Sequence(dck2_parse_sequence_fields(payload, mut c, first)?)
+    } else if etype == 8 {
+        Dck2EntryInfo.Type(dck2_parse_type_fields(payload, mut c, first)?)
+    } else if etype == 4 {
+        Dck2EntryInfo.Index(dck2_parse_index_fields(payload, mut c, first)?)
+    } else if etype == 30 || etype == 31 {
+        Dck2EntryInfo.Macro(dck2_parse_macro_fields(payload, mut c, first)?)
+    } else {
+        fail wal_unimpl("CreateInfo catalog type $etype is not supported")
+    }
+    // WAL wraps IndexStorageInfo (field 102) / macro extra info (field 210)
+    // after the CreateInfo object; neither affects replay state. Require the
+    // payload to end in the WAL outer terminator and consume the tail.
+    if payload.len() < 2 || payload[payload.len() - 2] != 0xff || payload[payload.len() - 1] != 0xff {
+        fail wal_err("${dck2_wal_type_name(etype)}: CreateInfo trailing data has no WAL terminator")
+    }
+    c.p = payload.len()
+    wal_make_create_entry(move com, etype, move info)
+}
+
+priv fn wal_parse_entry_payload(payload: [u8], offset: u64) -> Dck2WalEntry fails { bd.types.DbError } {
+    if payload.len() < 3 {
+        fail wal_err("entry at byte $offset is too short (${payload.len()} bytes)")
+    }
+    let pc = Dck2Cur { p: 0 }
+    let f: u64 = dck2_u16(payload, mut pc)?
+    if f != 100 {
+        fail wal_err("entry at byte $offset: expected field 100 wal_type, got $f")
+    }
+    let wtype: u64 = dck2_var(payload, mut pc)?
+    let info: Dck2WalEntryInfo = wal_parse_entry_body(payload, mut pc, wtype, offset)?
+    let zero: Dck2MetaPtr = Dck2MetaPtr { block_pointer: 0, offset: 0 }
+    let _ = zero
+    // Parsed entries consume through the WAL entry terminator (checked in body).
+    Dck2WalEntry {
+        offset: offset
+        payload_offset: offset + 16
+        size: payload.len()
+        checksum: 0
+        wtype: wtype
+        info: info
+    }
+}
+
+priv fn wal_expect_end(payload: [u8], c: Dck2Cur, offset: u64) fails { bd.types.DbError } {
+    if c.p != payload.len() {
+        fail wal_err("entry at byte $offset has ${payload.len() - c.p} trailing bytes")
+    }
+}
+
+priv fn wal_read_outer_term(payload: [u8], mut c: Dck2Cur, offset: u64) fails { bd.types.DbError } {
+    let t: u64 = dck2_u16(payload, mut c)?
+    if t != WAL_TERM {
+        fail wal_err("entry at byte $offset: expected terminator, got $t")
+    }
+}
+
+priv fn wal_parse_entry_body(payload: [u8], mut c: Dck2Cur, wtype: u64, offset: u64) -> Dck2WalEntryInfo fails { bd.types.DbError } {
+    if wtype == WAL_T_WAL_FLUSH {
+        wal_read_outer_term(payload, mut c, offset)?
+        wal_expect_end(payload, c, offset)?
+        return Dck2WalEntryInfo.WalFlush
+    }
+    if wtype == WAL_T_ROW_GROUP_DATA || wtype == WAL_T_CREATE_TRIGGER || wtype == WAL_T_DROP_TRIGGER {
+        // Framed + checksum-verified; inner payload is opaque for this slice
+        // (ROW_GROUP_DATA decode needs the S3 table-data reader; triggers deferred).
+        if payload.len() >= 2 && (payload[payload.len() - 2] != 0xff || payload[payload.len() - 1] != 0xff) {
+            fail wal_err("entry at byte $offset is truncated (no terminator)")
+        }
+        return Dck2WalEntryInfo.Opaque(wtype)
+    }
+    if wtype == WAL_T_ALTER_INFO {
+        fail wal_unimpl("ALTER_INFO entry is not supported")
+    }
+    if wtype == WAL_T_CHECKPOINT {
+        let mb: Dck2MetaPtr = Dck2MetaPtr { block_pointer: 0, offset: 0 }
+        let seen: bool = false
+        loop {
+            let f: u64 = dck2_u16(payload, mut c)?
+            if f == WAL_TERM { break }
+            if f == 101 {
+                mb = dck2_parse_meta_ptr(payload, mut c)?
+                seen = true
+            } else {
+                fail wal_unimpl("CHECKPOINT: field $f is not supported")
+            }
+        }
+        if !seen {
+            fail wal_err("CHECKPOINT entry missing meta_block (field 101)")
+        }
+        wal_expect_end(payload, c, offset)?
+        return Dck2WalEntryInfo.Checkpoint(mb)
+    }
+    if wtype == WAL_T_CREATE_TABLE {
+        let mut_pointer: u64 = dck2_u16(payload, mut c)?
+        if mut_pointer != 101 {
+            fail wal_err("CREATE_TABLE: expected field 101, got $mut_pointer")
+        }
+        let present: u64 = dck2_u8(payload, mut c)?
+        if present == 0 {
+            fail wal_err("CREATE_TABLE entry is missing its catalog information")
+        }
+        let start: u64 = c.p
+        let entry: Dck2Entry = wal_parse_table_create(payload, mut c)?
+        // Validate the CreateInfo bytes fully via our parser: `c` now sits on the
+        // outer WAL terminator.
+        wal_read_outer_term(payload, mut c, offset)?
+        wal_expect_end(payload, c, offset)?
+        let _ = start
+        return Dck2WalEntryInfo.CreateTable(entry)
+    }
+    if wtype == WAL_T_CREATE_VIEW || wtype == WAL_T_CREATE_SEQUENCE || wtype == WAL_T_CREATE_MACRO
+        || wtype == WAL_T_CREATE_TYPE || wtype == WAL_T_CREATE_TABLE_MACRO || wtype == WAL_T_CREATE_INDEX {
+        let mut_pointer: u64 = dck2_u16(payload, mut c)?
+        if mut_pointer != 101 {
+            fail wal_err("${dck2_wal_type_name(wtype)}: expected field 101, got $mut_pointer")
+        }
+        let present: u64 = dck2_u8(payload, mut c)?
+        if present == 0 {
+            fail wal_err("${dck2_wal_type_name(wtype)} entry is missing its catalog information")
+        }
+        let etype: u64 = if wtype == WAL_T_CREATE_VIEW { 3 }
+            else if wtype == WAL_T_CREATE_SEQUENCE { 6 }
+            else if wtype == WAL_T_CREATE_MACRO { 30 }
+            else if wtype == WAL_T_CREATE_TYPE { 8 }
+            else if wtype == WAL_T_CREATE_TABLE_MACRO { 31 }
+            else { 4 }
+        let entry: Dck2Entry = wal_parse_non_table_create(payload, mut c, etype)?
+        if wtype == WAL_T_CREATE_VIEW { return Dck2WalEntryInfo.CreateView(entry) }
+        if wtype == WAL_T_CREATE_SEQUENCE { return Dck2WalEntryInfo.CreateSequence(entry) }
+        if wtype == WAL_T_CREATE_MACRO { return Dck2WalEntryInfo.CreateMacro(entry) }
+        if wtype == WAL_T_CREATE_TYPE { return Dck2WalEntryInfo.CreateType(entry) }
+        if wtype == WAL_T_CREATE_INDEX { return Dck2WalEntryInfo.CreateIndex(entry) }
+        return Dck2WalEntryInfo.Opaque(wtype)
+    }
+    if wtype == WAL_T_CREATE_SCHEMA || wtype == WAL_T_DROP_SCHEMA {
+        let want_field: u64 = if wtype == WAL_T_CREATE_SCHEMA { 102 } else { 102 }
+        let qpath: Vec<str> = Vec.new()
+        let seen: bool = false
+        loop {
+            let f: u64 = dck2_u16(payload, mut c)?
+            if f == WAL_TERM { break }
+            if f == want_field {
+                qpath = wal_parse_qname(payload, mut c)?
+                seen = true
+            } else {
+                fail wal_unimpl("${dck2_wal_type_name(wtype)}: field $f is not supported")
+            }
+        }
+        if !seen {
+            fail wal_err("${dck2_wal_type_name(wtype)} missing qualified_name (field 102)")
+        }
+        wal_expect_end(payload, c, offset)?
+        if wtype == WAL_T_CREATE_SCHEMA { return Dck2WalEntryInfo.CreateSchema(qpath) }
+        return Dck2WalEntryInfo.DropSchema(qpath)
+    }
+    if wtype == WAL_T_DROP_TABLE || wtype == WAL_T_DROP_VIEW || wtype == WAL_T_DROP_SEQUENCE
+        || wtype == WAL_T_DROP_MACRO || wtype == WAL_T_DROP_TYPE || wtype == WAL_T_DROP_TABLE_MACRO
+        || wtype == WAL_T_DROP_INDEX {
+        let qpath: Vec<str> = Vec.new()
+        let seen: bool = false
+        loop {
+            let f: u64 = dck2_u16(payload, mut c)?
+            if f == WAL_TERM { break }
+            if f == 103 {
+                qpath = wal_parse_qname(payload, mut c)?
+                seen = true
+            } else {
+                fail wal_unimpl("${dck2_wal_type_name(wtype)}: field $f is not supported")
+            }
+        }
+        if !seen {
+            fail wal_err("${dck2_wal_type_name(wtype)} missing qualified_name (field 103)")
+        }
+        wal_expect_end(payload, c, offset)?
+        if wtype == WAL_T_DROP_TABLE { return Dck2WalEntryInfo.DropTable(qpath) }
+        if wtype == WAL_T_DROP_VIEW { return Dck2WalEntryInfo.DropView(qpath) }
+        if wtype == WAL_T_DROP_SEQUENCE { return Dck2WalEntryInfo.DropSequence(qpath) }
+        if wtype == WAL_T_DROP_MACRO { return Dck2WalEntryInfo.DropMacro(qpath) }
+        if wtype == WAL_T_DROP_TYPE { return Dck2WalEntryInfo.DropType(qpath) }
+        if wtype == WAL_T_DROP_TABLE_MACRO { return Dck2WalEntryInfo.Opaque(wtype) }
+        return Dck2WalEntryInfo.DropIndex(qpath)
+    }
+    if wtype == WAL_T_USE_TABLE {
+        let qpath: Vec<str> = Vec.new()
+        let seen: bool = false
+        loop {
+            let f: u64 = dck2_u16(payload, mut c)?
+            if f == WAL_TERM { break }
+            if f == 103 {
+                qpath = wal_parse_qname(payload, mut c)?
+                seen = true
+            } else {
+                fail wal_unimpl("USE_TABLE: field $f is not supported")
+            }
+        }
+        if !seen {
+            fail wal_err("USE_TABLE missing qualified_name (field 103)")
+        }
+        wal_expect_end(payload, c, offset)?
+        return Dck2WalEntryInfo.UseTable(qpath)
+    }
+    if wtype == WAL_T_SEQUENCE_VALUE {
+        let qpath: Vec<str> = Vec.new()
+        let usage_count: u64 = 0
+        let counter: i64 = 0
+        let has_last_value: bool = false
+        let last_value: i64 = 0
+        loop {
+            let f: u64 = dck2_u16(payload, mut c)?
+            if f == WAL_TERM { break }
+            if f == 103 {
+                usage_count = dck2_var(payload, mut c)?
+            } else if f == 104 {
+                counter = dck2_svar(payload, mut c)?
+            } else if f == 105 {
+                let present: u64 = dck2_u8(payload, mut c)?
+                if present != 0 {
+                    last_value = dck2_svar(payload, mut c)?
+                    has_last_value = true
+                }
+            } else if f == 106 {
+                qpath = wal_parse_qname(payload, mut c)?
+            } else {
+                fail wal_unimpl("SEQUENCE_VALUE: field $f is not supported")
+            }
+        }
+        if qpath.len() == 0 {
+            fail wal_err("SEQUENCE_VALUE missing qualified_name (field 106)")
+        }
+        wal_expect_end(payload, c, offset)?
+        let sv: Dck2WalSeqValue = Dck2WalSeqValue {
+            qname: qpath
+            usage_count: usage_count
+            counter: counter
+            has_last_value: has_last_value
+            last_value: last_value
+        }
+        return Dck2WalEntryInfo.SequenceValue(sv)
+    }
+    if wtype == WAL_T_INSERT_TUPLE || wtype == WAL_T_DELETE_TUPLE {
+        let f: u64 = dck2_u16(payload, mut c)?
+        if f != 101 {
+            fail wal_err("${dck2_wal_type_name(wtype)}: expected field 101, got $f")
+        }
+        let ch: Dck2WalChunk = wal_parse_chunk(payload, mut c)?
+        wal_read_outer_term(payload, mut c, offset)?
+        wal_expect_end(payload, c, offset)?
+        if wtype == WAL_T_INSERT_TUPLE { return Dck2WalEntryInfo.InsertTuple(ch) }
+        return Dck2WalEntryInfo.DeleteTuple(ch)
+    }
+    if wtype == WAL_T_UPDATE_TUPLE {
+        let indexes: Vec<u64> = Vec.new()
+        let ch: Dck2WalChunk = Dck2WalChunk { rows: 0, types: Vec.new(), columns: Vec.new() }
+        loop {
+            let f: u64 = dck2_u16(payload, mut c)?
+            if f == WAL_TERM { break }
+            if f == 101 {
+                let n: u64 = dck2_var(payload, mut c)?
+                if c.p > payload.len() || n > payload.len() - c.p {
+                    fail wal_err("UPDATE_TUPLE column_indexes truncated")
+                }
+                for _ in 0..n {
+                    indexes.push(dck2_var(payload, mut c)?)
+                }
+            } else if f == 102 {
+                ch = wal_parse_chunk(payload, mut c)?
+            } else {
+                fail wal_unimpl("UPDATE_TUPLE: field $f is not supported")
+            }
+        }
+        wal_expect_end(payload, c, offset)?
+        if indexes.len() == 0 {
+            fail wal_err("UPDATE_TUPLE missing column_indexes (field 101)")
+        }
+        let up: Dck2WalUpdate = Dck2WalUpdate { column_indexes: indexes, chunk: ch }
+        return Dck2WalEntryInfo.UpdateTuple(up)
+    }
+    fail wal_err("unknown WAL entry type $wtype at byte $offset")
+}
+
+// ---------------------------------------------------------------------------
+// Header + entry stream parse.
+
+pub fn dck2_wal_parse(data: [u8]) -> Dck2Wal fails { bd.types.DbError } {
+    if data.len() < WAL_MIN_BYTES {
+        fail wal_err("WAL too small (${data.len()} bytes)")
+    }
+    let c = Dck2Cur { p: 0 }
+    let wal_type: u64 = 0
+    let version: u64 = 0
+    let db_id: Vec<u8> = Vec.new()
+    let has_db_id: bool = false
+    let ckpt_iter: u64 = 0
+    let has_ckpt_iter: bool = false
+    let seen_wt: bool = false
+    loop {
+        let f: u64 = dck2_u16(data, mut c)?
+        if f == WAL_TERM { break }
+        if f == 100 {
+            wal_type = dck2_var(data, mut c)?
+            seen_wt = true
+        } else if f == 101 {
+            version = dck2_var(data, mut c)?
+        } else if f == 102 {
+            let n: u64 = dck2_var(data, mut c)?
+            if n != 16 {
+                fail wal_err("WAL header db_identifier has $n bytes (expected 16)")
+            }
+            if c.p > data.len() || n > data.len() - c.p {
+                fail wal_err("WAL header truncated in db_identifier")
+            }
+            for _ in 0..n {
+                let b: u64 = dck2_var(data, mut c)?
+                if b > 255 {
+                    fail wal_err("WAL header db_identifier byte out of range ($b)")
+                }
+                db_id.push(b.to_u8())
+            }
+            has_db_id = true
+        } else if f == 103 {
+            ckpt_iter = dck2_var(data, mut c)?
+            has_ckpt_iter = true
+        } else {
+            fail wal_err("WAL header: unexpected field $f")
+        }
+    }
+    if !seen_wt {
+        fail wal_err("WAL header missing wal_type (field 100)")
+    }
+    if wal_type != WAL_T_WAL_VERSION {
+        fail wal_err("WAL header wal_type is $wal_type (expected 98 WAL_VERSION)")
+    }
+    if version == 3 {
+        fail wal_unimpl("encrypted WAL version 3 is not supported")
+    }
+    if version != 2 {
+        fail wal_unimpl("WAL version $version is not supported (only unencrypted version 2)")
+    }
+    let header_size: u64 = c.p
+    let header: Dck2WalHeader = Dck2WalHeader {
+        wal_type: wal_type
+        version: version
+        db_id: db_id
+        has_db_id: has_db_id
+        checkpoint_iteration: ckpt_iter
+        has_checkpoint_iteration: has_ckpt_iter
+        header_size: header_size
+    }
+    let entries: Vec<Dck2WalEntry> = Vec.new()
+    let torn: bool = false
+    let torn_offset: u64 = 0
+    while c.p < data.len() {
+        let start: u64 = c.p
+        let rem: u64 = data.len() - start
+        if rem < 16 {
+            torn = true
+            torn_offset = start
+            break
+        }
+        let size: u64 = std.bytes.load_u64_le(data, start)
+        let checksum: u64 = std.bytes.load_u64_le(data, start + 8)
+        let pstart: u64 = start + 16
+        if size > data.len() - pstart {
+            torn = true
+            torn_offset = start
+            break
+        }
+        let payload: [u8] = data[pstart..pstart + size]
+        let calc: u64 = dck2_checksum(payload)
+        if calc != checksum {
+            fail wal_err("entry at byte $start checksum mismatch (stored $checksum, computed $calc)")
+        }
+        let mut_ent: Dck2WalEntry = wal_parse_entry_payload(payload, start)?
+        let ent: Dck2WalEntry = Dck2WalEntry {
+            offset: mut_ent.offset
+            payload_offset: pstart
+            size: size
+            checksum: checksum
+            wtype: mut_ent.wtype
+            info: mut_ent.info
+        }
+        entries.push(ent)
+        c.p = pstart + size
+    }
+    // Inventory + committed boundary + checkpoint marker.
+    let flush_count: u64 = 0
+    let catalog_count: u64 = 0
+    let insert_count: u64 = 0
+    let delete_count: u64 = 0
+    let update_count: u64 = 0
+    let rgd_count: u64 = 0
+    let use_count: u64 = 0
+    let ckpt_count: u64 = 0
+    let committed_entries: u64 = 0
+    let last_flush_end: u64 = 0
+    let checkpoint_marker: Option<Dck2MetaPtr> = .None
+    let checkpoint_offset: Option<u64> = .None
+    let checkpoint_index: i64 = -1
+    let i: u64 = 0
+    while i < entries.len() {
+        let e: Dck2WalEntry = entries[i].clone()
+        let wt: u64 = e.wtype
+        if wt == WAL_T_WAL_FLUSH {
+            flush_count += 1
+            committed_entries = i + 1
+            last_flush_end = e.offset + 16 + e.size
+        } else if wt == WAL_T_INSERT_TUPLE {
+            insert_count += 1
+        } else if wt == WAL_T_DELETE_TUPLE {
+            delete_count += 1
+        } else if wt == WAL_T_UPDATE_TUPLE {
+            update_count += 1
+        } else if wt == WAL_T_ROW_GROUP_DATA {
+            rgd_count += 1
+        } else if wt == WAL_T_USE_TABLE {
+            use_count += 1
+        } else if wt == WAL_T_CHECKPOINT {
+            ckpt_count += 1
+            if ckpt_count > 1 {
+                fail wal_err("WAL contains more than one CHECKPOINT marker")
+            }
+            match e.info {
+                .Checkpoint(mb) => {
+                    checkpoint_marker = .Some(mb)
+                    checkpoint_offset = .Some(e.offset)
+                    checkpoint_index = i.to_i64()
+                }
+                _ => {}
+            }
+        } else if wal_is_catalog_type(wt) {
+            catalog_count += 1
+        }
+        i += 1
+    }
+    let mut_at_end: bool = false
+    if checkpoint_index >= 0 {
+        let ci: u64 = checkpoint_index.to_u64()
+        if ci + 1 == entries.len() {
+            mut_at_end = !torn
+        } else if ci + 2 == entries.len() && entries[ci + 1].wtype == WAL_T_WAL_FLUSH {
+            mut_at_end = !torn
+        }
+    }
+    let inv: Dck2WalInventory = Dck2WalInventory {
+        total_bytes: data.len()
+        header_bytes: header_size
+        entry_count: entries.len()
+        committed_entries: committed_entries
+        flush_count: flush_count
+        catalog_count: catalog_count
+        insert_count: insert_count
+        delete_count: delete_count
+        update_count: update_count
+        row_group_data_count: rgd_count
+        use_table_count: use_count
+        checkpoint_count: ckpt_count
+    }
+    Dck2Wal {
+        header: header
+        entries: entries
+        committed_entries: committed_entries
+        last_flush_end: last_flush_end
+        checkpoint_marker: checkpoint_marker
+        checkpoint_offset: checkpoint_offset
+        checkpoint_at_end: mut_at_end
+        torn: torn
+        torn_offset: torn_offset
+        inventory: inv
+    }
+}
+
+/// Is the WAL's CHECKPOINT marker root the active DB header root?
+/// Mirrors SingleFileBlockManager::IsRootBlock (root.block_pointer == meta_block).
+pub fn dck2_wal_checkpoint_clean(wal: Dck2Wal, db_meta_block: u64) -> bool {
+    match wal.checkpoint_marker {
+        .Some(mb) => mb.block_pointer == db_meta_block
+        .None => false
+    }
+}
+
+/// Compare WAL header db_identifier / checkpoint_iteration with a DB file image.
+pub fn dck2_wal_matches_db(wal: Dck2Wal, data: [u8]) -> bool fails { bd.types.DbError } {
+    let f: Dck2File = dck2_open(data)?
+    let h: Dck2WalHeader = wal.header
+    if !h.has_db_id || h.db_id.len() != 16 {
+        return false
+    }
+    if data.len() < 140 {
+        return false
+    }
+    for i in 0..16 {
+        if data[124 + i] != h.db_id[i] {
+            return false
+        }
+    }
+    if h.has_checkpoint_iteration && h.checkpoint_iteration != f.db.iteration {
+        return false
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Replay state.
+
+pub struct Dck2WalTable {
+    pub name: str
+    pub qname: Vec<str>
+    pub columns: Vec<Dck2Column>
+    pub rows: Vec<Option<Vec<bd.types.Value>>>
+    pub dropped: bool
+}
+
+pub struct Dck2WalView {
+    pub qname: Vec<str>
+    pub info: Dck2ViewInfo
+    pub sql: str
+    pub dropped: bool
+}
+
+pub struct Dck2WalSequence {
+    pub qname: Vec<str>
+    pub info: Dck2SequenceInfo
+    pub counter: i64
+    pub dropped: bool
+}
+
+pub struct Dck2WalType {
+    pub qname: Vec<str>
+    pub info: Dck2TypeEntry
+    pub dropped: bool
+}
+
+pub struct Dck2WalMacro {
+    pub qname: Vec<str>
+    pub info: Dck2MacroInfo
+    pub dropped: bool
+}
+
+pub struct Dck2WalIndex {
+    pub qname: Vec<str>
+    pub info: Dck2IndexInfo
+    pub dropped: bool
+}
+
+pub struct Dck2WalState {
+    pub header: Dck2WalHeader
+    pub tables: Vec<Dck2WalTable>
+    pub views: Vec<Dck2WalView>
+    pub sequences: Vec<Dck2WalSequence>
+    pub types: Vec<Dck2WalType>
+    pub schemas: Vec<Vec<str>>
+    pub macros: Vec<Dck2WalMacro>
+    pub indexes: Vec<Dck2WalIndex>
+    pub entries_applied: u64
+    pub ignored_uncommitted: u64
+    pub checkpoint_marker: Option<Dck2MetaPtr>
+    pub checkpoint_at_end: bool
+    pub torn: bool
+    pub torn_offset: u64
+    pub inventory: Dck2WalInventory
+}
+
+pub fn Dck2WalTable.visible_rows(t: Dck2WalTable) -> Vec<Vec<bd.types.Value>> {
+    let out: Vec<Vec<bd.types.Value>> = Vec.new()
+    for i in 0..t.rows.len() {
+        match t.rows[i] {
+            .Some(r) => out.push(r.clone()),
+            .None => {}
+        }
+    }
+    out
+}
+
+pub fn Dck2WalTable.row_count(t: Dck2WalTable) -> u64 {
+    let n: u64 = 0
+    for i in 0..t.rows.len() {
+        match t.rows[i] {
+            .Some(_) => n += 1
+            .None => {}
+        }
+    }
+    n
+}
+
+pub fn Dck2WalTable.to_table(t: Dck2WalTable) -> bd.types.Table fails { bd.types.DbError } {
+    let fields: Vec<bd.types.Field> = Vec.with_capacity(t.columns.len())
+    for i in 0..t.columns.len() {
+        fields.push(bd.types.Field.new(t.columns[i].name.clone(), t.columns[i].ty.clone()))
+    }
+    let sch: bd.types.Schema = bd.types.Schema { fields: fields }
+    let tbl: bd.types.Table = bd.types.Table.new(t.name.clone(), sch)
+    for i in 0..t.rows.len() {
+        match t.rows[i] {
+            .Some(r) => tbl.push_row(r.clone())?,
+            .None => {}
+        }
+    }
+    tbl
+}
+
+priv fn wal_path_suffix_eq(full: Vec<str>, suffix: Vec<str>) -> bool {
+    if suffix.len() > full.len() { return false }
+    if suffix.len() == 0 { return true }
+    let off: u64 = full.len() - suffix.len()
+    for i in 0..suffix.len() {
+        if full[off + i] != suffix[i] { return false }
+    }
+    true
+}
+
+priv fn wal_schema_matches(full: Vec<str>, schema: Vec<str>) -> bool {
+    if full.len() == 0 || schema.len() == 0 { return false }
+    let parent_len: u64 = full.len() - 1
+    if schema.len() > parent_len { return false }
+    let off: u64 = parent_len - schema.len()
+    for i in 0..schema.len() {
+        if full[off + i] != schema[i] { return false }
+    }
+    true
+}
+
+priv fn wal_find_table_idx(st: Dck2WalState, path: Vec<str>) -> i64 {
+    let i: u64 = 0
+    while i < st.tables.len() {
+        if !st.tables[i].dropped && wal_path_suffix_eq(st.tables[i].qname.clone(), path.clone()) {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    -1
+}
+
+priv fn wal_apply_insert(mut t: Dck2WalTable, chunk: Dck2WalChunk) fails { bd.types.DbError } {
+    if chunk.columns.len() != t.columns.len() {
+        fail wal_err("INSERT into '${t.name}' has ${chunk.columns.len()} columns, expected ${t.columns.len()}")
+    }
+    for r in 0..chunk.rows {
+        if t.rows.len().to_i64() + r.to_i64() > 2147483647 {
+            fail wal_err("row id overflow")
+        }
+        let row: Vec<bd.types.Value> = Vec.with_capacity(t.columns.len())
+        for c in 0..chunk.columns.len() {
+            if r >= chunk.columns[c].len() {
+                fail wal_err("INSERT chunk column $c has ${chunk.columns[c].len()} rows, expected ${chunk.rows}")
+            }
+            row.push(chunk.columns[c][r].clone())
+        }
+        t.rows.push(.Some(row))
+    }
+}
+
+priv fn wal_apply_delete(mut t: Dck2WalTable, chunk: Dck2WalChunk) fails { bd.types.DbError } {
+    if chunk.columns.len() != 1 {
+        fail wal_err("DELETE chunk has ${chunk.columns.len()} columns (expected row ids only)")
+    }
+    for r in 0..chunk.rows {
+        if r >= chunk.columns[0].len() {
+            fail wal_err("DELETE chunk row $r missing")
+        }
+        let idv: bd.types.Value = chunk.columns[0][r].clone()
+        let rid: i64 = match idv {
+            .Int(x) => x
+            .UInt(u) => u.to_i64()
+            _ => fail wal_err("DELETE chunk row id is not an integer")
+        }
+        if rid < 0 || rid.to_u64() >= t.rows.len() {
+            fail wal_err("DELETE row id $rid out of bounds for '${t.name}' (${t.rows.len()} rows)")
+        }
+        t.rows[rid.to_u64()] = .None
+    }
+}
+
+priv fn wal_apply_update(mut t: Dck2WalTable, up: Dck2WalUpdate) fails { bd.types.DbError } {
+    let path: Vec<u64> = up.column_indexes.clone()
+    if path.len() == 0 {
+        fail wal_err("UPDATE missing column path")
+    }
+    let col: u64 = path[0]
+    if col >= t.columns.len() {
+        fail wal_err("UPDATE column index $col out of bounds for '${t.name}'")
+    }
+    if path.len() > 1 && (path.len() != 2 || path[1] != 0) {
+        fail wal_unimpl("nested UPDATE column path is not supported")
+    }
+    let ch: Dck2WalChunk = up.chunk.clone()
+    if ch.columns.len() != 2 {
+        fail wal_err("UPDATE chunk has ${ch.columns.len()} columns (expected value + row id)")
+    }
+    let vals: Vec<bd.types.Value> = ch.columns[0].clone()
+    let ids: Vec<bd.types.Value> = ch.columns[1].clone()
+    for r in 0..ch.rows {
+        if r >= vals.len() || r >= ids.len() {
+            fail wal_err("UPDATE chunk row $r missing")
+        }
+        let idv: bd.types.Value = ids[r].clone()
+        let rid: i64 = match idv {
+            .Int(x) => x
+            .UInt(u) => u.to_i64()
+            _ => fail wal_err("UPDATE row id is not an integer")
+        }
+        if rid < 0 || rid.to_u64() >= t.rows.len() {
+            fail wal_err("UPDATE row id $rid out of bounds for '${t.name}' (${t.rows.len()} rows)")
+        }
+        let ri: u64 = rid.to_u64()
+        let row_opt: Option<Vec<bd.types.Value>> = t.rows[ri].clone()
+        let v: bd.types.Value = vals[r].clone()
+        match row_opt {
+            .None => fail wal_err("UPDATE on deleted row id $rid in '${t.name}'"),
+            .Some(row_vals) => {
+                if path.len() == 1 {
+                    row_vals[col] = v
+                    t.rows[ri] = .Some(row_vals)
+                } else {
+                    // StandardColumnData child path [col, 0]: validity update.
+                    // Probe rule (w_nul/w_types fixtures): NULL => cell becomes NULL;
+                    // Boolean(false) => cell stays non-null (prior value update applied);
+                    // Boolean(true) is not emitted by 2.0.1 and maps to NULL defensively.
+                    match v {
+                        .Null => row_vals[col] = bd.types.Value.Null
+                        .Bool(b) => {
+                            if b { row_vals[col] = bd.types.Value.Null }
+                        }
+                        _ => fail wal_err("validity UPDATE carried non-boolean value")
+                    }
+                    t.rows[ri] = .Some(row_vals)
+                }
+            }
+        }
+    }
+}
+
+pub fn dck2_wal_replay_wal(wal: Dck2Wal) -> Dck2WalState fails { bd.types.DbError } {
+    let st: Dck2WalState = Dck2WalState {
+        header: wal.header.clone()
+        tables: Vec.new()
+        views: Vec.new()
+        sequences: Vec.new()
+        types: Vec.new()
+        schemas: Vec.new()
+        macros: Vec.new()
+        indexes: Vec.new()
+        entries_applied: 0
+        ignored_uncommitted: 0
+        checkpoint_marker: .None
+        checkpoint_at_end: false
+        torn: false
+        torn_offset: 0
+        inventory: wal.inventory.clone()
+    }
+    st.checkpoint_marker = wal.checkpoint_marker
+    st.checkpoint_at_end = wal.checkpoint_at_end
+    st.torn = wal.torn
+    st.torn_offset = wal.torn_offset
+    st.ignored_uncommitted = wal.entries.len() - wal.committed_entries
+    let cur_table: Vec<str> = Vec.new()
+    let has_cur: bool = false
+    let i: u64 = 0
+    while i < wal.committed_entries {
+        let e: Dck2WalEntry = wal.entries[i].clone()
+        let wt: u64 = e.wtype
+        if wt == WAL_T_WAL_FLUSH || wt == WAL_T_CHECKPOINT {
+            // no state change (checkpoint metadata captured above)
+        } else if wt == WAL_T_CREATE_TABLE {
+            match e.info {
+                .CreateTable(entry) => {
+                    match entry.info {
+                        .Table(ti) => {
+                            let tbl: Dck2WalTable = Dck2WalTable {
+                                name: ti.name
+                                qname: entry.qname.path
+                                columns: ti.columns
+                                rows: Vec.new()
+                                dropped: false
+                            }
+                            // replace any existing active match with the same qname suffix
+                            let j: u64 = 0
+                            while j < st.tables.len() {
+                                if !st.tables[j].dropped && wal_path_suffix_eq(st.tables[j].qname.clone(), tbl.qname.clone()) {
+                                    st.tables[j].dropped = true
+                                }
+                                j += 1
+                            }
+                            st.tables.push(tbl)
+                        }
+                        _ => fail wal_err("CREATE_TABLE entry missing table info")
+                    }
+                }
+                _ => fail wal_err("CREATE_TABLE entry has wrong info variant")
+            }
+        } else if wt == WAL_T_DROP_TABLE {
+            match e.info {
+                .DropTable(q) => {
+                    let idx: i64 = wal_find_table_idx(st, q)
+                    if idx < 0 {
+                        fail wal_err("DROP_TABLE: unknown table")
+                    }
+                    st.tables[idx.to_u64()].dropped = true
+                }
+                _ => fail wal_err("DROP_TABLE entry has wrong info variant")
+            }
+        } else if wt == WAL_T_CREATE_SCHEMA {
+            match e.info {
+                .CreateSchema(q) => {
+                    st.schemas.push(q)
+                }
+                _ => fail wal_err("CREATE_SCHEMA entry has wrong info variant")
+            }
+        } else if wt == WAL_T_DROP_SCHEMA {
+            match e.info {
+                .DropSchema(q) => {
+                    let kept: Vec<Vec<str>> = Vec.with_capacity(st.schemas.len())
+                    let j: u64 = 0
+                    while j < st.schemas.len() {
+                        if !wal_path_suffix_eq(st.schemas[j].clone(), q.clone()) {
+                            kept.push(st.schemas[j].clone())
+                        }
+                        j += 1
+                    }
+                    st.schemas = kept
+                    // mark all entries whose schema path matches as dropped
+                    let j2: u64 = 0
+                    while j2 < st.tables.len() {
+                        if wal_schema_matches(st.tables[j2].qname.clone(), q.clone()) {
+                            st.tables[j2].dropped = true
+                        }
+                        j2 += 1
+                    }
+                    let jv: u64 = 0
+                    while jv < st.views.len() {
+                        if wal_schema_matches(st.views[jv].qname.clone(), q.clone()) {
+                            st.views[jv].dropped = true
+                        }
+                        jv += 1
+                    }
+                    let js: u64 = 0
+                    while js < st.sequences.len() {
+                        if wal_schema_matches(st.sequences[js].qname.clone(), q.clone()) {
+                            st.sequences[js].dropped = true
+                        }
+                        js += 1
+                    }
+                    let jm: u64 = 0
+                    while jm < st.macros.len() {
+                        if wal_schema_matches(st.macros[jm].qname.clone(), q.clone()) {
+                            st.macros[jm].dropped = true
+                        }
+                        jm += 1
+                    }
+                    let jt: u64 = 0
+                    while jt < st.types.len() {
+                        if wal_schema_matches(st.types[jt].qname.clone(), q.clone()) {
+                            st.types[jt].dropped = true
+                        }
+                        jt += 1
+                    }
+                    let ji: u64 = 0
+                    while ji < st.indexes.len() {
+                        if wal_schema_matches(st.indexes[ji].qname.clone(), q.clone()) {
+                            st.indexes[ji].dropped = true
+                        }
+                        ji += 1
+                    }
+                }
+                _ => fail wal_err("DROP_SCHEMA entry has wrong info variant")
+            }
+        } else if wt == WAL_T_CREATE_VIEW {
+            match e.info {
+                .CreateView(entry) => {
+                    match entry.info {
+                        .View(vi) => {
+                            st.views.push(Dck2WalView { qname: entry.qname.path, info: vi, sql: entry.sql, dropped: false })
+                        }
+                        _ => fail wal_err("CREATE_VIEW entry missing view info")
+                    }
+                }
+                _ => fail wal_err("CREATE_VIEW entry has wrong info variant")
+            }
+        } else if wt == WAL_T_DROP_VIEW {
+            match e.info {
+                .DropView(q) => {
+                    let j: u64 = 0
+                    let found: bool = false
+                    while j < st.views.len() {
+                        if !st.views[j].dropped && wal_path_suffix_eq(st.views[j].qname.clone(), q.clone()) {
+                            st.views[j].dropped = true
+                            found = true
+                        }
+                        j += 1
+                    }
+                    if !found { fail wal_err("DROP_VIEW: unknown view") }
+                }
+                _ => fail wal_err("DROP_VIEW entry has wrong info variant")
+            }
+        } else if wt == WAL_T_CREATE_SEQUENCE {
+            match e.info {
+                .CreateSequence(entry) => {
+                    match entry.info {
+                        .Sequence(si) => {
+                            let counter: i64 = si.start_value
+                            st.sequences.push(Dck2WalSequence {
+                                qname: entry.qname.path
+                                info: si
+                                counter: counter
+                                dropped: false
+                            })
+                        }
+                        _ => fail wal_err("CREATE_SEQUENCE entry missing sequence info")
+                    }
+                }
+                _ => fail wal_err("CREATE_SEQUENCE entry has wrong info variant")
+            }
+        } else if wt == WAL_T_DROP_SEQUENCE {
+            match e.info {
+                .DropSequence(q) => {
+                    let j: u64 = 0
+                    let found: bool = false
+                    while j < st.sequences.len() {
+                        if !st.sequences[j].dropped && wal_path_suffix_eq(st.sequences[j].qname.clone(), q.clone()) {
+                            st.sequences[j].dropped = true
+                            found = true
+                        }
+                        j += 1
+                    }
+                    if !found { fail wal_err("DROP_SEQUENCE: unknown sequence") }
+                }
+                _ => fail wal_err("DROP_SEQUENCE entry has wrong info variant")
+            }
+        } else if wt == WAL_T_SEQUENCE_VALUE {
+            match e.info {
+                .SequenceValue(sv) => {
+                    let j: u64 = 0
+                    let found: bool = false
+                    while j < st.sequences.len() {
+                        if !st.sequences[j].dropped && wal_path_suffix_eq(st.sequences[j].qname.clone(), sv.qname.clone()) {
+                            if sv.usage_count > st.sequences[j].info.usage_count {
+                                st.sequences[j].info.usage_count = sv.usage_count
+                                st.sequences[j].counter = sv.counter
+                                st.sequences[j].info.has_last_value = sv.has_last_value
+                                st.sequences[j].info.last_value = sv.last_value
+                            }
+                            found = true
+                        }
+                        j += 1
+                    }
+                    if !found { fail wal_err("SEQUENCE_VALUE: unknown sequence") }
+                }
+                _ => fail wal_err("SEQUENCE_VALUE entry has wrong info variant")
+            }
+        } else if wt == WAL_T_CREATE_MACRO {
+            match e.info {
+                .CreateMacro(entry) => {
+                    match entry.info {
+                        .Macro(mi) => st.macros.push(Dck2WalMacro { qname: entry.qname.path, info: mi, dropped: false })
+                        _ => fail wal_err("CREATE_MACRO entry missing macro info")
+                    }
+                }
+                _ => fail wal_err("CREATE_MACRO entry has wrong info variant")
+            }
+        } else if wt == WAL_T_DROP_MACRO {
+            match e.info {
+                .DropMacro(q) => {
+                    let j: u64 = 0
+                    while j < st.macros.len() {
+                        if !st.macros[j].dropped && wal_path_suffix_eq(st.macros[j].qname.clone(), q.clone()) {
+                            st.macros[j].dropped = true
+                        }
+                        j += 1
+                    }
+                }
+                _ => fail wal_err("DROP_MACRO entry has wrong info variant")
+            }
+        } else if wt == WAL_T_CREATE_TYPE {
+            match e.info {
+                .CreateType(entry) => {
+                    match entry.info {
+                        .Type(ti) => st.types.push(Dck2WalType { qname: entry.qname.path, info: ti, dropped: false })
+                        _ => fail wal_err("CREATE_TYPE entry missing type info")
+                    }
+                }
+                _ => fail wal_err("CREATE_TYPE entry has wrong info variant")
+            }
+        } else if wt == WAL_T_DROP_TYPE {
+            match e.info {
+                .DropType(q) => {
+                    let j: u64 = 0
+                    while j < st.types.len() {
+                        if !st.types[j].dropped && wal_path_suffix_eq(st.types[j].qname.clone(), q.clone()) {
+                            st.types[j].dropped = true
+                        }
+                        j += 1
+                    }
+                }
+                _ => fail wal_err("DROP_TYPE entry has wrong info variant")
+            }
+        } else if wt == WAL_T_CREATE_INDEX {
+            match e.info {
+                .CreateIndex(entry) => {
+                    match entry.info {
+                        .Index(ii) => st.indexes.push(Dck2WalIndex { qname: entry.qname.path, info: ii, dropped: false })
+                        _ => fail wal_err("CREATE_INDEX entry missing index info")
+                    }
+                }
+                _ => fail wal_err("CREATE_INDEX entry has wrong info variant")
+            }
+        } else if wt == WAL_T_DROP_INDEX {
+            match e.info {
+                .DropIndex(q) => {
+                    let j: u64 = 0
+                    while j < st.indexes.len() {
+                        if !st.indexes[j].dropped && wal_path_suffix_eq(st.indexes[j].qname.clone(), q.clone()) {
+                            st.indexes[j].dropped = true
+                        }
+                        j += 1
+                    }
+                }
+                _ => fail wal_err("DROP_INDEX entry has wrong info variant")
+            }
+        } else if wt == WAL_T_USE_TABLE {
+            match e.info {
+                .UseTable(q) => { cur_table = q; has_cur = true }
+                _ => fail wal_err("USE_TABLE entry has wrong info variant")
+            }
+        } else if wt == WAL_T_INSERT_TUPLE || wt == WAL_T_DELETE_TUPLE || wt == WAL_T_UPDATE_TUPLE {
+            if !has_cur {
+                fail wal_err("data entry before USE_TABLE")
+            }
+            let idx: i64 = wal_find_table_idx(st, cur_table.clone())
+            if idx < 0 {
+                fail wal_err("data entry for unknown table")
+            }
+            let ti: u64 = idx.to_u64()
+            let tbl: Dck2WalTable = st.tables[ti].clone()
+            if wt == WAL_T_INSERT_TUPLE {
+                match e.info {
+                    .InsertTuple(ch) => {
+                        wal_apply_insert(mut tbl, ch)?
+                        st.tables[ti] = tbl
+                    }
+                    _ => fail wal_err("INSERT_TUPLE entry has wrong info variant")
+                }
+            } else if wt == WAL_T_DELETE_TUPLE {
+                match e.info {
+                    .DeleteTuple(ch) => {
+                        wal_apply_delete(mut tbl, ch)?
+                        st.tables[ti] = tbl
+                    }
+                    _ => fail wal_err("DELETE_TUPLE entry has wrong info variant")
+                }
+            } else {
+                match e.info {
+                    .UpdateTuple(up) => {
+                        wal_apply_update(mut tbl, up)?
+                        st.tables[ti] = tbl
+                    }
+                    _ => fail wal_err("UPDATE_TUPLE entry has wrong info variant")
+                }
+            }
+        } else if wt == WAL_T_ROW_GROUP_DATA || wt == WAL_T_CREATE_TRIGGER || wt == WAL_T_DROP_TRIGGER || wt == WAL_T_CREATE_TABLE_MACRO || wt == WAL_T_DROP_TABLE_MACRO {
+            // opaque entries: no deterministic in-memory effect in this slice
+        } else {
+            fail wal_err("unhandled WAL entry type $wt during replay")
+        }
+        st.entries_applied += 1
+        i += 1
+    }
+    st
+}
+
+pub fn dck2_wal_replay(data: [u8]) -> Dck2WalState fails { bd.types.DbError } {
+    let wal: Dck2Wal = dck2_wal_parse(data)?
+    dck2_wal_replay_wal(wal)?
+}

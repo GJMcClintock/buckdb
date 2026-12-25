@@ -461,6 +461,247 @@ record(col_name, ["-- literal UTF-8 text, one word per line:", "\n".join(COLLATI
              "(144 from pragma_collations()); SQL resolution is case-insensitive. "
              "Requested names 'la' and 'und' do not exist in 2.0.1 (see collations section).")
 
+# 9. WAL fixtures (P5 S5) ---------------------------------------------------
+import shutil
+import struct
+import tempfile
+import time
+
+WAL_CHILD = r'''
+import json, os, sys, duckdb
+path = sys.argv[1]
+stmts = json.loads(sys.argv[2])
+con = duckdb.connect(path)
+con.execute("SET TimeZone='UTC'")
+for s in stmts:
+    con.execute(s)
+os._exit(0)
+'''
+
+WAL_CKPT_CHILD = r'''
+import os, sys, duckdb
+path = sys.argv[1]
+rows = int(sys.argv[2])
+con = duckdb.connect(path)
+con.execute("SET TimeZone='UTC'")
+con.execute("CREATE TABLE t(a BIGINT)")
+con.execute(f"INSERT INTO t SELECT range FROM range({rows})")
+con.execute("CHECKPOINT")
+os._exit(0)
+'''
+
+
+def wal_header_end(data):
+    p = 0
+    while data[p:p + 2] != b"\xff\xff":
+        p += 1
+    return p + 2
+
+
+def wal_capture_checkpoint(db, rows):
+    """Poll the live .wal during CHECKPOINT and keep the 7-entry snapshot."""
+    wal = db + ".wal"
+    p = subprocess.Popen([sys.executable, "-c", WAL_CKPT_CHILD, db, str(rows)])
+    snap = None
+    while p.poll() is None:
+        try:
+            data = open(wal, "rb").read()
+        except FileNotFoundError:
+            data = b""
+        if data:
+            q = wal_header_end(data)
+            types = []
+            while q + 16 <= len(data):
+                size, _checksum = struct.unpack_from("<QQ", data, q)
+                payload = data[q + 16:q + 16 + size]
+                types.append(payload[2] if len(payload) > 2 else -1)
+                q += 16 + size
+            if types == [1, 100, 25, 29, 100, 99, 100]:
+                snap = data
+        time.sleep(0.0005)
+    p.wait()
+    assert snap is not None, "failed to capture mid-checkpoint .wal snapshot"
+    return snap
+
+
+def wal_probe_pair(stem, db, probe_query):
+    """Replay two independent copies of (db, .wal) with fresh connections."""
+    outs = []
+    for _ in range(2):
+        d = tempfile.mkdtemp(prefix="walprobe-")
+        db2 = os.path.join(d, stem + ".duckdb")
+        shutil.copy2(db, db2)
+        shutil.copy2(db + ".wal", db2 + ".wal")
+        outs.append(probe_fresh(lambda path=db2: connect(path), probe_query))
+    assert outs[0] == outs[1], f"wal_{stem}: fresh replay probes disagree"
+    return outs[0], outs[1]
+
+
+def wal_generate(name, stem, statements, probe_query, notes, ckpt_rows=None):
+    d = tempfile.mkdtemp(prefix="walgen-")
+    db = os.path.join(d, stem + ".duckdb")
+    if ckpt_rows is None:
+        subprocess.run([sys.executable, "-c", WAL_CHILD, db, json.dumps(statements)],
+                       check=True)
+        snap = open(db + ".wal", "rb").read()
+    else:
+        snap = wal_capture_checkpoint(db, ckpt_rows)
+    if probe_query is not None:
+        expected, readback = wal_probe_pair(stem, db, probe_query)
+    # WAL header carries a randomized db_identifier; keep the existing fixture's
+    # header bytes so regenerating leaves the frame bytes/offsets byte-stable.
+    dest = os.path.join(ROOT, REL, name)
+    final = snap
+    if os.path.exists(dest):
+        old = open(dest, "rb").read()
+        final = old[:wal_header_end(old)] + snap[wal_header_end(snap):]
+    with open(dest, "wb") as f:
+        f.write(final)
+    if probe_query is None:
+        fixtures.append({
+            "file": f"{REL}/{name}",
+            "duckdb_version": VERSION,
+            "size_bytes": os.path.getsize(dest),
+            "generating_statements": statements,
+            "probe_query": None,
+            "expected_output": [],
+            "readback_rows": [],
+            "readback_verified": False,
+            "notes": notes,
+        })
+    else:
+        record(name, statements, probe_query, expected, readback, notes=notes)
+    shutil.rmtree(d, ignore_errors=True)
+
+
+WAL_FIXTURES = [
+    ("wal_dml.wal", "w_dml", [
+        "CREATE TABLE t(a INTEGER, b VARCHAR)",
+        "INSERT INTO t VALUES (1,'one'),(2,'two'),(3,NULL)",
+        "DELETE FROM t WHERE a = 2",
+        "UPDATE t SET b = 'ONE' WHERE a = 1",
+        "INSERT INTO t VALUES (4,'four')",
+    ], "SELECT a, b FROM t ORDER BY a",
+     "DML WAL captured before checkpoint (os._exit) so every committed statement "
+     "is a WAL_FLUSH boundary: CREATE_TABLE, INSERT, DELETE, UPDATE, INSERT."),
+    ("wal_nul.wal", "w_nul", [
+        "CREATE TABLE t(a INTEGER, s VARCHAR)",
+        "INSERT INTO t VALUES (1,'x'),(2,NULL),(3,'z')",
+        "UPDATE t SET s = NULL WHERE a = 1",
+        "UPDATE t SET s = 'y' WHERE a = 2",
+    ], "SELECT a, s FROM t ORDER BY a",
+     "VARCHAR validity updates: UPDATE to NULL logs path [1,0] Boolean NULL; "
+     "UPDATE to 'y' logs path [1] 'y' plus path [1,0] Boolean false."),
+    ("wal_types.wal", "w_types", [
+        "CREATE TABLE t(b BOOLEAN, ti TINYINT, si SMALLINT, i INTEGER, bi BIGINT, "
+        "d DOUBLE, dec DECIMAL(10,2), dt DATE, ts TIMESTAMP, s VARCHAR)",
+        "INSERT INTO t VALUES (true,-5,300,7,9000000000,1.5,12.34,"
+        "DATE '2020-01-02',TIMESTAMP '2020-01-02 03:04:05','hi'), "
+        "(false,5,-300,-7,-9000000000,-2.25,56.78,"
+        "DATE '1970-01-01',TIMESTAMP '1970-01-01',NULL)",
+        "DELETE FROM t WHERE i = 7",
+        "UPDATE t SET s = 'yo', i = 99 WHERE i = -7",
+    ], "SELECT b, ti, si, i, bi, d, dec, dt, ts, s FROM t ORDER BY i",
+     "Typed fixed-width + DECIMAL/DATE/TIMESTAMP/VARCHAR DML; multi-column UPDATE "
+     "logs both VARCHAR path [9]/[9,0] and INTEGER path [3] in one statement."),
+    ("wal_cat.wal", "w_cat", [
+        "CREATE SCHEMA s1",
+        "CREATE SEQUENCE seq1 START 5 INCREMENT 3",
+        "CREATE TYPE mood AS ENUM ('happy','sad')",
+        "CREATE TABLE t1(a INTEGER, m mood)",
+        "CREATE TABLE s1.t2(x BIGINT)",
+        "CREATE VIEW v1 AS SELECT a FROM t1",
+        "INSERT INTO t1 VALUES (1,'happy')",
+        "SELECT nextval('seq1')",
+        "SELECT nextval('seq1')",
+        "CREATE INDEX idx_a ON t1(a)",
+        "CREATE MACRO add1(x) AS x + 1",
+        "DROP TABLE s1.t2",
+        "DROP VIEW v1",
+    ], """SELECT 'row' AS kind, CAST(a AS VARCHAR) AS k, CAST(m AS VARCHAR) AS v FROM t1
+UNION ALL SELECT 'schema', schema_name, NULL FROM duckdb_schemas() WHERE schema_name='s1'
+UNION ALL SELECT 'sequence', sequence_name, CAST(start_value AS VARCHAR)||'/'||CAST(increment_by AS VARCHAR) FROM duckdb_sequences() WHERE schema_name='main'
+UNION ALL SELECT 'index', index_name, table_name FROM duckdb_indexes() WHERE schema_name='main'
+ORDER BY kind, k""",
+     "Catalog WAL: CREATE/DROP SCHEMA/TABLE/VIEW, SEQUENCE + SEQUENCE_VALUE, "
+     "TYPE (ENUM), INDEX, MACRO; captured before checkpoint."),
+    ("wal_timetz.wal", "wal_timetz", [
+        "CREATE TABLE t(x TIMETZ)",
+        "INSERT INTO t VALUES "
+        "(TIMETZ '03:04:05+02:00'), (TIMETZ '03:04:05-05:30'), "
+        "(TIMETZ '00:00:00+00'), (TIMETZ '23:59:59.123456+14:00'), "
+        "(TIMETZ '12:00:00-08:00'), (TIMETZ '01:02:03.000004+00:00:01'), "
+        "(TIMETZ '01:02:03.000004+15:59:59'), (TIMETZ '01:02:03.000004-15:59:59'), "
+        "(NULL)",
+    ], "SELECT rowid, CAST(x AS VARCHAR) FROM t ORDER BY rowid",
+     "TIMETZ packed int64 vector: local micros << 24 | (57599 - offset_secs); "
+     "probes positive, negative, zero, fractional and extreme offsets plus NULL."),
+    ("wal_fixed.wal", "wal_fixed", [
+        "CREATE TABLE t(h HUGEINT, u UHUGEINT, id UUID, iv INTERVAL)",
+        "INSERT INTO t VALUES "
+        "(123456789012345678901234567890, 340282366920938463463374607431768211450, "
+        "UUID '550e8400-e29b-41d4-a716-446655440000', "
+        "INTERVAL '1 month 2 days 3 hours 4 minutes 5.000006 seconds'), "
+        "(-170141183460469231731687303715884105728, 0, "
+        "UUID '00000000-0000-0000-0000-000000000000', "
+        "INTERVAL '-1 month -2 days -3.5 seconds'), "
+        "(0, 340282366920938463463374607431768211455, "
+        "UUID 'f50e8400-e29b-41d4-a716-446655440000', INTERVAL '0 seconds'), "
+        "(NULL, NULL, NULL, NULL)",
+    ], "SELECT rowid, CAST(h AS VARCHAR), CAST(u AS VARCHAR), "
+       "CAST(id AS VARCHAR), CAST(iv AS VARCHAR) FROM t ORDER BY rowid",
+     "16-byte fixed vectors: HUGEINT/UHUGEINT little-endian two's complement, "
+     "UUID little-endian sign-flipped hugeint bytes, INTERVAL months/days/micros."),
+    ("wal_drops.wal", "wal_drops", [
+        "CREATE SCHEMA s2",
+        "CREATE TABLE s2.t(a INTEGER)",
+        "CREATE SEQUENCE s2.seq",
+        "CREATE MACRO s2.m(x) AS x+1",
+        "CREATE TYPE s2.ty AS ENUM ('a','b')",
+        "CREATE TABLE s2.ti(a INTEGER)",
+        "CREATE INDEX idx ON s2.ti(a)",
+        "CREATE VIEW s2.v AS SELECT a FROM s2.t",
+        "DROP INDEX s2.idx",
+        "DROP VIEW s2.v",
+        "DROP SEQUENCE s2.seq",
+        "DROP MACRO s2.m",
+        "DROP TYPE s2.ty",
+        "DROP TABLE s2.ti",
+        "DROP TABLE s2.t",
+        "DROP SCHEMA s2",
+        "CREATE SCHEMA s3",
+        "CREATE SCHEMA s2",
+        "CREATE SCHEMA sc",
+        "CREATE TABLE sc.tc(a INTEGER)",
+        "DROP SCHEMA sc CASCADE",
+    ], """SELECT 'schema' AS kind, schema_name AS k, NULL AS v FROM duckdb_schemas() WHERE schema_name IN ('s2','s3','sc')
+UNION ALL SELECT 'table', schema_name||'.'||table_name, NULL FROM duckdb_tables() WHERE schema_name IN ('s2','sc')
+UNION ALL SELECT 'view', schema_name, view_name FROM duckdb_views() WHERE schema_name IN ('s2','sc')
+UNION ALL SELECT 'sequence', schema_name, sequence_name FROM duckdb_sequences() WHERE schema_name IN ('s2','sc')
+UNION ALL SELECT 'index', schema_name, index_name FROM duckdb_indexes() WHERE schema_name IN ('s2','sc')
+ORDER BY kind, k""",
+     "Replay deletion state: DROP_INDEX/VIEW/SEQUENCE/MACRO/TYPE/TABLE then "
+     "DROP_SCHEMA s2 + CREATE SCHEMA s3 + recreate s2 (no duplicate), and "
+     "DROP SCHEMA sc CASCADE with table."),
+]
+
+for _wname, _wstem, _wstmts, _wprobe, _wnotes in WAL_FIXTURES:
+    wal_generate(_wname, _wstem, _wstmts, _wprobe, _wnotes)
+
+wal_generate(
+    "wal_ckpt.wal", "w_ckpt",
+    ["CREATE TABLE t(a BIGINT)",
+     "INSERT INTO t SELECT range FROM range(1500000)",
+     "CHECKPOINT"],
+    None,
+    "Captured by polling the live .wal during CHECKPOINT of a 1.5M-row table: "
+    "the 7-entry snapshot ends with ROW_GROUP_DATA(1833-byte payload), WAL_FLUSH, "
+    "CHECKPOINT marker and WAL_FLUSH. The DB image is not retained, so standalone "
+    "SQL read-back is not possible; frame parsing/marker tests live in "
+    "storage/duckdb_v2_wal_tests.blood and ROW_GROUP_DATA stays opaque for this slice.",
+    ckpt_rows=1500000,
+)
+
 manifest = {
     "duckdb_version": VERSION,
     "generated_by": "tests/gen_fixtures_v20.py",
