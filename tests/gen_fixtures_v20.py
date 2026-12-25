@@ -342,6 +342,30 @@ P6_JSON_RAW = """[
   {"a": 2}
 ]
 """
+P6_JSON_STR_UNIFY = """[
+  {"id": 1, "d_s": "2024-01-02", "d_u": "2024-01-02", "d_t": "2024-01-02", "ts_tz": "2024-01-02T03:04:05+02:00", "d_ts": "2024-01-02", "t_s": "12:34:56", "u_s": "550e8400-e29b-41d4-a716-446655440000"},
+  {"id": 2, "d_s": "foo", "d_u": "550e8400-e29b-41d4-a716-446655440000", "d_t": "12:34:56", "ts_tz": "2024-01-02T03:04:05", "d_ts": "2024-01-02T03:04:05", "t_s": "foo", "u_s": "foo"}
+]
+"""
+P6_JSON_TEMPORAL = """[
+  {"id": 1, "d": "2024-1-2", "t": "1:2:3", "ts": "2024-1-2 3:4:5", "t24": "24:00:00", "t24f": "24:00:00.000000", "tsfrac": "2024-01-02 03:04:05.1234567", "tz_z": "2024-01-02T03:04:05z", "tz_short": "2024-01-02T03:04:05+02", "tz_compact": "2024-01-02T03:04:05+0200", "t9": "12:34:56.123456789"}
+]
+"""
+P6_JSON_UUID = """[
+  {"id": 1, "canon": "550E8400-E29B-41D4-A716-446655440000", "lower": "550e8400-e29b-41d4-a716-446655440000", "hex32": "550e8400e29b41d4a716446655440000", "braced": "{550e8400-e29b-41d4-a716-446655440000}", "short": "550e8400-e29b-41d4-a716-44665544000", "wrong": "550e-8400-e29b-41d4-a716446655440000"}
+]
+"""
+P6_JSON_EMPTY_MAP = """[{"m": {}}, {"m": {"": 1}}]
+"""
+P6_JSON_EMPTY_MAP_TOP = """[{}, {"": 1}]
+"""
+P6_JSON_SPECIAL_DOUBLES = """[
+  {"id": 1, "nan": NaN, "nan_l": nan, "inf": Infinity, "ninf": -Infinity, "jnan": NaN, "jinf": Infinity},
+  {"id": 2, "nan": 1.5, "nan_l": 2.5, "inf": 3.5, "ninf": 4.5, "jnan": "s", "jinf": "t"}
+]
+"""
+P6_JSON_STREAM_ADJACENT = """{"a": 1}{"a": 2}
+"""
 P6_JSON_TEXTS = [
     ("p6_json_array.json", P6_JSON_ARRAY),
     ("p6_json_ndjson.ndjson", P6_JSON_NDJSON),
@@ -351,6 +375,13 @@ P6_JSON_TEXTS = [
     ("p6_json_map.json", P6_JSON_MAP),
     ("p6_json_objects_raw.json", P6_JSON_RAW),
     ("p6_json_empty.json", ""),
+    ("p6_json_str_unify.json", P6_JSON_STR_UNIFY),
+    ("p6_json_temporal.json", P6_JSON_TEMPORAL),
+    ("p6_json_uuid.json", P6_JSON_UUID),
+    ("p6_json_empty_map.json", P6_JSON_EMPTY_MAP),
+    ("p6_json_empty_map_top.json", P6_JSON_EMPTY_MAP_TOP),
+    ("p6_json_special_doubles.json", P6_JSON_SPECIAL_DOUBLES),
+    ("p6_json_stream_adjacent.json", P6_JSON_STREAM_ADJACENT),
 ]
 for _p6j_name, _p6j_text in P6_JSON_TEXTS:
     with open(os.path.join(ROOT, REL, _p6j_name), "w", encoding="utf-8", newline="\n") as _f:
@@ -440,6 +471,114 @@ record("p6_json_empty.json", ["-- literal UTF-8 text, byte-exact:", ""],
        f"SELECT * FROM read_json_auto('{REL}/p6_json_empty.json')",
        [], schema=p6jr_empty_schema,
        notes="Empty file -> 0 rows, schema column `json` typed JSON.")
+
+p6jsu_probe = (f"SELECT id, typeof(d_s) AS td_s, d_s, typeof(d_u) AS td_u, d_u, "
+               f"typeof(d_t) AS td_t, d_t, typeof(ts_tz) AS tts_tz, ts_tz, "
+               f"typeof(d_ts) AS td_ts, d_ts, typeof(t_s) AS tt_s, t_s, "
+               f"typeof(u_s) AS tu_s, u_s "
+               f"FROM read_json_auto('{REL}/p6_json_str_unify.json') ORDER BY id")
+p6jsu_check = lambda r: (
+    assert_eq([r[0][i] for i in (1, 3, 5, 7, 9, 11, 13)], ["VARCHAR"] * 7)
+    or assert_eq(r[0][2], "2024-01-02")
+    or assert_eq(r[1][8], "2024-01-02T03:04:05")
+    or assert_eq(r[1][14], "foo"))
+p6jsu_expected = verify_sql("p6_json_str_unify.json", p6jsu_probe, p6jsu_check)
+record("p6_json_str_unify.json", ["-- literal UTF-8 text, byte-exact:", P6_JSON_STR_UNIFY],
+       p6jsu_probe, p6jsu_expected,
+       notes="Mixed string subtypes (DATE/UUID/TIME/TIMESTAMP/TIMESTAMPTZ + VARCHAR) "
+             "unify to VARCHAR keeping raw JSON string values.")
+
+p6jt_probe = (f"SELECT id, typeof(d) AS td, CAST(d AS VARCHAR) AS d, "
+              f"typeof(t) AS tt, CAST(t AS VARCHAR) AS t, "
+              f"typeof(ts) AS tts, CAST(ts AS VARCHAR) AS ts, "
+              f"typeof(t24) AS t24ty, CAST(t24 AS VARCHAR) AS t24, "
+              f"typeof(t24f) AS t24fty, CAST(t24f AS VARCHAR) AS t24f, "
+              f"typeof(tsfrac) AS tsfracty, tsfrac, typeof(tz_z) AS tz_zty, tz_z, "
+              f"typeof(tz_short) AS tz_st, CAST(tz_short AS VARCHAR) AS tz_s, "
+              f"typeof(tz_compact) AS tz_ct, CAST(tz_compact AS VARCHAR) AS tz_c, "
+              f"typeof(t9) AS t9ty, CAST(t9 AS VARCHAR) AS t9 "
+              f"FROM read_json_auto('{REL}/p6_json_temporal.json') ORDER BY id")
+p6jt_check = lambda r: (
+    assert_eq([r[0][i] for i in (1, 3, 5, 7, 9, 11, 13, 15, 17, 19)],
+              ["DATE", "TIME", "TIMESTAMP", "TIME", "TIME", "VARCHAR", "VARCHAR",
+               "TIMESTAMP WITH TIME ZONE", "TIMESTAMP WITH TIME ZONE", "TIME"])
+    or assert_eq([r[0][i] for i in (2, 4, 6, 8, 10, 12, 14, 16, 18, 20)],
+                 ["2024-01-02", "01:02:03", "2024-01-02 03:04:05", "24:00:00",
+                  "24:00:00", "2024-01-02 03:04:05.1234567",
+                  "2024-01-02T03:04:05z", "2024-01-02 01:04:05+00",
+                  "2024-01-02 01:04:05+00", "12:34:56.123456"]))
+p6jt_expected = verify_sql("p6_json_temporal.json", p6jt_probe, p6jt_check)
+record("p6_json_temporal.json", ["-- literal UTF-8 text, byte-exact:", P6_JSON_TEMPORAL],
+       p6jt_probe, p6jt_expected,
+       notes="Temporal 2.0.1 inference: non-padded date/time/timestamp, TIME 24:00:00 "
+             "(.000000), timestamp >6 frac digits -> VARCHAR, lowercase z -> VARCHAR, "
+             "+02/+0200 -> TIMESTAMPTZ, TIME with 9 frac digits truncates to micros.")
+
+p6ju_probe = (f"SELECT id, typeof(canon) AS tc, CAST(canon AS VARCHAR) AS canon, "
+              f"typeof(lower) AS tl, CAST(lower AS VARCHAR) AS lower, "
+              f"typeof(hex32) AS th, hex32, typeof(braced) AS tb, braced, "
+              f"typeof(short) AS tsh, short, typeof(wrong) AS tw, wrong "
+              f"FROM read_json_auto('{REL}/p6_json_uuid.json') ORDER BY id")
+p6ju_check = lambda r: (
+    assert_eq([r[0][i] for i in (1, 3, 5, 7, 9, 11)],
+              ["UUID", "UUID", "VARCHAR", "VARCHAR", "VARCHAR", "VARCHAR"])
+    or assert_eq([r[0][i] for i in (2, 4, 6, 8, 10, 12)],
+                 ["550e8400-e29b-41d4-a716-446655440000",
+                  "550e8400-e29b-41d4-a716-446655440000",
+                  "550e8400e29b41d4a716446655440000",
+                  "{550e8400-e29b-41d4-a716-446655440000}",
+                  "550e8400-e29b-41d4-a716-44665544000",
+                  "550e-8400-e29b-41d4-a716446655440000"]))
+p6ju_expected = verify_sql("p6_json_uuid.json", p6ju_probe, p6ju_check)
+record("p6_json_uuid.json", ["-- literal UTF-8 text, byte-exact:", P6_JSON_UUID],
+       p6ju_probe, p6ju_expected,
+       notes="UUID inference only for canonical dashed 8-4-4-4-12 (uppercase accepted, "
+             "normalised lowercase); 32-hex, braced, short and wrong dash -> VARCHAR.")
+
+p6jem_probe = f"SELECT typeof(m) AS ty, m FROM read_json_auto('{REL}/p6_json_empty_map.json')"
+p6jem_check = lambda r: (
+    assert_eq(r[0], ["MAP(VARCHAR, BIGINT)", {}])
+    or assert_eq(r[1], ["MAP(VARCHAR, BIGINT)", {"": 1}]))
+p6jem_expected = verify_sql("p6_json_empty_map.json", p6jem_probe, p6jem_check)
+record("p6_json_empty_map.json", ["-- literal UTF-8 text, byte-exact:", P6_JSON_EMPTY_MAP],
+       p6jem_probe, p6jem_expected,
+       notes="Empty object is a wildcard in MAP unification: [{m:{}},{m:{'':1}}] -> "
+             "MAP(VARCHAR, BIGINT).")
+
+p6jemt_probe = f"SELECT typeof(json) AS ty, json FROM read_json_auto('{REL}/p6_json_empty_map_top.json')"
+p6jemt_check = lambda r: (
+    assert_eq(r[0], ["MAP(VARCHAR, BIGINT)", {}])
+    or assert_eq(r[1], ["MAP(VARCHAR, BIGINT)", {"": 1}]))
+p6jemt_expected = verify_sql("p6_json_empty_map_top.json", p6jemt_probe, p6jemt_check)
+record("p6_json_empty_map_top.json", ["-- literal UTF-8 text, byte-exact:", P6_JSON_EMPTY_MAP_TOP],
+       p6jemt_probe, p6jemt_expected,
+       notes="Top-level [{},{"":1}] empty-object wildcard unifies to MAP(VARCHAR, BIGINT).")
+
+p6jsd_probe = (f"SELECT id, typeof(nan) AS tnan, isnan(nan) AS nan_isnan, "
+               f"typeof(nan_l) AS tnanl, isnan(nan_l) AS nanl_isnan, "
+               f"typeof(inf) AS tinf, isinf(inf) AS inf_isinf, "
+               f"typeof(ninf) AS tninf, isinf(ninf) AND ninf < 0 AS ninf_neg, "
+               f"typeof(jnan) AS tjnan, jnan, typeof(jinf) AS tjinf, jinf "
+               f"FROM read_json_auto('{REL}/p6_json_special_doubles.json') ORDER BY id")
+p6jsd_check = lambda r: (
+    assert_eq([r[0][i] for i in (1, 3, 5, 7)], ["DOUBLE"] * 4)
+    or assert_eq([r[0][i] for i in (2, 4, 6, 8)], [True] * 4)
+    or assert_eq(r[0][10], "NaN")
+    or assert_eq(r[0][12], "Infinity")
+    or assert_eq(r[1][10], "\"s\"")
+    or assert_eq(r[1][12], "\"t\""))
+p6jsd_expected = verify_sql("p6_json_special_doubles.json", p6jsd_probe, p6jsd_check)
+record("p6_json_special_doubles.json", ["-- literal UTF-8 text, byte-exact:", P6_JSON_SPECIAL_DOUBLES],
+       p6jsd_probe, p6jsd_expected,
+       notes="Unquoted NaN/nan/Infinity/-Infinity parse as DOUBLE; mixed JSON columns "
+             "preserve the original 'NaN'/'Infinity' text.")
+
+p6jsa_probe = f"SELECT a FROM read_json_auto('{REL}/p6_json_stream_adjacent.json')"
+p6jsa_check = lambda r: assert_eq(r, [[1], [2]])
+p6jsa_expected = verify_sql("p6_json_stream_adjacent.json", p6jsa_probe, p6jsa_check)
+record("p6_json_stream_adjacent.json", ["-- literal UTF-8 text, byte-exact:", P6_JSON_STREAM_ADJACENT],
+       p6jsa_probe, p6jsa_expected,
+       notes="Adjacent top-level objects in auto stream are two records.")
 
 # 7. Arrow IPC -------------------------------------------------------------
 def pyarrow_version(path):
@@ -1061,3 +1200,178 @@ if impossible:
     print("impossible:")
     for msg in impossible:
         print("  -", msg)
+
+
+# 8. P6 Arrow flat-type fixtures -------------------------------------------
+# Additive P6 section: writes p6_arrow_flat.arrow (2 record batches, all flat
+# types) and p6_arrow_stream.arrow with pyarrow, verifies both with an
+# independent pyarrow read-back, then updates MANIFEST.json in place. DuckDB
+# 2.0.1 has no arrow extension (same limitation recorded for sample.arrow).
+ARROW_P6_SCRIPT = r'''
+import json, sys, os, datetime
+from decimal import Decimal
+import pyarrow as pa
+import pyarrow.ipc as ipc
+
+outdir = sys.argv[1]
+os.makedirs(outdir, exist_ok=True)
+
+def canon(v):
+    if isinstance(v, Decimal):
+        return str(v)
+    if isinstance(v, (datetime.datetime, datetime.date, datetime.time)):
+        return v.isoformat()
+    if isinstance(v, bytes):
+        return v.hex()
+    if isinstance(v, dict):
+        return {str(k): canon(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [canon(x) for x in v]
+    return v
+
+flat_path = os.path.join(outdir, "p6_arrow_flat.arrow")
+schema = pa.schema([
+    ("i8", pa.int8()), ("i16", pa.int16()), ("i32", pa.int32()), ("i64", pa.int64()),
+    ("u8", pa.uint8()), ("u16", pa.uint16()), ("u32", pa.uint32()), ("u64", pa.uint64()),
+    ("f32", pa.float32()), ("f64", pa.float64()), ("bo", pa.bool_()),
+    ("s", pa.string()), ("bin", pa.binary()), ("d", pa.date32()),
+    ("ts", pa.timestamp("us")), ("ts_tz", pa.timestamp("us", tz="UTC")),
+    ("dec", pa.decimal128(10, 2)),
+])
+rows = [
+    [-128, -32768, -2147483648, -1234567890123, 0, 0, 0, 0,
+     1.5, 1.5, True, "alpha", b"\x00\x01", datetime.date(1970, 1, 1),
+     datetime.datetime(2023, 11, 14, 22, 13, 20), datetime.datetime(2023, 11, 14, 22, 13, 20),
+     Decimal("123.45")],
+    [0, 0, 0, 0, 255, 65535, 4294967295, 18446744073709551615,
+     None, None, False, "béta", b"", datetime.date(1970, 1, 1),
+     None, None, Decimal("-99999999.99")],
+    [127, 32767, 2147483647, 9223372036854775807, None, None, None, None,
+     -2.25, -2.25, None, None, None, None, None, None, None],
+    [None, None, None, None, 1, 1, 1, 1,
+     0.0, 0.0, True, "", b"\xff\xfe\x00", datetime.date(1969, 12, 31),
+     datetime.datetime(1969, 12, 31, 23, 59, 59, 999999),
+     datetime.datetime(1969, 12, 31, 23, 59, 59, 999999), Decimal("0.00")],
+    [1, -1, 42, 7, 2, 2, 2, 2,
+     3.25, 3.25, False, "z", b"abc", datetime.date(1970, 4, 11),
+     datetime.datetime(1970, 1, 1, 0, 2, 3, 456789),
+     datetime.datetime(1970, 1, 1, 0, 2, 3, 456789), Decimal("1.00")],
+]
+with pa.OSFile(flat_path, "wb") as sink:
+    with ipc.new_file(sink, schema) as w:
+        for batch_rows in (rows[:2], rows[2:]):
+            arrays = [pa.array([r[i] for r in batch_rows], type=schema.field(i).type)
+                      for i in range(len(schema))]
+            w.write_batch(pa.RecordBatch.from_arrays(arrays, schema=schema))
+flat_t = ipc.open_file(flat_path).read_all()
+flat_rows = [canon(r) for r in flat_t.to_pylist()]
+flat_schema = [[f.name, str(f.type)] for f in flat_t.schema]
+
+stream_path = os.path.join(outdir, "p6_arrow_stream.arrow")
+sschema = pa.schema([("id", pa.int64()), ("name", pa.string()), ("ok", pa.bool_())])
+srows = [[10, "x", True], [None, "béta", None], [30, "", False]]
+st = pa.table({
+    "id": pa.array([r[0] for r in srows], type=pa.int64()),
+    "name": pa.array([r[1] for r in srows], type=pa.string()),
+    "ok": pa.array([r[2] for r in srows], type=pa.bool_()),
+})
+with pa.OSFile(stream_path, "wb") as sink:
+    with ipc.new_stream(sink, sschema) as w:
+        w.write_table(st)
+stream_t = ipc.open_stream(stream_path).read_all()
+stream_rows = [canon(r) for r in stream_t.to_pylist()]
+stream_schema = [[f.name, str(f.type)] for f in stream_t.schema]
+
+print(json.dumps({
+    "pyarrow_version": pa.__version__,
+    "flat": {"schema": flat_schema, "rows": flat_rows, "num_batches": ipc.open_file(flat_path).num_record_batches},
+    "stream": {"schema": stream_schema, "rows": stream_rows},
+}))
+'''
+
+if arrow_py is None:
+    impossible.append("p6_arrow_flat.arrow / p6_arrow_stream.arrow: no pyarrow-capable "
+                      "Python interpreter found; cannot generate or verify Arrow IPC.")
+else:
+    r = subprocess.run([arrow_py, "-c", ARROW_P6_SCRIPT, REL],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    arrow_p6_info = json.loads(r.stdout)
+    assert arrow_p6_info["pyarrow_version"] == arrow_ver
+    r2 = subprocess.run([arrow_py, "-c",
+        "import json,sys,pyarrow.ipc as ipc\n"
+        "def canon(v):\n"
+        "    import datetime\n"
+        "    from decimal import Decimal\n"
+        "    if isinstance(v, Decimal): return str(v)\n"
+        "    if isinstance(v, (datetime.datetime, datetime.date, datetime.time)): return v.isoformat()\n"
+        "    if isinstance(v, bytes): return v.hex()\n"
+        "    if isinstance(v, dict): return {str(k): canon(x) for k, x in v.items()}\n"
+        "    if isinstance(v, (list, tuple)): return [canon(x) for x in v]\n"
+        "    return v\n"
+        "f = sys.argv[1]\n"
+        "t = ipc.open_file(f).read_all()\n"
+        "nf = ipc.open_file(f).num_record_batches\n"
+        "s = ipc.open_stream(sys.argv[2]).read_all()\n"
+        "print(json.dumps({'flat_rows': [canon(x) for x in t.to_pylist()],\n"
+        "                  'flat_schema': [[x.name, str(x.type)] for x in t.schema],\n"
+        "                  'num_batches': nf,\n"
+        "                  'stream_rows': [canon(x) for x in s.to_pylist()],\n"
+        "                  'stream_schema': [[x.name, str(x.type)] for x in s.schema]}))",
+        f"{REL}/p6_arrow_flat.arrow", f"{REL}/p6_arrow_stream.arrow"],
+        capture_output=True, text=True, check=True)
+    arrow_p6_readback = json.loads(r2.stdout)
+    assert arrow_p6_readback["flat_rows"] == arrow_p6_info["flat"]["rows"]
+    assert arrow_p6_readback["flat_schema"] == arrow_p6_info["flat"]["schema"]
+    assert arrow_p6_readback["num_batches"] == 2
+    assert arrow_p6_readback["stream_rows"] == arrow_p6_info["stream"]["rows"]
+    assert arrow_p6_readback["stream_schema"] == arrow_p6_info["stream"]["schema"]
+    manifest_path = os.path.join(ROOT, REL, "MANIFEST.json")
+    with open(manifest_path, "r", encoding="utf-8") as mf:
+        arrow_p6_manifest = json.load(mf)
+    arrow_p6_files = {f"{REL}/p6_arrow_flat.arrow", f"{REL}/p6_arrow_stream.arrow"}
+    arrow_p6_kept = [e for e in arrow_p6_manifest.get("fixtures", [])
+                     if e.get("file") not in arrow_p6_files]
+    arrow_p6_entries = [
+        {
+            "file": f"{REL}/p6_arrow_flat.arrow",
+            "duckdb_version": VERSION,
+            "size_bytes": os.path.getsize(os.path.join(ROOT, REL, "p6_arrow_flat.arrow")),
+            "generating_statements": [ARROW_P6_SCRIPT.strip()],
+            "probe_query": f"pyarrow {arrow_p6_info['pyarrow_version']}: "
+                           f"pyarrow.ipc.open_file('{REL}/p6_arrow_flat.arrow').read_all().to_pylist()",
+            "expected_output": arrow_p6_info["flat"]["rows"],
+            "readback_rows": arrow_p6_readback["flat_rows"],
+            "readback_verified": False,
+            "readback_verified_with": f"pyarrow {arrow_p6_info['pyarrow_version']}",
+            "schema": arrow_p6_info["flat"]["schema"],
+            "num_record_batches": 2,
+            "notes": "Arrow IPC file (ARROW1), two record batches, all flat types "
+                     "(int8/16/32/64, uint8/16/32/64, float32/float64, bool, string, "
+                     "binary, date32, timestamp[us], timestamp[us, UTC], decimal128(10,2)). "
+                     "Verified by pyarrow read-back; DuckDB 2.0.1 has no arrow extension "
+                     "so DuckDB read-back is impossible in this build (see sample.arrow).",
+        },
+        {
+            "file": f"{REL}/p6_arrow_stream.arrow",
+            "duckdb_version": VERSION,
+            "size_bytes": os.path.getsize(os.path.join(ROOT, REL, "p6_arrow_stream.arrow")),
+            "generating_statements": [ARROW_P6_SCRIPT.strip()],
+            "probe_query": f"pyarrow {arrow_p6_info['pyarrow_version']}: "
+                           f"pyarrow.ipc.open_stream('{REL}/p6_arrow_stream.arrow').read_all().to_pylist()",
+            "expected_output": arrow_p6_info["stream"]["rows"],
+            "readback_rows": arrow_p6_readback["stream_rows"],
+            "readback_verified": False,
+            "readback_verified_with": f"pyarrow {arrow_p6_info['pyarrow_version']}",
+            "schema": arrow_p6_info["stream"]["schema"],
+            "notes": "Arrow IPC stream (schema + one record batch + EOS, no footer); "
+                     "verified by pyarrow read-back. DuckDB 2.0.1 has no arrow extension.",
+        },
+    ]
+    arrow_p6_manifest["fixtures"] = arrow_p6_kept + arrow_p6_entries
+    with open(manifest_path, "w", encoding="utf-8", newline="\n") as mf:
+        json.dump(arrow_p6_manifest, mf, indent=2, ensure_ascii=False)
+        mf.write("\n")
+    print(f"p6 arrow fixtures: p6_arrow_flat.arrow ({arrow_p6_entries[0]['size_bytes']} bytes), "
+          f"p6_arrow_stream.arrow ({arrow_p6_entries[1]['size_bytes']} bytes) "
+          f"verified with pyarrow {arrow_p6_info['pyarrow_version']}")

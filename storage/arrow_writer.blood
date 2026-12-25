@@ -1,0 +1,477 @@
+/// Minimal Arrow IPC File writer (flat types, uncompressed, uncompressed
+/// bodies with validity bitmaps). Emits ARROW1 magic + schema message +
+/// record batch message(s) + EOS + Footer; verified against pyarrow read-back
+/// (DuckDB 2.0.1 has no arrow extension / format arrow — see
+/// docs/p6-formats-design.md §2.4).
+/// Supported flat types: int8/16/32/64, uint8/16/32/64, float/double, bool,
+/// utf8, binary, date32, timestamp (s/ms/us/ns, optional UTC tz), decimal128.
+/// shortcut: one record batch per call, no dictionary/nested/compressed bodies;
+/// upgrade when multi-batch writers or Arrow stream output are needed.
+namespace bd.storage
+
+@derive(Copy)
+priv struct AwNode {
+    len: u64
+    null_count: u64
+}
+
+@derive(Copy)
+priv struct AwBuf {
+    off: u64
+    len: u64
+}
+
+// ------------------------------------------------------------------ builder
+
+priv fn aw_align(mut b: std.bytes.Bytes, n: u64) {
+    while b.len() % n != 0 {
+        b.push_byte(0)
+    }
+}
+
+priv fn aw_patch(mut b: std.bytes.Bytes, slot: u64, target: u64) {
+    b.put_u32_le(slot, (target - slot).to_u32())
+}
+
+/// Write a flatbuffer vtable then an 8-aligned zeroed table object; returns
+/// the table position (absolute within the builder buffer).
+priv fn aw_table(mut b: std.bytes.Bytes, offs: [u16], objsize: u64) -> u64 {
+    aw_align(mut b, 2)
+    let vt = b.len()
+    b.push_u16_le((4 + 2 * offs.len()).to_u16())
+    b.push_u16_le(objsize.to_u16())
+    for o in offs {
+        b.push_u16_le(o)
+    }
+    aw_align(mut b, 8)
+    let tp = b.len()
+    for _ in 0..objsize {
+        b.push_byte(0)
+    }
+    b.put_u32_le(tp, (tp - vt).to_u32())
+    tp
+}
+
+priv fn aw_string(mut b: std.bytes.Bytes, s: str) -> u64 {
+    aw_align(mut b, 4)
+    let pos = b.len()
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
+    b.push_byte(0)
+    aw_align(mut b, 4)
+    pos
+}
+
+/// Returns (vector_pos, data_start) for a vector of table offsets; caller
+/// reserves one u32 slot per element by pushing zeros next, then patches.
+priv fn aw_vec_offsets_start(mut b: std.bytes.Bytes, count: u64) -> (u64, u64) {
+    aw_align(mut b, 4)
+    let vp = b.len()
+    b.push_u32_le(count.to_u32())
+    let slots = b.len()
+    for _ in 0..count {
+        b.push_u32_le(0)
+    }
+    (vp, slots)
+}
+
+/// Returns (vector_pos, data_start) for a vector of 8-byte-aligned structs
+/// (FieldNode/Buffer 16 bytes, Block 24 bytes); caller pushes element bytes
+/// immediately after.
+priv fn aw_vec_structs_start(mut b: std.bytes.Bytes, count: u64) -> (u64, u64) {
+    aw_align(mut b, 4)
+    if (b.len() + 4) % 8 != 0 {
+        b.push_u32_le(0)
+    }
+    let vp = b.len()
+    b.push_u32_le(count.to_u32())
+    (vp, b.len())
+}
+
+// -------------------------------------------------------------- schema table
+
+priv fn aw_type_of(mut b: std.bytes.Bytes, ty: bd.types.LogicalType) -> (u64, u8) fails { bd.types.DbError } {
+    if ty is .Boolean {
+        let tp = aw_table(mut b, [], 4)
+        return (tp, 6u8)
+    }
+    if ty is .TinyInt { return aw_int_type(mut b, 8, true) }
+    if ty is .SmallInt { return aw_int_type(mut b, 16, true) }
+    if ty is .Integer { return aw_int_type(mut b, 32, true) }
+    if ty is .BigInt { return aw_int_type(mut b, 64, true) }
+    if ty is .UTinyInt { return aw_int_type(mut b, 8, false) }
+    if ty is .USmallInt { return aw_int_type(mut b, 16, false) }
+    if ty is .UInteger { return aw_int_type(mut b, 32, false) }
+    if ty is .UBigInt { return aw_int_type(mut b, 64, false) }
+    if ty is .Float {
+        let tp = aw_table(mut b, [4u16], 8)
+        b.put_u16_le(tp + 4, 1u16)
+        return (tp, 3u8)
+    }
+    if ty is .Double {
+        let tp = aw_table(mut b, [4u16], 8)
+        b.put_u16_le(tp + 4, 2u16)
+        return (tp, 3u8)
+    }
+    if ty is .Varchar {
+        let tp = aw_table(mut b, [], 4)
+        return (tp, 5u8)
+    }
+    if ty is .Blob {
+        let tp = aw_table(mut b, [], 4)
+        return (tp, 4u8)
+    }
+    if ty is .Date {
+        let tp = aw_table(mut b, [4u16], 8)
+        b.put_u16_le(tp + 4, 0u16)
+        return (tp, 8u8)
+    }
+    if ty is .Timestamp || ty is .TimestampS || ty is .TimestampMs || ty is .TimestampNs || ty is .TimestampTz || ty is .TimestampTzNs {
+        let unit: u16 = if ty is .TimestampS { 0u16 } else if ty is .TimestampMs { 1u16 } else if ty is .Timestamp || ty is .TimestampTz { 2u16 } else { 3u16 }
+        let tz = ty is .TimestampTz || ty is .TimestampTzNs
+        if tz {
+            let tp = aw_table(mut b, [4u16, 8u16], 12)
+            b.put_u16_le(tp + 4, unit)
+            let sp = aw_string(mut b, "UTC")
+            aw_patch(mut b, tp + 8, sp)
+            return (tp, 10u8)
+        }
+        let tp = aw_table(mut b, [4u16, 0u16], 12)
+        b.put_u16_le(tp + 4, unit)
+        return (tp, 10u8)
+    }
+    if ty is .Decimal { .. } {
+        let (w, sc): (u8, u8) = match ty {
+            .Decimal { width, scale } => (width, scale),
+            _ => (10u8, 0u8)
+        }
+        let tp = aw_table(mut b, [4u16, 8u16, 12u16], 16)
+        b.put_u32_le(tp + 4, w.to_u32())
+        b.put_u32_le(tp + 8, sc.to_u32())
+        b.put_u32_le(tp + 12, 128u32)
+        return (tp, 7u8)
+    }
+    fail bd.types.DbError.new(.NotImplemented, "Arrow writer: unsupported type ${ty.name()}")
+}
+
+priv fn aw_int_type(mut b: std.bytes.Bytes, bits: u64, signed: bool) -> (u64, u8) {
+    let tp = aw_table(mut b, [4u16, 8u16], 12)
+    b.put_u32_le(tp + 4, bits.to_u32())
+    b.set(tp + 8, if signed { 1u8 } else { 0u8 })
+    (tp, 2u8)
+}
+
+priv fn aw_field(mut b: std.bytes.Bytes, f: bd.types.Field) -> u64 fails { bd.types.DbError } {
+    let fp = aw_table(mut b, [4u16, 8u16, 9u16, 12u16, 0u16, 16u16], 20)
+    let np = aw_string(mut b, f.name)
+    aw_patch(mut b, fp + 4, np)
+    b.set(fp + 8, if f.nullable { 1u8 } else { 0u8 })
+    let (tp, ttype) = aw_type_of(mut b, f.ty)?
+    b.set(fp + 9, ttype)
+    aw_patch(mut b, fp + 12, tp)
+    aw_align(mut b, 4)
+    let cp = b.len()
+    b.push_u32_le(0)
+    aw_patch(mut b, fp + 16, cp)
+    fp
+}
+
+priv fn aw_schema_table(mut b: std.bytes.Bytes, schema: bd.types.Schema) -> u64 fails { bd.types.DbError } {
+    let sp = aw_table(mut b, [4u16, 8u16], 12)
+    b.put_u16_le(sp + 4, 0u16)
+    let nf = schema.fields.len()
+    let (vp, slots) = aw_vec_offsets_start(mut b, nf)
+    for i in 0..nf {
+        let f = schema.fields[i]
+        let fp = aw_field(mut b, f)?
+        aw_patch(mut b, slots + 4 * i, fp)
+    }
+    aw_patch(mut b, sp + 8, vp)
+    sp
+}
+
+// ---------------------------------------------------------- message tables
+
+priv fn aw_message_header(mut b: std.bytes.Bytes, header_type: u8, body_len: u64) -> u64 {
+    b.push_u32_le(0)
+    let tp = aw_table(mut b, [4u16, 6u16, 8u16, 16u16], 24)
+    b.put_u16_le(tp + 4, 4u16)
+    b.set(tp + 6, header_type)
+    b.put_u64_le(tp + 16, body_len)
+    tp
+}
+
+priv fn aw_schema_meta(schema: bd.types.Schema) -> Vec<u8> fails { bd.types.DbError } {
+    let b = std.bytes.Bytes.new()
+    let tp = aw_message_header(mut b, 1u8, 0)
+    let sp = aw_schema_table(mut b, schema)?
+    aw_patch(mut b, tp + 8, sp)
+    aw_patch(mut b, 0, tp)
+    aw_align(mut b, 8)
+    b.into_vec()
+}
+
+priv fn aw_rb_meta(nrows: u64, nodes: Vec<AwNode>, bufs: Vec<AwBuf>, body_len: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let tp = aw_message_header(mut b, 3u8, body_len)
+    let rb = aw_table(mut b, [8u16, 16u16, 20u16], 24)
+    b.put_u64_le(rb + 8, nrows)
+    let (nv, _nd) = aw_vec_structs_start(mut b, nodes.len())
+    for i in 0..nodes.len() {
+        let nd = nodes[i]
+        b.push_u64_le(nd.len)
+        b.push_u64_le(nd.null_count)
+    }
+    aw_patch(mut b, rb + 16, nv)
+    let (bv, _bd) = aw_vec_structs_start(mut b, bufs.len())
+    for i in 0..bufs.len() {
+        let bf = bufs[i]
+        b.push_u64_le(bf.off)
+        b.push_u64_le(bf.len)
+    }
+    aw_patch(mut b, rb + 20, bv)
+    aw_patch(mut b, tp + 8, rb)
+    aw_patch(mut b, 0, tp)
+    aw_align(mut b, 8)
+    b.into_vec()
+}
+
+priv fn aw_footer(schema: bd.types.Schema, batch_off: u64, batch_meta_len: u64, body_len: u64) -> Vec<u8> fails { bd.types.DbError } {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(0)
+    let tp = aw_table(mut b, [4u16, 8u16, 12u16, 16u16], 20)
+    b.put_u16_le(tp + 4, 4u16)
+    let sp = aw_schema_table(mut b, schema)?
+    aw_patch(mut b, tp + 8, sp)
+    aw_align(mut b, 4)
+    let dv = b.len()
+    b.push_u32_le(0)
+    aw_patch(mut b, tp + 12, dv)
+    let (rv, _rd) = aw_vec_structs_start(mut b, 1)
+    b.push_u64_le(batch_off)
+    b.push_u32_le(batch_meta_len.to_u32())
+    b.push_u32_le(0)
+    b.push_u64_le(body_len)
+    aw_patch(mut b, tp + 16, rv)
+    aw_patch(mut b, 0, tp)
+    aw_align(mut b, 8)
+    b.into_vec()
+}
+
+// --------------------------------------------------------------- body encode
+
+priv fn aw_put_raw(mut body: std.bytes.Bytes, raw: [u8]) -> (u64, u64) {
+    aw_align(mut body, 8)
+    let off = body.len()
+    let n = raw.len()
+    if n > 0 {
+        body.push_bytes(raw)
+    }
+    (off, n)
+}
+
+priv fn aw_push_i(mut out: std.bytes.Bytes, x: i64, w: u64) {
+    if w == 1 {
+        out.push_byte(x.to_u8())
+    } else if w == 2 {
+        out.push_u16_le(x.to_u16())
+    } else if w == 4 {
+        out.push_u32_le(x.to_u32())
+    } else {
+        out.push_u64_le(x.to_u64())
+    }
+}
+
+priv fn aw_push_u(mut out: std.bytes.Bytes, x: u64, w: u64) {
+    if w == 1 {
+        out.push_byte(x.to_u8())
+    } else if w == 2 {
+        out.push_u16_le(x.to_u16())
+    } else if w == 4 {
+        out.push_u32_le(x.to_u32())
+    } else {
+        out.push_u64_le(x)
+    }
+}
+
+priv fn aw_bits_len(n: u64) -> u64 {
+    n / 8 + (if n % 8 != 0 { 1u64 } else { 0u64 })
+}
+
+priv fn aw_width(ty: bd.types.LogicalType) -> u64 fails { bd.types.DbError } {
+    if ty is .TinyInt || ty is .UTinyInt { return 1 }
+    if ty is .SmallInt || ty is .USmallInt { return 2 }
+    if ty is .Integer || ty is .UInteger || ty is .Float || ty is .Date { return 4 }
+    if ty is .BigInt || ty is .UBigInt || ty is .Double || ty is .Timestamp || ty is .TimestampS || ty is .TimestampMs || ty is .TimestampNs || ty is .TimestampTz || ty is .TimestampTzNs { return 8 }
+    if ty is .Decimal { .. } { return 16 }
+    if ty is .Boolean { return 1 }
+    if ty is .Varchar || ty is .Blob { return 0 }
+    fail bd.types.DbError.new(.NotImplemented, "Arrow writer: unsupported type ${ty.name()}")
+}
+
+priv fn aw_encode_varlen(mut body: std.bytes.Bytes, mut bufs: Vec<AwBuf>, col: bd.types.Column, nrows: u64, is_text: bool) fails { bd.types.DbError } {
+    let offs = std.bytes.Bytes.new()
+    let data = std.bytes.Bytes.new()
+    offs.push_u32_le(0)
+    let cur: u64 = 0
+    for r in 0..nrows {
+        if col.is_valid(r) {
+            if is_text {
+                match col.get(r) {
+                    .Text(s) => {
+                        data.push_str(s)
+                        cur += s.len()
+                    },
+                    _ => fail bd.types.DbError.new(.Conversion, "Arrow writer: expected VARCHAR value")
+                }
+            } else {
+                match col.get(r) {
+                    .Blob(b) => {
+                        let bv: [u8] = b.view_of()
+                        data.push_bytes(bv)
+                        cur += b.len()
+                    },
+                    _ => fail bd.types.DbError.new(.Conversion, "Arrow writer: expected BLOB value")
+                }
+            }
+        }
+        if cur > 2_147_483_647 {
+            fail bd.types.DbError.new(.OutOfRange, "Arrow writer: string/binary column exceeds 2GB")
+        }
+        offs.push_u32_le(cur.to_u32())
+    }
+    let (o1, l1) = aw_put_raw(mut body, offs.view_of())
+    bufs.push(AwBuf { off: o1, len: l1 })
+    let (o2, l2) = aw_put_raw(mut body, data.view_of())
+    bufs.push(AwBuf { off: o2, len: l2 })
+}
+
+priv fn aw_encode_col(mut body: std.bytes.Bytes, mut nodes: Vec<AwNode>, mut bufs: Vec<AwBuf>, col: bd.types.Column, ty: bd.types.LogicalType, nrows: u64) fails { bd.types.DbError } {
+    let w = aw_width(ty)?
+    let nulls: u64 = 0
+    for r in 0..nrows {
+        if !col.is_valid(r) { nulls += 1 }
+    }
+    nodes.push(AwNode { len: nrows, null_count: nulls })
+    if nulls == 0 {
+        aw_align(mut body, 8)
+        bufs.push(AwBuf { off: body.len(), len: 0 })
+    } else {
+        let nb = aw_bits_len(nrows)
+        let vb: Vec<u8> = Vec.with_capacity(nb)
+        for _ in 0..nb { vb.push(0u8) }
+        for r in 0..nrows {
+            if col.is_valid(r) {
+                let mask: u8 = 1u8 << (r % 8).to_u8()
+                vb[r / 8] = vb[r / 8] | mask
+            }
+        }
+        let (o, l) = aw_put_raw(mut body, vb.view_of())
+        bufs.push(AwBuf { off: o, len: l })
+    }
+    if ty is .Varchar {
+        aw_encode_varlen(mut body, mut bufs, col, nrows, true)?
+        return
+    }
+    if ty is .Blob {
+        aw_encode_varlen(mut body, mut bufs, col, nrows, false)?
+        return
+    }
+    if ty is .Boolean {
+        let nb = aw_bits_len(nrows)
+        let dv: Vec<u8> = Vec.with_capacity(nb)
+        for _ in 0..nb { dv.push(0u8) }
+        for r in 0..nrows {
+            if col.is_valid(r) {
+                let on = match col.get(r) {
+                    .Bool(x) => x,
+                    _ => false
+                }
+                if on {
+                    let mask: u8 = 1u8 << (r % 8).to_u8()
+                    dv[r / 8] = dv[r / 8] | mask
+                }
+            }
+        }
+        let (o, l) = aw_put_raw(mut body, dv.view_of())
+        bufs.push(AwBuf { off: o, len: l })
+        return
+    }
+    let data = std.bytes.Bytes.new()
+    for r in 0..nrows {
+        if !col.is_valid(r) {
+            for _ in 0..w { data.push_byte(0) }
+            continue
+        }
+        let v = col.get(r)
+        if ty is .Decimal { .. } {
+            match v {
+                .Decimal(d) => {
+                    let iv = d.value
+                    data.push_u64_le(bd.types.I128.low_u64(iv))
+                    data.push_u64_le(bd.types.I128.high_i64(iv).to_u64())
+                },
+                _ => fail bd.types.DbError.new(.Conversion, "Arrow writer: expected DECIMAL value")
+            }
+        } else if ty is .UTinyInt || ty is .USmallInt || ty is .UInteger || ty is .UBigInt {
+            let u = match v { .UInt(x) => x, _ => 0u64 }
+            aw_push_u(mut data, u, w)
+        } else if ty is .Float {
+            let x = match v { .Double(q) => q, _ => 0.0f64 }
+            data.push_u32_le(std.f32.to_bits(x.to_f32()))
+        } else if ty is .Double {
+            let x = match v { .Double(q) => q, _ => 0.0f64 }
+            data.push_u64_le(std.f64.to_bits(x))
+        } else {
+            let x = match v { .Int(q) => q, _ => 0i64 }
+            aw_push_i(mut data, x, w)
+        }
+    }
+    let (o, l) = aw_put_raw(mut body, data.view_of())
+    bufs.push(AwBuf { off: o, len: l })
+}
+
+/// Write a schema-typed batch as an Arrow IPC File (ARROW1), flat columns only.
+pub fn write_arrow(path: str, schema: bd.types.Schema, batch: bd.types.Batch) needs { std.sys.Fs } fails { bd.types.DbError } {
+    let ncols = schema.fields.len()
+    if batch.width() < ncols {
+        fail bd.types.DbError.new(.InvalidInput, "write_arrow: batch has fewer columns than schema")
+    }
+    let nrows = batch.len()
+    let schema_meta = aw_schema_meta(schema)?
+    let body = std.bytes.Bytes.new()
+    let nodes: Vec<AwNode> = Vec.new()
+    let bufs: Vec<AwBuf> = Vec.new()
+    for ci in 0..ncols {
+        let col = batch.column(ci)
+        let ty = schema.fields[ci].ty
+        aw_encode_col(mut body, mut nodes, mut bufs, col, ty, nrows)?
+    }
+    aw_align(mut body, 8)
+    let body_len = body.len()
+    let rb_meta = aw_rb_meta(nrows, nodes, bufs, body_len)
+    let out = std.bytes.Bytes.new()
+    out.push_str("ARROW1")
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_u32_le(0xffffffff)
+    out.push_u32_le(schema_meta.len().to_u32())
+    out.push_bytes(schema_meta.view_of())
+    let batch_off = out.len()
+    out.push_u32_le(0xffffffff)
+    out.push_u32_le(rb_meta.len().to_u32())
+    out.push_bytes(rb_meta.view_of())
+    out.push_bytes(body.view_of())
+    let batch_meta_len = 8 + rb_meta.len()
+    out.push_u32_le(0xffffffff)
+    out.push_u32_le(0)
+    let footer = aw_footer(schema, batch_off, batch_meta_len, body_len)?
+    out.push_bytes(footer.view_of())
+    out.push_u32_le(footer.len().to_u32())
+    out.push_str("ARROW1")
+    let wr: Result<(), std.sys.IoError> = try std.sys.Fs.write(path, out.into_vec())
+    match wr {
+        .Ok(_) => {},
+        .Err(_) => fail bd.types.DbError.new(.Io, "Cannot write file '$path'")
+    }
+}
