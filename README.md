@@ -86,6 +86,8 @@ blood test bux --engine vm
 
 The CLI build of the engine is `blood build cli -o bloodduck-bin`; the parity
 suite is `python3 tests/parity.py` (needs `duckdb==1.4.0` in Python).
+The shell's DuckDB 2.0 dot commands and output modes are documented in
+`docs/p8-cli-dot-commands.md`.
 
 ## Privacy
 

@@ -1,4 +1,4 @@
-/// Pure parsing/rendering helpers for REPL dot commands (`.tables`, `.schema`, `.mode`, ...).
+/// Shell state and pure parsing/rendering helpers for REPL dot commands.
 namespace bd.cli
 
 /// Split a `.command arg...` line (leading trim only; arg keeps inner spaces).
@@ -33,38 +33,401 @@ pub fn parse_dot(line: str) -> DotCommand {
 }
 
 /// `.mode` argument: `csv` selects CSV; `box` and `table` select box; anything else is None.
+/// Kept for older callers/tests; the REPL dispatcher uses CliState directly.
 pub fn mode_is_csv(arg: str) -> Option<bool> {
     if arg == "csv" { return .Some(true) }
     if arg == "box" || arg == "table" { return .Some(false) }
     .None
 }
 
-/// One `CREATE TABLE name(col TYPE, ...);` line (with trailing newline).
+/// Boolean dot-command argument (`on`/`yes`/`1` true; `off`/`no`/`0` false, case-insensitive).
+/// `true`/`false` are deliberately absent: the oracle rejects them as not boolean.
+pub fn bool_value(s: str) -> Option<bool> {
+    let v = ascii_lower(s)
+    if v == "on" || v == "yes" || v == "1" { return .Some(true) }
+    if v == "off" || v == "no" || v == "0" { return .Some(false) }
+    .None
+}
+
+/// Output mode names accepted by `.mode`, case-sensitive like the oracle.
+pub fn valid_mode_name(s: str) -> bool {
+    let modes: Vec<str> = ["ascii", "box", "column", "csv", "duckbox", "html", "insert", "json",
+        "jsonlines", "latex", "line", "list", "markdown", "quote", "table", "tabs", "tcl", "trash"]
+    for m in modes {
+        if s == m { return true }
+    }
+    false
+}
+
+/// Exact oracle stderr for a table argument on a non-insert `.mode` (no trailing newline).
+pub const MODE_TABLE_ARG_ERROR: str = "TABLE argument can only be used with .mode insert"
+
+/// Mutable shell settings shared by the -c path and the REPL.
+pub struct CliState {
+    mode: str
+    headers: bool
+    colsep: str
+    rowsep: str
+    nullvalue: str
+    maxrows: u64
+    maxwidth: u64
+    widths: Vec<i64>
+    filename: str
+    opened: str
+    timer: bool
+    timer_digits: u64
+    legacy_csv: bool
+    legacy_box: bool
+    insert_table: str
+    errors: u64
+    read_paths: Vec<str>
+}
+
+pub fn CliState.new() -> CliState {
+    CliState {
+        mode: "duckbox".clone(),
+        headers: true,
+        colsep: "|".clone(),
+        rowsep: "\n".clone(),
+        nullvalue: "NULL".clone(),
+        maxrows: 40u64,
+        maxwidth: 0u64,
+        widths: Vec.new(),
+        filename: ":memory:".clone(),
+        opened: ":memory:".clone(),
+        timer: false,
+        timer_digits: 3u64,
+        legacy_csv: false,
+        legacy_box: false,
+        insert_table: "table".clone(),
+        errors: 0u64,
+        read_paths: Vec.new(),
+    }
+}
+
+/// State for the legacy `--csv` flag: rendering keeps the old RFC4180 output (empty NULL).
+pub fn CliState.new_csv() -> CliState {
+    let st = CliState.new()
+    st.mode = "csv".clone()
+    st.colsep = ",".clone()
+    st.rowsep = "\r\n".clone()
+    st.legacy_csv = true
+    st
+}
+
+/// State for the legacy `-c SQL` / positional SQL path: plain box output from earlier releases.
+pub fn CliState.new_legacy() -> CliState {
+    let st = CliState.new()
+    st.legacy_box = true
+    st
+}
+
+/// Split shell-style arguments, stripping matching single/double quotes.
+pub fn split_args(arg: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let n = arg.len()
+    let i: u64 = 0
+    while i < n {
+        let b = arg.byte(i)
+        if b == ' ' || b == '\t' { i += 1; continue }
+        if b == '"' || b == '\'' {
+            let q = b
+            i += 1
+            let start = i
+            while i < n && arg.byte(i) != q { i += 1 }
+            out.push(arg[start..i].clone())
+            if i < n { i += 1 }
+        } else {
+            let start = i
+            while i < n {
+                let c = arg.byte(i)
+                if c == ' ' || c == '\t' { break }
+                i += 1
+            }
+            out.push(arg[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn push_print_escape(mut out: str, c: u8) {
+    if c == 't' { out.push("\t") }
+    else if c == 'n' { out.push("\n") }
+    else if c == 'r' { out.push("\r") }
+    else if c == '\\' { out.push("\\") }
+    else if c == '0' { out.push_byte(0u8) }
+    else if c == 'a' { out.push_byte(7u8) }
+    else if c == 'b' { out.push_byte(8u8) }
+    else if c == 'f' { out.push_byte(12u8) }
+    else if c == 'v' { out.push_byte(11u8) }
+    else { out.push_byte(c) }
+}
+
+priv fn append_print_unescaped(mut tok: str, s: str, start: u64, end: u64) {
+    let i = start
+    while i < end {
+        let b = s.byte(i)
+        if b == '\\' && i + 1 < end {
+            let next = s.byte(i + 1)
+            if next >= 128u8 {
+                // Backslash before a non-ASCII scalar: drop the backslash, keep the scalar.
+                let d = std.text.decode_char(s, i + 1)
+                tok.push(s[i + 1..i + 1 + d.len])
+                i += 1 + d.len
+            } else {
+                push_print_escape(mut tok, next)
+                i += 2
+            }
+        } else if b < 128u8 {
+            tok.push_byte(b)
+            i += 1
+        } else {
+            let d = std.text.decode_char(s, i)
+            tok.push(s[i..i + d.len])
+            i += d.len
+        }
+    }
+}
+
+/// `.print` tokenization: single-quoted tokens keep escapes literal, unquoted and
+/// double-quoted tokens decode `\t`, `\n`, `\r`, `\\` (and other C escapes).
+pub fn split_args_print(arg: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let n = arg.len()
+    let i: u64 = 0
+    while i < n {
+        let b = arg.byte(i)
+        if b == ' ' || b == '\t' { i += 1; continue }
+        if b == '\'' {
+            i += 1
+            let start = i
+            while i < n && arg.byte(i) != '\'' { i += 1 }
+            out.push(arg[start..i].clone())
+            if i < n { i += 1 }
+        } else if b == '"' {
+            i += 1
+            let start = i
+            while i < n && arg.byte(i) != '"' { i += 1 }
+            let tok = ""
+            append_print_unescaped(mut tok, arg, start, i)
+            out.push(tok)
+            if i < n { i += 1 }
+        } else {
+            let start = i
+            while i < n {
+                let c = arg.byte(i)
+                if c == ' ' || c == '\t' { break }
+                i += 1
+            }
+            let tok = ""
+            append_print_unescaped(mut tok, arg, start, i)
+            out.push(tok)
+        }
+    }
+    out
+}
+
+/// Prefix-parse an unsigned integer like the DuckDB shell: leading blanks, optional
+/// sign, optional `0x` hex, decimal/hex digits stop at the first non-digit, 64-bit wrap.
+@overflow(wrap)
+pub fn parse_u64_prefix(s: str) -> u64 {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' { i += 1 } else { break }
+    }
+    let neg = false
+    if i < n {
+        let b = s.byte(i)
+        if b == '+' { i += 1 }
+        else if b == '-' { neg = true; i += 1 }
+    }
+    let base: u64 = 10u64
+    if i + 1 < n && s.byte(i) == '0' {
+        let x = s.byte(i + 1)
+        if x == 'x' || x == 'X' { base = 16u64; i += 2 }
+    }
+    let val: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        let ok = false
+        let digit: u64 = 0u64
+        if b >= '0' && b <= '9' {
+            digit = (b - 48u8).to_u64()
+            ok = true
+        } else if base == 16u64 && b >= 'a' && b <= 'f' {
+            digit = (b - 87u8).to_u64()
+            ok = true
+        } else if base == 16u64 && b >= 'A' && b <= 'F' {
+            digit = (b - 55u8).to_u64()
+            ok = true
+        }
+        if !ok || digit >= base { break }
+        val = val * base + digit
+        i += 1
+    }
+    if neg { return 0u64 - val }
+    val
+}
+
+/// `.width` stores a signed 32-bit column width (the oracle truncates to int32).
+pub fn parse_width(s: str) -> i64 {
+    let lo = parse_u64_prefix(s) & 0xFFFF_FFFFu64
+    let v = lo.to_i64()
+    if v >= 2147483648i64 { v - 4294967296i64 } else { v }
+}
+
+/// Decode backslash escapes accepted by `.separator` (\t, \n, \r, \\).
+pub fn unescape_arg(s: str) -> str {
+    let out = ""
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == '\\' && i + 1 < n {
+            let c = s.byte(i + 1)
+            if c == 't' { out.push("\t"); i += 2 }
+            else if c == 'n' { out.push("\n"); i += 2 }
+            else if c == 'r' { out.push("\r"); i += 2 }
+            else if c == '\\' { out.push("\\"); i += 2 }
+            else { out.push("\\"); i += 1 }
+        } else if b < 128u8 {
+            out.push_byte(b)
+            i += 1
+        } else {
+            let d = std.text.decode_char(s, i)
+            out.push(s[i..i + d.len])
+            i += d.len
+        }
+    }
+    out
+}
+
+pub fn like_match(text: str, pat: str) -> bool {
+    like_match_cs(ascii_lower(text), ascii_lower(pat))
+}
+
+/// Case-sensitive SQL LIKE (`%`, `_`), used by `.schema` against lowercase names.
+pub fn like_match_cs(t: str, p: str) -> bool {
+    let ti: u64 = 0
+    let pi: u64 = 0
+    let star: i64 = -1
+    let mark: u64 = 0
+    while ti < t.len() {
+        if pi < p.len() && (p.byte(pi) == '_' || p.byte(pi) == t.byte(ti)) {
+            ti += 1
+            pi += 1
+        } else if pi < p.len() && p.byte(pi) == '%' {
+            star = pi.to_i64()
+            pi += 1
+            mark = ti
+        } else if star >= 0 {
+            pi = star.to_u64() + 1
+            mark += 1
+            ti = mark
+        } else {
+            return false
+        }
+    }
+    while pi < p.len() && p.byte(pi) == '%' { pi += 1 }
+    pi == p.len()
+}
+
+priv fn schema_type_text(ty: bd.types.LogicalType, spaced: bool) -> str {
+    match ty {
+        .Decimal { width, scale } => if spaced { "DECIMAL(${width}, ${scale})" } else { "DECIMAL(${width},${scale})" },
+        _ => bd.types.LogicalType.name(ty)
+    }
+}
+
+/// One `CREATE TABLE name(col TYPE, ...);` block; multi-column tables use DuckDB's
+/// multi-line pretty print, single-column tables stay inline.
 pub fn render_schema(name: str, schema: bd.types.Schema) -> str {
+    render_schema_mode(name, schema, true)
+}
+
+pub fn render_schema_mode(name: str, schema: bd.types.Schema, indent: bool) -> str {
     let out = "CREATE TABLE "
-    out.push(name)
+    out.push(quote_ident(name))
     out.push("(")
+    let n = schema.fields.len()
+    if n == 0 {
+        out.push(");\n")
+        return out
+    }
+    if !indent {
+        let i: u64 = 0
+        for f in schema.fields {
+            if i > 0 { out.push(", ") }
+            out.push(quote_ident(f.name))
+            out.push(" ")
+            out.push(schema_type_text(f.ty, false))
+            i += 1
+        }
+        out.push(");\n")
+        return out
+    }
+    if n == 1 {
+        let f = schema.fields[0]
+        out.push(quote_ident(f.name))
+        out.push(" ")
+        out.push(schema_type_text(f.ty, true))
+        out.push(");\n")
+        return out
+    }
+    out.push("\n")
     let i: u64 = 0
     for f in schema.fields {
-        if i > 0 { out.push(", ") }
-        out.push(f.name)
+        out.push("    ")
+        out.push(quote_ident(f.name))
         out.push(" ")
-        out.push(bd.types.LogicalType.name(f.ty))
+        out.push(schema_type_text(f.ty, true))
+        if i + 1 < n { out.push(",") }
+        out.push("\n")
         i += 1
     }
     out.push(");\n")
     out
 }
 
-/// `.schema`: every catalog table in alphabetical order.
+priv fn render_view(name: str, sql: str, indent: bool) -> str {
+    let out = "CREATE VIEW "
+    out.push(quote_ident(name))
+    out.push(" AS")
+    if indent { out.push("\n") } else { out.push(" ") }
+    let body = sql.trim()
+    out.push(body.clone())
+    if !body.ends_with(";") { out.push(";") }
+    out.push("\n")
+    out
+}
+
+priv fn render_schema_entry(catalog: bd.types.Catalog, name: str, indent: bool) -> Option<str> {
+    match bd.types.Catalog.schema_of(catalog, name) {
+        .Some(s) => .Some(render_schema_mode(name, s, indent)),
+        .None => match bd.types.Catalog.view(catalog, name) {
+            .Some(v) => .Some(render_view(name, v.sql.clone(), indent)),
+            .None => .None
+        }
+    }
+}
+
+/// `.schema`: every catalog table and view in alphabetical order.
 pub fn schema_text(catalog: bd.types.Catalog) -> str {
+    schema_text_indent(catalog, true)
+}
+
+pub fn schema_text_indent(catalog: bd.types.Catalog, indent: bool) -> str {
     let names = bd.types.Catalog.names(catalog)
+    let vn = bd.types.Catalog.view_names(catalog)
+    for v in vn { names.push(v.clone()) }
     names.sort()
     let out = ""
     for name in names {
-        match bd.types.Catalog.schema_of(catalog, name) {
-            .Some(s) => out.push(render_schema(name, s)),
-            .None => (),
+        match render_schema_entry(catalog, name, indent) {
+            .Some(s) => out.push(s),
+            .None => ()
         }
     }
     out
@@ -73,9 +436,31 @@ pub fn schema_text(catalog: bd.types.Catalog) -> str {
 /// `.schema NAME`: one table's DDL, or None when absent.
 pub fn schema_one(catalog: bd.types.Catalog, name: str) -> Option<str> {
     match bd.types.Catalog.schema_of(catalog, name) {
-        .Some(s) => .Some(render_schema(name, s)),
-        .None => .None,
+        .Some(s) => .Some(render_schema_mode(name, s, true)),
+        .None => .None
     }
+}
+
+/// `.schema PATTERN`: tables/views whose lowercased names match a case-sensitive LIKE pattern.
+pub fn schema_like(catalog: bd.types.Catalog, pattern: str) -> str {
+    schema_like_indent(catalog, pattern, true)
+}
+
+pub fn schema_like_indent(catalog: bd.types.Catalog, pattern: str, indent: bool) -> str {
+    let names = bd.types.Catalog.names(catalog)
+    let vn = bd.types.Catalog.view_names(catalog)
+    for v in vn { names.push(v.clone()) }
+    names.sort()
+    let out = ""
+    for name in names {
+        if like_match_cs(ascii_lower(name.clone()), pattern) {
+            match render_schema_entry(catalog, name, indent) {
+                .Some(s) => out.push(s),
+                .None => ()
+            }
+        }
+    }
+    out
 }
 
 /// `.tables`: table names alphabetically as a one-column result in the active mode.
@@ -92,28 +477,223 @@ pub fn format_tables(names: Vec<str>, csv: bool) -> str {
     if csv { format_csv(schema, b) } else { format_box(schema, b) }
 }
 
-/// Per-statement `.timer` line: `Run Time: real 0.003 s` (millisecond precision).
+/// `.tables` rendered with the active output mode/state.
+pub fn tables_output(names: Vec<str>, pattern: str, st: CliState) -> str {
+    let pat = ""
+    if !pattern.is_empty() {
+        pat.push("%")
+        pat.push(pattern.clone())
+        pat.push("%")
+    }
+    let ns: Vec<str> = Vec.new()
+    for name in names {
+        if pat.is_empty() || like_match(name, pat.clone()) {
+            ns.push(name.clone())
+        }
+    }
+    ns.sort()
+    if ns.len() == 0 { return "".clone() }
+    let schema = bd.types.Schema { fields: [bd.types.Field.new("name", .Varchar)] }
+    let b = bd.types.Batch.new()
+    b.push_column(bd.types.Column.new(.Varchar))
+    for name in move ns {
+        let row: Vec<bd.types.Value> = [.Text(name)]
+        b.push_row(row) ?? ()
+    }
+    render_result(schema, b, st)
+}
+
+priv fn pow10(n: u64) -> u64 {
+    let r = 1u64
+    for _ in 0..n { r = r * 10u64 }
+    r
+}
+
+/// Per-statement `.timer` line with the default 3 fractional digits.
 pub fn format_timer(ns: u64) -> str {
-    let secs = ns / 1_000_000_000
-    let ms = (ns / 1_000_000) % 1000
-    let frac = if ms < 10 { "00" } else if ms < 100 { "0" } else { "" }
-    let out = "Run Time: real "
+    format_timer_digits(ns, 3u64)
+}
+
+/// `Run Time (s): real X user Y sys Z` (real has `digits` fraction places, timings 6).
+pub fn format_timer_digits(ns: u64, digits: u64) -> str {
+    let secs = ns / 1_000_000_000u64
+    let frac_ns = ns % 1_000_000_000u64
+    let out = "Run Time (s): real "
     std.text.push_u64(mut out, secs)
-    out.push(".")
-    out.push(frac)
-    std.text.push_u64(mut out, ms)
-    out.push(" s")
+    if digits > 0u64 {
+        let d = if digits > 9u64 { 9u64 } else { digits }
+        let scale = pow10(9u64 - d)
+        let frac = frac_ns / scale
+        let fstr = ""
+        std.text.push_u64(mut fstr, frac)
+        out.push(".")
+        for _ in 0..(d - fstr.len()) { out.push("0") }
+        out.push(fstr)
+    }
+    out.push(" user 0.000000 sys 0.000000")
     out
 }
 
-/// `.help` listing.
+priv fn push_octal(mut out: str, b: u8) {
+    out.push_byte(48u8 + ((b >> 6) & 7u8))
+    out.push_byte(48u8 + ((b >> 3) & 7u8))
+    out.push_byte(48u8 + (b & 7u8))
+}
+
+priv fn setting_escape(s: str) -> str {
+    let out = "\""
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == '\\' { out.push("\\\\"); i += 1 }
+        else if b == '\n' { out.push("\\n"); i += 1 }
+        else if b == '\r' { out.push("\\r"); i += 1 }
+        else if b == '\t' { out.push("\\t"); i += 1 }
+        else if b < 32u8 || b == 127u8 {
+            out.push("\\")
+            push_octal(mut out, b)
+            i += 1
+        } else if b < 128u8 {
+            out.push_byte(b)
+            i += 1
+        } else {
+            let d = std.text.decode_char(s, i)
+            out.push(s[i..i + d.len])
+            i += d.len
+        }
+    }
+    out.push("\"")
+    out
+}
+
+/// `.show` block, field-for-field matching the DuckDB 2.0.1 shell.
+pub fn show_text(st: CliState) -> str {
+    let out = "        echo: off\n"
+    out.push(if st.headers { "     headers: on\n" } else { "     headers: off\n" })
+    out.push("        mode: ${st.mode}\n")
+    out.push("   nullvalue: \"${st.nullvalue}\"\n")
+    out.push("      output: stdout\n")
+    out.push("colseparator: ${setting_escape(st.colsep)}\n")
+    out.push("rowseparator: ${setting_escape(st.rowsep)}\n")
+    out.push("       width: ")
+    for w in st.widths {
+        std.text.push_i64(mut out, w)
+        out.push(" ")
+    }
+    out.push("\n")
+    out.push("    filename: ${st.filename}\n")
+    out.push("       agent: off\n")
+    out
+}
+
+priv fn db_name_from_path(path: str) -> str {
+    let last_slash: i64 = -1
+    let last_dot: i64 = -1
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == '/' {
+            last_slash = i.to_i64()
+            last_dot = -1
+        } else if b == '.' {
+            last_dot = i.to_i64()
+        }
+        i += 1
+    }
+    let start = if last_slash >= 0 { (last_slash + 1).to_u64() } else { 0u64 }
+    let end = if last_dot >= 0 && last_dot.to_u64() > start { last_dot.to_u64() } else { path.len() }
+    path[start..end].clone()
+}
+
+/// `.databases` output for the default memory database.
+pub fn databases_text() -> str {
+    databases_text_for(":memory:")
+}
+
+/// `.databases` output, matching the DuckDB 2.0.1 shell's colored box bytes.
+pub fn databases_text_for(filename: str) -> str {
+    let show_mem = filename.is_empty() || filename == ":memory:"
+    let name = if show_mem { "memory".clone() } else { db_name_from_path(filename) }
+    let shown_path = if show_mem { "(memory)".clone() } else { filename.clone() }
+    let rowlen = 1u64 + display_width(name.clone()) + 1u64 + display_width(shown_path.clone()) + 1u64
+    let inner = if rowlen > 17u64 { rowlen } else { 17u64 }
+    let e = std.text.from_scalar(27)
+    let out = "${e}[90m┌"
+    for _ in 0..inner { out.push("─") }
+    out.push("┐${e}[00m${e}[90m\n")
+    let extra = if inner > 9u64 { inner - 9u64 } else { 0u64 }
+    let left = extra / 2u64
+    let right = extra - left
+    out.push("${e}[00m${e}[90m│")
+    for _ in 0..left { out.push(" ") }
+    out.push("${e}[00m${e}[1mdatabases${e}[00m${e}[90m")
+    for _ in 0..right { out.push(" ") }
+    out.push("│${e}[00m${e}[90m\n")
+    out.push("${e}[00m${e}[90m│")
+    for _ in 0..inner { out.push(" ") }
+    out.push("│${e}[00m${e}[90m\n")
+    out.push("${e}[00m${e}[90m│ ${e}[00m${name}${e}[90m ${e}[00m${e}[90m${shown_path}${e}[00m${e}[90m ${e}[00m${e}[90m│${e}[00m${e}[90m\n")
+    out.push("${e}[00m${e}[90m└")
+    for _ in 0..inner { out.push("─") }
+    out.push("┘${e}[00m${e}[90m\n")
+    out.push("${e}[00m")
+    out
+}
+
+pub fn print_text(arg: str) -> str {
+    let toks = split_args_print(arg)
+    let out = ""
+    let i: u64 = 0
+    for t in toks {
+        if i > 0 { out.push(" ") }
+        out.push(t)
+        i += 1
+    }
+    out.push("\n")
+    out
+}
+
 pub fn dot_help_text() -> str {
-    let out = ".help                  list dot commands\n"
-    out.push(".tables                list tables alphabetically\n")
-    out.push(".schema [TABLE]        show CREATE TABLE statement(s)\n")
-    out.push(".mode box|csv|table    set output mode (table = box)\n")
-    out.push(".read FILE             execute SQL from FILE\n")
-    out.push(".timer                 toggle per-statement run time\n")
-    out.push(".quit / .exit          exit\n")
+    let out = ".databases              list attached databases\n"
+    out.push(".exit [CODE]            exit this program (default code 0)\n")
+    out.push(".headers on|off         turn display of headers on or off\n")
+    out.push(".help ?PATTERN?         list dot commands or matching lines\n")
+    out.push(".maxrows COUNT          max rows for duckbox display (default 40, -1=all)\n")
+    out.push(".maxwidth COUNT         max width in characters (duckbox)\n")
+    out.push(".mode MODE ?TABLE?      set output mode (csv,json,line,markdown,insert,table,box,duckbox,tabs,...)\n")
+    out.push(".nullvalue STRING       string to use for NULL values\n")
+    out.push(".open ?FILE?            close the database and reopen FILE\n")
+    out.push(".print STRING...        print literal STRING\n")
+    out.push(".quit                   exit this program\n")
+    out.push(".read FILE              execute SQL and dot commands from FILE\n")
+    out.push(".schema ?PATTERN?       show CREATE TABLE statement(s)\n")
+    out.push(".separator COL ?ROW?    change column and row separators\n")
+    out.push(".show                   show current shell settings\n")
+    out.push(".tables ?PATTERN?       list tables matching LIKE pattern\n")
+    out.push(".timer on|off [DIGITS]  per-statement run time\n")
+    out.push(".width NUM1 NUM2 ...    set minimum column widths (negative = right align)\n")
+    out
+}
+
+/// `.help` with optional pattern; matches like the shell's substring help search.
+pub fn help_text(arg: str) -> str {
+    let pat = arg.trim()
+    if pat.is_empty() || pat == "--all" { return dot_help_text() }
+    let low = ascii_lower(pat)
+    let out = ""
+    let lines = dot_help_text()
+    let start: u64 = 0
+    for i in 0..lines.len() + 1 {
+        if i == lines.len() || lines.byte(i) == '\n' {
+            let line = lines[start..i]
+            if ascii_lower(line).contains(low) {
+                out.push(line)
+                out.push("\n")
+            }
+            start = i + 1
+        }
+    }
+    if out.is_empty() { return "Nothing matches '${pat}'\n" }
     out
 }
