@@ -1,0 +1,760 @@
+/// P5 WAL writer tests: header/iteration/version, framing + WAL_FLUSH checksum,
+/// DML/catalog/checkpoint payloads built over a committed writer .duckdb image,
+/// and buckdb reader overlay applying the generated WAL. Oracle replay evidence
+/// (DuckDB 2.0.1 SELECT over the generated out_v2_wal_writer_* pairs) is run
+/// separately against the files these tests write.
+namespace bd.storage
+
+priv fn w2wt_write(path: str, data: Vec<u8>) needs { std.sys.Fs } fails { bd.types.DbError } {
+    let r: Result<(), std.sys.IoError> = try std.sys.Fs.write(path, data)
+    match r {
+        .Ok(_) => {}
+        .Err(_) => fail bd.types.DbError.new(.Io, "cannot write $path"),
+    }
+}
+
+priv fn w2wt_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { bd.types.DbError } {
+    let raw: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch { std.sys.IoError { .. } => fail bd.types.DbError.new(.Io, "cannot read $path") }
+    raw
+}
+
+priv fn w2wt_int_eq(v: bd.types.Value, want: i64) -> bool {
+    match v {
+        .Int(x) => x == want,
+        _ => false,
+    }
+}
+
+priv fn w2wt_text_eq(v: bd.types.Value, want: str) -> bool {
+    match v {
+        .Text(s) => s == want,
+        _ => false,
+    }
+}
+
+priv fn w2wt_double_eq(v: bd.types.Value, want: f64) -> bool {
+    match v {
+        .Double(x) => x == want,
+        _ => false,
+    }
+}
+
+priv fn w2wt_dec_eq(v: bd.types.Value, want: i64, width: u8, scale: u8) -> bool {
+    match v {
+        .Decimal(d) => bd.types.I128.eq(d.value, bd.types.I128.from_i64(want)) && d.width == width && d.scale == scale,
+        _ => false,
+    }
+}
+
+priv fn w2wt_big_dec_eq(v: bd.types.Value, want: str, width: u8, scale: u8) -> bool {
+    match v {
+        .Decimal(d) => {
+            let got: str = bd.types.I128.format(d.value)
+            got == want && d.width == width && d.scale == scale
+        }
+        _ => false,
+    }
+}
+
+priv fn w2wt_simple_table() -> bd.types.Table fails { bd.types.DbError } {
+    let schema = bd.types.Schema { fields: [
+        bd.types.Field.new("a", .Integer),
+        bd.types.Field.new("b", .Varchar),
+    ] }
+    let t = bd.types.Table.new("t", schema)
+    let r0: Vec<bd.types.Value> = [bd.types.Value.Int(1), bd.types.Value.Text("a")]
+    let r1: Vec<bd.types.Value> = [bd.types.Value.Int(2), bd.types.Value.Text("b")]
+    let r2: Vec<bd.types.Value> = [bd.types.Value.Int(3), bd.types.Value.Text("c")]
+    t.push_row(r0)?
+    t.push_row(r1)?
+    t.push_row(r2)?
+    t
+}
+
+priv fn w2wt_write_db(stem: str, db: Vec<u8>) -> str needs { std.sys.Fs } fails { bd.types.DbError } {
+    let path: str = "tests/fixtures/out_v2_wal_writer_$stem.duckdb"
+    w2wt_write(path.clone(), db.clone())?
+    path
+}
+
+priv fn w2wt_seq_rows(n: u64) -> Vec<Vec<bd.types.Value>> {
+    let rows: Vec<Vec<bd.types.Value>> = Vec.with_capacity(n)
+    for i in 0..n {
+        let row: Vec<bd.types.Value> = [bd.types.Value.Int(i.to_i64()), bd.types.Value.Null]
+        rows.push(row)
+    }
+    rows
+}
+
+test "duckdb v2 wal writer header and flush framing match oracle" {
+    provide { std.sys.Host } {
+        let schema = bd.types.Schema { fields: [
+            bd.types.Field.new("a", .Integer),
+            bd.types.Field.new("b", .Varchar),
+        ] }
+        let t = bd.types.Table.new("t", schema)
+        let r0: Vec<bd.types.Value> = [bd.types.Value.Int(7), bd.types.Value.Text("seven")]
+        t.push_row(r0)?
+        let db: Vec<u8> = duckdb_v2_build(t, 16384)?
+        let dbv: [u8] = db.view_of()
+        let f = dck2_open(dbv)?
+        assert f.db.iteration == 1
+
+        let entries: Vec<Dck2WalWriteEntry> = [
+            Dck2WalWriteEntry.Begin,
+            Dck2WalWriteEntry.Commit,
+        ]
+        let wal: Vec<u8> = duckdb_v2_wal_build(dbv, entries, f.db.iteration)?
+        let walv: [u8] = wal.view_of()
+        let p = dck2_wal_parse(walv)?
+        assert p.header.wal_type == 98
+        assert p.header.version == 2
+        assert p.header.has_db_id
+        assert p.header.db_id.len() == 16
+        for i in 0..16 {
+            assert p.header.db_id[i].to_u64() == db[124 + i].to_u64()
+        }
+        assert p.header.has_checkpoint_iteration
+        assert p.header.checkpoint_iteration == f.db.iteration
+        assert p.header.header_size == 30
+        assert p.entries.len() == 1
+        let e = p.entries[0].clone()
+        assert e.wtype == 100
+        assert e.info is .WalFlush
+        assert e.size == 5
+        assert e.checksum == 0x5e3ded2f727dfee7
+        let payload: [u8] = walv[e.payload_offset..e.payload_offset + e.size]
+        assert dck2_checksum(payload) == 0x5e3ded2f727dfee7
+        assert p.committed_entries == 1
+        assert p.last_flush_end == wal.len()
+
+        let begin_only: Vec<u8> = duckdb_v2_wal_build(dbv, [Dck2WalWriteEntry.Begin], f.db.iteration)?
+        let p2 = dck2_wal_parse(begin_only.view_of())?
+        assert p2.entries.len() == 0
+        assert begin_only.len() == p.header.header_size
+
+        let w1: Vec<u8> = duckdb_v2_wal_build(dbv, [Dck2WalWriteEntry.Commit], f.db.iteration)?
+        let w2: Vec<u8> = duckdb_v2_wal_build(dbv, [Dck2WalWriteEntry.WalFlush], f.db.iteration)?
+        assert w1 == w2
+    }
+}
+
+test "duckdb v2 wal writer commit dml replays through reader overlay" {
+    provide { std.sys.Host } {
+        let t: bd.types.Table = w2wt_simple_table()?
+        let db: Vec<u8> = duckdb_v2_build(t, 16384)?
+        let dbv: [u8] = db.view_of()
+
+        let ops: Vec<Dck2WalTxOp> = Vec.new()
+        let ins: Vec<Vec<bd.types.Value>> = Vec.new()
+        let r3: Vec<bd.types.Value> = [bd.types.Value.Int(4), bd.types.Value.Text("d")]
+        let r4: Vec<bd.types.Value> = [bd.types.Value.Int(5), bd.types.Value.Null]
+        ins.push(r3)
+        ins.push(r4)
+        ops.push(Dck2WalTxOp.Insert(ins))
+        let del_ids: Vec<i64> = [1]
+        ops.push(Dck2WalTxOp.Delete(del_ids))
+        let upd_ids: Vec<i64> = [0, 2, 3]
+        let upd_vals: Vec<bd.types.Value> = [
+            bd.types.Value.Text("A-upd"),
+            bd.types.Value.Null,
+            bd.types.Value.Text("D-upd"),
+        ]
+        ops.push(Dck2WalTxOp.Update { column: 1, row_ids: upd_ids, values: upd_vals })
+        let upd_ids2: Vec<i64> = [4]
+        let upd_vals2: Vec<bd.types.Value> = [bd.types.Value.Int(50)]
+        ops.push(Dck2WalTxOp.Update { column: 0, row_ids: upd_ids2, values: upd_vals2 })
+
+        let wal: Vec<u8> = duckdb_v2_wal_commit(dbv, "t", ops)?
+        let pw = dck2_wal_parse(wal.view_of())?
+        assert pw.inventory.use_table_count == 1
+        assert pw.inventory.insert_count == 1
+        assert pw.inventory.delete_count == 1
+        assert pw.inventory.update_count == 2
+        assert pw.inventory.flush_count == 1
+        assert pw.entries.len() == 6
+        assert pw.committed_entries == 6
+        assert dck2_wal_matches_db(pw.clone(), dbv)?
+
+        let path: str = w2wt_write_db("dml", db)?
+        w2wt_write("${path}.wal", wal)?
+        assert duckdb_list_tables(path.clone())? == ["t"]
+        let s = duckdb_table_schema(path.clone(), "t")?
+        assert s.names() == ["a", "b"]
+        let out = read_duckdb(path.clone(), "t")?
+        assert out.row_count() == 4
+        assert w2wt_int_eq(out.value(0, 0), 1)
+        assert w2wt_text_eq(out.value(0, 1), "A-upd")
+        assert w2wt_int_eq(out.value(1, 0), 3)
+        assert out.value(1, 1) is .Null
+        assert w2wt_int_eq(out.value(2, 0), 4)
+        assert w2wt_text_eq(out.value(2, 1), "D-upd")
+        assert w2wt_int_eq(out.value(3, 0), 50)
+        assert out.value(3, 1) is .Null
+
+        let path2: str = "tests/fixtures/out_v2_wal_writer_dml_helper.duckdb"
+        w2wt_write(path2.clone(), db.clone())?
+        duckdb_v2_wal_write_commit(path2.clone(), "t", ops.clone())?
+        let helper_wal: Vec<u8> = w2wt_read("${path2}.wal")?
+        assert helper_wal == wal
+    }
+}
+
+test "duckdb v2 wal writer all writer types inserts nulls and updates" {
+    provide { std.sys.Host } {
+        let schema = bd.types.Schema { fields: [
+            bd.types.Field.new("id", .Integer),
+            bd.types.Field.new("big", .BigInt),
+            bd.types.Field.new("name", .Varchar),
+            bd.types.Field.new("score", .Double),
+            bd.types.Field.new("ok", .Boolean),
+            bd.types.Field.new("d", .Date),
+            bd.types.Field.new("ts", .Timestamp),
+            bd.types.Field.new("price", .Decimal { width: 10, scale: 2 }),
+            bd.types.Field.new("bigd", .Decimal { width: 20, scale: 4 }),
+        ] }
+        let t = bd.types.Table.new("items", schema)
+        let db: Vec<u8> = duckdb_v2_build(t, 16384)?
+        let dbv: [u8] = db.view_of()
+
+        let d1 = bd.types.Decimal128.parse("12.34", 10, 2) ?? bd.types.Decimal128 { value: bd.types.I128.ZERO, width: 10, scale: 2 }
+        let bd1 = bd.types.Decimal128.parse("1234567890123456.7890", 20, 4) ?? bd.types.Decimal128 { value: bd.types.I128.ZERO, width: 20, scale: 4 }
+        let d2 = bd.types.Decimal128.parse("-0.01", 10, 2) ?? bd.types.Decimal128 { value: bd.types.I128.ZERO, width: 10, scale: 2 }
+        let bd2 = bd.types.Decimal128.parse("-1234567890123456.7890", 20, 4) ?? bd.types.Decimal128 { value: bd.types.I128.ZERO, width: 20, scale: 4 }
+
+        let rows: Vec<Vec<bd.types.Value>> = Vec.new()
+        let row0: Vec<bd.types.Value> = [
+            bd.types.Value.Int(1), bd.types.Value.Int(10000000000), bd.types.Value.Text("alpha"),
+            bd.types.Value.Double(1.5), bd.types.Value.Bool(true), bd.types.Value.Int(18263),
+            bd.types.Value.Int(1577934245000000), bd.types.Value.Decimal(d1), bd.types.Value.Decimal(bd1),
+        ]
+        let row1: Vec<bd.types.Value> = [
+            bd.types.Value.Null, bd.types.Value.Null, bd.types.Value.Null, bd.types.Value.Null,
+            bd.types.Value.Null, bd.types.Value.Null, bd.types.Value.Null, bd.types.Value.Null, bd.types.Value.Null,
+        ]
+        let row2: Vec<bd.types.Value> = [
+            bd.types.Value.Int(3), bd.types.Value.Int(-5), bd.types.Value.Text("héllo"),
+            bd.types.Value.Double(-2.25), bd.types.Value.Bool(false), bd.types.Value.Int(-1),
+            bd.types.Value.Int(0), bd.types.Value.Decimal(d2), bd.types.Value.Decimal(bd2),
+        ]
+        rows.push(row0)
+        rows.push(row1)
+        rows.push(row2)
+
+        let ops: Vec<Dck2WalTxOp> = Vec.new()
+        ops.push(Dck2WalTxOp.Insert(rows))
+        let ids0: Vec<i64> = [0]
+        let v0: Vec<bd.types.Value> = [bd.types.Value.Null]
+        ops.push(Dck2WalTxOp.Update { column: 2, row_ids: ids0.clone(), values: v0 })
+        let v1: Vec<bd.types.Value> = [bd.types.Value.Bool(false)]
+        ops.push(Dck2WalTxOp.Update { column: 4, row_ids: ids0, values: v1 })
+        let ids1: Vec<i64> = [1]
+        let v1id: Vec<bd.types.Value> = [bd.types.Value.Int(20)]
+        ops.push(Dck2WalTxOp.Update { column: 0, row_ids: ids1.clone(), values: v1id })
+        let v1name: Vec<bd.types.Value> = [bd.types.Value.Text("x")]
+        ops.push(Dck2WalTxOp.Update { column: 2, row_ids: ids1, values: v1name })
+        let ids2: Vec<i64> = [2]
+        let v2score: Vec<bd.types.Value> = [bd.types.Value.Double(3.25)]
+        ops.push(Dck2WalTxOp.Update { column: 3, row_ids: ids2, values: v2score })
+
+        let wal: Vec<u8> = duckdb_v2_wal_commit(dbv, "items", ops)?
+        let path: str = w2wt_write_db("types", db)?
+        w2wt_write("${path}.wal", wal)?
+        let out = read_duckdb(path.clone(), "items")?
+        assert out.row_count() == 3
+        assert w2wt_int_eq(out.value(0, 0), 1)
+        assert w2wt_int_eq(out.value(0, 1), 10000000000)
+        assert out.value(0, 2) is .Null
+        assert out.value(0, 4) is .Bool(false)
+        assert w2wt_dec_eq(out.value(0, 7), 1234, 10, 2)
+        assert w2wt_big_dec_eq(out.value(0, 8), "12345678901234567890", 20, 4)
+
+        assert w2wt_int_eq(out.value(1, 0), 20)
+        assert out.value(1, 1) is .Null
+        assert w2wt_text_eq(out.value(1, 2), "x")
+        assert out.value(1, 3) is .Null
+        assert w2wt_int_eq(out.value(2, 0), 3)
+        assert w2wt_int_eq(out.value(2, 1), -5)
+        assert w2wt_text_eq(out.value(2, 2), "héllo")
+        assert w2wt_double_eq(out.value(2, 3), 3.25)
+        assert w2wt_int_eq(out.value(2, 5), -1)
+        assert w2wt_int_eq(out.value(2, 6), 0)
+        assert w2wt_dec_eq(out.value(2, 7), -1, 10, 2)
+        assert w2wt_big_dec_eq(out.value(2, 8), "-12345678901234567890", 20, 4)
+    }
+}
+
+test "duckdb v2 wal writer create drop catalog changes replay through overlay" {
+    provide { std.sys.Host } {
+        let schema = bd.types.Schema { fields: [
+            bd.types.Field.new("a", .Integer),
+            bd.types.Field.new("b", .Varchar),
+        ] }
+        let t = bd.types.Table.new("old", schema)
+        let r0: Vec<bd.types.Value> = [bd.types.Value.Int(1), bd.types.Value.Text("x")]
+        t.push_row(r0)?
+        let db: Vec<u8> = duckdb_v2_build(t, 16384)?
+        let dbv: [u8] = db.view_of()
+        let f = dck2_open(dbv)?
+
+        let ncols: Vec<Dck2WalColumnSpec> = [
+            Dck2WalColumnSpec { name: "x", ty: bd.types.LogicalType.Integer },
+            Dck2WalColumnSpec { name: "y", ty: bd.types.LogicalType.Varchar },
+            Dck2WalColumnSpec { name: "p", ty: bd.types.LogicalType.Decimal { width: 10, scale: 2 } },
+        ]
+        let d1 = bd.types.Decimal128.parse("1.23", 10, 2) ?? bd.types.Decimal128 { value: bd.types.I128.ZERO, width: 10, scale: 2 }
+        let types: Vec<bd.types.LogicalType> = [
+            bd.types.LogicalType.Integer,
+            bd.types.LogicalType.Varchar,
+            bd.types.LogicalType.Decimal { width: 10, scale: 2 },
+        ]
+        let rows: Vec<Vec<bd.types.Value>> = Vec.new()
+        let rn0: Vec<bd.types.Value> = [bd.types.Value.Int(7), bd.types.Value.Text("q"), bd.types.Value.Decimal(d1)]
+        let rn1: Vec<bd.types.Value> = [bd.types.Value.Int(8), bd.types.Value.Null, bd.types.Value.Null]
+        rows.push(rn0)
+        rows.push(rn1)
+        let entries: Vec<Dck2WalWriteEntry> = [
+            Dck2WalWriteEntry.Begin,
+            Dck2WalWriteEntry.CreateTable { name: "nt", columns: ncols },
+            Dck2WalWriteEntry.Commit,
+            Dck2WalWriteEntry.Begin,
+            Dck2WalWriteEntry.UseTable(["main".clone(), "nt".clone()]),
+            Dck2WalWriteEntry.InsertTuple { types: types, rows: rows },
+            Dck2WalWriteEntry.Commit,
+            Dck2WalWriteEntry.Begin,
+            Dck2WalWriteEntry.DropTable { name: "old".clone() },
+            Dck2WalWriteEntry.Commit,
+        ]
+        let wal: Vec<u8> = duckdb_v2_wal_build(dbv, entries, f.db.iteration)?
+        let pw = dck2_wal_parse(wal.view_of())?
+        assert pw.inventory.catalog_count == 2
+        assert pw.inventory.insert_count == 1
+        assert pw.inventory.use_table_count == 1
+        assert pw.inventory.flush_count == 3
+
+        let path: str = w2wt_write_db("cat", db)?
+        w2wt_write("${path}.wal", wal)?
+        assert duckdb_list_tables(path.clone())? == ["nt"]
+        let s = duckdb_table_schema(path.clone(), "nt")?
+        assert s.names() == ["x", "y", "p"]
+        let out = read_duckdb(path.clone(), "nt")?
+        assert out.row_count() == 2
+        assert w2wt_int_eq(out.value(0, 0), 7)
+        assert w2wt_text_eq(out.value(0, 1), "q")
+        assert w2wt_dec_eq(out.value(0, 2), 123, 10, 2)
+        assert w2wt_int_eq(out.value(1, 0), 8)
+        assert out.value(1, 1) is .Null
+    }
+}
+
+test "duckdb v2 wal writer rename and delete payload bytes match oracle" {
+    provide { std.sys.Host } {
+        let t: bd.types.Table = w2wt_simple_table()?
+        let db: Vec<u8> = duckdb_v2_build(t, 16384)?
+        let dbv: [u8] = db.view_of()
+
+        let del_ids: Vec<i64> = [1, 2]
+        let del: Vec<u8> = duckdb_v2_wal_encode_entry(dbv, Dck2WalWriteEntry.DeleteTuple { row_ids: del_ids })?
+        assert del.len() == 63
+        assert std.bytes.load_u64_le(del.view_of(), 0) == 47
+        assert std.bytes.load_u64_le(del.view_of(), 8) == 0x2375ffa052f07bc3
+
+        let ren: Vec<u8> = duckdb_v2_wal_encode_entry(dbv, Dck2WalWriteEntry.RenameTable { name: "nt", new_name: "nt2" })?
+        assert ren.len() == 85
+        assert std.bytes.load_u64_le(ren.view_of(), 0) == 69
+        assert std.bytes.load_u64_le(ren.view_of(), 8) == 0x3f78d2a6990b93d2
+
+        let ncols: Vec<Dck2WalColumnSpec> = [
+            Dck2WalColumnSpec { name: "x", ty: bd.types.LogicalType.Integer },
+            Dck2WalColumnSpec { name: "y", ty: bd.types.LogicalType.Varchar },
+        ]
+        let cat: Vec<u8> = duckdb_v2_wal_encode_entry(dbv, Dck2WalWriteEntry.CreateTable { name: "nt", columns: ncols })?
+        assert std.bytes.load_u64_le(cat.view_of(), 0) == 118
+        assert std.bytes.load_u64_le(cat.view_of(), 8) == 0x78d923f3acf0e819
+
+        // Write a full oracle-probe pair with CREATE + INSERT + RENAME + DROP.
+        let f = dck2_open(dbv)?
+        let ncols2: Vec<Dck2WalColumnSpec> = [
+            Dck2WalColumnSpec { name: "x", ty: bd.types.LogicalType.Integer },
+            Dck2WalColumnSpec { name: "y", ty: bd.types.LogicalType.Varchar },
+        ]
+        let ins_types: Vec<bd.types.LogicalType> = [bd.types.LogicalType.Integer, bd.types.LogicalType.Varchar]
+        let rows: Vec<Vec<bd.types.Value>> = Vec.new()
+        let ir0: Vec<bd.types.Value> = [bd.types.Value.Int(7), bd.types.Value.Text("q")]
+        let ir1: Vec<bd.types.Value> = [bd.types.Value.Int(8), bd.types.Value.Null]
+        rows.push(ir0)
+        rows.push(ir1)
+        let entries: Vec<Dck2WalWriteEntry> = [
+            Dck2WalWriteEntry.Begin,
+            Dck2WalWriteEntry.CreateTable { name: "nt", columns: ncols2 },
+            Dck2WalWriteEntry.Commit,
+            Dck2WalWriteEntry.Begin,
+            Dck2WalWriteEntry.UseTable(["main".clone(), "nt".clone()]),
+            Dck2WalWriteEntry.InsertTuple { types: ins_types, rows: rows },
+            Dck2WalWriteEntry.Commit,
+            Dck2WalWriteEntry.Begin,
+            Dck2WalWriteEntry.RenameTable { name: "nt", new_name: "nt2" },
+            Dck2WalWriteEntry.Commit,
+            Dck2WalWriteEntry.Begin,
+            Dck2WalWriteEntry.DropTable { name: "old".clone() },
+            Dck2WalWriteEntry.Commit,
+        ]
+        let wal: Vec<u8> = duckdb_v2_wal_build(dbv, entries, f.db.iteration)?
+        // Base DB for this oracle pair uses table 'old'.
+        let oschema = bd.types.Schema { fields: [
+            bd.types.Field.new("a", .Integer),
+            bd.types.Field.new("b", .Varchar),
+        ] }
+        let ot = bd.types.Table.new("old", oschema)
+        let or0: Vec<bd.types.Value> = [bd.types.Value.Int(1), bd.types.Value.Text("x")]
+        ot.push_row(or0)?
+        let odb: Vec<u8> = duckdb_v2_build(ot, 16384)?
+        let opath: str = w2wt_write_db("cat_oracle", odb)?
+        // Rebuild WAL against odb (same db_id/iteration as any writer image).
+        let f2 = dck2_open(odb.view_of())?
+        let owal: Vec<u8> = duckdb_v2_wal_build(odb.view_of(), entries, f2.db.iteration)?
+        w2wt_write("${opath}.wal", owal)?
+        let _ = wal.len()
+    }
+}
+
+test "duckdb v2 wal writer checkpoint marker entry" {
+    provide { std.sys.Host } {
+        let t: bd.types.Table = w2wt_simple_table()?
+        let db: Vec<u8> = duckdb_v2_build(t, 16384)?
+        let dbv: [u8] = db.view_of()
+        let f = dck2_open(dbv)?
+        let cent: Dck2WalWriteEntry = duckdb_v2_wal_checkpoint_entry(dbv)?
+        let entries: Vec<Dck2WalWriteEntry> = [cent, Dck2WalWriteEntry.Commit]
+        let wal: Vec<u8> = duckdb_v2_wal_build(dbv, entries, f.db.iteration)?
+        let pw = dck2_wal_parse(wal.view_of())?
+        assert pw.inventory.checkpoint_count == 1
+        assert pw.inventory.flush_count == 1
+        assert pw.checkpoint_at_end
+        assert dck2_wal_checkpoint_clean(pw.clone(), f.db.meta_block)
+        match pw.checkpoint_marker {
+            .Some(mb) => {
+                assert mb.block_pointer == f.db.meta_block
+                assert mb.offset == 8
+            }
+            .None => assert false,
+        }
+    }
+}
+
+test "duckdb v2 wal writer hostile malformed db images never trap" {
+    provide { std.sys.Host } {
+        let t: bd.types.Table = w2wt_simple_table()?
+        let db: Vec<u8> = duckdb_v2_build(t, 16384)?
+        let no_entries: Vec<Dck2WalWriteEntry> = Vec.new()
+        let no_ops: Vec<Dck2WalTxOp> = Vec.new()
+        let lens: Vec<u64> = [0, 1, 3, 8, 20, 124, 139, 140, 4096, 8191, 12287, 12288, 12300, 16383, 16384]
+        for li in 0..lens.len() {
+            let n: u64 = lens[li]
+            if n <= db.len() {
+                let cut: [u8] = db.view_of()[0..n]
+                let _ = try { let _ = duckdb_v2_wal_build(cut, no_entries, 1)?; true } catch { _ => false }
+                let _ = try { let _ = duckdb_v2_wal_commit(cut, "t", no_ops)?; true } catch { _ => false }
+                let _ = try { let _ = duckdb_v2_wal_encode_entry(cut, Dck2WalWriteEntry.DropTable { name: "t" })?; true } catch { _ => false }
+                let _ = try { let _ = duckdb_v2_wal_checkpoint_entry(cut)?; true } catch { _ => false }
+            }
+        }
+        let i: u64 = 0
+        while i < 24 {
+            let pos: u64 = (i * 7919) % db.len()
+            let flipped: Vec<u8> = db.clone()
+            let b: u8 = flipped[pos]
+            flipped[pos] = if b == 0 { 1u8 } else { b - 1u8 }
+            let fb: [u8] = flipped.view_of()
+            let _ = try { let _ = duckdb_v2_wal_build(fb, no_entries, 1)?; true } catch { _ => false }
+            let _ = try { let _ = duckdb_v2_wal_commit(fb, "t", no_ops)?; true } catch { _ => false }
+            let _ = try { let _ = duckdb_v2_wal_encode_entry(fb, Dck2WalWriteEntry.DropTable { name: "t" })?; true } catch { _ => false }
+            let _ = try { let _ = duckdb_v2_wal_checkpoint_entry(fb)?; true } catch { _ => false }
+            i += 1
+        }
+        let entries: Vec<Dck2WalWriteEntry> = [Dck2WalWriteEntry.Commit]
+        let wal: Vec<u8> = duckdb_v2_wal_build(db.view_of(), entries, 1)?
+        assert wal.len() > 30
+    }
+}
+
+test "duckdb v2 wal writer rejects malformed inputs cleanly" {
+    provide { std.sys.Host } {
+        let bad: Vec<u8> = [0u8, 1u8, 2u8]
+        let msg_bad = try {
+            let _ = duckdb_v2_wal_build(bad.view_of(), [], 1)?
+            ""
+        } catch { e => e.format() }
+        assert msg_bad.contains("DuckDB v2")
+
+        let t: bd.types.Table = w2wt_simple_table()?
+        let db: Vec<u8> = duckdb_v2_build(t, 16384)?
+        let dbv: [u8] = db.view_of()
+
+        let msg_tbl = try {
+            let ops: Vec<Dck2WalTxOp> = []
+            let _ = duckdb_v2_wal_commit(dbv, "missing", ops)?
+            ""
+        } catch { e => e.format() }
+        assert msg_tbl.contains("does not exist")
+
+        let msg_cols = try {
+            let ops: Vec<Dck2WalTxOp> = Vec.new()
+            let rows: Vec<Vec<bd.types.Value>> = Vec.new()
+            let row: Vec<bd.types.Value> = [bd.types.Value.Int(1)]
+            rows.push(row)
+            ops.push(Dck2WalTxOp.Insert(rows))
+            let _ = duckdb_v2_wal_commit(dbv, "t", ops)?
+            ""
+        } catch { e => e.format() }
+        assert msg_cols.contains("columns")
+
+        let msg_type = try {
+            let ops: Vec<Dck2WalTxOp> = Vec.new()
+            let rows: Vec<Vec<bd.types.Value>> = Vec.new()
+            let row: Vec<bd.types.Value> = [bd.types.Value.Text("nope"), bd.types.Value.Null]
+            rows.push(row)
+            ops.push(Dck2WalTxOp.Insert(rows))
+            let _ = duckdb_v2_wal_commit(dbv, "t", ops)?
+            ""
+        } catch { e => e.format() }
+        assert msg_type.contains("expects INTEGER")
+
+        let msg_del = try {
+            let ops: Vec<Dck2WalTxOp> = Vec.new()
+            let ids: Vec<i64> = [-1]
+            ops.push(Dck2WalTxOp.Delete(ids))
+            let _ = duckdb_v2_wal_commit(dbv, "t", ops)?
+            ""
+        } catch { e => e.format() }
+        assert msg_del.contains("negative")
+
+        let msg_upd = try {
+            let ops: Vec<Dck2WalTxOp> = Vec.new()
+            let ids: Vec<i64> = [0]
+            let vals: Vec<bd.types.Value> = [bd.types.Value.Int(1)]
+            ops.push(Dck2WalTxOp.Update { column: 9, row_ids: ids, values: vals })
+            let _ = duckdb_v2_wal_commit(dbv, "t", ops)?
+            ""
+        } catch { e => e.format() }
+        assert msg_upd.contains("out of bounds")
+
+        let msg_unimpl = try {
+            let cols: Vec<Dck2WalColumnSpec> = [
+                Dck2WalColumnSpec { name: "x", ty: bd.types.LogicalType.Blob },
+            ]
+            let entries: Vec<Dck2WalWriteEntry> = [
+                Dck2WalWriteEntry.CreateTable { name: "x", columns: cols },
+            ]
+            let _ = duckdb_v2_wal_build(dbv, entries, 1)?
+            ""
+        } catch { e => e.format() }
+        assert msg_unimpl.contains("not supported")
+
+        let msg_empty = try {
+            let entries: Vec<Dck2WalWriteEntry> = [
+                Dck2WalWriteEntry.CreateTable { name: "x", columns: [] },
+            ]
+            let _ = duckdb_v2_wal_build(dbv, entries, 1)?
+            ""
+        } catch { e => e.format() }
+        assert msg_empty.contains("no columns")
+    }
+}
+
+test "duckdb v2 wal writer null to non-null update emits validity child" {
+    provide { std.sys.Host } {
+        // Oracle probe (DuckDB 2.0.1): CREATE TABLE t(a INTEGER, b VARCHAR);
+        // INSERT (1,'a'),(NULL,NULL); CHECKPOINT; reopen; UPDATE a=5 / b='n' on the
+        // NULL row; crash. Oracle WAL frames: [0] data sz60 ck 0xd8f71aab67117ee0,
+        // [0,0] BOOLEAN false sz58 ck 0x4edf53f831cbc320, [1] data sz67 ck
+        // 0xaf42c7d046d81ec0, [1,0] BOOLEAN false sz58 ck 0x601653f831cbc320.
+        let schema = bd.types.Schema { fields: [
+            bd.types.Field.new("a", .Integer),
+            bd.types.Field.new("b", .Varchar),
+        ] }
+        let t = bd.types.Table.new("t", schema)
+        let r0: Vec<bd.types.Value> = [bd.types.Value.Int(1), bd.types.Value.Text("a")]
+        let r1: Vec<bd.types.Value> = [bd.types.Value.Null, bd.types.Value.Null]
+        t.push_row(r0)?
+        t.push_row(r1)?
+        let db: Vec<u8> = duckdb_v2_build(t, 16384)?
+        let dbv: [u8] = db.view_of()
+        let ops: Vec<Dck2WalTxOp> = Vec.new()
+        let u0ids: Vec<i64> = [1]
+        let u0vals: Vec<bd.types.Value> = [bd.types.Value.Int(5)]
+        ops.push(Dck2WalTxOp.Update { column: 0, row_ids: u0ids, values: u0vals })
+        let u1ids: Vec<i64> = [1]
+        let u1vals: Vec<bd.types.Value> = [bd.types.Value.Text("n")]
+        ops.push(Dck2WalTxOp.Update { column: 1, row_ids: u1ids, values: u1vals })
+        let wal: Vec<u8> = duckdb_v2_wal_commit(dbv, "t", ops)?
+        let pw = dck2_wal_parse(wal.view_of())?
+        assert pw.entries.len() == 6
+        assert pw.inventory.use_table_count == 1
+        assert pw.inventory.update_count == 4
+        assert pw.inventory.flush_count == 1
+        assert pw.entries[1].size == 60
+        assert pw.entries[1].checksum == 0xd8f71aab67117ee0
+        assert pw.entries[2].size == 58
+        assert pw.entries[2].checksum == 0x4edf53f831cbc320
+        assert pw.entries[3].size == 67
+        assert pw.entries[3].checksum == 0xaf42c7d046d81ec0
+        assert pw.entries[4].size == 58
+        assert pw.entries[4].checksum == 0x601653f831cbc320
+        match pw.entries[2].clone().info {
+            .UpdateTuple(u) => {
+                assert u.column_indexes.len() == 2
+                assert u.column_indexes[0] == 0
+                assert u.column_indexes[1] == 0
+                match u.chunk.columns[0][0].clone() {
+                    .Bool(x) => assert x == false,
+                    _ => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        let path: str = w2wt_write_db("updnull", db)?
+        w2wt_write("${path}.wal", wal)?
+        let out = read_duckdb(path.clone(), "t")?
+        assert out.row_count() == 2
+        assert w2wt_int_eq(out.value(0, 0), 1)
+        assert w2wt_text_eq(out.value(0, 1), "a")
+        assert w2wt_int_eq(out.value(1, 0), 5)
+        assert w2wt_text_eq(out.value(1, 1), "n")
+        // In-transaction cell state: NULL -> non-NULL -> NULL -> non-NULL on the
+        // same base cell still ends valid ('n'), not stuck NULL.
+        let ops_t: Vec<Dck2WalTxOp> = Vec.new()
+        let tids: Vec<i64> = [1]
+        let tv1: Vec<bd.types.Value> = [bd.types.Value.Text("tmp")]
+        ops_t.push(Dck2WalTxOp.Update { column: 1, row_ids: tids.clone(), values: tv1 })
+        let tv2: Vec<bd.types.Value> = [bd.types.Value.Null]
+        ops_t.push(Dck2WalTxOp.Update { column: 1, row_ids: tids.clone(), values: tv2 })
+        let tv3: Vec<bd.types.Value> = [bd.types.Value.Text("n")]
+        ops_t.push(Dck2WalTxOp.Update { column: 1, row_ids: tids, values: tv3 })
+        let wal_t: Vec<u8> = duckdb_v2_wal_commit(dbv, "t", ops_t)?
+        let pw_t = dck2_wal_parse(wal_t.view_of())?
+        assert pw_t.entries.len() == 7
+        assert pw_t.inventory.update_count == 5
+        let path_t: str = w2wt_write_db("updnull_toggle", db)?
+        w2wt_write("${path_t}.wal", wal_t)?
+        let out_t = read_duckdb(path_t.clone(), "t")?
+        assert out_t.row_count() == 2
+        assert out_t.value(1, 0) is .Null
+        assert w2wt_text_eq(out_t.value(1, 1), "n")
+    }
+}
+
+test "duckdb v2 wal writer splits inserts at the vector boundary" {
+    provide { std.sys.Host } {
+        let schema = bd.types.Schema { fields: [
+            bd.types.Field.new("a", .Integer),
+            bd.types.Field.new("b", .Varchar),
+        ] }
+        let t = bd.types.Table.new("t", schema)
+        let db: Vec<u8> = duckdb_v2_build(t, 16384)?
+        let dbv: [u8] = db.view_of()
+        // 2048 rows fit one chunk.
+        let ops: Vec<Dck2WalTxOp> = Vec.new()
+        ops.push(Dck2WalTxOp.Insert(w2wt_seq_rows(2048)))
+        let wal: Vec<u8> = duckdb_v2_wal_commit(dbv, "t", ops)?
+        let pw = dck2_wal_parse(wal.view_of())?
+        assert pw.inventory.insert_count == 1
+        let path: str = w2wt_write_db("chunk2048", db)?
+        w2wt_write("${path}.wal", wal)?
+        let out = read_duckdb(path.clone(), "t")?
+        assert out.row_count() == 2048
+        assert w2wt_int_eq(out.value(0, 0), 0)
+        assert w2wt_int_eq(out.value(2047, 0), 2047)
+        // 2049 rows split into two chunks.
+        let ops2: Vec<Dck2WalTxOp> = Vec.new()
+        ops2.push(Dck2WalTxOp.Insert(w2wt_seq_rows(2049)))
+        let wal2: Vec<u8> = duckdb_v2_wal_commit(dbv, "t", ops2)?
+        let pw2 = dck2_wal_parse(wal2.view_of())?
+        assert pw2.inventory.insert_count == 2
+        assert pw2.entries.len() == 4
+        let path2: str = w2wt_write_db("chunk2049", db)?
+        w2wt_write("${path2}.wal", wal2)?
+        let out2 = read_duckdb(path2.clone(), "t")?
+        assert out2.row_count() == 2049
+        assert w2wt_int_eq(out2.value(2047, 0), 2047)
+        assert w2wt_int_eq(out2.value(2048, 0), 2048)
+    }
+}
+
+test "duckdb v2 wal writer rejects raw dml entries above the vector boundary" {
+    provide { std.sys.Host } {
+        let t: bd.types.Table = w2wt_simple_table()?
+        let db: Vec<u8> = duckdb_v2_build(t, 16384)?
+        let dbv: [u8] = db.view_of()
+        let ins_types: Vec<bd.types.LogicalType> = [bd.types.LogicalType.Integer, bd.types.LogicalType.Varchar]
+        let msg_ins = try {
+            let _ = duckdb_v2_wal_encode_entry(dbv, Dck2WalWriteEntry.InsertTuple { types: ins_types.clone(), rows: w2wt_seq_rows(2049) })?
+            ""
+        } catch { e => e.format() }
+        assert msg_ins.contains("exceeds")
+        let ids: Vec<i64> = Vec.with_capacity(2049)
+        for i in 0..2049 { ids.push(i.to_i64()) }
+        let msg_del = try {
+            let _ = duckdb_v2_wal_encode_entry(dbv, Dck2WalWriteEntry.DeleteTuple { row_ids: ids.clone() })?
+            ""
+        } catch { e => e.format() }
+        assert msg_del.contains("exceeds")
+        let vals: Vec<bd.types.Value> = Vec.with_capacity(2049)
+        for i in 0..2049 { vals.push(bd.types.Value.Int(i.to_i64())) }
+        let msg_upd = try {
+            let _ = duckdb_v2_wal_encode_entry(dbv, Dck2WalWriteEntry.UpdateTuple {
+                column_indexes: [0]
+                value_type: bd.types.LogicalType.Integer
+                values: vals
+                row_ids: ids
+            })?
+            ""
+        } catch { e => e.format() }
+        assert msg_upd.contains("exceeds")
+        // 2048 rows still encode cleanly.
+        let ok: Vec<u8> = duckdb_v2_wal_encode_entry(dbv, Dck2WalWriteEntry.InsertTuple { types: ins_types, rows: w2wt_seq_rows(2048) })?
+        assert ok.len() > 0
+    }
+}
+
+test "duckdb v2 wal writer splits boundary delete and update chunks" {
+    provide { std.sys.Host } {
+        let schema = bd.types.Schema { fields: [
+            bd.types.Field.new("a", .Integer),
+        ] }
+        let t = bd.types.Table.new("m", schema)
+        for i in 0..4100 {
+            let row: Vec<bd.types.Value> = [bd.types.Value.Int(i.to_i64())]
+            t.push_row(row)?
+        }
+        let db: Vec<u8> = duckdb_v2_build(t, 16384)?
+        let dbv: [u8] = db.view_of()
+        let del_ids: Vec<i64> = Vec.with_capacity(2049)
+        for i in 0..2049 { del_ids.push(i.to_i64()) }
+        let upd_ids: Vec<i64> = Vec.with_capacity(2049)
+        let upd_vals: Vec<bd.types.Value> = Vec.with_capacity(2049)
+        for i in 2049..4098 {
+            upd_ids.push(i.to_i64())
+            upd_vals.push(bd.types.Value.Int(i.to_i64() + 1000))
+        }
+        let ops: Vec<Dck2WalTxOp> = Vec.new()
+        ops.push(Dck2WalTxOp.Delete(del_ids))
+        ops.push(Dck2WalTxOp.Update { column: 0, row_ids: upd_ids, values: upd_vals })
+        let wal: Vec<u8> = duckdb_v2_wal_commit(dbv, "m", ops)?
+        let pw = dck2_wal_parse(wal.view_of())?
+        assert pw.inventory.delete_count == 2
+        assert pw.inventory.update_count == 2
+        assert pw.entries.len() == 6
+        assert dck2_wal_matches_db(pw.clone(), dbv)?
+        let path: str = w2wt_write_db("boundary_mixed", db)?
+        w2wt_write("${path}.wal", wal)?
+        let out = read_duckdb(path.clone(), "m")?
+        assert out.row_count() == 2051
+        assert w2wt_int_eq(out.value(0, 0), 3049)
+        assert w2wt_int_eq(out.value(2048, 0), 5097)
+        assert w2wt_int_eq(out.value(2049, 0), 4098)
+        assert w2wt_int_eq(out.value(2050, 0), 4099)
+    }
+}

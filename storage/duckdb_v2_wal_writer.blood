@@ -1,0 +1,917 @@
+/// DuckDB 2.0.1 v2 (.duckdb storage version 69 / main header 999) WAL writer (P5).
+/// Emits unencrypted WAL version 2 files that DuckDB 2.0.1 replays when opened
+/// against a DB+WAL pair: header (WAL_VERSION 98, version 2, 16-byte db_identifier
+/// from the DB main header, checkpoint_iteration), framed entries (u64 size +
+/// u64 dck2_checksum(payload)) and DML/catalog/checkpoint/flush payloads.
+/// Reuses the committed wal parser/checksum helpers (dck2_checksum, dck2_open,
+/// dck2_parse_catalog, dck2_wal_parse). 2.0.1 has no BEGIN/COMMIT WALType:
+/// Begin is a no-op marker and Commit writes WAL_FLUSH (the transaction boundary).
+/// shortcut: single main schema, writer-supported column types (BOOLEAN, INTEGER,
+/// BIGINT, VARCHAR, DOUBLE, DATE, TIMESTAMP, DECIMAL); upgrade when other types,
+/// nested schemas or partial-tx streaming are needed.
+namespace bd.storage
+
+priv const DCW_TERM: u64 = 65535
+priv const DCW_BLOCK_HEADER: u64 = 8
+// DuckDB STANDARD_VECTOR_SIZE; must match WAL_MAX_CHUNK_ROWS in duckdb_v2_wal.blood.
+priv const DCW_MAX_CHUNK_ROWS: u64 = 2048
+
+priv const DCW_T_CREATE_TABLE: u64 = 1
+priv const DCW_T_DROP_TABLE: u64 = 2
+priv const DCW_T_ALTER_INFO: u64 = 20
+priv const DCW_T_USE_TABLE: u64 = 25
+priv const DCW_T_INSERT_TUPLE: u64 = 26
+priv const DCW_T_DELETE_TUPLE: u64 = 27
+priv const DCW_T_UPDATE_TUPLE: u64 = 28
+priv const DCW_T_CHECKPOINT: u64 = 99
+priv const DCW_T_WAL_FLUSH: u64 = 100
+priv const DCW_T_WAL_VERSION: u64 = 98
+
+priv fn dcw_err(msg: str) -> bd.types.DbError {
+    bd.types.DbError.new(.InvalidInput, "duckdb_v2_wal_write: $msg")
+}
+
+priv fn dcw_conv(msg: str) -> bd.types.DbError {
+    bd.types.DbError.new(.Conversion, "duckdb_v2_wal_write: $msg")
+}
+
+priv fn dcw_unimpl(msg: str) -> bd.types.DbError {
+    bd.types.DbError.new(.NotImplemented, "duckdb_v2_wal_write: $msg")
+}
+
+// ---------------------------------------------------------------------------
+// Public model.
+
+pub struct Dck2WalColumnSpec {
+    pub name: str
+    pub ty: bd.types.LogicalType
+}
+
+pub enum Dck2WalWriteEntry {
+    Begin
+    Commit
+    UseTable(Vec<str>)
+    InsertTuple { types: Vec<bd.types.LogicalType>, rows: Vec<Vec<bd.types.Value>> }
+    DeleteTuple { row_ids: Vec<i64> }
+    UpdateTuple {
+        column_indexes: Vec<u64>
+        value_type: bd.types.LogicalType
+        values: Vec<bd.types.Value>
+        row_ids: Vec<i64>
+    }
+    CreateTable { name: str, columns: Vec<Dck2WalColumnSpec> }
+    DropTable { name: str }
+    RenameTable { name: str, new_name: str }
+    Checkpoint { block_pointer: u64, offset: u64 }
+    WalFlush
+}
+
+pub enum Dck2WalTxOp {
+    Insert(Vec<Vec<bd.types.Value>>)
+    Delete(Vec<i64>)
+    Update { column: u64, row_ids: Vec<i64>, values: Vec<bd.types.Value> }
+}
+
+priv struct DcwTableInfo {
+    catalog: str
+    path: Vec<str>
+    types: Vec<bd.types.LogicalType>
+    next_row_id: u64
+    table_info: Dck2TableInfo
+}
+
+// ---------------------------------------------------------------------------
+// Wire helpers.
+
+priv fn dcw_f(mut b: std.bytes.Bytes, fid: u64) {
+    b.push_u16_le(fid.to_u16())
+}
+
+priv fn dcw_uleb(mut b: std.bytes.Bytes, x: u64) {
+    let v: u64 = x
+    loop {
+        let byte: u64 = v & 127
+        let rest: u64 = v >> 7
+        if rest == 0 {
+            b.push_byte(byte.to_u8())
+            return
+        }
+        b.push_byte((byte | 128).to_u8())
+        v = rest
+    }
+}
+
+priv fn dcw_var(mut b: std.bytes.Bytes, fid: u64, x: u64) {
+    dcw_f(mut b, fid)
+    dcw_uleb(mut b, x)
+}
+
+priv fn dcw_bool(mut b: std.bytes.Bytes, fid: u64, v: bool) {
+    dcw_f(mut b, fid)
+    b.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+priv fn dcw_str(mut b: std.bytes.Bytes, fid: u64, s: str) {
+    dcw_f(mut b, fid)
+    dcw_uleb(mut b, s.len())
+    b.push_str(s)
+}
+
+priv fn dcw_raw_str(mut b: std.bytes.Bytes, s: str) {
+    dcw_uleb(mut b, s.len())
+    b.push_str(s)
+}
+
+priv fn dcw_term(mut b: std.bytes.Bytes) {
+    b.push_u16_le(DCW_TERM.to_u16())
+}
+
+priv fn dcw_blob(mut b: std.bytes.Bytes, fid: u64, data: [u8]) {
+    dcw_f(mut b, fid)
+    dcw_uleb(mut b, data.len())
+    if data.len() > 0 {
+        b.push_bytes(data)
+    }
+}
+
+priv fn dcw_qname(mut b: std.bytes.Bytes, path: Vec<str>) {
+    dcw_f(mut b, 100)
+    dcw_uleb(mut b, path.len())
+    for i in 0..path.len() {
+        dcw_raw_str(mut b, path[i].clone())
+    }
+    dcw_term(mut b)
+}
+
+// ---------------------------------------------------------------------------
+// LogicalType + value encoding.
+
+priv fn dcw_lt_tid(ty: bd.types.LogicalType) -> u64 fails { bd.types.DbError } {
+    match ty {
+        .Boolean => 10,
+        .Integer => 13,
+        .BigInt => 14,
+        .Date => 15,
+        .Timestamp => 19,
+        .Decimal { .. } => 21,
+        .Double => 23,
+        .Varchar => 25,
+        _ => fail dcw_unimpl("column type ${ty.name()} is not supported (supported: BOOLEAN, INTEGER, BIGINT, VARCHAR, DOUBLE, DATE, TIMESTAMP, DECIMAL)"),
+    }
+}
+
+priv fn dcw_lt_obj(mut b: std.bytes.Bytes, ty: bd.types.LogicalType) -> u64 fails { bd.types.DbError } {
+    match ty {
+        .Decimal { width, scale } => {
+            let w: u64 = width.to_u64()
+            let s: u64 = scale.to_u64()
+            if w < 1 || w > 38 {
+                fail dcw_err("DECIMAL width $w is out of range (1..38)")
+            }
+            if s > w {
+                fail dcw_err("DECIMAL scale $s exceeds width $w")
+            }
+            dcw_var(mut b, 100, 21)
+            dcw_f(mut b, 101)
+            b.push_byte(1u8)
+            dcw_var(mut b, 100, 2)
+            dcw_var(mut b, 200, w)
+            dcw_var(mut b, 201, s)
+            dcw_term(mut b)
+            dcw_term(mut b)
+            21
+        }
+        _ => {
+            let tid: u64 = dcw_lt_tid(ty)?
+            dcw_var(mut b, 100, tid)
+            dcw_term(mut b)
+            tid
+        }
+    }
+}
+
+priv fn dcw_push_decimal_null(mut d: std.bytes.Bytes, width: u64) {
+    if width <= 4 {
+        d.push_u16_le(0x8000u16)
+    } else if width <= 9 {
+        d.push_u32_le(0x80000000u32)
+    } else if width <= 18 {
+        d.push_u64_le(0x8000000000000000u64)
+    } else {
+        for _ in 0..15 { d.push_byte(0u8) }
+        d.push_byte(0x80u8)
+    }
+}
+
+priv fn dcw_encode_vector(mut b: std.bytes.Bytes, ty: bd.types.LogicalType, vals: Vec<bd.types.Value>) fails { bd.types.DbError } {
+    let n: u64 = vals.len()
+    let has_null: bool = false
+    for i in 0..n {
+        if vals[i] is .Null { has_null = true }
+    }
+    dcw_bool(mut b, 100, has_null)
+    if has_null {
+        let words: u64 = (n + 63) / 64
+        let mask = std.bytes.Bytes.new()
+        for w in 0..words {
+            let word: u64 = std.u64.MAX
+            for bit in 0..64 {
+                let idx: u64 = w * 64 + bit
+                if idx < n {
+                    if vals[idx] is .Null {
+                        // DuckDB leaves padding bits valid (1); clear only null rows.
+                        word = word ^ (1u64 << bit)
+                    }
+                }
+            }
+            mask.push_u64_le(word)
+        }
+        let mv: [u8] = mask.view_of()
+        dcw_blob(mut b, 101, mv)
+    }
+    match ty {
+        .Boolean => {
+            let db = std.bytes.Bytes.new()
+            for i in 0..n {
+                match vals[i] {
+                    .Null => db.push_byte(0x80u8),
+                    .Bool(x) => db.push_byte(if x { 1u8 } else { 0u8 }),
+                    other => fail dcw_conv("column expects BOOLEAN value, got ${other.type_name()}"),
+                }
+            }
+            let dv: [u8] = db.view_of()
+            dcw_blob(mut b, 102, dv)
+        }
+        .Integer | .Date => {
+            let db = std.bytes.Bytes.new()
+            for i in 0..n {
+                match vals[i] {
+                    .Null => db.push_u32_le(0x80000000u32),
+                    .Int(x) => {
+                        if x < -2147483648 || x > 2147483647 {
+                            fail dcw_conv("value $x does not fit a 32-bit ${ty.name()}")
+                        }
+                        db.push_u32_le((x.to_u64() & 4294967295u64).to_u32())
+                    }
+                    other => fail dcw_conv("column expects ${ty.name()} value, got ${other.type_name()}"),
+                }
+            }
+            let dv: [u8] = db.view_of()
+            dcw_blob(mut b, 102, dv)
+        }
+        .BigInt | .Timestamp => {
+            let db = std.bytes.Bytes.new()
+            for i in 0..n {
+                match vals[i] {
+                    .Null => db.push_u64_le(0x8000000000000000u64),
+                    .Int(x) => db.push_u64_le(x.to_u64()),
+                    other => fail dcw_conv("column expects ${ty.name()} value, got ${other.type_name()}"),
+                }
+            }
+            let dv: [u8] = db.view_of()
+            dcw_blob(mut b, 102, dv)
+        }
+        .Double => {
+            let db = std.bytes.Bytes.new()
+            for i in 0..n {
+                match vals[i] {
+                    .Null => db.push_u64_le(0x7ff8000000000000u64),
+                    .Double(x) => db.push_u64_le(std.f64.to_bits(x)),
+                    other => fail dcw_conv("column expects DOUBLE value, got ${other.type_name()}"),
+                }
+            }
+            let dv: [u8] = db.view_of()
+            dcw_blob(mut b, 102, dv)
+        }
+        .Decimal { width, scale } => {
+            let w: u64 = width.to_u64()
+            let s: u64 = scale.to_u64()
+            if w < 1 || w > 38 || s > w {
+                fail dcw_err("DECIMAL($w,$s) is out of range")
+            }
+            let db = std.bytes.Bytes.new()
+            for i in 0..n {
+                match vals[i] {
+                    .Null => dcw_push_decimal_null(mut db, w),
+                    .Decimal(d) => {
+                        if d.width.to_u64() != w || d.scale.to_u64() != s {
+                            fail dcw_conv("DECIMAL($w,$s) value has mismatched type DECIMAL(${d.width},${d.scale})")
+                        }
+                        if w <= 18 {
+                            let x: i64 = match d.value.to_i64() {
+                                .Some(k) => k,
+                                .None => fail dcw_conv("DECIMAL value does not fit 64 bits"),
+                            }
+                            if w <= 4 {
+                                if x < -32768 || x > 32767 { fail dcw_conv("DECIMAL value $x does not fit DECIMAL($w,$s)") }
+                                db.push_u16_le((x.to_u64() & 65535u64).to_u16())
+                            } else if w <= 9 {
+                                if x < -2147483648 || x > 2147483647 { fail dcw_conv("DECIMAL value $x does not fit DECIMAL($w,$s)") }
+                                db.push_u32_le((x.to_u64() & 4294967295u64).to_u32())
+                            } else {
+                                db.push_u64_le(x.to_u64())
+                            }
+                        } else {
+                            db.push_u64_le(d.value.low_u64())
+                            db.push_u64_le(d.value.high_i64().to_u64())
+                        }
+                    }
+                    other => fail dcw_conv("column expects DECIMAL($w,$s), got ${other.type_name()}"),
+                }
+            }
+            let dv: [u8] = db.view_of()
+            dcw_blob(mut b, 102, dv)
+        }
+        .Varchar => {
+            let lens = std.bytes.Bytes.new()
+            let by = std.bytes.Bytes.new()
+            for i in 0..n {
+                match vals[i] {
+                    .Null => lens.push_u32_le(0u32),
+                    .Text(s) => {
+                        lens.push_u32_le(s.len().to_u32())
+                        by.push_str(s)
+                    }
+                    other => fail dcw_conv("column expects VARCHAR value, got ${other.type_name()}"),
+                }
+            }
+            dcw_var(mut b, 107, by.len())
+            let lv: [u8] = lens.view_of()
+            dcw_blob(mut b, 108, lv)
+            let bv: [u8] = by.view_of()
+            dcw_blob(mut b, 109, bv)
+        }
+        _ => fail dcw_unimpl("WAL vector type ${ty.name()} is not supported"),
+    }
+    dcw_term(mut b)
+}
+
+priv fn dcw_encode_chunk(mut b: std.bytes.Bytes, types: Vec<bd.types.LogicalType>, columns: Vec<Vec<bd.types.Value>>) fails { bd.types.DbError } {
+    if types.len() == 0 || types.len() != columns.len() {
+        fail dcw_err("DataChunk has ${columns.len()} columns for ${types.len()} types")
+    }
+    let rows: u64 = columns[0].len()
+    if rows == 0 {
+        fail dcw_err("DataChunk must contain at least one row")
+    }
+    for c in 0..columns.len() {
+        if columns[c].len() != rows {
+            fail dcw_err("DataChunk column $c has ${columns[c].len()} rows, expected $rows")
+        }
+    }
+    dcw_var(mut b, 100, rows)
+    dcw_f(mut b, 101)
+    dcw_uleb(mut b, types.len())
+    for i in 0..types.len() {
+        let _ = dcw_lt_obj(mut b, types[i].clone())?
+    }
+    dcw_f(mut b, 102)
+    dcw_uleb(mut b, columns.len())
+    for i in 0..columns.len() {
+        dcw_encode_vector(mut b, types[i].clone(), columns[i].clone())?
+    }
+    dcw_term(mut b)
+}
+
+// ---------------------------------------------------------------------------
+// Entry payloads.
+
+priv fn dcw_encode_entry(entry: Dck2WalWriteEntry, catalog: str) -> Vec<u8> fails { bd.types.DbError } {
+    let b = std.bytes.Bytes.new()
+    match entry {
+        .Begin => return Vec.new(),
+        .Commit | .WalFlush => {
+            dcw_var(mut b, 100, DCW_T_WAL_FLUSH)
+            dcw_term(mut b)
+        }
+        .UseTable(path) => {
+            dcw_var(mut b, 100, DCW_T_USE_TABLE)
+            dcw_f(mut b, 103)
+            dcw_qname(mut b, path)
+            dcw_term(mut b)
+        }
+        .InsertTuple { types, rows } => {
+            dcw_var(mut b, 100, DCW_T_INSERT_TUPLE)
+            dcw_f(mut b, 101)
+            let ncols: u64 = types.len()
+            if rows.len() == 0 {
+                fail dcw_err("INSERT_TUPLE requires at least one row")
+            }
+            if ncols == 0 {
+                fail dcw_err("INSERT_TUPLE requires at least one column")
+            }
+            if rows.len() > DCW_MAX_CHUNK_ROWS {
+                fail dcw_err("INSERT_TUPLE row count ${rows.len()} exceeds DuckDB vector size $DCW_MAX_CHUNK_ROWS")
+            }
+            for r in 0..rows.len() {
+                if rows[r].len() != ncols {
+                    fail dcw_err("INSERT row $r has ${rows[r].len()} values, expected $ncols")
+                }
+            }
+            let columns: Vec<Vec<bd.types.Value>> = Vec.with_capacity(ncols)
+            for c in 0..ncols {
+                let col: Vec<bd.types.Value> = Vec.with_capacity(rows.len())
+                for r in 0..rows.len() {
+                    col.push(rows[r][c].clone())
+                }
+                columns.push(col)
+            }
+            dcw_encode_chunk(mut b, types, columns)?
+            dcw_term(mut b)
+        }
+        .DeleteTuple { row_ids } => {
+            if row_ids.len() == 0 {
+                fail dcw_err("DELETE_TUPLE requires at least one row id")
+            }
+            if row_ids.len() > DCW_MAX_CHUNK_ROWS {
+                fail dcw_err("DELETE_TUPLE row id count ${row_ids.len()} exceeds DuckDB vector size $DCW_MAX_CHUNK_ROWS")
+            }
+            for i in 0..row_ids.len() {
+                if row_ids[i] < 0 {
+                    fail dcw_err("DELETE row id ${row_ids[i]} is negative")
+                }
+            }
+            dcw_var(mut b, 100, DCW_T_DELETE_TUPLE)
+            dcw_f(mut b, 101)
+            let types: Vec<bd.types.LogicalType> = [bd.types.LogicalType.BigInt]
+            let vals: Vec<bd.types.Value> = Vec.with_capacity(row_ids.len())
+            for i in 0..row_ids.len() {
+                vals.push(bd.types.Value.Int(row_ids[i]))
+            }
+            let cols: Vec<Vec<bd.types.Value>> = [vals]
+            dcw_encode_chunk(mut b, types, cols)?
+            dcw_term(mut b)
+        }
+        .UpdateTuple { column_indexes, value_type, values, row_ids } => {
+            if column_indexes.len() == 0 {
+                fail dcw_err("UPDATE_TUPLE requires a column path")
+            }
+            if values.len() == 0 || values.len() != row_ids.len() {
+                fail dcw_err("UPDATE has ${values.len()} values for ${row_ids.len()} row ids")
+            }
+            if values.len() > DCW_MAX_CHUNK_ROWS {
+                fail dcw_err("UPDATE_TUPLE row count ${values.len()} exceeds DuckDB vector size $DCW_MAX_CHUNK_ROWS")
+            }
+            for i in 0..row_ids.len() {
+                if row_ids[i] < 0 {
+                    fail dcw_err("UPDATE row id ${row_ids[i]} is negative")
+                }
+            }
+            dcw_var(mut b, 100, DCW_T_UPDATE_TUPLE)
+            dcw_f(mut b, 101)
+            dcw_uleb(mut b, column_indexes.len())
+            for i in 0..column_indexes.len() {
+                dcw_uleb(mut b, column_indexes[i])
+            }
+            dcw_f(mut b, 102)
+            let types: Vec<bd.types.LogicalType> = [value_type.clone(), bd.types.LogicalType.BigInt]
+            let ids: Vec<bd.types.Value> = Vec.with_capacity(row_ids.len())
+            for i in 0..row_ids.len() {
+                ids.push(bd.types.Value.Int(row_ids[i]))
+            }
+            let cols: Vec<Vec<bd.types.Value>> = [values.clone(), ids]
+            dcw_encode_chunk(mut b, types, cols)?
+            dcw_term(mut b)
+        }
+        .CreateTable { name, columns } => {
+            if name.len() == 0 {
+                fail dcw_err("CREATE_TABLE name cannot be empty")
+            }
+            if columns.len() == 0 {
+                fail dcw_err("CREATE_TABLE '${name}' has no columns")
+            }
+            dcw_var(mut b, 100, DCW_T_CREATE_TABLE)
+            dcw_f(mut b, 101)
+            b.push_byte(1u8)
+            // CreateInfo (v2.0.1 serializer order): type=TABLE_ENTRY.
+            dcw_var(mut b, 100, 1)
+            dcw_var(mut b, 105, 0)
+            // Dependency on schema main (matches checkpointed catalog entries).
+            dcw_f(mut b, 109)
+            dcw_f(mut b, 100)
+            dcw_uleb(mut b, 1)
+            dcw_f(mut b, 100)
+            dcw_var(mut b, 100, 2)
+            dcw_str(mut b, 102, "main")
+            dcw_term(mut b)
+            dcw_str(mut b, 101, catalog)
+            dcw_term(mut b)
+            dcw_term(mut b)
+            dcw_f(mut b, 111)
+            let qpath: Vec<str> = [catalog.clone(), "main".clone(), name.clone()]
+            dcw_qname(mut b, qpath)
+            dcw_str(mut b, 200, name)
+            dcw_f(mut b, 201)
+            dcw_f(mut b, 100)
+            dcw_uleb(mut b, columns.len())
+            for i in 0..columns.len() {
+                dcw_str(mut b, 100, columns[i].name.clone())
+                dcw_f(mut b, 101)
+                let _ = dcw_lt_obj(mut b, columns[i].ty.clone())?
+                dcw_var(mut b, 103, 0)
+                dcw_var(mut b, 104, 0)
+                dcw_term(mut b)
+            }
+            dcw_term(mut b)
+            dcw_term(mut b)
+            dcw_term(mut b)
+        }
+        .DropTable { name } => {
+            if name.len() == 0 {
+                fail dcw_err("DROP_TABLE name cannot be empty")
+            }
+            dcw_var(mut b, 100, DCW_T_DROP_TABLE)
+            dcw_f(mut b, 103)
+            let qpath: Vec<str> = ["main".clone(), name.clone()]
+            dcw_qname(mut b, qpath)
+            dcw_term(mut b)
+        }
+        .RenameTable { name, new_name } => {
+            if name.len() == 0 || new_name.len() == 0 {
+                fail dcw_err("RENAME requires non-empty table names")
+            }
+            dcw_var(mut b, 100, DCW_T_ALTER_INFO)
+            dcw_f(mut b, 101)
+            b.push_byte(1u8)
+            dcw_var(mut b, 100, 0) // ParseInfoType::ALTER_INFO
+            dcw_var(mut b, 200, 1) // AlterType::ALTER_TABLE
+            dcw_str(mut b, 201, catalog)
+            dcw_str(mut b, 202, "main")
+            dcw_str(mut b, 203, name)
+            dcw_var(mut b, 204, 0) // OnEntryNotFound::THROW_EXCEPTION
+            dcw_f(mut b, 206)
+            let qpath: Vec<str> = [catalog.clone(), "main".clone(), name.clone()]
+            dcw_qname(mut b, qpath)
+            dcw_var(mut b, 300, 2) // AlterTableType::RENAME_TABLE
+            dcw_str(mut b, 400, new_name)
+            dcw_term(mut b)
+            dcw_term(mut b)
+        }
+        .Checkpoint { block_pointer, offset } => {
+            dcw_var(mut b, 100, DCW_T_CHECKPOINT)
+            dcw_f(mut b, 101)
+            dcw_f(mut b, 100)
+            dcw_uleb(mut b, block_pointer)
+            dcw_f(mut b, 101)
+            dcw_uleb(mut b, offset)
+            dcw_term(mut b)
+            dcw_term(mut b)
+        }
+    }
+    b.into_vec()
+}
+
+priv fn dcw_frame(payload: Vec<u8>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let pv: [u8] = payload.view_of()
+    let ck: u64 = dck2_checksum(pv)
+    out.push_u64_le(payload.len())
+    out.push_u64_le(ck)
+    out.push_bytes(pv)
+    out.into_vec()
+}
+
+priv fn dcw_catalog_name(db_bytes: [u8], f: Dck2File) -> str fails { bd.types.DbError } {
+    if f.db.block_count == 0 || f.db.meta_block == std.u64.MAX {
+        return "blood".clone()
+    }
+    let cat: Dck2Catalog = dck2_parse_catalog(db_bytes, f)?
+    for i in 0..cat.entries.len() {
+        let e: Dck2Entry = cat.entries[i].clone()
+        if e.catalog_type == 1 {
+            let qpath: Vec<str> = e.qname.path.clone()
+            if qpath.len() >= 3 {
+                return qpath[0].clone()
+            }
+        }
+    }
+    for i in 0..cat.entries.len() {
+        let qpath: Vec<str> = cat.entries[i].qname.path.clone()
+        if qpath.len() >= 1 && qpath[0].len() > 0 {
+            return qpath[0].clone()
+        }
+    }
+    "blood".clone()
+}
+
+priv fn dcw_table_path(qpath: Vec<str>, name: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if qpath.len() >= 3 {
+        for i in 1..qpath.len() { out.push(qpath[i].clone()) }
+        return out
+    }
+    if qpath.len() == 2 {
+        out.push(qpath[0].clone())
+        out.push(qpath[1].clone())
+        return out
+    }
+    out.push("main".clone())
+    out.push(name.clone())
+    out
+}
+
+priv fn dcw_find_table(db_bytes: [u8], f: Dck2File, table: str) -> DcwTableInfo fails { bd.types.DbError } {
+    if f.db.block_count == 0 || f.db.meta_block == std.u64.MAX {
+        fail bd.types.DbError.new(.Catalog, "duckdb_v2_wal_write: Table with name $table does not exist")
+    }
+    let cat: Dck2Catalog = dck2_parse_catalog(db_bytes, f)?
+    for i in 0..cat.entries.len() {
+        let e: Dck2Entry = cat.entries[i].clone()
+        if e.catalog_type == 1 {
+            let qpath: Vec<str> = e.qname.path.clone()
+            match e.info {
+                .Table(ti) => {
+                    if ti.name == table {
+                        let types: Vec<bd.types.LogicalType> = Vec.with_capacity(ti.columns.len())
+                        for c in 0..ti.columns.len() {
+                            types.push(ti.columns[c].ty.clone())
+                        }
+                        let catalog: str = if qpath.len() >= 1 { qpath[0].clone() } else { "blood".clone() }
+                        let path: Vec<str> = dcw_table_path(qpath, table.clone())
+                        return DcwTableInfo { catalog: catalog, path: path, types: types, next_row_id: ti.next_row_id, table_info: ti }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    fail bd.types.DbError.new(.Catalog, "duckdb_v2_wal_write: Table with name $table does not exist")
+}
+
+// ---------------------------------------------------------------------------
+// Chunk splitting helpers: DuckDB DataChunks are bounded by vector size 2048.
+
+priv fn dcw_push_insert_chunks(mut entries: Vec<Dck2WalWriteEntry>, types: Vec<bd.types.LogicalType>, rows: Vec<Vec<bd.types.Value>>) {
+    let n: u64 = rows.len()
+    let start: u64 = 0
+    while start < n {
+        let rem: u64 = n - start
+        let take: u64 = if rem > DCW_MAX_CHUNK_ROWS { DCW_MAX_CHUNK_ROWS } else { rem }
+        let chunk: Vec<Vec<bd.types.Value>> = Vec.with_capacity(take)
+        for k in 0..take {
+            chunk.push(rows[start + k].clone())
+        }
+        entries.push(Dck2WalWriteEntry.InsertTuple { types: types.clone(), rows: chunk })
+        start += take
+    }
+}
+
+priv fn dcw_push_delete_chunks(mut entries: Vec<Dck2WalWriteEntry>, row_ids: Vec<i64>) {
+    let n: u64 = row_ids.len()
+    let start: u64 = 0
+    while start < n {
+        let rem: u64 = n - start
+        let take: u64 = if rem > DCW_MAX_CHUNK_ROWS { DCW_MAX_CHUNK_ROWS } else { rem }
+        let chunk: Vec<i64> = Vec.with_capacity(take)
+        for k in 0..take {
+            chunk.push(row_ids[start + k])
+        }
+        entries.push(Dck2WalWriteEntry.DeleteTuple { row_ids: chunk })
+        start += take
+    }
+}
+
+priv fn dcw_push_update_chunks(mut entries: Vec<Dck2WalWriteEntry>, path: Vec<u64>, value_type: bd.types.LogicalType, values: Vec<bd.types.Value>, row_ids: Vec<i64>) {
+    let n: u64 = values.len()
+    let start: u64 = 0
+    while start < n {
+        let rem: u64 = n - start
+        let take: u64 = if rem > DCW_MAX_CHUNK_ROWS { DCW_MAX_CHUNK_ROWS } else { rem }
+        let cv: Vec<bd.types.Value> = Vec.with_capacity(take)
+        let ci: Vec<i64> = Vec.with_capacity(take)
+        for k in 0..take {
+            cv.push(values[start + k].clone())
+            ci.push(row_ids[start + k])
+        }
+        entries.push(Dck2WalWriteEntry.UpdateTuple {
+            column_indexes: path.clone()
+            value_type: value_type.clone()
+            values: cv
+            row_ids: ci
+        })
+        start += take
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public API.
+
+/// Encode a single framed WAL entry (16-byte header + payload) against a target
+/// DB image (used for raw entries). Returns empty bytes for `.Begin`.
+pub fn duckdb_v2_wal_encode_entry(db_bytes: [u8], entry: Dck2WalWriteEntry) -> Vec<u8> fails { bd.types.DbError } {
+    let f = dck2_open(db_bytes)?
+    if entry is .Begin {
+        return Vec.new()
+    }
+    let catalog: str = dcw_catalog_name(db_bytes, f)?
+    let payload: Vec<u8> = dcw_encode_entry(entry, catalog)?
+    dcw_frame(payload)
+}
+
+/// Build a complete WAL image for `db_bytes`: header (db_id from the DB main
+/// header + the caller's checkpoint iteration) then framed entries. `.Begin` is
+/// a no-op; `.Commit`/`.WalFlush` write the WAL_FLUSH transaction boundary.
+pub fn duckdb_v2_wal_build(db_bytes: [u8], entries: Vec<Dck2WalWriteEntry>, iteration: u64) -> Vec<u8> fails { bd.types.DbError } {
+    let f = dck2_open(db_bytes)?
+    let catalog: str = dcw_catalog_name(db_bytes, f)?
+    let out = std.bytes.Bytes.new()
+    dcw_var(mut out, 100, DCW_T_WAL_VERSION)
+    dcw_var(mut out, 101, 2)
+    dcw_f(mut out, 102)
+    dcw_uleb(mut out, 16)
+    for i in 0..16 {
+        dcw_uleb(mut out, db_bytes[124 + i].to_u64())
+    }
+    dcw_var(mut out, 103, iteration)
+    dcw_term(mut out)
+    for i in 0..entries.len() {
+        let e: Dck2WalWriteEntry = entries[i].clone()
+        if e is .Begin { continue }
+        let payload: Vec<u8> = dcw_encode_entry(e, catalog.clone())?
+        let pv: [u8] = payload.view_of()
+        let ck: u64 = dck2_checksum(pv)
+        out.push_u64_le(payload.len())
+        out.push_u64_le(ck)
+        out.push_bytes(pv)
+    }
+    out.into_vec()
+}
+
+/// Build a WAL containing one committed transaction over `table` in an existing
+/// v2 DB: USE_TABLE, inserts/deletes/updates in op order, then WAL_FLUSH.
+/// Iteration and catalog/schema/column types are read from `db_bytes`.
+/// Entries are split into <=2048-row chunks (DuckDB vector size); updates that
+/// flip an existing base-row NULL cell to non-NULL also emit the [col, 0]
+/// validity-child BOOLEAN false update that DuckDB 2.0.1 writes.
+pub fn duckdb_v2_wal_commit(db_bytes: [u8], table: str, ops: Vec<Dck2WalTxOp>) -> Vec<u8> fails { bd.types.DbError } {
+    let f = dck2_open(db_bytes)?
+    let ti: DcwTableInfo = dcw_find_table(db_bytes, f.clone(), table.clone())?
+    let entries: Vec<Dck2WalWriteEntry> = Vec.new()
+    entries.push(Dck2WalWriteEntry.Begin)
+    entries.push(Dck2WalWriteEntry.UseTable(ti.path.clone()))
+    // Rows appended in this transaction are buffered: DuckDB replay cannot update
+    // or delete uncommitted row ids, and its own WAL logs the final insert values.
+    let base_next: u64 = ti.next_row_id
+    let new_rows: Vec<Vec<bd.types.Value>> = Vec.new()
+    let new_deleted: Vec<bool> = Vec.new()
+    let base_rows: Vec<Option<Vec<bd.types.Value>>> = Vec.new()
+    let base_loaded: bool = false
+    for i in 0..ops.len() {
+        match ops[i].clone() {
+            .Insert(rows) => {
+                if rows.len() == 0 {
+                    fail dcw_err("INSERT into '$table' has no rows")
+                }
+                for r in 0..rows.len() {
+                    if rows[r].len() != ti.types.len() {
+                        fail dcw_err("INSERT row $r has ${rows[r].len()} values, table '$table' has ${ti.types.len()} columns")
+                    }
+                    new_rows.push(rows[r].clone())
+                    new_deleted.push(false)
+                }
+            }
+            .Delete(row_ids) => {
+                if row_ids.len() == 0 {
+                    fail dcw_err("DELETE from '$table' has no row ids")
+                }
+                let base_ids: Vec<i64> = Vec.new()
+                for r in 0..row_ids.len() {
+                    let id: i64 = row_ids[r]
+                    if id < 0 {
+                        fail dcw_err("DELETE row id $id is negative")
+                    }
+                    if id.to_u64() < base_next {
+                        base_ids.push(id)
+                    } else {
+                        let nidx: u64 = id.to_u64() - base_next
+                        if nidx >= new_rows.len() {
+                            fail dcw_err("DELETE row id $id out of bounds")
+                        }
+                        new_deleted[nidx] = true
+                    }
+                }
+                if base_ids.len() > 0 {
+                    dcw_push_delete_chunks(mut entries, base_ids)
+                }
+            }
+            .Update { column, row_ids, values } => {
+                if column >= ti.types.len() {
+                    fail dcw_err("UPDATE column $column out of bounds for '$table' (${ti.types.len()} columns)")
+                }
+                if values.len() != row_ids.len() || values.len() == 0 {
+                    fail dcw_err("UPDATE has ${values.len()} values for ${row_ids.len()} row ids")
+                }
+                let non_ids: Vec<i64> = Vec.new()
+                let non_vals: Vec<bd.types.Value> = Vec.new()
+                let valid_ids: Vec<i64> = Vec.new()
+                let null_ids: Vec<i64> = Vec.new()
+                let null_vals: Vec<bd.types.Value> = Vec.new()
+                for r in 0..values.len() {
+                    let id: i64 = row_ids[r]
+                    if id < 0 {
+                        fail dcw_err("UPDATE row id $id is negative")
+                    }
+                    if id.to_u64() < base_next {
+                        if !base_loaded {
+                            base_rows = dck_load_base_rows(db_bytes, f.clone(), ti.table_info.clone())?
+                            base_loaded = true
+                        }
+                        let idx: u64 = id.to_u64()
+                        let cur_row: Option<Vec<bd.types.Value>> = base_rows[idx].clone()
+                        let was_null: bool = match cur_row.clone() {
+                            .Some(row) => row[column].is_null(),
+                            .None => true,
+                        }
+                        if values[r] is .Null {
+                            null_ids.push(id)
+                            null_vals.push(bd.types.Value.Null)
+                        } else {
+                            non_ids.push(id)
+                            non_vals.push(values[r].clone())
+                            if was_null {
+                                valid_ids.push(id)
+                            }
+                        }
+                        // Keep in-transaction cell state for later ops on the same cell.
+                        let new_row: Vec<bd.types.Value> = match cur_row {
+                            .Some(row) => row,
+                            .None => {
+                                let nr: Vec<bd.types.Value> = Vec.with_capacity(ti.types.len())
+                                for _ in 0..ti.types.len() { nr.push(bd.types.Value.Null) }
+                                nr
+                            }
+                        }
+                        let mut_row: Vec<bd.types.Value> = new_row
+                        mut_row[column] = values[r].clone()
+                        base_rows[idx] = .Some(mut_row)
+                    } else {
+                        let nidx: u64 = id.to_u64() - base_next
+                        if nidx >= new_rows.len() {
+                            fail dcw_err("UPDATE row id $id out of bounds")
+                        }
+                        if !new_deleted[nidx] {
+                            let mut_row: Vec<bd.types.Value> = new_rows[nidx].clone()
+                            mut_row[column] = values[r].clone()
+                            new_rows[nidx] = mut_row
+                        }
+                    }
+                }
+                if non_vals.len() > 0 {
+                    let path: Vec<u64> = [column]
+                    dcw_push_update_chunks(mut entries, path, ti.types[column].clone(), non_vals, non_ids)
+                }
+                if valid_ids.len() > 0 {
+                    // Existing base-row NULL -> non-NULL also flips the validity child
+                    // (path [col, 0], BOOLEAN false) like DuckDB 2.0.1.
+                    let path: Vec<u64> = [column, 0]
+                    let vals: Vec<bd.types.Value> = Vec.with_capacity(valid_ids.len())
+                    for _ in 0..valid_ids.len() { vals.push(bd.types.Value.Bool(false)) }
+                    dcw_push_update_chunks(mut entries, path, bd.types.LogicalType.Boolean, vals, valid_ids)
+                }
+                if null_vals.len() > 0 {
+                    // Assigning NULL is a validity-child update (path [col, 0]) carrying
+                    // BOOLEAN NULL values (probed from 2.0.1 WAL bytes).
+                    let path: Vec<u64> = [column, 0]
+                    dcw_push_update_chunks(mut entries, path, bd.types.LogicalType.Boolean, null_vals, null_ids)
+                }
+            }
+        }
+    }
+    let surviving: Vec<Vec<bd.types.Value>> = Vec.new()
+    for i in 0..new_rows.len() {
+        if !new_deleted[i] {
+            surviving.push(new_rows[i].clone())
+        }
+    }
+    if surviving.len() > 0 {
+        dcw_push_insert_chunks(mut entries, ti.types.clone(), surviving)
+    }
+    entries.push(Dck2WalWriteEntry.Commit)
+    duckdb_v2_wal_build(db_bytes, entries, f.db.iteration)?
+}
+
+/// Build a CHECKPOINT marker entry pointing at the DB's active metadata root
+/// (8 = metadata slot start offset, matching 2.0.1 oracle WALs).
+pub fn duckdb_v2_wal_checkpoint_entry(db_bytes: [u8]) -> Dck2WalWriteEntry fails { bd.types.DbError } {
+    let f = dck2_open(db_bytes)?
+    Dck2WalWriteEntry.Checkpoint { block_pointer: f.db.meta_block, offset: DCW_BLOCK_HEADER }
+}
+
+/// Write raw WAL bytes to `path`.
+pub fn duckdb_v2_wal_write(path: str, data: Vec<u8>) needs { std.sys.Fs } fails { bd.types.DbError } {
+    let r: Result<(), std.sys.IoError> = try std.sys.Fs.write(path, data)
+    match r {
+        .Ok(_) => {}
+        .Err(_) => fail bd.types.DbError.new(.Io, "duckdb_v2_wal_write: cannot write '$path'"),
+    }
+}
+
+/// Read the v2 DB at `db_path`, build a commit transaction for `table` and write
+/// `${db_path}.wal`.
+pub fn duckdb_v2_wal_write_commit(db_path: str, table: str, ops: Vec<Dck2WalTxOp>) needs { std.sys.Fs } fails { bd.types.DbError } {
+    let raw: Vec<u8> = try {
+        std.sys.Fs.read(db_path)?
+    } catch { std.sys.IoError { .. } => fail bd.types.DbError.new(.Io, "duckdb_v2_wal_write: cannot read '$db_path'") }
+    let wal: Vec<u8> = duckdb_v2_wal_commit(raw.view_of(), table, ops)?
+    duckdb_v2_wal_write("${db_path}.wal", wal)?
+}
