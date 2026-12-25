@@ -1,0 +1,890 @@
+/// DuckDB v2 (.duckdb storage version 69 / main header 999) writer (P5 W1).
+/// Single-table databases: catalog (schema main + one table), minimal statistics
+/// (has_null/has_no_null only), one row group, Uncompressed fixed/BOOLEAN/DATE/
+/// TIMESTAMP/DECIMAL segments, Uncompressed VARCHAR dictionary segments, and
+/// Uncompressed validity bitsets. Verified readable by DuckDB 2.0.1 and the
+/// committed buckdb v2 reader (duckdb_list_tables/duckdb_table_schema/read_duckdb).
+/// shortcut: one table, one row group, Uncompressed only, no views/sequences/
+/// deletes/indexes/encryption; upgrade when DML or codec selection is needed.
+namespace bd.storage
+
+priv const DCK2W_BLOCK_START: u64 = 12288
+priv const DCK2W_BLOCK_HEADER: u64 = 8
+priv const DCK2W_FILE_HEADER_SIZE: u64 = 4096
+priv const DCK2W_BLOCK_MASK: u64 = 72057594037927935
+priv const DCK2W_U64_MAX: u64 = 18446744073709551615
+priv const DCK2W_TERMINATOR: u64 = 65535
+priv const DCK2W_MAX_RG_ROWS: u64 = 122880
+priv const DCK2W_MAIN_VERSION: u64 = 999
+priv const DCK2W_STORAGE_VERSION: u64 = 69
+priv const DCK2W_VECTOR_SIZE: u64 = 2048
+
+priv const DCK2W_BOOL: u64 = 1
+priv const DCK2W_INT: u64 = 2
+priv const DCK2W_BIGINT: u64 = 3
+priv const DCK2W_VARCHAR: u64 = 4
+priv const DCK2W_DOUBLE: u64 = 5
+priv const DCK2W_DATE: u64 = 6
+priv const DCK2W_TIMESTAMP: u64 = 7
+priv const DCK2W_DECIMAL: u64 = 8
+
+priv fn dck2w_err(msg: str) -> bd.types.DbError {
+    bd.types.DbError.new(.InvalidInput, "duckdb_v2_write: $msg")
+}
+
+priv fn dck2w_conv(msg: str) -> bd.types.DbError {
+    bd.types.DbError.new(.Conversion, "duckdb_v2_write: $msg")
+}
+
+priv fn dck2w_unimpl(msg: str) -> bd.types.DbError {
+    bd.types.DbError.new(.NotImplemented, "duckdb_v2_write: $msg")
+}
+
+// ---------------------------------------------------------------------------
+// Atomic column segment metadata. Stats are minimal: has_null/has_no_null plus
+// an empty numeric/string type_stats (no min/max pruning).
+
+@derive(Copy)
+priv struct Dck2wDp {
+    tuple_count: u64
+    block_id: i64
+    has_null: bool
+    has_no_null: bool
+    byte_size: u64
+}
+
+priv struct Dck2wCol {
+    name: str
+    kind: u64
+    width: u64
+    scale: u64
+    main: Vec<Dck2wDp>
+    validity: Dck2wDp
+}
+
+priv fn dck2w_zero_dp() -> Dck2wDp {
+    Dck2wDp {
+        tuple_count: 0
+        block_id: -1
+        has_null: false
+        has_no_null: false
+        byte_size: 0
+    }
+}
+
+priv fn dck2w_col_kind(ty: bd.types.LogicalType) -> (u64, u64, u64) fails { bd.types.DbError } {
+    match ty {
+        .Boolean => (DCK2W_BOOL, 0, 0),
+        .Integer => (DCK2W_INT, 0, 0),
+        .BigInt => (DCK2W_BIGINT, 0, 0),
+        .Varchar => (DCK2W_VARCHAR, 0, 0),
+        .Double => (DCK2W_DOUBLE, 0, 0),
+        .Date => (DCK2W_DATE, 0, 0),
+        .Timestamp => (DCK2W_TIMESTAMP, 0, 0),
+        .Decimal { width, scale } => {
+            let w: u64 = width.to_u64()
+            let s: u64 = scale.to_u64()
+            if w < 1 || w > 38 {
+                fail dck2w_err("DECIMAL width $w is out of range (1..38)")
+            }
+            if s > w {
+                fail dck2w_err("DECIMAL scale $s exceeds width $w")
+            }
+            (DCK2W_DECIMAL, w, s)
+        }
+        _ => fail dck2w_unimpl("column type ${ty.name()} is not supported (supported: BOOLEAN, INTEGER, BIGINT, VARCHAR, DOUBLE, DATE, TIMESTAMP, DECIMAL)")
+    }
+}
+
+priv fn dck2w_type_tid(kind: u64) -> u64 {
+    match kind {
+        DCK2W_BOOL => 10
+        DCK2W_INT => 13
+        DCK2W_BIGINT => 14
+        DCK2W_VARCHAR => 25
+        DCK2W_DOUBLE => 23
+        DCK2W_DATE => 15
+        DCK2W_TIMESTAMP => 19
+        DCK2W_DECIMAL => 21
+        _ => 0
+    }
+}
+
+priv fn dck2w_fixed_width(kind: u64, width: u64) -> u64 {
+    if kind == DCK2W_BOOL { return 1 }
+    if kind == DCK2W_INT || kind == DCK2W_DATE { return 4 }
+    if kind == DCK2W_BIGINT || kind == DCK2W_TIMESTAMP || kind == DCK2W_DOUBLE { return 8 }
+    if kind == DCK2W_DECIMAL {
+        if width <= 4 { return 2 }
+        if width <= 9 { return 4 }
+        if width <= 18 { return 8 }
+        return 16
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Wire buffer helpers.
+
+priv fn dck2w_uleb(mut b: std.bytes.Bytes, v_in: u64) {
+    let v: u64 = v_in
+    loop {
+        let byte: u64 = v & 127
+        let rest: u64 = v >> 7
+        if rest == 0 {
+            b.push_byte(byte.to_u8())
+            return
+        }
+        b.push_byte((byte | 128).to_u8())
+        v = rest
+    }
+}
+
+/// Signed LEB128 (two's complement sign extension), matching DuckDB's BinarySerializer.
+@overflow(wrap)
+priv fn dck2w_sleb(mut b: std.bytes.Bytes, v: i64) {
+    let u: u64 = v.to_u64()
+    let neg: bool = v < 0
+    loop {
+        let byte: u64 = u & 127
+        let rest: u64 = u >> 7
+        let next: u64 = if neg { rest | (std.u64.MAX << 57) } else { rest }
+        let sign_set: bool = (byte & 64) != 0
+        let last: bool = if neg {
+            next == std.u64.MAX && sign_set
+        } else {
+            next == 0 && !sign_set
+        }
+        if last {
+            b.push_byte(byte.to_u8())
+            return
+        }
+        b.push_byte((byte | 128).to_u8())
+        u = next
+    }
+}
+
+priv fn dck2w_f(mut b: std.bytes.Bytes, fid: u64) {
+    b.push_u16_le(fid.to_u16())
+}
+
+priv fn dck2w_var(mut b: std.bytes.Bytes, fid: u64, v: u64) {
+    dck2w_f(mut b, fid)
+    dck2w_uleb(mut b, v)
+}
+
+priv fn dck2w_svar(mut b: std.bytes.Bytes, fid: u64, v: i64) {
+    dck2w_f(mut b, fid)
+    dck2w_sleb(mut b, v)
+}
+
+priv fn dck2w_bool(mut b: std.bytes.Bytes, fid: u64, v: bool) {
+    dck2w_f(mut b, fid)
+    b.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+priv fn dck2w_str(mut b: std.bytes.Bytes, fid: u64, s: str) {
+    dck2w_f(mut b, fid)
+    dck2w_uleb(mut b, s.len())
+    b.push_str(s)
+}
+
+priv fn dck2w_raw_str(mut b: std.bytes.Bytes, s: str) {
+    dck2w_uleb(mut b, s.len())
+    b.push_str(s)
+}
+
+priv fn dck2w_term(mut b: std.bytes.Bytes) {
+    b.push_u16_le(DCK2W_TERMINATOR.to_u16())
+}
+
+priv fn dck2w_push_u16(mut b: std.bytes.Bytes, x: i64) {
+    b.push_u16_le((x.to_u64() & 65535).to_u16())
+}
+
+priv fn dck2w_push_u32(mut b: std.bytes.Bytes, x: i64) {
+    b.push_u32_le((x.to_u64() & 4294967295).to_u32())
+}
+
+priv fn dck2w_push_zero(mut b: std.bytes.Bytes, n: u64) {
+    for _ in 0..n { b.push_byte(0u8) }
+}
+
+// ---------------------------------------------------------------------------
+// Segment payloads.
+
+priv fn dck2w_float_bits(x: f64) -> u64 {
+    std.f64.to_bits(x)
+}
+
+priv fn dck2w_encode_fixed(table: bd.types.Table, ci: u64, col: Dck2wCol, start: u64, end: u64) -> (Vec<u8>, bool, bool) fails { bd.types.DbError } {
+    let kind: u64 = col.kind
+    let width: u64 = col.width
+    let scale: u64 = col.scale
+    let fw: u64 = dck2w_fixed_width(kind, width)
+    let pb = std.bytes.Bytes.new()
+    let has_null: bool = false
+    let has_no_null: bool = false
+    for r in start..end {
+        let v: bd.types.Value = table.value(r, ci)
+        if v is .Null {
+            has_null = true
+            dck2w_push_zero(mut pb, fw)
+            continue
+        }
+        if kind == DCK2W_BOOL {
+            match v {
+                .Bool(x) => {
+                    has_no_null = true
+                    pb.push_byte(if x { 1u8 } else { 0u8 })
+                }
+                _ => fail dck2w_conv("column '${col.name}' expects BOOLEAN value, got ${v.type_name()}")
+            }
+        } else if kind == DCK2W_INT || kind == DCK2W_DATE {
+            match v {
+                .Int(x) => {
+                    if x < -2147483648 || x > 2147483647 {
+                        let tname: str = if kind == DCK2W_DATE { "DATE".clone() } else { "INTEGER".clone() }
+                        fail dck2w_conv("column '${col.name}' value $x does not fit a 32-bit $tname")
+                    }
+                    has_no_null = true
+                    dck2w_push_u32(mut pb, x)
+                }
+                _ => fail dck2w_conv("column '${col.name}' expects INTEGER value, got ${v.type_name()}")
+            }
+        } else if kind == DCK2W_BIGINT || kind == DCK2W_TIMESTAMP {
+            match v {
+                .Int(x) => {
+                    has_no_null = true
+                    pb.push_u64_le(x.to_u64())
+                }
+                _ => fail dck2w_conv("column '${col.name}' expects BIGINT value, got ${v.type_name()}")
+            }
+        } else if kind == DCK2W_DOUBLE {
+            match v {
+                .Double(x) => {
+                    has_no_null = true
+                    pb.push_u64_le(dck2w_float_bits(x))
+                }
+                _ => fail dck2w_conv("column '${col.name}' expects DOUBLE value, got ${v.type_name()}")
+            }
+        } else if kind == DCK2W_DECIMAL {
+            match v {
+                .Decimal(d) => {
+                    if d.width.to_u64() != width || d.scale.to_u64() != scale {
+                        fail dck2w_conv("column '${col.name}' DECIMAL($width,$scale) value has mismatched type DECIMAL(${d.width},${d.scale})")
+                    }
+                    has_no_null = true
+                    if width <= 18 {
+                        let x: i64 = match d.value.to_i64() {
+                            .Some(k) => k
+                            .None => fail dck2w_conv("column '${col.name}' DECIMAL value does not fit 64 bits")
+                        }
+                        if width <= 4 {
+                            if x < -32768 || x > 32767 {
+                                fail dck2w_conv("column '${col.name}' value $x does not fit DECIMAL($width,$scale)")
+                            }
+                            dck2w_push_u16(mut pb, x)
+                        } else if width <= 9 {
+                            if x < -2147483648 || x > 2147483647 {
+                                fail dck2w_conv("column '${col.name}' value $x does not fit DECIMAL($width,$scale)")
+                            }
+                            dck2w_push_u32(mut pb, x)
+                        } else {
+                            pb.push_u64_le(x.to_u64())
+                        }
+                    } else {
+                        pb.push_u64_le(d.value.low_u64())
+                        pb.push_u64_le(d.value.high_i64().to_u64())
+                    }
+                }
+                _ => fail dck2w_conv("column '${col.name}' expects DECIMAL value, got ${v.type_name()}")
+            }
+        } else {
+            fail dck2w_unimpl("column '${col.name}' kind $kind is not supported")
+        }
+    }
+    (pb.into_vec(), has_null, has_no_null)
+}
+
+priv fn dck2w_encode_varchar(table: bd.types.Table, ci: u64, col: Dck2wCol, start: u64, end: u64) -> (Vec<u8>, bool, bool) fails { bd.types.DbError } {
+    let count: u64 = end - start
+    let offsets: Vec<u32> = Vec.with_capacity(count)
+    let has_null: bool = false
+    let has_no_null: bool = false
+    let cum: u64 = 0
+    for r in start..end {
+        let v: bd.types.Value = table.value(r, ci)
+        if v is .Null {
+            has_null = true
+            offsets.push(cum.to_u32())
+            continue
+        }
+        match v {
+            .Text(s) => {
+                has_no_null = true
+                cum += s.len()
+                offsets.push(cum.to_u32())
+            }
+            _ => fail dck2w_conv("column '${col.name}' expects VARCHAR value, got ${v.type_name()}")
+        }
+    }
+    let dict = std.bytes.Bytes.new()
+    for k in 0..count {
+        let r: u64 = end - 1 - k
+        let v: bd.types.Value = table.value(r, ci)
+        match v {
+            .Text(s) => dict.push_str(s)
+            _ => {}
+        }
+    }
+    let pb = std.bytes.Bytes.new()
+    pb.push_u32_le(dict.len().to_u32())
+    pb.push_u32_le((8 + 4 * count + dict.len()).to_u32())
+    for i in 0..offsets.len() {
+        pb.push_u32_le(offsets[i])
+    }
+    pb.push_bytes(dict.view_of())
+    (pb.into_vec(), has_null, has_no_null)
+}
+
+priv fn dck2w_encode_column(table: bd.types.Table, ci: u64, col: Dck2wCol, mut blocks: Vec<Vec<u8>>, payload_max: u64) -> Vec<Dck2wDp> fails { bd.types.DbError } {
+    let out: Vec<Dck2wDp> = Vec.new()
+    let nrows: u64 = table.row_count()
+    if col.kind == DCK2W_VARCHAR {
+        let start: u64 = 0
+        while start < nrows {
+            let end: u64 = start
+            let total: u64 = 0
+            while end < nrows {
+                let v: bd.types.Value = table.value(end, ci)
+                let add: u64 = match v {
+                    .Null => 0u64
+                    .Text(s) => s.len()
+                    _ => fail dck2w_conv("column '${col.name}' expects VARCHAR value, got ${v.type_name()}")
+                }
+                let next_count: u64 = end - start + 1
+                let need: u64 = 8 + 4 * next_count + total + add
+                if need > payload_max {
+                    break
+                }
+                total += add
+                end += 1
+            }
+            if end == start {
+                fail dck2w_err("column '${col.name}' VARCHAR value at row $start exceeds block payload ($payload_max bytes)")
+            }
+            let res = dck2w_encode_varchar(table, ci, col, start, end)?
+            let payload: Vec<u8> = res.0
+            let bid: i64 = blocks.len().to_i64()
+            let bs: u64 = payload.len()
+            blocks.push(move payload)
+            out.push(Dck2wDp {
+                tuple_count: end - start
+                block_id: bid
+                has_null: res.1
+                has_no_null: res.2
+                byte_size: bs
+            })
+            start = end
+        }
+        return out
+    }
+    let fw: u64 = dck2w_fixed_width(col.kind, col.width)
+    if fw == 0 {
+        fail dck2w_unimpl("column '${col.name}' fixed width is 0")
+    }
+    let max_rows: u64 = payload_max / fw
+    if max_rows == 0 {
+        fail dck2w_err("column '${col.name}' value width $fw exceeds block payload ($payload_max bytes)")
+    }
+    let start: u64 = 0
+    while start < nrows {
+        let end: u64 = if nrows - start < max_rows { nrows } else { start + max_rows }
+        let res = dck2w_encode_fixed(table, ci, col, start, end)?
+        let payload: Vec<u8> = res.0
+        let bid: i64 = blocks.len().to_i64()
+        let bs: u64 = payload.len()
+        blocks.push(move payload)
+        out.push(Dck2wDp {
+            tuple_count: end - start
+            block_id: bid
+            has_null: res.1
+            has_no_null: res.2
+            byte_size: bs
+        })
+        start = end
+    }
+    out
+}
+
+priv fn dck2w_validity_segment(table: bd.types.Table, ci: u64, nrows: u64, mut blocks: Vec<Vec<u8>>) -> Dck2wDp fails { bd.types.DbError } {
+    if nrows == 0 {
+        return dck2w_zero_dp()
+    }
+    let words: u64 = (nrows + 63) / 64
+    let pb = std.bytes.Bytes.new()
+    let valid: u64 = 0
+    for w in 0..words {
+        let word: u64 = 0
+        for bit in 0..64 {
+            let idx: u64 = w * 64 + bit
+            if idx < nrows {
+                let v: bd.types.Value = table.value(idx, ci)
+                if !(v is .Null) {
+                    word = word | (1u64 << bit)
+                    valid += 1
+                }
+            }
+        }
+        pb.push_u64_le(word)
+    }
+    let payload: Vec<u8> = pb.into_vec()
+    let bid: i64 = blocks.len().to_i64()
+    let bs: u64 = payload.len()
+    blocks.push(move payload)
+    Dck2wDp {
+        tuple_count: nrows
+        block_id: bid
+        has_null: valid < nrows
+        has_no_null: valid > 0
+        byte_size: bs
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Metadata wire objects.
+
+priv fn dck2w_write_base_stats(mut b: std.bytes.Bytes, fid: u64, kind: u64, has_null: bool, has_no_null: bool, is_validity: bool) {
+    dck2w_f(mut b, fid)
+    dck2w_bool(mut b, 100, has_null)
+    dck2w_bool(mut b, 101, has_no_null)
+    dck2w_var(mut b, 102, 0)
+    dck2w_f(mut b, 103)
+    if !is_validity && kind == DCK2W_VARCHAR {
+        dck2w_var(mut b, 206, 0)
+    } else if !is_validity {
+        // min / max objects with has_value=false (no pruning stats)
+        dck2w_f(mut b, 200)
+        dck2w_bool(mut b, 100, false)
+        dck2w_term(mut b)
+        dck2w_f(mut b, 201)
+        dck2w_bool(mut b, 100, false)
+        dck2w_term(mut b)
+    }
+    dck2w_term(mut b)
+    dck2w_term(mut b)
+}
+
+priv fn dck2w_write_dp(mut b: std.bytes.Bytes, dp: Dck2wDp, kind: u64, is_validity: bool) {
+    dck2w_var(mut b, 101, dp.tuple_count)
+    dck2w_f(mut b, 102)
+    dck2w_svar(mut b, 100, dp.block_id)
+    dck2w_term(mut b)
+    dck2w_var(mut b, 103, 1)
+    dck2w_write_base_stats(mut b, 104, kind, dp.has_null, dp.has_no_null, is_validity)
+    dck2w_f(mut b, 106)
+    b.push_byte(1u8)
+    dck2w_uleb(mut b, dp.byte_size)
+    dck2w_term(mut b)
+}
+
+priv fn dck2w_write_lt(mut b: std.bytes.Bytes, fid: u64, kind: u64, width: u64, scale: u64) {
+    dck2w_f(mut b, fid)
+    if kind == DCK2W_DECIMAL {
+        dck2w_var(mut b, 100, 21)
+        dck2w_f(mut b, 101)
+        b.push_byte(1u8)
+        dck2w_var(mut b, 100, 2)
+        dck2w_var(mut b, 200, width)
+        dck2w_var(mut b, 201, scale)
+        dck2w_term(mut b)
+        dck2w_term(mut b)
+    } else {
+        dck2w_var(mut b, 100, dck2w_type_tid(kind))
+        dck2w_term(mut b)
+    }
+}
+
+priv fn dck2w_write_meta_ptr_obj(mut b: std.bytes.Bytes, bp: u64, off: u64) {
+    if bp != 0 {
+        dck2w_var(mut b, 100, bp)
+    }
+    if off != 0 {
+        dck2w_var(mut b, 101, off)
+    }
+    dck2w_term(mut b)
+}
+
+priv fn dck2w_pcd_stream(col: Dck2wCol) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    dck2w_f(mut b, 100)
+    dck2w_uleb(mut b, col.main.len())
+    for i in 0..col.main.len() {
+        let dp: Dck2wDp = col.main[i]
+        dck2w_write_dp(mut b, dp, col.kind, false)
+    }
+    dck2w_f(mut b, 101)
+    dck2w_f(mut b, 100)
+    dck2w_uleb(mut b, 1)
+    dck2w_write_dp(mut b, col.validity, col.kind, true)
+    dck2w_term(mut b)
+    dck2w_term(mut b)
+    b.into_vec()
+}
+
+priv fn dck2w_table_meta_stream(cols: Vec<Dck2wCol>, pcd_bps: Vec<u64>, pcd_offs: Vec<u64>, nrows: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    dck2w_f(mut b, 100)
+    dck2w_uleb(mut b, cols.len())
+    for i in 0..cols.len() {
+        b.push_byte(1u8)
+        let has_null: bool = cols[i].validity.has_null
+        let has_no_null: bool = cols[i].validity.has_no_null
+        dck2w_write_base_stats(mut b, 100, cols[i].kind, has_null, has_no_null, false)
+        dck2w_term(mut b)
+    }
+    dck2w_term(mut b)
+    b.push_u64_le(if nrows > 0 { 1u64 } else { 0u64 })
+    if nrows > 0 {
+        dck2w_var(mut b, 100, 0)
+        dck2w_var(mut b, 101, nrows)
+        dck2w_f(mut b, 102)
+        dck2w_uleb(mut b, cols.len())
+        for i in 0..cols.len() {
+            dck2w_write_meta_ptr_obj(mut b, pcd_bps[i], pcd_offs[i])
+        }
+        dck2w_f(mut b, 103)
+        dck2w_uleb(mut b, 0)
+        dck2w_bool(mut b, 104, false)
+        dck2w_f(mut b, 105)
+        dck2w_uleb(mut b, 0)
+        dck2w_bool(mut b, 106, false)
+        dck2w_f(mut b, 107)
+        dck2w_uleb(mut b, 0)
+        dck2w_term(mut b)
+    }
+    b.into_vec()
+}
+
+priv fn dck2w_catalog_stream(table_name: str, catalog_name: str, cols: Vec<Dck2wCol>, table_bp: u64, table_off: u64, nrows: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    dck2w_f(mut b, 100)
+    dck2w_uleb(mut b, 2)
+    // schema "main"
+    dck2w_var(mut b, 99, 2)
+    dck2w_f(mut b, 100)
+    b.push_byte(1u8)
+    dck2w_var(mut b, 100, 2)
+    dck2w_var(mut b, 105, 0)
+    dck2w_f(mut b, 111)
+    dck2w_f(mut b, 100)
+    dck2w_uleb(mut b, 2)
+    dck2w_raw_str(mut b, "main")
+    dck2w_raw_str(mut b, "")
+    dck2w_term(mut b)
+    dck2w_term(mut b)
+    dck2w_term(mut b)
+    // table entry
+    dck2w_var(mut b, 99, 1)
+    dck2w_f(mut b, 100)
+    b.push_byte(1u8)
+    dck2w_var(mut b, 100, 1)
+    dck2w_var(mut b, 105, 0)
+    // dependency on schema main
+    dck2w_f(mut b, 109)
+    dck2w_f(mut b, 100)
+    dck2w_uleb(mut b, 1)
+    dck2w_f(mut b, 100)
+    dck2w_var(mut b, 100, 2)
+    dck2w_str(mut b, 102, "main")
+    dck2w_term(mut b)
+    dck2w_str(mut b, 101, catalog_name)
+    dck2w_term(mut b)
+    dck2w_term(mut b)
+    // qualified_name
+    dck2w_f(mut b, 111)
+    dck2w_f(mut b, 100)
+    dck2w_uleb(mut b, 3)
+    dck2w_raw_str(mut b, catalog_name)
+    dck2w_raw_str(mut b, "main")
+    dck2w_raw_str(mut b, table_name)
+    dck2w_term(mut b)
+    // CreateTableInfo
+    dck2w_str(mut b, 200, table_name)
+    dck2w_f(mut b, 201)
+    dck2w_f(mut b, 100)
+    dck2w_uleb(mut b, cols.len())
+    for i in 0..cols.len() {
+        dck2w_str(mut b, 100, cols[i].name)
+        dck2w_write_lt(mut b, 101, cols[i].kind, cols[i].width, cols[i].scale)
+        dck2w_var(mut b, 103, 0)
+        dck2w_var(mut b, 104, 0)
+        dck2w_term(mut b)
+    }
+    dck2w_term(mut b)
+    dck2w_term(mut b)
+    // table entry tail
+    dck2w_f(mut b, 101)
+    dck2w_write_meta_ptr_obj(mut b, table_bp, table_off)
+    dck2w_var(mut b, 102, nrows)
+    dck2w_f(mut b, 103)
+    dck2w_uleb(mut b, 0)
+    dck2w_f(mut b, 104)
+    dck2w_uleb(mut b, 0)
+    dck2w_var(mut b, 105, nrows)
+    dck2w_term(mut b)
+    dck2w_term(mut b)
+    b.into_vec()
+}
+
+// ---------------------------------------------------------------------------
+// Metadata slot allocator: flat buffer of fixed-size slots; each stream gets its
+// own slot chain and starts at offset 8 of the first slot.
+
+priv fn dck2w_slot_ptr(dblocks: u64, g: u64) -> u64 {
+    let bid: u64 = dblocks + g / 64
+    let slot: u64 = g % 64
+    bid | (slot << 56)
+}
+
+priv fn dck2w_put_u64(mut v: Vec<u8>, off: u64, x: u64) {
+    for i in 0..8 {
+        v[off + i] = ((x >> (i * 8)) & 255).to_u8()
+    }
+}
+
+@overflow(wrap)
+priv fn dck2w_alloc_stream(mut meta: Vec<u8>, count: u64, dblocks: u64, cap: u64, mslot: u64, stream: [u8]) -> (u64, u64, u64) {
+    let n: u64 = stream.len()
+    let k: u64 = if n == 0 { 1 } else { (n + cap - 1) / cap }
+    let start: u64 = count
+    for _ in 0..k {
+        for _ in 0..mslot { meta.push(0u8) }
+    }
+    let first_bp: u64 = dck2w_slot_ptr(dblocks, start)
+    for t in 0..k {
+        let g: u64 = start + t
+        let base: u64 = g * mslot
+        let nxt: u64 = if t + 1 < k { dck2w_slot_ptr(dblocks, g + 1) } else { DCK2W_U64_MAX }
+        dck2w_put_u64(mut meta, base, nxt)
+        let chunk_start: u64 = t * cap
+        let chunk_end: u64 = if chunk_start + cap < n { chunk_start + cap } else { n }
+        for j in 0..(chunk_end - chunk_start) {
+            meta[base + 8 + j] = stream[chunk_start + j]
+        }
+    }
+    (first_bp, 8, count + k)
+}
+
+// ---------------------------------------------------------------------------
+// Header builders.
+
+priv fn dck2w_zero_vec(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n { v.push(0u8) }
+    v
+}
+
+priv fn dck2w_put_str_fixed(mut h: Vec<u8>, off: u64, s: str) {
+    for i in 0..s.len() {
+        h[off + i] = s.byte(i)
+    }
+}
+
+priv fn dck2w_main_header() -> Vec<u8> {
+    let h: Vec<u8> = dck2w_zero_vec(DCK2W_FILE_HEADER_SIZE)
+    h[8] = 68u8
+    h[9] = 85u8
+    h[10] = 67u8
+    h[11] = 75u8
+    dck2w_put_u64(mut h, 12, DCK2W_MAIN_VERSION)
+    dck2w_put_str_fixed(mut h, 52, "v2.0.1")
+    dck2w_put_str_fixed(mut h, 84, "blood")
+    for i in 0..16 {
+        h[124 + i] = i.to_u8()
+    }
+    let c: u64 = dck2_checksum(h.view_of()[8..DCK2W_FILE_HEADER_SIZE])
+    dck2w_put_u64(mut h, 0, c)
+    h
+}
+
+priv fn dck2w_db_header(iteration: u64, meta: u64, free: u64, block_count: u64, alloc: u64, vector_size: u64, compat: u64) -> Vec<u8> {
+    let h: Vec<u8> = dck2w_zero_vec(DCK2W_FILE_HEADER_SIZE)
+    dck2w_put_u64(mut h, 8, iteration)
+    dck2w_put_u64(mut h, 16, meta)
+    dck2w_put_u64(mut h, 24, free)
+    dck2w_put_u64(mut h, 32, block_count)
+    dck2w_put_u64(mut h, 40, alloc)
+    dck2w_put_u64(mut h, 48, vector_size)
+    dck2w_put_u64(mut h, 56, compat)
+    let c: u64 = dck2_checksum(h.view_of()[8..DCK2W_FILE_HEADER_SIZE])
+    dck2w_put_u64(mut h, 0, c)
+    h
+}
+
+// ---------------------------------------------------------------------------
+// Public API.
+
+/// Build a complete single-table DuckDB 2.0.1 v2 `.duckdb` image in memory.
+/// `block_size` must be 262144 (default) or 16384 (test/small files).
+pub fn duckdb_v2_build(table: bd.types.Table, block_size: u64) -> Vec<u8> fails { bd.types.DbError } {
+    if block_size != 16384 && block_size != 262144 {
+        fail dck2w_err("block_size $block_size is not supported (use 16384 or 262144)")
+    }
+    let nrows: u64 = table.row_count()
+    if nrows > DCK2W_MAX_RG_ROWS {
+        fail dck2w_err("row count $nrows exceeds the single row group limit $DCK2W_MAX_RG_ROWS")
+    }
+    let ncols: u64 = table.schema.fields.len()
+    if ncols == 0 {
+        fail dck2w_err("table '${table.name}' has no columns")
+    }
+    if table.name.len() == 0 {
+        fail dck2w_err("table name cannot be empty")
+    }
+    let cols_in: Vec<Dck2wCol> = Vec.with_capacity(ncols)
+    for i in 0..ncols {
+        let f = table.schema.fields[i]
+        let (kind, width, scale) = dck2w_col_kind(f.ty)?
+        cols_in.push(Dck2wCol {
+            name: f.name.clone()
+            kind: kind
+            width: width
+            scale: scale
+            main: Vec.new()
+            validity: dck2w_zero_dp()
+        })
+    }
+    let alloc: u64 = block_size
+    let payload_max: u64 = alloc - DCK2W_BLOCK_HEADER
+    let mslot: u64 = (((alloc - DCK2W_BLOCK_HEADER) / 64) / 8) * 8
+    let cap: u64 = mslot - 8
+    let data_blocks: Vec<Vec<u8>> = Vec.new()
+    let cols: Vec<Dck2wCol> = Vec.with_capacity(ncols)
+    for i in 0..ncols {
+        let main_dps: Vec<Dck2wDp> = dck2w_encode_column(table, i, cols_in[i], mut data_blocks, payload_max)?
+        let val_dp: Dck2wDp = dck2w_validity_segment(table, i, nrows, mut data_blocks)?
+        cols.push(Dck2wCol {
+            name: cols_in[i].name.clone()
+            kind: cols_in[i].kind
+            width: cols_in[i].width
+            scale: cols_in[i].scale
+            main: main_dps
+            validity: val_dp
+        })
+    }
+    let dblocks: u64 = data_blocks.len()
+    // Metadata streams: PCD per column, table metadata, catalog root, free list.
+    let meta: Vec<u8> = Vec.new()
+    let pcd_bps: Vec<u64> = Vec.with_capacity(ncols)
+    let pcd_offs: Vec<u64> = Vec.with_capacity(ncols)
+    let slot_count: u64 = 0
+    if nrows > 0 {
+        for i in 0..ncols {
+            let pcd: Vec<u8> = dck2w_pcd_stream(cols[i])
+            let res = dck2w_alloc_stream(mut meta, slot_count, dblocks, cap, mslot, pcd.view_of())
+            slot_count = res.2
+            pcd_bps.push(res.0)
+            pcd_offs.push(res.1)
+        }
+    } else {
+        for _ in 0..ncols {
+            pcd_bps.push(0)
+            pcd_offs.push(0)
+        }
+    }
+    let table_stream: Vec<u8> = dck2w_table_meta_stream(cols, pcd_bps, pcd_offs, nrows)
+    let tres = dck2w_alloc_stream(mut meta, slot_count, dblocks, cap, mslot, table_stream.view_of())
+    slot_count = tres.2
+    let table_bp: u64 = tres.0
+    let table_off: u64 = tres.1
+    let cat_stream: Vec<u8> = dck2w_catalog_stream(table.name, "blood", cols, table_bp, table_off, nrows)
+    let cres = dck2w_alloc_stream(mut meta, slot_count, dblocks, cap, mslot, cat_stream.view_of())
+    slot_count = cres.2
+    let root_bp: u64 = cres.0
+    // Free list: all data/metadata blocks are used, only trailing metadata slots free.
+    let pre_slots: u64 = slot_count
+    let mblocks: u64 = 0
+    let total_tmp: u64 = 0
+    let nslots_tmp: u64 = 1
+    for _ in 0..10 {
+        total_tmp = pre_slots + nslots_tmp
+        mblocks = (total_tmp + 63) / 64
+        let ln: u64 = 24 + mblocks * 16
+        let ns2: u64 = if ln == 0 { 1 } else { (ln + cap - 1) / cap }
+        if ns2 == nslots_tmp { break }
+        nslots_tmp = ns2
+    }
+    let total_slots: u64 = pre_slots + nslots_tmp
+    mblocks = (total_slots + 63) / 64
+    let fs = std.bytes.Bytes.new()
+    fs.push_u64_le(0u64)
+    fs.push_u64_le(0u64)
+    fs.push_u64_le(mblocks)
+    for bi in 0..mblocks {
+        fs.push_u64_le(dblocks + bi)
+        let used: u64 = if bi < mblocks - 1 { 64 } else { total_slots - 64 * (mblocks - 1) }
+        let mask: u64 = if used >= 64 { 0u64 } else { std.u64.MAX << used }
+        fs.push_u64_le(mask)
+    }
+    let free_res = dck2w_alloc_stream(mut meta, slot_count, dblocks, cap, mslot, fs.view_of())
+    slot_count = free_res.2
+    let free_bp: u64 = free_res.0
+    mblocks = (slot_count + 63) / 64
+    let block_count: u64 = dblocks + mblocks
+    // Assemble file.
+    let out = std.bytes.Bytes.new()
+    let mh: Vec<u8> = dck2w_main_header()
+    out.push_bytes(mh.view_of())
+    let h1: Vec<u8> = dck2w_db_header(1, root_bp, free_bp, block_count, alloc, DCK2W_VECTOR_SIZE, DCK2W_STORAGE_VERSION)
+    out.push_bytes(h1.view_of())
+    let h2: Vec<u8> = dck2w_db_header(0, DCK2W_U64_MAX, DCK2W_U64_MAX, 0, alloc, DCK2W_VECTOR_SIZE, DCK2W_STORAGE_VERSION)
+    out.push_bytes(h2.view_of())
+    for i in 0..data_blocks.len() {
+        let pb = std.bytes.Bytes.new()
+        pb.push_bytes(data_blocks[i].view_of())
+        while pb.len() < payload_max {
+            pb.push_byte(0u8)
+        }
+        let c: u64 = dck2_checksum(pb.view_of())
+        out.push_u64_le(c)
+        out.push_bytes(pb.view_of())
+    }
+    for mb in 0..mblocks {
+        let pb = std.bytes.Bytes.new()
+        let first_slot: u64 = mb * 64
+        let nslots_here: u64 = if slot_count - first_slot < 64 { slot_count - first_slot } else { 64 }
+        let start_off: u64 = first_slot * mslot
+        let end_off: u64 = start_off + nslots_here * mslot
+        pb.push_bytes(meta.view_of()[start_off..end_off])
+        while pb.len() < payload_max {
+            pb.push_byte(0u8)
+        }
+        let c: u64 = dck2_checksum(pb.view_of())
+        out.push_u64_le(c)
+        out.push_bytes(pb.view_of())
+    }
+    out.into_vec()
+}
+
+/// Write a single-table DuckDB 2.0.1 v2 database with the default 262144-byte blocks.
+pub fn duckdb_v2_write_table(path: str, table: bd.types.Table) needs { std.sys.Fs } fails { bd.types.DbError } {
+    let raw: Vec<u8> = duckdb_v2_build(table, 262144)?
+    let r: Result<(), std.sys.IoError> = try std.sys.Fs.write(path, raw)
+    match r {
+        .Ok(_) => {}
+        .Err(_) => fail bd.types.DbError.new(.Io, "duckdb_v2_write: cannot write '$path'")
+    }
+}
+
+/// Write a single-table DuckDB 2.0.1 v2 database with an explicit block size
+/// (16384 for small/test files, 262144 default).
+pub fn duckdb_v2_write_table_block_size(path: str, table: bd.types.Table, block_size: u64) needs { std.sys.Fs } fails { bd.types.DbError } {
+    let raw: Vec<u8> = duckdb_v2_build(table, block_size)?
+    let r: Result<(), std.sys.IoError> = try std.sys.Fs.write(path, raw)
+    match r {
+        .Ok(_) => {}
+        .Err(_) => fail bd.types.DbError.new(.Io, "duckdb_v2_write: cannot write '$path'")
+    }
+}
