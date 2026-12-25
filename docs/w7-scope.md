@@ -468,16 +468,10 @@ existing STRUCT/LIST/MAP renderer where present.
   `bigint`, `bool`, `boolean`, `double`, `date`, `blob`, `varchar`/`text` variants,
   `timestamp` variants, `timestamp with time zone`, `list`, `map`, `struct`, system
   `JSON`) rather than all 317 DuckDB rows.
-- `duckdb_settings` implements 10 deterministic base settings plus the 41 probed
-  `debug => true` settings (host-dependent `threads`/`memory_limit` omitted).
-  `deprecated => true` and `include_all => true` are accepted and validated
-  (`include_all => true` combined with `debug`/`deprecated` raises DuckDB's
-  "Cannot combine include_all := true with the debug or deprecated filters") but
-  return the implemented subset; `typed_value` is JSON-encoded VARIANT text so
-  string settings render as their value (`Etc/UTC`, `automatic`, `NULLS_LAST`,
-  `ASCENDING`, `""`).
+- `duckdb_settings` implements the full 224-row snapshot (default 167, debug 41,
+  deprecated 16, include_all 224; host-dependent values static — see §10.2).
 - `duckdb_keywords` implements a curated 30-keyword subset; `duckdb_functions`
-  implements 3 probed rows for `version` (scalar + pragma) and `lower` (scalar).
+  implements 40 probed rows for 23 core functions/macros (§10.1).
 - `SHOW TABLES` emits tables then views in insertion order (no ORDER BY); parity cases
   use one table/view setup in matching order.
 
@@ -595,8 +589,9 @@ false` errors; `debug => true, include_all => false` succeeds).
   input_type, scope, aliases, typed_value including `debug_checkpoint_sleep_ms`
   `0`/UBIGINT, `debug_checkpoint_abort` `"NONE"`, aliased `enable_caching_operators` /
   `force_bitpacking_mode` / `force_*_shredding`, and the `__delta_only_*` row).
-  `debug => false`/omitted returns the 10 base rows. `deprecated`/`include_all`
-  filters accept named values but return the implemented subset (see §8.3).
+  `debug => false`/omitted returns the 167 default rows in the follow-up snapshot;
+  `deprecated => true` returns 16 and `include_all => true` returns 224 rows (§10.2
+  supersedes the earlier 10-row base subset).
 
 ### 9.4 Metadata gaps documented (see §8.3)
 
@@ -621,3 +616,162 @@ false` errors; `debug => true, include_all => false` succeeds).
   the same name exists, try \`CALL "pragma_show"(...)\``.
 - Zero-arg PRAGMA names now validate args (`PRAGMA version('x')`, `PRAGMA
   functions('x')`, `PRAGMA show_tables(1)`).
+
+## 10. W7 metadata/pragma follow-up lane
+
+Status: **implemented** in `functions/w7_tables.blood` (builders/tables) plus the
+planner PRAGMA statement dispatch in `planner/bind.blood` (§10.4), with
+`functions/functions_w7_tables_tests.blood`, `tests/cases_w7.py`, this doc. No
+exec/parser edits.
+
+### 10.1 Implemented table functions (oracle DuckDB 2.0.1, probe-backed)
+
+All rows/schemas below were probed against DuckDB 2.0.1
+(`/home/garrett/.venvs/duckdb-2.0/bin/python`) on a clean `HOME` memory
+connection (`w7_follow_probe*.py`, `w7_meta_dump.json`, `w7_settings_full.json`,
+`w7_functions_dump.json` in `~/.hermes/cache/scratch/`).
+
+| Name | Schema / rows | Notes / shortcuts |
+|---|---|---|
+| `pragma_collations()` | `collname VARCHAR`, **144 rows** | Full oracle list in oracle order (`aa`…`zu`, incl. `icu_noaccent`, `noaccent`, `nocase`, `nfc`, `zh_*`). |
+| `duckdb_extensions()` | 10 cols, **32 rows** | Fresh-install snapshot: `core_functions`/`icu`/`json`/`parquet` loaded+installed, `install_path='(BUILT-IN)'`, `extension_version='v2.0.1'`, `install_mode='STATICALLY_LINKED'`; other 29 `NOT_INSTALLED`, empty path/version, `installed_from=''`, fingerprint NULL. Shortcut: repository-installed host extensions (`httpfs`/`quack`/`spatial` on the probe host) are reported as not installed because local extension paths/signatures are host-dependent; parity selects stable columns. |
+| `duckdb_memory()` | `tag`, `memory_usage_bytes BIGINT`, `temporary_storage_bytes BIGINT`, **16 rows** | Static fresh-connection tags (`BASE_TABLE`…`OBJECT_CACHE`) with zero counters. Shortcut: runtime allocation counters not tracked. |
+| `duckdb_optimizers()` | `name VARCHAR`, **47 rows** | Full oracle optimizer pass list/order (`expression_rewriter`…`self_join_aggregate`). |
+| `duckdb_triggers()` | **15-column schema, 0 rows** | Full probed schema (`database_name`…`sql`, incl. `columns VARCHAR[]`, `tags MAP`); triggers subsystem not modelled. |
+| `duckdb_variables()` | 3 cols, **0 rows** | `name,value,type`; runtime catalog has no session variables. |
+| `duckdb_secrets()` | 7 cols, **0 rows** | `name,type,provider,persistent,storage,scope,secret_string`; accepts named `redact` (default true); `redact => false` → `Invalid Input Error: Displaying unredacted secrets is disabled` (matches oracle). Shortcut: host-persisted secrets in `~/.duckdb` are omitted. The named slot is resolved via `w7_table_param_index` with no default-false binder slot so omitted `redact` stays true. |
+| `duckdb_secret_types()` | 3 cols, **1 row** | `('http','config','')` (clean oracle row; extension `''`). |
+| `duckdb_secret_type_parameters()` | 5 cols, **12 rows** | Full http `env`/`config` parameter list (`bearer_token`, `extra_http_headers`, `http_proxy*`, `verify_ssl`), description NULL. |
+| `duckdb_functions()` | 21 cols, **40 rows** | Expanded from 3 to exact oracle rows for 23 core names (`bool_and`, `concat`, `count`, `count_if`, `current_setting`, `histogram`, `length`, `list`, `list_value`, `lower`, `max`, `md5`, `min`, `regexp_matches`, `repeat`, `reverse`, `sha256`, `starts_with`, `string_agg`, `trim`, `typeof`, `upper`, `version`) including aggregate/table/table_macro variants, OIDs, examples, stability, categories. `starts_with` carries `alias_of = '^@'` (the infix operator alias; the only non-NULL `alias_of` across the 40 rows, verified against a fresh DuckDB 2.0.1 connection). Shortcut: 40 of oracle 3327 rows; upgrade when runtime function registry enumerable. |
+| `force_checkpoint()` | `Success BOOLEAN`, table overload | `force_checkpoint()` / `force_checkpoint('memory')` error with `Cannot FORCE CHECKPOINT: the current transaction has been started for this database` (oracle `TransactionContext Error`; buckdb has no TransactionContext `ErrorKind`, renders `Execution Error` prefix, same message). `force_checkpoint('nosuch')` → `Binder Error: Database "nosuch" not found`. `PRAGMA force_checkpoint` should map to success no-op (§10.4). |
+| `enable_profiling()` | `Success BOOLEAN`, 0 rows | Accepts 0 or 1 positional `VARCHAR`/`VARCHAR[]` metrics argument as a no-op; wrong arg/arity renders oracle's two candidate signatures. Named options (`format => ...` etc.) are not accepted (binder named-arg cast is BOOLEAN-only; documented shortcut). |
+| `disable_profiling()` | `Success BOOLEAN`, 0 rows | Zero-arg no-op; extra arg → `No function matches` with candidate `disable_profiling()`. |
+
+`duckdb_macros()` **does not exist in DuckDB 2.0.1** (`Catalog Error: Table
+Function with name duckdb_macros does not exist! Did you mean
+"duckdb_columns"?`), so it is intentionally not registered; macro rows in
+`duckdb_functions()` are covered by the table_macro `histogram` row and the
+existing `CatCatalog` macro builder.
+
+### 10.2 Full `duckdb_settings` rows
+
+- Single static 224-row snapshot (`w7_settings_all_rows()`) in oracle
+  `include_all => true` output order; `debug` 41 names and `deprecated` 16 names
+  are matched as name sets, preserving oracle relative order in each subset.
+- Filter semantics match oracle exactly: `include_all => true` → 224 rows;
+  otherwise rows where `row.debug == debug` and `row.deprecated == deprecated`
+  → default 167 (`false,false`), debug 41 (`true,false`), deprecated 16
+  (`false,true`), both true 0. `include_all => true` combined with
+  `debug`/`deprecated` still raises the existing Binder/Invalid Input
+  "Cannot combine include_all := true with the debug or deprecated filters".
+- `typed_value` uses JSON literals (strings quoted, lists JSON, bool/int native,
+  NULL NULL). Shortcut: values are a static snapshot from the probe host; host
+  dependent settings (`threads=8`, `memory_limit='15.1 GiB'`, `temp_directory`,
+  extension directory, etc.) are not recomputed at runtime. Parity compares
+  full name sets/counts and deterministic values only.
+
+### 10.3 Internal row builders for PRAGMA commands
+
+Because `planner/bind.blood` owns PRAGMA dispatch and this lane could only edit
+`functions/w7_tables.blood`, the row builders for non-table-function PRAGMA
+commands are implemented under internal names and unit-tested:
+
+| Internal name | Oracle PRAGMA command | Schema / rows |
+|---|---|---|
+| `__w7_database_list__` | `PRAGMA database_list` | `seq BIGINT, name VARCHAR, file VARCHAR`; one row per non-internal catalog DB (`20746, memory, NULL` fresh) |
+| `__w7_show_tables_expanded__` | `PRAGMA show_tables_expanded` | `database, schema, name, column_names VARCHAR[], column_types VARCHAR[], temporary BOOLEAN`; runtime tables exact, views emitted with empty column lists (shortcut: view SQL is not re-bound here) |
+| `__w7_pragma_success__` | `PRAGMA verify_parallelism`, `force_checkpoint`, `enable_*`/`disable_*` toggles | `Success BOOLEAN`, 0 rows (oracle execute description has `Success` and zero rows; all are no-ops) |
+
+Oracle probes: `PRAGMA database_list` → `(20746,'memory',None)`;
+`PRAGMA show_tables_expanded` after `CREATE TABLE t(a INT,b VARCHAR)` →
+`('memory','main','t',['a','b'],['INTEGER','VARCHAR'],false)` (views have real
+columns in oracle, handled by the `SHOW TABLES`/`duckdb_views` limits);
+`PRAGMA verify_parallelism` / `force_checkpoint` / `enable_verification` /
+`disable_verification` / `enable_profiling` / `disable_profiling` /
+`enable_optimizer` / `disable_optimizer` / `enable_object_cache` /
+`disable_object_cache` / `enable_progress_bar` / `disable_progress_bar` /
+`enable_print_progress_bar` / `disable_print_progress_bar` /
+`enable_checkpoint_on_shutdown` / `disable_checkpoint_on_shutdown` /
+`enable_profile` / `disable_profile` all execute successfully with `Success`
+schema and zero rows.
+
+### 10.4 Planner PRAGMA statement dispatch (implemented)
+
+```blood
+else if pn == "collations" { .Some("pragma_collations".clone()) }
+else if pn == "database_list" { .Some("__w7_database_list__".clone()) }
+else if pn == "show_tables_expanded" { .Some("__w7_show_tables_expanded__".clone()) }
+else if pn == "verify_parallelism" || pn == "force_checkpoint"
+    || pn == "enable_checkpoint_on_shutdown" || pn == "disable_checkpoint_on_shutdown"
+    || pn == "enable_object_cache" || pn == "disable_object_cache"
+    || pn == "enable_optimizer" || pn == "disable_optimizer"
+    || pn == "enable_print_progress_bar" || pn == "disable_print_progress_bar"
+    || pn == "enable_profile" || pn == "disable_profile"
+    || pn == "enable_profiling" || pn == "disable_profiling"
+    || pn == "enable_progress_bar" || pn == "disable_progress_bar"
+    || pn == "enable_verification" || pn == "disable_verification"
+    || pn == "disable_verify_parallelism" { .Some("__w7_pragma_success__".clone()) }
+```
+
+`PRAGMA force_checkpoint` maps to `__w7_pragma_success__` (0-row Success) while
+the `force_checkpoint()` table overload keeps its oracle transaction error.
+The arm also validates argument arity/types through `bind_w7_args` (e.g.
+`PRAGMA collations('x')`, `PRAGMA verify_parallelism(1)` render the oracle
+`No function matches ... Candidate functions: PRAGMA "collations"` error).
+`PRAGMA name = value` assignment still returns `NotImplemented` (not part of this
+dispatch). `PRAGMA show_tables_expanded` emits real table column lists; view
+column lists stay empty (documented shortcut in §10.3), and the parity golden
+uses the empty catalog because the CSV harness compares Python list reprs
+differently (`['a', 'b']` vs `[a, b]`).
+
+Goldens for the reachable table functions (`pragma_collations()`,
+`duckdb_extensions`, `duckdb_memory`, `duckdb_optimizers`, `duckdb_triggers`,
+`duckdb_variables`, `duckdb_secrets`, secret types/params, fuller
+`duckdb_functions`, full settings counts/names, `force_checkpoint()` errors,
+`enable_profiling`/`disable_profiling`) are in `tests/cases_w7.py`; this lane
+adds 27 plain-SQL PRAGMA statement goldens (118 `w7_` cases total: 3 success +
+3 arg-error for `collations`/`database_list`/`show_tables_expanded`, 19
+zero-row `Success` commands incl. `verify_parallelism`/`force_checkpoint`/all
+`enable_*`/`disable_*`, and 2 arity-error cases). Builder rows remain covered by
+the `w7 tables: internal PRAGMA command row builders` unit test.
+
+### 10.5 Gate evidence (snapshot HEAD 730a448 + 4 owned files)
+
+See §10.6 after final snapshot runs. Snapshot path:
+`~/.hermes/cache/scratch/w7f-snap.kEhifi` (worktree sibling edits excluded; only
+`functions/w7_tables.blood`, `functions/functions_w7_tables_tests.blood`,
+`tests/cases_w7.py`, `docs/w7-scope.md` overlaid).
+
+### 10.6 Final gate table
+
+| Gate | Result |
+|---|---|
+| `blood check` (workspace) | `ok: check` (rc 0) |
+| `blood check functions` | `ok: check` (rc 0) |
+| `BLOOD_NO_VERDICT_CACHE=1 blood test functions` | `listed=0 picked=290 executed=290 passed=290 failed=0 skipped=0 refused=0` |
+| `blood build cli -o bloodduck-bin` | `ok: built bd.cli.main -> bloodduck-bin` |
+| `python3 tests/parity_v02.py -k w7_ --summary-only` | `91/91 passed` |
+| `python3 tests/parity_v02.py --check-duckdb -k w7_` | `91/91 cases valid on duckdb` |
+| `python3 tests/parity_v02.py --summary-only` | `1267/1267 passed` (rc 0) |
+| `python3 tests/parity.py` | `138/139 passed, 1 known xfail` (`int_div_mod_by_zero_null`), rc 0 |
+| `python3 tests/robustness.py` | `270/270 checks passed` (37 finding, 181 mutated-file, 51 malformed-SQL) |
+
+### 10.7 PRAGMA statement dispatch gate evidence
+
+Snapshot copy: `~/.hermes/cache/scratch/w7p-snap-1798215718` (clean baseline
+`w7_snap_2048768` = HEAD 730a448 + W7-files + P7 parser/L3 + W9c, synced with
+the four W7 follow-up owned files and the targeted `planner/bind.blood` PRAGMA
+arm only).
+
+| Gate | Result |
+|---|---|
+| `blood check` | `ok: check` (rc 0) |
+| `BLOOD_NO_VERDICT_CACHE=1 blood test functions` | `picked=299 executed=299 passed=299 failed=0` |
+| `blood test planner` | `picked=73 executed=72 passed=73 failed=0` (1 cached) |
+| `blood test exec` | `picked=82 executed=82 passed=82 failed=0` |
+| `blood build cli -o bloodduck-bin` | `ok: built bd.cli.main -> bloodduck-bin` |
+| `python3 tests/parity.py` | `138/139 passed, 1 known xfail` (rc 0) |
+| `python3 tests/parity_v02.py --check-duckdb` | `1446/1446 cases valid on duckdb` (rc 0; `-k w7_`: `118/118`) |
+| `python3 tests/parity_v02.py --summary-only` | `1446/1446 passed` (rc 0; `-k w7_`: `118/118`) |
+| `python3 tests/robustness.py` | `270/270 checks passed` (37 finding, 181 mutated-file, 51 malformed-SQL) |
+| hostile PRAGMA sweep (`w7p_hostile_pragma.py`, 37 names × 8 forms = 296 probes) | `rc=1: 240, rc=0: 56, traps: 0` |
