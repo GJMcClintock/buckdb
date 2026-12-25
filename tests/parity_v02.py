@@ -95,6 +95,10 @@ except ModuleNotFoundError as _exc:
         raise
 else:
     CASES_V02.extend(getattr(_modw7f, "CASES", []))
+for _fn in sorted(os.listdir(HERE)):
+    if _fn.startswith("cases_p3_") and _fn.endswith(".py"):
+        _mod = importlib.import_module(_fn[:-3])
+        CASES_V02.extend(getattr(_mod, "CASES", []))
 
 
 # ---------------------------------------------------------------- case helpers

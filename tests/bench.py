@@ -11,6 +11,7 @@ Usage:
 """
 import argparse
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -117,6 +118,8 @@ def main():
     ap.add_argument("--skip-generate", action="store_true")
     ap.add_argument("--no-group", action="store_true",
                     help="skip the GROUP BY variant")
+    ap.add_argument("--inproc", action="store_true",
+                    help="also print DuckDB in-process query time (ms)")
     ap.add_argument("--duckdb-1.4", dest="duckdb_1_4", action="store_true",
                     help=f"use the legacy 1.4.0 oracle ({ORACLE_1_4_PY})")
     args = ap.parse_args()
@@ -153,6 +156,29 @@ def main():
             nrows = len(lines) - (1 if engine == "bloodduck" else 0)
             print(f"{engine:<10} {name:<13} {wall:>8.3f} {rss:>12.1f} "
                   f"{nrows:>7}  {checksum(out)}")
+
+    if args.inproc:
+        print("\nDuckDB in-process query time (5 warmups, 5 runs, median ms):")
+        script = tempfile.NamedTemporaryFile("w", suffix=".py", delete=False)
+        script.write(
+            "import duckdb, json, statistics, sys, time\n"
+            "con = duckdb.connect()\n"
+            "for name, sql in json.loads(sys.argv[1]):\n"
+            "    for _ in range(5): con.execute(sql).fetchall()\n"
+            "    ts = []\n"
+            "    for _ in range(5):\n"
+            "        t0 = time.perf_counter(); con.execute(sql).fetchall()\n"
+            "        ts.append((time.perf_counter() - t0) * 1000.0)\n"
+            "    print(f'duckdb     {name:<13} {statistics.median(ts):>8.1f} ms (min {min(ts):.1f})')\n")
+        script.close()
+        pairs = [(name, file_query(QUERIES[name])) for name in names]
+        p = subprocess.run([DUCKDB_PY, script.name, json.dumps(pairs)],
+                           capture_output=True, text=True)
+        if p.returncode == 0:
+            sys.stdout.write(p.stdout)
+        else:
+            print(p.stderr.strip())
+        os.unlink(script.name)
 
     os.unlink(duck_script.name)
 

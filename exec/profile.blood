@@ -1,0 +1,347 @@
+/// P3-A operator profiler: per-operator events, phase counters and the
+/// BLOODDUCK_PROFILE=1 compatibility log.
+///
+/// Contract for the exec seam:
+/// - `Profile.disabled()` allocates nothing and every method is a no-op
+///   (no `Clock.now()` calls, no event pushes).
+/// - `Profile.for_query()` enables the sink once per query when
+///   BLOODDUCK_PROFILE=1 is in the process environment; that mode also keeps
+///   writing the legacy phase lines to /tmp/bloodduck-profile.log.
+/// - `Profile.attached()` enables events/counters without the env log; later
+///   slices (P3-G/H) construct it and pass it through `run_query_planned`.
+/// - `run_rel_m` calls `enter`/`leave` around each plan node, so events form a
+///   tree via `parent` in plan order; phase counters are filled by
+///   `run_aggregate`/`run_chain_rg`.
+namespace bd.exec
+
+pub const PROFILE_NO_PARENT: u64 = 0xffff_ffff_ffff_ffff
+
+pub struct OpEvent {
+    pub name: str
+    pub ty: str
+    pub parent: u64
+    pub start_ns: u64
+    pub end_ns: u64
+    pub rows: u64
+    pub bytes: u64
+    pub spilled_bytes: u64
+    pub peak_mem: u64
+    pub extra_info: str
+}
+
+@derive(Copy, Eq)
+pub struct ProfileCounters {
+    pub pred_decode_ns: u64 = 0
+    pub filter_ns: u64 = 0
+    pub other_decode_ns: u64 = 0
+    pub copy_ns: u64 = 0
+    pub agg_ns: u64 = 0
+    pub scan_filter_ns: u64 = 0
+    pub rgs: u64 = 0
+    pub rows: u64 = 0
+    pub sel: u64 = 0
+    pub scan_chunks: u64 = 0
+    pub group_lookups: u64 = 0
+    pub groups: u64 = 0
+}
+
+pub struct Profile {
+    enabled: bool
+    log: bool
+    events: Vec<OpEvent>
+    stack: Vec<u64>
+    pub counters: ProfileCounters = ProfileCounters { }
+    pub root: u64 = PROFILE_NO_PARENT
+    pub start_ns: u64 = 0
+    pub end_ns: u64 = 0
+}
+
+/// Profile that records nothing and allocates no events.
+pub fn Profile.disabled() -> Profile {
+    Profile { enabled: false, log: false, events: Vec.new(), stack: Vec.new() }
+}
+
+/// Profile with an attached in-memory sink (events + counters, no env log).
+pub fn Profile.attached() -> Profile {
+    Profile { enabled: true, log: false, events: Vec.new(), stack: Vec.new() }
+}
+
+/// True when BLOODDUCK_PROFILE=1 is in the process environment (Linux /proc form).
+// shortcut: Linux-only /proc/self/environ, update when profiling ships beyond local Linux use.
+pub fn Profile.env_enabled() -> bool needs { std.sys.Fs } {
+    let r: Result<Vec<u8>, str> = try {
+        .Ok(std.sys.Fs.read("/proc/self/environ")?)
+    } catch { e => .Err(std.text.show(e)) }
+    match r {
+        .Ok(b) => {
+            let s = std.text.from_utf8_lossy(b.view_of())
+            let needle = "BLOODDUCK_PROFILE=1"
+            let nl = needle.len()
+            let n = s.len()
+            let i = 0
+            while i + nl <= n {
+                if std.text.matches_at(s, i, needle) {
+                    let before = i == 0 || std.text.byte(s, i - 1) == 0
+                    let after = i + nl == n || std.text.byte(s, i + nl) == 0
+                    if before && after { return true }
+                }
+                i += 1
+            }
+            false
+        },
+        .Err(_) => false
+    }
+}
+
+/// Per-query sink: env-enabled (with legacy log) or disabled.
+pub fn Profile.for_query() -> Profile needs { std.sys.Fs } {
+    if Profile.env_enabled() {
+        Profile { enabled: true, log: true, events: Vec.new(), stack: Vec.new() }
+    } else {
+        Profile.disabled()
+    }
+}
+
+pub fn Profile.is_enabled(p: Profile) -> bool { p.enabled }
+
+pub fn Profile.is_logging(p: Profile) -> bool { p.log }
+
+pub fn Profile.enter(mut p: Profile, name: str, ty: str) -> u64 needs { std.sys.Clock } {
+    if !p.enabled { return PROFILE_NO_PARENT }
+    let now = std.sys.Clock.now()
+    p.enter_at(now, name, ty)
+}
+
+/// Open a nested event at an explicit timestamp (deterministic tests).
+pub fn Profile.enter_at(mut p: Profile, now_ns: u64, name: str, ty: str) -> u64 {
+    if !p.enabled { return PROFILE_NO_PARENT }
+    let parent: u64 = if p.stack.len() == 0 { PROFILE_NO_PARENT } else { p.stack[p.stack.len() - 1] }
+    let id = p.events.len()
+    p.events.push(OpEvent {
+        name: name.clone(),
+        ty: ty.clone(),
+        parent: parent,
+        start_ns: now_ns,
+        end_ns: 0,
+        rows: 0,
+        bytes: 0,
+        spilled_bytes: 0,
+        peak_mem: 0,
+        extra_info: ""
+    })
+    p.stack.push(id)
+    if p.root == PROFILE_NO_PARENT {
+        p.root = id
+        p.start_ns = now_ns
+    }
+    id
+}
+
+pub fn Profile.leave(mut p: Profile, id: u64, rows: u64, bytes: u64) needs { std.sys.Clock } {
+    if !p.enabled { return }
+    let now = std.sys.Clock.now()
+    p.leave_at(now, id, rows, bytes)
+}
+
+pub fn Profile.leave_at(mut p: Profile, now_ns: u64, id: u64, rows: u64, bytes: u64) {
+    if !p.enabled { return }
+    if id >= p.events.len() { return }
+    p.events[id].end_ns = now_ns
+    p.events[id].rows = rows
+    p.events[id].bytes = bytes
+    if id == p.root { p.end_ns = now_ns }
+    // Pop back to `id`; a failed nested query may have left stale children.
+    while p.stack.len() > 0 {
+        let top = p.stack[p.stack.len() - 1]
+        p.stack.truncate(p.stack.len() - 1)
+        if top == id { break }
+    }
+}
+
+/// Close any unclosed events and record the root row count.
+pub fn Profile.finish(mut p: Profile, rows: u64) needs { std.sys.Clock } {
+    if !p.enabled { return }
+    let now = std.sys.Clock.now()
+    p.end_ns = now
+    for i in 0..p.events.len() {
+        if p.events[i].end_ns == 0 { p.events[i].end_ns = now }
+    }
+    if p.root != PROFILE_NO_PARENT && p.root < p.events.len() {
+        p.events[p.root].rows = rows
+    }
+    p.stack.clear()
+}
+
+/// Root span wall time in nanoseconds (0 when disabled or never entered).
+pub fn Profile.wall_ns(p: Profile) -> u64 {
+    if !p.enabled { return 0 }
+    if p.end_ns >= p.start_ns { p.end_ns - p.start_ns } else { 0 }
+}
+
+pub fn Profile.event_count(p: Profile) -> u64 { p.events.len() }
+
+/// Copy one event out by plan order index.
+pub fn Profile.event(p: Profile, i: u64) -> OpEvent {
+    if i >= p.events.len() {
+        return OpEvent {
+            name: "", ty: "", parent: PROFILE_NO_PARENT, start_ns: 0, end_ns: 0,
+            rows: 0, bytes: 0, spilled_bytes: 0, peak_mem: 0, extra_info: ""
+        }
+    }
+    p.events[i].clone()
+}
+
+pub fn Profile.children(p: Profile, parent: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for i in 0..p.events.len() {
+        if p.events[i].parent == parent { out.push(i) }
+    }
+    out
+}
+
+pub fn op_name(rel: bd.plan.Rel) -> str {
+    match rel.node {
+        .Scan { .. } => "Table Scan",
+        .ScanFile { format, .. } => if format is .Parquet { "Read Parquet" } else { "Read CSV" },
+        .TableFunction { .. } => "Table Function",
+        .Values { .. } => "Values",
+        .Filter { .. } => "Filter",
+        .Project { .. } => "Projection",
+        .Unnest { .. } => "Unnest",
+        .Aggregate { groups, .. } => if groups.len() > 0 { "Hash Group By" } else { "Ungrouped Aggregate" },
+        .Join { kind, .. } => if kind is .Cross { "Cross Product" } else { "Hash Join" },
+        .Order { .. } => "Order By",
+        .Limit { .. } => "Limit",
+        .Distinct { .. } => "Distinct",
+        .SetOp { .. } => "Set Operation",
+        .Window { .. } => "Window",
+        .RecursiveCte { .. } => "Recursive CTE",
+        .WorkTable { .. } => "Work Table",
+        .Empty => "Empty"
+    }
+}
+
+pub fn op_type(rel: bd.plan.Rel) -> str {
+    match rel.node {
+        .Scan { .. } => "TABLE_SCAN",
+        .ScanFile { format, .. } => if format is .Parquet { "PARQUET_SCAN" } else { "CSV_SCAN" },
+        .TableFunction { .. } => "TABLE_FUNCTION",
+        .Values { .. } => "VALUES",
+        .Filter { .. } => "FILTER",
+        .Project { .. } => "PROJECTION",
+        .Unnest { .. } => "UNNEST",
+        .Aggregate { .. } => "AGGREGATE",
+        .Join { .. } => "JOIN",
+        .Order { .. } => "ORDER_BY",
+        .Limit { .. } => "LIMIT",
+        .Distinct { .. } => "DISTINCT",
+        .SetOp { .. } => "SET_OPERATION",
+        .Window { .. } => "WINDOW",
+        .RecursiveCte { .. } => "RECURSIVE_CTE",
+        .WorkTable { .. } => "WORK_TABLE",
+        .Empty => "EMPTY"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phase counters
+
+pub fn Profile.note_pred_decode(mut p: Profile, ns: u64) {
+    if p.enabled { p.counters.pred_decode_ns += ns }
+}
+
+pub fn Profile.note_filter(mut p: Profile, ns: u64) {
+    if p.enabled { p.counters.filter_ns += ns }
+}
+
+pub fn Profile.note_other_decode(mut p: Profile, ns: u64) {
+    if p.enabled { p.counters.other_decode_ns += ns }
+}
+
+pub fn Profile.note_copy(mut p: Profile, ns: u64) {
+    if p.enabled { p.counters.copy_ns += ns }
+}
+
+pub fn Profile.note_agg(mut p: Profile, ns: u64) {
+    if p.enabled { p.counters.agg_ns += ns }
+}
+
+pub fn Profile.note_scan_chunk(mut p: Profile) {
+    if p.enabled { p.counters.scan_chunks += 1 }
+}
+
+pub fn Profile.note_group_lookup(mut p: Profile) {
+    if p.enabled { p.counters.group_lookups += 1 }
+}
+
+pub fn Profile.note_group_lookups(mut p: Profile, n: u64) {
+    if p.enabled { p.counters.group_lookups += n }
+}
+
+pub fn Profile.set_groups(mut p: Profile, n: u64) {
+    if p.enabled { p.counters.groups = n }
+}
+
+pub fn Profile.note_group(mut p: Profile) {
+    if p.enabled { p.counters.groups += 1 }
+}
+
+/// Record the movers of one fast-path aggregate run (rgs/rows/sel included).
+pub fn Profile.record_fast_phases(mut p: Profile, pred: u64, filt: u64, dec: u64, copy: u64, agg: u64, rgs: u64, rows: u64, sel: u64) {
+    if !p.enabled { return }
+    p.counters.pred_decode_ns = pred
+    p.counters.filter_ns = filt
+    p.counters.other_decode_ns = dec
+    p.counters.copy_ns = copy
+    p.counters.agg_ns = agg
+    p.counters.rgs = rgs
+    p.counters.rows = rows
+    p.counters.sel = sel
+    p.counters.scan_chunks = rgs
+}
+
+/// Record the serial fallback aggregate run (legacy scan_filter/agg line).
+pub fn Profile.record_serial_phases(mut p: Profile, scan_filter: u64, agg: u64, rgs: u64, rows: u64, sel: u64) {
+    if !p.enabled { return }
+    p.counters.scan_filter_ns = scan_filter
+    p.counters.agg_ns = agg
+    p.counters.rgs = rgs
+    p.counters.rows = rows
+    p.counters.sel = sel
+    p.counters.scan_chunks = rgs
+}
+
+pub fn Profile.phase_line_fast(p: Profile) -> str {
+    let c = p.counters
+    "PROFILE aggregate fast rgs=${c.rgs} rows=${c.rows} sel=${c.sel} pred_decode_ns=${c.pred_decode_ns} filter_ns=${c.filter_ns} other_decode_ns=${c.other_decode_ns} copy_ns=${c.copy_ns} agg_ns=${c.agg_ns}\n"
+}
+
+pub fn Profile.phase_line_serial(p: Profile) -> str {
+    let c = p.counters
+    "PROFILE aggregate serial rgs=${c.rgs} rows=${c.rows} scan_filter_ns=${c.scan_filter_ns} agg_ns=${c.agg_ns}\n"
+}
+
+/// Append one line to /tmp/bloodduck-profile.log; failures are ignored.
+pub fn Profile.write_log(line: str) needs { std.sys.Fs } {
+    let ok = try {
+        let fd = std.sys.Fs.open("/tmp/bloodduck-profile.log", .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let b: Vec<u8> = Vec.new()
+        b.push_str(line)
+        std.sys.Fs.write_all(fd, b.view_of())?
+        true
+    } catch { _ => false }
+    let _ = ok
+}
+
+pub fn Profile.emit_fast_phase(mut p: Profile) needs { std.sys.Fs } {
+    if p.enabled && p.log {
+        Profile.write_log(p.phase_line_fast())
+    }
+}
+
+pub fn Profile.emit_serial_phase(mut p: Profile) needs { std.sys.Fs } {
+    if p.enabled && p.log {
+        Profile.write_log(p.phase_line_serial())
+    }
+}
