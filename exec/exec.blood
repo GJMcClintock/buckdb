@@ -976,6 +976,152 @@ priv fn eval_outer_vals(cols: [bd.types.Column], row: u64, outer: [bd.types.Valu
     out
 }
 
+priv fn hof_parse_u64(s: str) -> u64 fails { bd.types.DbError } {
+    if s.len() == 0 { fail bd.types.DbError.new(.Internal, "bad lambda marker") }
+    let v: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { fail bd.types.DbError.new(.Internal, "bad lambda marker") }
+        v = v * 10 + (c - '0').to_u64()
+    }
+    v
+}
+
+priv fn hof_lambda_info(e: bd.plan.Expr) -> (u64, u64, bd.plan.Expr) fails { bd.types.DbError } {
+    match e.kind {
+        .Func { name, args } => {
+            if name.starts_with("__lambda:") && args.len() == 1 {
+                let rest = name[9..name.len()].clone()
+                let parts = rest.split(":")
+                if parts.len() != 2 { fail bd.types.DbError.new(.Internal, "bad lambda marker") }
+                let outer_l = hof_parse_u64(parts[0].clone())?
+                let pc = hof_parse_u64(parts[1].clone())?
+                return (outer_l, pc, args[0].clone())
+            }
+            fail bd.types.DbError.new(.Internal, "invalid lambda argument")
+        },
+        _ => fail bd.types.DbError.new(.Internal, "invalid lambda argument")
+    }
+}
+
+priv fn hof_eval_body(cat: bd.types.Catalog, outer: [bd.types.Value], marker: bd.plan.Expr, pvals: Vec<bd.types.Value>, cols: [bd.types.Column], row: u64) -> bd.types.Value needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let info = hof_lambda_info(marker)?
+    let outer_l = info.0
+    let pc = info.1
+    let body = info.2
+    if pvals.len() != pc { fail bd.types.DbError.new(.Internal, "lambda parameter count mismatch") }
+    let no: Vec<bd.types.Value> = Vec.with_capacity(outer.len() + pvals.len())
+    let at = if outer_l <= outer.len() { outer_l } else { outer.len() }
+    let done = false
+    for i in 0..outer.len() {
+        if !done && i == at {
+            for p in pvals { no.push(p.clone()) }
+            done = true
+        }
+        no.push(outer[i].clone())
+    }
+    if !done {
+        for p in pvals { no.push(p.clone()) }
+    }
+    eval(cat, no.view_of(), body, cols, row)?
+}
+
+priv fn hof_cast(v: bd.types.Value, from_ty: bd.types.LogicalType, to_ty: bd.types.LogicalType, tz: str) -> bd.types.Value fails { bd.types.DbError } {
+    if v is .Null { return .Null }
+    if from_ty == to_ty { return v.clone() }
+    cast_value_from(v, from_ty, to_ty, tz)?
+}
+
+priv fn hof_truth(v: bd.types.Value) -> bd.types.Value fails { bd.types.DbError } {
+    match v {
+        .Null => .Bool(false),
+        .Bool(b) => .Bool(b),
+        .Int(x) => .Bool(x != 0),
+        .UInt(x) => .Bool(x != 0),
+        .Double(x) => .Bool(x != 0.0),
+        .Text(s) => {
+            let l = lower_ascii(s.clone())
+            if l == "true" || l == "t" || l == "1" || l == "yes" { .Bool(true) }
+            else if l == "false" || l == "f" || l == "0" || l == "no" { .Bool(false) }
+            else { fail bd.types.DbError.new(.Conversion, "Could not convert string '${s}' to BOOL") }
+        },
+        _ => .Bool(true)
+    }
+}
+
+priv fn eval_hof(cat: bd.types.Catalog, outer: [bd.types.Value], name: str, args: Vec<bd.plan.Expr>, cols: [bd.types.Column], row: u64, res_ty: bd.types.LogicalType) -> bd.types.Value needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    if name == "invoke" {
+        let marker = args[0].clone()
+        let pvals: Vec<bd.types.Value> = Vec.with_capacity(args.len() - 1)
+        for i in 1..args.len() {
+            pvals.push(eval(cat.clone(), outer, args[i].clone(), cols, row)?)
+        }
+        let v = hof_eval_body(cat, outer, marker, pvals, cols, row)?
+        return v
+    }
+    let lav = eval(cat.clone(), outer, args[0].clone(), cols, row)?
+    if lav is .Null { return .Null }
+    let items: Vec<bd.types.Value> = match lav {
+        .List(xs) => xs,
+        _ => return .Null
+    }
+    let marker = args[1].clone()
+    let info = hof_lambda_info(marker.clone())?
+    let pc = info.1
+    let body = info.2
+    let bty = body.ty.clone()
+    if name == "list_transform" || name == "array_transform" || name == "apply" || name == "list_apply" || name == "array_apply" {
+        let elem_ty: bd.types.LogicalType = match res_ty.clone() {
+            .List(e) => e.get(),
+            _ => bty.clone()
+        }
+        let out: Vec<bd.types.Value> = Vec.with_capacity(items.len())
+        for i in 0..items.len() {
+            let pvals: Vec<bd.types.Value> = Vec.with_capacity(pc)
+            pvals.push(items[i].clone())
+            if pc >= 2 { pvals.push(.Int((i + 1).to_i64())) }
+            let v = hof_eval_body(cat.clone(), outer, marker.clone(), pvals, cols, row)?
+            out.push(hof_cast(v, bty.clone(), elem_ty.clone(), cat.timezone.clone())?)
+        }
+        return .List(out)
+    }
+    if name == "list_filter" || name == "array_filter" || name == "filter" {
+        let out: Vec<bd.types.Value> = Vec.new()
+        for i in 0..items.len() {
+            let pvals: Vec<bd.types.Value> = Vec.with_capacity(pc)
+            pvals.push(items[i].clone())
+            if pc >= 2 { pvals.push(.Int((i + 1).to_i64())) }
+            let v = hof_eval_body(cat.clone(), outer, marker.clone(), pvals, cols, row)?
+            let tv = hof_truth(v)?
+            match tv { .Bool(true) => out.push(items[i].clone()), _ => {} }
+        }
+        return .List(out)
+    }
+    // reduce family
+    let has_init = args.len() == 3
+    let mut_acc: bd.types.Value = .Null
+    let start: u64 = 0
+    if has_init {
+        mut_acc = eval(cat.clone(), outer, args[2].clone(), cols, row)?
+        start = 0
+    } else {
+        if items.len() == 0 {
+            fail bd.types.DbError.new(.InvalidInput, "Cannot perform list_reduce on an empty input list")
+        }
+        mut_acc = items[0].clone()
+        start = 1
+    }
+    for j in start..items.len() {
+        let pvals: Vec<bd.types.Value> = Vec.with_capacity(pc)
+        pvals.push(mut_acc.clone())
+        pvals.push(items[j].clone())
+        if pc >= 3 { pvals.push(.Int((j + 1).to_i64())) }
+        let v = hof_eval_body(cat.clone(), outer, marker.clone(), pvals, cols, row)?
+        mut_acc = hof_cast(v, bty.clone(), res_ty.clone(), cat.timezone.clone())?
+    }
+    hof_cast(mut_acc, if has_init { bty.clone() } else { bty.clone() }, res_ty, cat.timezone.clone())?
+}
+
 priv fn eval(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Expr, cols: [bd.types.Column], row: u64) -> bd.types.Value needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
     let res_ty = e.ty.clone()
     match e.kind {
@@ -1136,6 +1282,12 @@ priv fn eval(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Expr, co
             }
         }
         .Func { name, args } => {
+            if name == "list_transform" || name == "array_transform" || name == "apply" || name == "list_apply" || name == "array_apply"
+                || name == "list_filter" || name == "array_filter" || name == "filter"
+                || name == "list_reduce" || name == "array_reduce" || name == "reduce"
+                || name == "invoke" {
+                return eval_hof(cat, outer, name.clone(), args, cols, row, res_ty.clone())?
+            }
             let vals: Vec<bd.types.Value> = Vec.new()
             let arg_tys: Vec<bd.types.LogicalType> = Vec.new()
             for i in 0..args.len() {
@@ -1313,6 +1465,36 @@ priv fn eval(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Expr, co
             let (_rcols, rn) = run_rel_o(cat, rel.view(), cur.view_of())?
             let exists = rn > 0
             .Bool(if negated { !exists } else { exists })
+        }
+        .AnyAll { op, quant, left, rel } => {
+            let v = eval(cat, outer, left.view(), cols, row)?
+            let cur = eval_outer_vals(cols, row, outer)
+            let (rcols, rn) = run_rel_o(cat, rel.view(), cur.view_of())?
+            if rcols.len() != 1 {
+                fail bd.types.DbError.new(.InvalidInput, "Subquery returns ${rcols.len()} columns - expected 1")
+            }
+            let is_all = quant is .All
+            if rn == 0 { return .Bool(is_all) }
+            if v is .Null { return .Null }
+            let saw_true = false
+            let saw_false = false
+            let saw_null = false
+            for i in 0..rn {
+                match cmp_tri(v.clone(), rcols[0].get(i), op) {
+                    2 => { saw_true = true },
+                    1 => { saw_false = true },
+                    _ => { saw_null = true }
+                }
+            }
+            if is_all {
+                if saw_false { return .Bool(false) }
+                if saw_null { return .Null }
+                .Bool(true)
+            } else {
+                if saw_true { return .Bool(true) }
+                if saw_null { return .Null }
+                .Bool(false)
+            }
         }
     }
 }
@@ -2523,7 +2705,11 @@ priv fn shift_expr_cols(e: bd.plan.Expr, sub: u64) -> bd.plan.Expr {
             kind: .InSubquery { arg: Box.new(shift_expr_cols(arg.view(), sub)), rel: Box.new(rel.view().to_owned()), negated: negated }
             ty: ty
         },
-        .Exists { rel, negated } => bd.plan.Expr { kind: .Exists { rel: Box.new(rel.view().to_owned()), negated: negated }, ty: ty }
+        .Exists { rel, negated } => bd.plan.Expr { kind: .Exists { rel: Box.new(rel.view().to_owned()), negated: negated }, ty: ty },
+        .AnyAll { op, quant, left, rel } => bd.plan.Expr {
+            kind: .AnyAll { op: op, quant: quant, left: Box.new(shift_expr_cols(left.view(), sub)), rel: Box.new(rel.view().to_owned()) }
+            ty: ty
+        }
     }
 }
 
@@ -2585,6 +2771,7 @@ priv fn expr_side(e: bd.plan.Expr, lw: u64) -> (bool, bool) {
         .WindowRef(_) => (false, false),
         .ScalarSubquery { .. } => (false, false),
         .InSubquery { .. } => (false, false),
+        .AnyAll { .. } => (false, false),
         .Exists { .. } => (false, false)
     }
 }
@@ -2762,6 +2949,177 @@ priv fn run_hash_join(cat: bd.types.Catalog, outer: [bd.types.Value], schema: bd
     (out, count)
 }
 
+priv fn asof_expr_sides(e: bd.plan.Expr, lw: u64) -> (bool, bool) {
+    match e.kind {
+        .Column(i) => (i < lw, i >= lw),
+        .Unary { arg, .. } => asof_expr_sides(arg.view().to_owned(), lw),
+        .Binary { left, right, .. } => {
+            let a = asof_expr_sides(left.view().to_owned(), lw)
+            let b = asof_expr_sides(right.view().to_owned(), lw)
+            (a.0 || b.0, a.1 || b.1)
+        },
+        .Func { args, .. } => {
+            let l = false
+            let r = false
+            for i in 0..args.len() {
+                let s = asof_expr_sides(args[i].clone(), lw)
+                if s.0 { l = true }
+                if s.1 { r = true }
+            }
+            (l, r)
+        },
+        .Cast { arg, .. } => asof_expr_sides(arg.view().to_owned(), lw),
+        .IsNull { arg, .. } => asof_expr_sides(arg.view().to_owned(), lw),
+        _ => (false, false)
+    }
+}
+
+priv fn asof_flatten_and(e: bd.plan.Expr, mut out: Vec<bd.plan.Expr>) {
+    match e.kind {
+        .Binary { op, left, right } => {
+            if op is .And {
+                asof_flatten_and(left.view().to_owned(), mut out)
+                asof_flatten_and(right.view().to_owned(), mut out)
+                return
+            }
+        },
+        _ => {}
+    }
+    out.push(e.clone())
+}
+
+priv fn asof_flip(op: bd.parser.BinaryOp) -> bd.parser.BinaryOp {
+    match op {
+        .Less => .Greater,
+        .LessEq => .GreaterEq,
+        .Greater => .Less,
+        .GreaterEq => .LessEq,
+        _ => op
+    }
+}
+
+priv fn run_asof_join(cat: bd.types.Catalog, outer: [bd.types.Value], schema: bd.types.Schema, lref: [bd.types.Column], ln: u64, rref: [bd.types.Column], rn: u64, kind: bd.plan.JoinKind, on: Option<bd.plan.Expr>) -> (Vec<bd.types.Column>, u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let out = new_cols(schema)
+    let lw = lref.len()
+    let rw = rref.len()
+    let is_semi = kind is .AsofSemi
+    let is_anti = kind is .AsofAnti
+    let is_left = kind is .AsofLeft || kind is .AsofFull
+    let track_right = kind is .AsofRight || kind is .AsofFull
+    let right_matched: Vec<bool> = Vec.new()
+    if track_right {
+        for _ in 0..rn { right_matched.push(false) }
+    }
+    let cond = match on.clone() {
+        .Some(oe) => oe,
+        .None => bd.plan.Expr { kind: .Literal(bd.types.Value.Bool(true)), ty: .Boolean }
+    }
+    let terms: Vec<bd.plan.Expr> = Vec.new()
+    asof_flatten_and(cond.clone(), mut terms)
+    let ineq_idx: i64 = -1
+    let right_expr = bd.plan.Expr { kind: .Literal(bd.types.Value.Bool(true)), ty: .Boolean }
+    let want_max = true
+    for ti in 0..terms.len() {
+        let t = terms[ti].clone()
+        match t.kind {
+            .Binary { op, left, right } => {
+                if op is .Less || op is .LessEq || op is .Greater || op is .GreaterEq {
+                    let s = asof_expr_sides(t.clone(), lw)
+                    if s.0 && s.1 && ineq_idx < 0 {
+                        ineq_idx = ti.to_i64()
+                        let ls = asof_expr_sides(left.view().to_owned(), lw)
+                        let rs = asof_expr_sides(right.view().to_owned(), lw)
+                        if ls.1 && !ls.0 && rs.0 && !rs.1 {
+                            right_expr = left.view().to_owned()
+                            want_max = op is .Less || op is .LessEq
+                        } else {
+                            right_expr = right.view().to_owned()
+                            let nop = asof_flip(op)
+                            want_max = nop is .Less || nop is .LessEq
+                        }
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+    let count: u64 = 0
+    for i in 0..ln {
+        let best: Option<u64> = .None
+        let best_val: bd.types.Value = .Null
+        for j in 0..rn {
+            let ok = match value_truth(eval_join_cond(cat, outer, cond.clone(), lref, i, rref, j)?) {
+                .Some(true) => true,
+                _ => false
+            }
+            if ok {
+                let cand = eval_join_cond(cat, outer, right_expr.clone(), lref, i, rref, j)?
+                match best {
+                    .None => {
+                        best = .Some(j)
+                        best_val = cand
+                    },
+                    .Some(_) => {
+                        let better = match compare_values(cand.clone(), best_val.clone()) {
+                            .Some(o) => if want_max { o is .Greater } else { o is .Less },
+                            .None => false
+                        }
+                        if better {
+                            best = .Some(j)
+                            best_val = cand
+                        }
+                    }
+                }
+            }
+        }
+        if is_semi {
+            match best {
+                .Some(_) => {
+                    copy_cols_to(mut out, 0, lref, i)?
+                    count += 1
+                },
+                .None => {}
+            }
+            continue
+        }
+        if is_anti {
+            match best {
+                .None => {
+                    copy_cols_to(mut out, 0, lref, i)?
+                    count += 1
+                },
+                .Some(_) => {}
+            }
+            continue
+        }
+        match best {
+            .Some(j) => {
+                copy_cols_to(mut out, 0, lref, i)?
+                copy_cols_to(mut out, lw, rref, j)?
+                if track_right { right_matched[j] = true }
+                count += 1
+            },
+            .None => {
+                if is_left {
+                    copy_cols_to(mut out, 0, lref, i)?
+                    pad_cols(mut out, lw, rw)
+                    count += 1
+                }
+            }
+        }
+    }
+    if track_right {
+        for j in 0..rn {
+            if !right_matched[j] {
+                pad_cols(mut out, 0, lw)
+                copy_cols_to(mut out, lw, rref, j)?
+                count += 1
+            }
+        }
+    }
+    (out, count)
+}
+
 priv fn run_join(cat: bd.types.Catalog, schema: bd.types.Schema, left: Box<bd.plan.Rel>, right: Box<bd.plan.Rel>, kind: bd.plan.JoinKind, on: Option<bd.plan.Expr>, outer: [bd.types.Value], mut prof: Profile) -> (Vec<bd.types.Column>, u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
     let (lcols, ln) = run_rel_p(cat, left.view(), outer, mut prof)?
     let (rcols, rn) = run_rel_p(cat, right.view(), outer, mut prof)?
@@ -2769,6 +3127,19 @@ priv fn run_join(cat: bd.types.Catalog, schema: bd.types.Schema, left: Box<bd.pl
     let rref: [bd.types.Column] = rcols.view_of()
     let lw = lref.len()
     let rw = rref.len()
+    if kind is .Positional {
+        let out = new_cols(schema)
+        let n = if ln > rn { ln } else { rn }
+        for i in 0..n {
+            if i < ln { copy_cols_to(mut out, 0, lref, i)? } else { pad_cols(mut out, 0, lw) }
+            if i < rn { copy_cols_to(mut out, lw, rref, i)? } else { pad_cols(mut out, lw, rw) }
+        }
+        return (out, n)
+    }
+    if kind is .Asof || kind is .AsofLeft || kind is .AsofRight || kind is .AsofFull
+        || kind is .AsofSemi || kind is .AsofAnti {
+        return run_asof_join(cat, outer, schema, lref, ln, rref, rn, kind, on)?
+    }
     if !(kind is .Cross) {
         match on {
             .Some(oe) => {
@@ -3961,10 +4332,10 @@ priv fn run_order(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd.
     (out, idx.len())
 }
 
-priv fn run_limit(cat: bd.types.Catalog, input: Box<bd.plan.Rel>, limit: Option<bd.plan.Expr>, offset: Option<bd.plan.Expr>, percent: bool, outer: [bd.types.Value], smask: [bool], opts: ParallelOpts, mut prof: Profile, mut spill: SpillSession) -> (Vec<bd.types.Column>, u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+priv fn run_limit(cat: bd.types.Catalog, input: Box<bd.plan.Rel>, limit: Option<bd.plan.Expr>, offset: Option<bd.plan.Expr>, percent: bool, sample_round: bool, outer: [bd.types.Value], smask: [bool], opts: ParallelOpts, mut prof: Profile, mut spill: SpillSession) -> (Vec<bd.types.Column>, u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
     let lrel = bd.plan.Rel {
         schema: input.view().schema.clone()
-        node: .Limit { input: Box.new(input.view().to_owned()), limit: limit.clone(), offset: offset.clone(), percent: percent }
+        node: .Limit { input: Box.new(input.view().to_owned()), limit: limit.clone(), offset: offset.clone(), percent: percent, sample_round: sample_round }
     }
     match try_stream(cat, lrel, outer, mut prof)? {
         .Some(r) => return r,
@@ -3991,7 +4362,11 @@ priv fn run_limit(cat: bd.types.Catalog, input: Box<bd.plan.Rel>, limit: Option<
                             if p < 0.0 || p > 100.0 {
                                 fail bd.types.DbError.new(.OutOfRange, "Limit percent out of range, should be between 0% and 100%")
                             }
-                            let n = std.f64.floor((p / 100.0) * inrows.to_f64())
+                            let n = if sample_round {
+                                std.f64.round((p / 100.0) * inrows.to_f64())
+                            } else {
+                                std.f64.floor((p / 100.0) * inrows.to_f64())
+                            }
                             lim = .Some(n.to_u64())
                         },
                         .None => fail bd.types.DbError.new(.Binder, "LIMIT/OFFSET must be an integer")
@@ -4172,6 +4547,11 @@ priv fn subst_work_expr(e: bd.plan.Expr, tag: str, rows: Vec<Vec<bd.plan.Expr>>)
             negated: negated
         },
         .Exists { rel, negated } => bd.plan.ExprKind.Exists { rel: Box.new(subst_work_rel(rel.view().to_owned(), tag, rows)), negated: negated },
+        .AnyAll { op, quant, left, rel } => bd.plan.ExprKind.AnyAll {
+            op: op, quant: quant,
+            left: Box.new(subst_work_expr(left.view().to_owned(), tag.clone(), rows.clone())),
+            rel: Box.new(subst_work_rel(rel.view().to_owned(), tag, rows))
+        },
         .OuterRef(i) => bd.plan.ExprKind.OuterRef(i),
         .WindowRef(i) => bd.plan.ExprKind.WindowRef(i)
     }
@@ -4378,7 +4758,7 @@ priv fn subst_work_rel(move rel: bd.plan.Rel, tag: str, rows: Vec<Vec<bd.plan.Ex
             }
             bd.plan.Node.Order { input: Box.new(subst_work_rel(input.view().to_owned(), tag.clone(), rows.clone())), keys: ok }
         },
-        .Limit { input, limit, offset, percent } => {
+        .Limit { input, limit, offset, percent, sample_round } => {
             let olim: Option<bd.plan.Expr> = match limit {
                 .Some(e) => .Some(subst_work_expr(e, tag.clone(), rows.clone())),
                 .None => .None
@@ -4387,7 +4767,7 @@ priv fn subst_work_rel(move rel: bd.plan.Rel, tag: str, rows: Vec<Vec<bd.plan.Ex
                 .Some(e) => .Some(subst_work_expr(e, tag.clone(), rows.clone())),
                 .None => .None
             }
-            bd.plan.Node.Limit { input: Box.new(subst_work_rel(input.view().to_owned(), tag, rows)), limit: olim, offset: ooff, percent: percent }
+            bd.plan.Node.Limit { input: Box.new(subst_work_rel(input.view().to_owned(), tag, rows)), limit: olim, offset: ooff, percent: percent, sample_round: sample_round }
         },
         .Distinct { input, keys } => bd.plan.Node.Distinct { input: Box.new(subst_work_rel(input.view().to_owned(), tag, rows)), keys: keys.clone() },
         .SetOp { left, right, kind } => bd.plan.Node.SetOp {
@@ -4869,7 +5249,7 @@ priv fn run_rel_m(cat: bd.types.Catalog, rel: bd.plan.Rel, outer: [bd.types.Valu
         .Join { left, right, kind, on } => run_join(cat, schema, left, right, kind, on, outer, mut prof)?,
         .Lateral { left, right, kind, on } => run_lateral(cat, schema, left, right, kind, on, outer, mut prof)?,
         .Order { input, keys } => run_order(cat, schema, input, keys, outer, smask, opts, mut prof, mut spill)?,
-        .Limit { input, limit, offset, percent } => run_limit(cat, input, limit, offset, percent, outer, smask, opts, mut prof, mut spill)?,
+        .Limit { input, limit, offset, percent, sample_round } => run_limit(cat, input, limit, offset, percent, sample_round, outer, smask, opts, mut prof, mut spill)?,
         .Distinct { input, keys } => run_distinct(cat, schema, input, keys, outer, smask, opts, mut prof, mut spill)?,
         .SetOp { left, right, kind } => run_setop(cat, schema, left, right, kind, outer, mut prof)?,
         .Window { input, funcs } => run_window(cat, schema, input, funcs, outer, mut prof)?,
@@ -5880,6 +6260,28 @@ pub fn p8_handle_rel(cat: bd.types.Catalog, rel: bd.plan.Rel, mut s: bd.types.Se
     }
 }
 
+priv fn exec_apply_schema_rel(mut catalog: bd.types.Catalog, rel: bd.plan.Rel) -> bool {
+    match rel.node {
+        .TableFunction { name, args, .. } => {
+            if name == bd.exec.PROFILE_SET_REL && args.len() >= 6 {
+                if lower_ascii(p8_rel_text(args[0].clone())) == "schema" {
+                    catalog.current_db = p8_rel_text(args[4].clone())
+                    catalog.current_schema = p8_rel_text(args[5].clone())
+                    return true
+                }
+            }
+            if name == bd.exec.PROFILE_RESET_REL && args.len() >= 1 {
+                if lower_ascii(p8_rel_text(args[0].clone())) == "schema" {
+                    catalog.current_schema = "main".clone()
+                    return true
+                }
+            }
+            false
+        },
+        _ => false
+    }
+}
+
 priv fn p8_rel_text(e: bd.plan.Expr) -> str {
     match e.kind {
         .Literal(v) => match v {
@@ -6081,7 +6483,9 @@ priv fn execute_stmt(mut catalog: bd.types.Catalog, mut settings: bd.types.Setti
                 .Some(out) => return out,
                 .None => {}
             }
-            if bd.exec.profile_handle_setting_rel(bd.exec.profile_setting_rel_canonical(catalog.clone(), rel.clone())?, mut settings)? {
+            let crel = bd.exec.profile_setting_rel_canonical(catalog.clone(), rel.clone())?
+            if bd.exec.profile_handle_setting_rel(crel.clone(), mut settings)? {
+                let _ = exec_apply_schema_rel(mut catalog, crel.clone())
                 if was_all && was_cap {
                     let setnode = bd.exec.profile_stmt_tree(.Query(rel.clone()), catalog.clone())
                     let p = Profile.attached()
@@ -7061,6 +7465,8 @@ priv fn execute_stmt(mut catalog: bd.types.Catalog, mut settings: bd.types.Setti
         .Use { db, schema } => {
             catalog.current_db = db.clone()
             catalog.current_schema = schema.clone()
+            settings.set("schema".clone(), schema.clone())?
+            catalog.settings = settings.clone()
             .Done
         }
         .CreateSchema { db, name, if_not_exists } => {
@@ -7130,6 +7536,11 @@ priv fn execute_stmt(mut catalog: bd.types.Catalog, mut settings: bd.types.Setti
                 if bd.types.cat_ident_eq(catalog.schemas[kk].db.clone(), db.clone()) && bd.types.cat_ident_eq(catalog.schemas[kk].name.clone(), name.clone()) {
                     let _ = catalog.schemas.try_remove(kk)
                 }
+            }
+            if bd.types.cat_ident_eq(catalog.current_db.clone(), db.clone()) && bd.types.cat_ident_eq(catalog.current_schema.clone(), name.clone()) {
+                catalog.current_schema = "main".clone()
+                settings.set("schema".clone(), "main".clone())?
+                catalog.settings = settings.clone()
             }
             .Done
         }

@@ -557,3 +557,14 @@ CASES = [
      "expect_error": "unrecognized configuration parameter \"missing\"",
      "note": "nested getvariable yielding an unknown setting surfaces the Catalog error"},
 ]
+
+CASES.extend([
+    {"name": "p8_set_schema_changes_current_schema",
+     "setup": ["CREATE SCHEMA s", "SET schema='s'"],
+     "query": "SELECT current_schema(), current_setting('schema')",
+     "note": "SET schema switches current schema like USE and normalizes memory.s to s"},
+    {"name": "p8_set_schema_creates_table_in_schema",
+     "setup": ["CREATE SCHEMA s", "SET schema='s'", "CREATE TABLE t(a INT)", "INSERT INTO t VALUES (7)"],
+     "query": "SELECT current_schema(), (SELECT a FROM s.t)",
+     "note": "unqualified CREATE TABLE after SET schema lands in that schema"},
+])

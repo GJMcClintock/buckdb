@@ -636,3 +636,23 @@ CASES.append({
     "query": r"""SELECT from_json_strict('{"a":-1.5}','{"a":"UBIGINT"}')""",
     "note": "strict struct field negative fractional error",
 })
+
+CASES.append({
+    "name": "w5_json_serialize_sql_upper_named_flags",
+    "query": "SELECT json_serialize_sql('SELECT 1', SKIP_NULL := true) AS a, "
+             "json_serialize_sql('SELECT 1', Skip_Null := true) AS b, "
+             "json_serialize_sql('SELECT 1', SKIP_EMPTY := true, SKIP_DEFAULT := true, FORMAT := true) AS c",
+    "note": "json_serialize_sql named flags match case-insensitively",
+})
+CASES.append({
+    "name": "w5_json_serialize_plan_upper_named_flags",
+    "query": "SELECT json_serialize_plan('SELECT 1', OPTIMIZE := true, FORMAT := false) AS a, "
+             "json_serialize_plan('SELECT 1', SKIP_NULL := true) AS b",
+    "note": "json_serialize_plan named flags match case-insensitively",
+})
+CASES.append({
+    "name": "w5_err_json_serialize_duplicate_named_arg_case",
+    "query": "SELECT json_serialize_sql('SELECT 1', skip_null := true, SKIP_NULL := false)",
+    "expect_error": 'Duplicate named argument "SKIP_NULL" in function call to "json_serialize_sql"',
+    "note": "duplicate named arguments are rejected case-insensitively",
+})

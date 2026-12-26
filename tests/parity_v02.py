@@ -58,7 +58,7 @@ TMP_TOKEN = "{TMP}"
 # Wave golden cases: cases_w3 ... cases_w9 are appended after cases_v02 when
 # present, so each wave lane adds its own file without editing cases_v02.py.
 CASES_V02 = list(_BASE_CASES)
-for _wave in range(3, 10):
+for _wave in range(1, 10):
     _modname = f"cases_w{_wave}"
     try:
         _mod = importlib.import_module(_modname)
@@ -239,7 +239,7 @@ def run_bloodduck(bin_path, case):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("-k", default=None, help="only cases whose name contains SUBSTR")
+    ap.add_argument("-k", action="append", default=None, help="only cases whose name contains SUBSTR (repeatable)")
     ap.add_argument("--list", action="store_true", help="list case names and exit")
     ap.add_argument("--check-duckdb", action="store_true",
                     help="run cases on duckdb only and report pass/fail")
@@ -262,7 +262,7 @@ def main():
 
     cases = CASES_V02
     if args.k:
-        cases = [c for c in CASES_V02 if args.k.lower() in c["name"].lower()]
+        cases = [c for c in CASES_V02 if any(s.lower() in c["name"].lower() for s in args.k)]
     if args.list:
         for c in cases:
             print(c["name"])

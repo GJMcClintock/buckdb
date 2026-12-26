@@ -345,4 +345,37 @@ CASES = [
               "st_astext(st_geomfromgeojson('{\"type\":\"GeometryCollection\",\"geometries\":[{\"type\":\"GeometryCollection\",\"geometries\":[{\"type\":\"Point\",\"coordinates\":[1,2]}]}]}')) AS nested_gc, "
               "st_asgeojson(st_geomfromgeojson('{\"type\":\"GeometryCollection\",\"geometries\":[{\"type\":\"GeometryCollection\",\"geometries\":[]}]}')) AS gj",
      "note": "nested GeometryCollection parsed and roundtripped"},
+    {"name": "w8_variant_group_array_basic",
+     "query": "SELECT variant_group_array(x)::VARCHAR AS v, variant_group_array(x)::JSON AS j, "
+              "typeof(variant_group_array(x)) AS t FROM (VALUES (1),(2),(NULL)) t(x)",
+     "note": "variant_group_array builds a VARIANT list preserving NULLs"},
+    {"name": "w8_variant_group_array_strings_json",
+     "query": "SELECT variant_group_array(x)::JSON AS j FROM (VALUES ('a'),(NULL)) t(x)",
+     "note": "strings and NULL serialize through VARIANT JSON"},
+    {"name": "w8_variant_group_array_empty",
+     "query": "SELECT variant_group_array(x) IS NULL AS n, typeof(variant_group_array(x)) AS t "
+              "FROM (SELECT 1 AS x WHERE false) t(x)",
+     "note": "empty input yields NULL VARIANT"},
+    {"name": "w8_variant_group_array_grouped",
+     "query": "SELECT x % 2 AS k, variant_group_array(x)::JSON AS v FROM (VALUES (1),(2),(3)) t(x) "
+              "GROUP BY x % 2 ORDER BY k",
+     "note": "variant_group_array aggregates per group"},
+    {"name": "w8_err_variant_group_array_distinct",
+     "query": "SELECT variant_group_array(DISTINCT x) FROM (VALUES (1),(2)) t(x)",
+     "expect_error": "Function \"variant_group_array\" is a Macro Function. \"DISTINCT\", \"FILTER\", and \"ORDER BY\" are only applicable to window and aggregate functions.",
+     "note": "variant_group_array rejects DISTINCT"},
+    {"name": "w8_variant_group_array_decimal_scale",
+     "query": "SELECT variant_group_array(x)::JSON AS j, variant_group_array(x)::VARCHAR AS v, "
+              "typeof(variant_group_array(x)) AS t FROM (VALUES (1.5),(2.25)) t(x)",
+     "note": "variant_group_array preserves DECIMAL scale through VARIANT serialization"},
+    {"name": "w8_variant_group_array_decimal_scale_cast",
+     "query": "SELECT variant_group_array(x)::JSON AS j FROM "
+              "(VALUES (1.50::DECIMAL(4,2)),(2.25::DECIMAL(4,2))) t(x)",
+     "note": "variant_group_array preserves explicit DECIMAL(4,2) scale"},
+    {"name": "w8_variant_cast_structured_scale",
+     "query": "SELECT [1.50::DECIMAL(3,2),2.25]::VARIANT::JSON AS j, "
+              "['a',NULL]::VARIANT::JSON AS s, "
+              "{'a':1,'b':1.50::DECIMAL(3,2)}::VARIANT::JSON AS o, "
+              "MAP {1:'a'}::VARIANT::JSON AS m",
+     "note": "structured values cast to VARIANT serialize as JSON preserving DECIMAL scale"},
 ]
