@@ -3874,3 +3874,358 @@ test "p7 ddl re-review round 2 fixes" {
         assert_text_v(cell(mb, 0, 2), "VARCHAR[]")
     }
 }
+
+test "P5 ATTACH/DETACH/USE multi-database and read-only file attach" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        // In-memory attached DB: create schema, qualified DML, USE resolution.
+        let _ = exec_sql(mut cat, "ATTACH ':memory:' AS d2")?
+        let _ = exec_sql(mut cat, "CREATE SCHEMA d2.s")?
+        let _ = exec_sql(mut cat, "CREATE TABLE d2.s.t(a INT)")?
+        let _ = exec_sql(mut cat, "INSERT INTO d2.s.t VALUES (1),(2)")?
+        let _ = exec_sql(mut cat, "UPDATE d2.s.t SET a = a + 10 WHERE a = 1")?
+        let _ = exec_sql(mut cat, "DELETE FROM d2.s.t WHERE a = 2")?
+        let b = sql_batch(mut cat, "SELECT * FROM d2.s.t")?
+        assert b.len() == 1
+        assert_int_v(cell(b, 0, 0), 11)
+        let _ = exec_sql(mut cat, "USE d2.s")?
+        let cur = sql_batch(mut cat, "SELECT current_database(), current_schema()")?
+        assert_text_v(cell(cur, 0, 0), "d2")
+        assert_text_v(cell(cur, 0, 1), "s")
+        let bt = sql_batch(mut cat, "SELECT * FROM t")?
+        assert bt.len() == 1
+        assert_int_v(cell(bt, 0, 0), 11)
+        // DETACH default DB is rejected; DETACH after switching away removes objects.
+        let st_det = bd.plan.plan_sql("DETACH d2", cat)?[0].clone()
+        assert stmt_err_kind(mut cat, st_det)? is .Binder
+        let _ = exec_sql(mut cat, "USE memory")?
+        let _ = exec_sql(mut cat, "DETACH d2")?
+        assert cat.find_db("d2") is .None
+        // ATTACH inside a txn rolls back.
+        let _ = exec_sql(mut cat, "BEGIN")?
+        let _ = exec_sql(mut cat, "ATTACH ':memory:' AS tx")?
+        assert cat.find_db("tx") is .Some(_)
+        let _ = exec_sql(mut cat, "ROLLBACK")?
+        assert cat.find_db("tx") is .None
+        // File-backed attach reads a writer-produced v2 file; writes are NotImplemented.
+        let ok = std.test.with_temp_dir("buckdb_attach_", { dir =>
+            let path = std.path.join(dir, "fx.duckdb")
+            let t = bd.types.Table.new("items", bd.types.Schema { fields: [bd.types.Field.new("a", .Integer)] })
+            push_row(mut t, [.Int(1)])?
+            push_row(mut t, [.Int(2)])?
+            bd.storage.duckdb_v2_write_table_block_size(path.clone(), t, 16384)?
+            let _ = exec_sql(mut cat, "ATTACH '${path}' AS fx")?
+            assert cat.find_db("fx") is .Some(_)
+            let fb = sql_batch(mut cat, "SELECT * FROM fx.items ORDER BY a")?
+            assert fb.len() == 2
+            assert_int_v(cell(fb, 0, 0), 1)
+            assert_int_v(cell(fb, 1, 0), 2)
+            let st_w = bd.plan.plan_sql("INSERT INTO fx.items VALUES (3)", cat)?[0].clone()
+            assert stmt_err_kind(mut cat, st_w)? is .NotImplemented
+            let _ = exec_sql(mut cat, "DETACH fx")?
+            // DETACH is not undone by ROLLBACK.
+            let _ = exec_sql(mut cat, "ATTACH ':memory:' AS d3")?
+            let _ = exec_sql(mut cat, "CREATE TABLE d3.t(a INT)")?
+            let _ = exec_sql(mut cat, "BEGIN")?
+            let _ = exec_sql(mut cat, "DETACH d3")?
+            let _ = exec_sql(mut cat, "ROLLBACK")?
+            assert cat.find_db("d3") is .None
+            true
+        })?
+        assert ok
+    }
+}
+
+test "P5 ATTACH review fixes: schemas, rollback, describe, use precedence" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        // Schema error wording + dependency drop + CASCADE.
+        let cat = bd.types.Catalog.new()
+        let st_nope = bd.plan.plan_sql("DROP SCHEMA nope", cat)?[0].clone()
+        assert stmt_err_kind(mut cat, st_nope)? is .Catalog
+        let st_nope2 = bd.plan.plan_sql("DROP SCHEMA nope", cat)?[0].clone()
+        assert stmt_err_msg(mut cat, st_nope2)? == "Schema with name nope does not exist!"
+        let st_main = bd.plan.plan_sql("DROP SCHEMA main", cat)?[0].clone()
+        assert stmt_err_msg(mut cat, st_main)? == "Cannot drop entry \"main\" because it is an internal system entry"
+        let _ = exec_sql(mut cat, "CREATE SCHEMA s")?
+        let _ = exec_sql(mut cat, "CREATE TABLE s.t(a INT)")?
+        let st_dep = bd.plan.plan_sql("DROP SCHEMA s", cat)?[0].clone()
+        assert stmt_err_kind(mut cat, st_dep)? is .Dependency
+        let st_dep2 = bd.plan.plan_sql("DROP SCHEMA s", cat)?[0].clone()
+        let dep_msg = stmt_err_msg(mut cat, st_dep2)?
+        assert dep_msg.contains("because there are entries that depend on it.")
+        assert dep_msg.contains("table \"t\" depends on schema \"s\".")
+        assert dep_msg.contains("Use DROP...CASCADE to drop all dependents.")
+        assert cat.has_schema("memory", "s")
+        let _ = exec_sql(mut cat, "DROP SCHEMA s CASCADE")?
+        assert !cat.has_schema("memory", "s")
+        assert cat.tables.len() == 0
+        let _ = exec_sql(mut cat, "ATTACH ':memory:' AS d2")?
+        let st_dm = bd.plan.plan_sql("DROP SCHEMA d2.main", cat)?[0].clone()
+        assert stmt_err_msg(mut cat, st_dm)? == "Cannot drop entry \"main\" because it is an internal system entry"
+
+        // ROLLBACK that removes the current database still allows SELECT 1 and USE memory.
+        let catr = bd.types.Catalog.new()
+        let _ = exec_sql(mut catr, "BEGIN")?
+        let _ = exec_sql(mut catr, "ATTACH ':memory:' AS d2")?
+        let _ = exec_sql(mut catr, "USE d2")?
+        let _ = exec_sql(mut catr, "ROLLBACK")?
+        let b1 = sql_batch(mut catr, "SELECT 1")?
+        assert_int_v(cell(b1, 0, 0), 1)
+        let _ = exec_sql(mut catr, "USE memory")?
+        let b2 = sql_batch(mut catr, "SELECT current_database()")?
+        assert_text_v(cell(b2, 0, 0), "memory")
+
+        // DESCRIBE metadata for PK / UNIQUE / views (NOT NULL / DEFAULT /
+        // GENERATED stay NotImplemented until DDL execution enforces them).
+        let catd = bd.types.Catalog.new()
+        let _ = exec_sql(mut catd, "CREATE TABLE t(a INT PRIMARY KEY, b VARCHAR, e INT)")?
+        let d = sql_batch(mut catd, "DESCRIBE t")?
+        assert d.len() == 3
+        assert_text_v(cell(d, 0, 0), "a")
+        assert_text_v(cell(d, 0, 2), "NO")
+        assert_text_v(cell(d, 0, 3), "PRI")
+        assert_null_v(cell(d, 0, 4))
+        assert_text_v(cell(d, 1, 2), "YES")
+        assert_null_v(cell(d, 1, 3))
+        assert_text_v(cell(d, 2, 1), "INTEGER")
+        let _ = exec_sql(mut catd, "CREATE VIEW v AS SELECT a, b FROM t")?
+        let dv = sql_batch(mut catd, "DESCRIBE v")?
+        assert dv.len() == 2
+        assert_text_v(cell(dv, 0, 0), "a")
+        assert_text_v(cell(dv, 1, 0), "b")
+        assert_text_v(cell(dv, 0, 2), "YES")
+        let _ = exec_sql(mut catd, "CREATE TABLE u(a INT UNIQUE, b INT, UNIQUE(a,b))")?
+        let du = sql_batch(mut catd, "DESCRIBE u")?
+        assert_text_v(cell(du, 0, 2), "YES")
+        assert_text_v(cell(du, 0, 3), "UNI")
+        assert_text_v(cell(du, 1, 2), "YES")
+        assert_text_v(cell(du, 1, 3), "UNI")
+        // DESCRIBE renders catalog metadata (e.g. from an attached file reader).
+        let catm = bd.types.Catalog.new()
+        let mf = bd.types.Field { name: "c", ty: .Integer, nullable: false, default_sql: .Some("5") }
+        catm.add_table(bd.types.Table.new("m", bd.types.Schema { fields: [bd.types.Field.new("a", .Integer), mf] }))
+        let dm = sql_batch(mut catm, "DESCRIBE m")?
+        assert_text_v(cell(dm, 1, 2), "NO")
+        assert_text_v(cell(dm, 1, 4), "5")
+
+        // USE prefers a current-DB schema over an attached database of the same name.
+        let catu = bd.types.Catalog.new()
+        let _ = exec_sql(mut catu, "ATTACH ':memory:' AS s")?
+        let _ = exec_sql(mut catu, "CREATE SCHEMA s")?
+        let _ = exec_sql(mut catu, "USE s")?
+        let cu = sql_batch(mut catu, "SELECT current_database(), current_schema()")?
+        assert_text_v(cell(cu, 0, 0), "memory")
+        assert_text_v(cell(cu, 0, 1), "s")
+
+        // ATTACH OR REPLACE ':memory:' keeps existing in-memory tables.
+        let cato = bd.types.Catalog.new()
+        let _ = exec_sql(mut cato, "CREATE TABLE t(a INT)")?
+        let _ = exec_sql(mut cato, "INSERT INTO t VALUES (5)")?
+        let _ = exec_sql(mut cato, "ATTACH OR REPLACE ':memory:'")?
+        let bo = sql_batch(mut cato, "SELECT * FROM t")?
+        assert bo.len() == 1
+        assert_int_v(cell(bo, 0, 0), 5)
+        let _ = exec_sql(mut cato, "ATTACH ':memory:' AS d2")?
+        let _ = exec_sql(mut cato, "CREATE TABLE d2.t(a INT)")?
+        let _ = exec_sql(mut cato, "INSERT INTO d2.t VALUES (9)")?
+        let _ = exec_sql(mut cato, "ATTACH OR REPLACE ':memory:' AS d2")?
+        let bo2 = sql_batch(mut cato, "SELECT * FROM d2.t")?
+        assert bo2.len() == 1
+        assert_int_v(cell(bo2, 0, 0), 9)
+
+        // File-backed review fixes: two READ_ONLY attaches, normalized conflict path,
+        // read-only guard wording, missing parent dir, READ_ONLY false.
+        let ok = std.test.with_temp_dir("buckdb_attach_fix_", { dir =>
+            let path = std.path.join(dir, "fx.duckdb")
+            let t = bd.types.Table.new("items", bd.types.Schema { fields: [bd.types.Field.new("a", .Integer)] })
+            push_row(mut t, [.Int(1)])?
+            bd.storage.duckdb_v2_write_table_block_size(path.clone(), t, 16384)?
+            let catf = bd.types.Catalog.new()
+            let _ = exec_sql(mut catf, "ATTACH '${path}' AS a (READ_ONLY)")?
+            let _ = exec_sql(mut catf, "ATTACH '${path}' AS b (READ_ONLY)")?
+            assert catf.find_db("a") is .Some(_)
+            assert catf.find_db("b") is .Some(_)
+            let alt = std.path.join(dir, "./fx.duckdb")
+            let st_c = bd.plan.plan_sql("ATTACH '${alt}' AS c", catf)?[0].clone()
+            assert stmt_err_kind(mut catf, st_c)? is .ResourceInUse
+            let st_c2 = bd.plan.plan_sql("ATTACH '${alt}' AS c", catf)?[0].clone()
+            let cmsg = stmt_err_msg(mut catf, st_c2)?
+            assert cmsg.contains("/fx.duckdb\" is already attached by database \"b\"")
+            let st_drop = bd.plan.plan_sql("DROP TABLE a.items", catf)?[0].clone()
+            assert stmt_err_msg(mut catf, st_drop)?.contains("statement of type \"DROP\" on database \"a\"")
+            let st_alt = bd.plan.plan_sql("ALTER TABLE a.items ADD COLUMN z INT", catf)?[0].clone()
+            assert stmt_err_msg(mut catf, st_alt)?.contains("statement of type \"ALTER\" on database \"a\"")
+            let bad = std.path.join(dir, "nope/x.duckdb")
+            let st_bad = bd.plan.plan_sql("ATTACH '${bad}' AS m", catf)?[0].clone()
+            let bmsg = stmt_err_msg(mut catf, st_bad)?
+            assert bmsg.contains("No such file or directory")
+            assert catf.find_db("m") is .None
+            let _ = exec_sql(mut catf, "ATTACH ':memory:' AS m (READ_ONLY false)")?
+            let _ = exec_sql(mut catf, "CREATE TABLE m.t(a INT)")?
+            true
+        })?
+        assert ok
+    }
+}
+
+test "p7 lateral join execute semantics" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let _ = exec_sql(mut cat, "CREATE TABLE a(x INT)")?
+        let _ = exec_sql(mut cat, "INSERT INTO a VALUES (1),(2)")?
+        // Comma / CROSS / INNER / LEFT lateral forms and per-left-row evaluation.
+        let b1 = sql_batch(mut cat, "SELECT * FROM a, LATERAL (SELECT a.x*10 AS y) s ORDER BY a.x")?
+        assert b1.len() == 2
+        assert_int_v(cell(b1, 0, 0), 1)
+        assert_int_v(cell(b1, 0, 1), 10)
+        assert_int_v(cell(b1, 1, 1), 20)
+        let b2 = sql_batch(mut cat, "SELECT * FROM a JOIN LATERAL (SELECT a.x*10 AS y) s ON true ORDER BY a.x")?
+        assert b2.len() == 2
+        let b3 = sql_batch(mut cat, "SELECT * FROM a CROSS JOIN LATERAL (SELECT a.x*10 AS y) s ORDER BY a.x")?
+        assert b3.len() == 2
+        // LEFT LATERAL ON true pads NULL when the right side is empty.
+        let b4 = sql_batch(mut cat, "SELECT * FROM a LEFT JOIN LATERAL (SELECT a.x*10 AS y WHERE a.x>1) s ON true ORDER BY a.x")?
+        assert b4.len() == 2
+        assert_null_v(cell(b4, 0, 1))
+        assert_int_v(cell(b4, 1, 1), 20)
+        // LEFT LATERAL ON false pads every left row; INNER ON false drops them.
+        let b5 = sql_batch(mut cat, "SELECT * FROM a LEFT JOIN LATERAL (SELECT a.x*10 AS y) s ON false ORDER BY a.x")?
+        assert b5.len() == 2
+        assert_null_v(cell(b5, 0, 1))
+        assert_null_v(cell(b5, 1, 1))
+        let b6 = sql_batch(mut cat, "SELECT * FROM a JOIN LATERAL (SELECT a.x*10 AS y) s ON false")?
+        assert b6.len() == 0
+        // Chained lateral refs earlier lateral output.
+        let b7 = sql_batch(mut cat, "SELECT * FROM a, LATERAL (SELECT a.x+1 AS y) s1, LATERAL (SELECT s1.y*10 AS z) s2 ORDER BY a.x")?
+        assert b7.len() == 2
+        assert_int_v(cell(b7, 0, 2), 20)
+        assert_int_v(cell(b7, 1, 2), 30)
+        // Empty left / empty right behavior.
+        let _ = exec_sql(mut cat, "CREATE TABLE e(x INT)")?
+        let be = sql_batch(mut cat, "SELECT * FROM e CROSS JOIN LATERAL (SELECT e.x AS y) s")?
+        assert be.len() == 0
+        let ber = sql_batch(mut cat, "SELECT * FROM a CROSS JOIN LATERAL (SELECT a.x AS y WHERE false) s")?
+        assert ber.len() == 0
+        let bel = sql_batch(mut cat, "SELECT * FROM a LEFT JOIN LATERAL (SELECT a.x AS y WHERE false) s ON true ORDER BY a.x")?
+        assert bel.len() == 2
+        assert_null_v(cell(bel, 0, 1))
+        assert_null_v(cell(bel, 1, 1))
+        // Multiple right rows per left row (range table function, alias names column).
+        let b8 = sql_batch(mut cat, "SELECT * FROM a, LATERAL range(a.x) r ORDER BY a.x, r")?
+        assert b8.len() == 3
+        assert_int_v(cell(b8, 0, 1), 0)
+        // NULL propagation through lateral outer refs.
+        let _ = exec_sql(mut cat, "CREATE TABLE n(x INT)")?
+        let _ = exec_sql(mut cat, "INSERT INTO n VALUES (1),(NULL)")?
+        let bn = sql_batch(mut cat, "SELECT * FROM n, LATERAL (SELECT n.x AS y, n.x+1 AS z) s ORDER BY n.x NULLS LAST")?
+        assert bn.len() == 2
+        assert_int_v(cell(bn, 0, 1), 1)
+        assert_null_v(cell(bn, 1, 1))
+        assert_null_v(cell(bn, 1, 2))
+        // Lateral over VALUES with column aliases.
+        let bv = sql_batch(mut cat, "SELECT * FROM a, LATERAL (VALUES (a.x, a.x*2)) v(p, q) ORDER BY a.x")?
+        assert bv.len() == 2
+        assert_int_v(cell(bv, 0, 1), 1)
+        assert_int_v(cell(bv, 0, 2), 2)
+        // Window inside lateral evaluates per left row; aggregate without outer arg works.
+        let bw = sql_batch(mut cat, "SELECT * FROM a, LATERAL (SELECT row_number() OVER () AS rn, a.x AS x) s ORDER BY a.x")?
+        assert bw.len() == 2
+        assert_int_v(cell(bw, 0, 1), 1)
+        assert_int_v(cell(bw, 1, 1), 1)
+        let ba = sql_batch(mut cat, "SELECT * FROM a, LATERAL (SELECT count(*) AS n FROM range(3)) s ORDER BY a.x")?
+        assert ba.len() == 2
+        assert_int_v(cell(ba, 0, 1), 3)
+        // Duplicate output names remain addressable through each side.
+        let bd2 = sql_batch(mut cat, "SELECT a.x, s.x FROM a, LATERAL (SELECT a.x AS x) s ORDER BY a.x")?
+        assert bd2.len() == 2
+        assert_int_v(cell(bd2, 0, 0), 1)
+        assert_int_v(cell(bd2, 0, 1), 1)
+        // USING / NATURAL lateral joins bind and execute.
+        let bu = sql_batch(mut cat, "SELECT * FROM a JOIN LATERAL (SELECT a.x AS x) s USING (x) ORDER BY a.x")?
+        assert bu.len() == 2
+        let bnat = sql_batch(mut cat, "SELECT * FROM a NATURAL JOIN LATERAL (SELECT a.x AS x) s ORDER BY a.x")?
+        assert bnat.len() == 2
+    }
+}
+
+test "p7 lateral scope threading and aggregate allowance" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let _ = exec_sql(mut cat, "CREATE TABLE a(x INT)")?
+        let _ = exec_sql(mut cat, "INSERT INTO a VALUES (1),(2)")?
+        let _ = exec_sql(mut cat, "CREATE TABLE b(x INT)")?
+        let _ = exec_sql(mut cat, "INSERT INTO b VALUES (10),(20)")?
+        // Outer ref in an aggregate argument is allowed when also a GROUP BY key.
+        let g1 = sql_batch(mut cat, "SELECT * FROM a, LATERAL (SELECT a.x AS g, count(a.x) AS n FROM range(3) GROUP BY a.x) s ORDER BY a.x")?
+        assert g1.len() == 2
+        assert_int_v(cell(g1, 0, 1), 1)
+        assert_int_v(cell(g1, 0, 2), 3)
+        assert_int_v(cell(g1, 1, 2), 3)
+        let g2 = sql_batch(mut cat, "SELECT * FROM a, LATERAL (SELECT a.x AS g, sum(a.x) AS n FROM range(3) GROUP BY a.x) s ORDER BY a.x")?
+        assert_int_v(cell(g2, 0, 2), 3)
+        assert_int_v(cell(g2, 1, 2), 6)
+        let g3 = sql_batch(mut cat, "SELECT * FROM a, LATERAL (SELECT a.x AS g, string_agg(r::VARCHAR, ',' ORDER BY a.x) AS n FROM range(3) r GROUP BY a.x) s ORDER BY a.x")?
+        assert_text_v(cell(g3, 0, 2), "0,1,2")
+        let g4 = sql_batch(mut cat, "SELECT * FROM a, LATERAL (SELECT sum(r + a.x) AS s FROM range(3) r) s ORDER BY a.x")?
+        assert_int_v(cell(g4, 0, 1), 6)
+        assert_int_v(cell(g4, 1, 1), 9)
+        // Nested lateral referencing the outer lateral's left table.
+        let n1 = sql_batch(mut cat, "SELECT * FROM a, LATERAL (SELECT * FROM range(2) r, LATERAL (SELECT a.x AS y) s) t ORDER BY 1,2,3")?
+        assert n1.len() == 4
+        assert_int_v(cell(n1, 0, 2), 1)
+        assert_int_v(cell(n1, 3, 2), 2)
+        // Lateral inside a correlated EXISTS referencing the enclosing query.
+        let c1 = sql_batch(mut cat, "SELECT * FROM a WHERE EXISTS (SELECT 1 FROM range(2) r, LATERAL (SELECT a.x AS y) s WHERE s.y = r + 2)")?
+        assert c1.len() == 1
+        assert_int_v(cell(c1, 0, 0), 2)
+        // Scalar / EXISTS subquery inside a lateral referencing the lateral left row.
+        let s1 = sql_batch(mut cat, "SELECT * FROM a, LATERAL (SELECT (SELECT a.x) AS y) s ORDER BY a.x")?
+        assert s1.len() == 2
+        assert_int_v(cell(s1, 0, 1), 1)
+        assert_int_v(cell(s1, 1, 1), 2)
+        let s2 = sql_batch(mut cat, "SELECT * FROM a, LATERAL (SELECT a.x AS y WHERE EXISTS (SELECT 1 WHERE a.x > 1)) s")?
+        assert s2.len() == 1
+        assert_int_v(cell(s2, 0, 1), 2)
+        // Derived table over VALUES / subquery inside a lateral; implicit lateral in FROM.
+        let d1 = sql_batch(mut cat, "SELECT * FROM a, LATERAL (SELECT * FROM (VALUES (a.x)) v(y)) s ORDER BY a.x")?
+        assert d1.len() == 2
+        assert_int_v(cell(d1, 1, 1), 2)
+        let d2 = sql_batch(mut cat, "SELECT * FROM a, (SELECT a.x AS y) s ORDER BY a.x")?
+        assert d2.len() == 2
+        assert_int_v(cell(d2, 0, 1), 1)
+        // Comma-item JOIN resolves the preceding comma item; lateral on the left works too.
+        let j1 = sql_batch(mut cat, "SELECT * FROM a, a a2 JOIN LATERAL (SELECT a.x AS y) s ON true ORDER BY 1,2,3")?
+        assert j1.len() == 4
+        assert_int_v(cell(j1, 1, 2), 1)
+        assert_int_v(cell(j1, 2, 2), 2)
+        let j2 = sql_batch(mut cat, "SELECT * FROM a, LATERAL (SELECT a.x AS y) s JOIN a a2 ON true ORDER BY 1,2,3")?
+        assert j2.len() == 4
+        assert_int_v(cell(j2, 0, 1), 1)
+    }
+}
+
+test "p7 lateral table function alias keeps original column name" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let b1 = sql_batch(mut cat, "SELECT r.range FROM range(3) r WHERE r.range > 0 ORDER BY r.range")?
+        assert b1.len() == 2
+        assert_int_v(cell(b1, 0, 0), 1)
+        assert_int_v(cell(b1, 1, 0), 2)
+        let b2 = sql_batch(mut cat, "SELECT range FROM range(3) r ORDER BY range")?
+        assert b2.len() == 3
+        assert_int_v(cell(b2, 2, 0), 2)
+        let b3 = sql_batch(mut cat, "SELECT r FROM range(3) r ORDER BY r")?
+        assert b3.len() == 3
+        assert_int_v(cell(b3, 1, 0), 1)
+        let b4 = sql_batch(mut cat, "SELECT * FROM range(3) r WHERE r.range > 0 ORDER BY r.range")?
+        assert b4.len() == 2
+        assert_int_v(cell(b4, 0, 0), 1)
+        let b5 = sql_batch(mut cat, "SELECT r.generate_series FROM generate_series(1,3) r ORDER BY r.r")?
+        assert b5.len() == 3
+        assert_int_v(cell(b5, 0, 0), 1)
+        assert_int_v(cell(b5, 2, 0), 3)
+        let b6 = sql_batch(mut cat, "SELECT * FROM range(3) r(x) WHERE r.x > 0 ORDER BY r.x")?
+        assert b6.len() == 2
+        assert_int_v(cell(b6, 0, 0), 1)
+    }
+}

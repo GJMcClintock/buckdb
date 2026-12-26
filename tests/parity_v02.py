@@ -89,6 +89,13 @@ except ModuleNotFoundError as _exc:
 else:
     CASES_V02.extend(getattr(_modp7ddl, "CASES", []))
 try:
+    _modp7l = importlib.import_module("cases_p7_lateral")
+except ModuleNotFoundError as _exc:
+    if _exc.name != "cases_p7_lateral":
+        raise
+else:
+    CASES_V02.extend(getattr(_modp7l, "CASES", []))
+try:
     _mod9c = importlib.import_module("cases_w9c")
 except ModuleNotFoundError as _exc:
     if _exc.name != "cases_w9c":
@@ -116,6 +123,13 @@ except ModuleNotFoundError as _exc:
         raise
 else:
     CASES_V02.extend(getattr(_modp5txn, "CASES", []))
+try:
+    _modp5att = importlib.import_module("cases_p5_attach")
+except ModuleNotFoundError as _exc:
+    if _exc.name != "cases_p5_attach":
+        raise
+else:
+    CASES_V02.extend(getattr(_modp5att, "CASES", []))
 for _fn in sorted(os.listdir(HERE)):
     if _fn.startswith("cases_p3_") and _fn.endswith(".py"):
         _mod = importlib.import_module(_fn[:-3])

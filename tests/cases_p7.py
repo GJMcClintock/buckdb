@@ -1675,7 +1675,7 @@ CASES.extend([
     {"name": "p7_merge_err_insert_unknown_source_col",
      "setup": _MG_T + _MG_S,
      "query": "MERGE INTO t USING s ON t.a = s.a WHEN NOT MATCHED THEN INSERT VALUES (s.a, s.z)",
-     "expect_error": "Referenced column \"z\" not found in FROM clause!"},
+     "expect_error": "Binder Error: Table \"s\" does not have a column named \"z\""},
     {"name": "p7_merge_err_update_unknown_table",
      "setup": _MG_T + _MG_S,
      "query": "MERGE INTO t USING s ON t.a = s.a WHEN MATCHED THEN UPDATE SET b = q.b",

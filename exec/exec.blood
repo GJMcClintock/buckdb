@@ -964,6 +964,18 @@ priv fn row_vals(cols: [bd.types.Column], row: u64) -> Vec<bd.types.Value> {
     out
 }
 
+/// Flat outer context for a nested rel/subquery: current row ++ enclosing rows.
+priv fn eval_outer_vals(cols: [bd.types.Column], row: u64, outer: [bd.types.Value]) -> Vec<bd.types.Value> {
+    let out: Vec<bd.types.Value> = Vec.with_capacity(cols.len() + outer.len())
+    for k in 0..cols.len() {
+        out.push(cols[k].get(row))
+    }
+    for k in 0..outer.len() {
+        out.push(outer[k].clone())
+    }
+    out
+}
+
 priv fn eval(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Expr, cols: [bd.types.Column], row: u64) -> bd.types.Value needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
     let res_ty = e.ty.clone()
     match e.kind {
@@ -1139,6 +1151,15 @@ priv fn eval(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Expr, co
             if name == "__tuple" {
                 return .Tuple(vals)
             }
+            if name == "current_database" || name == "current_catalog" || name == "current_schema" {
+                if !cat.has_db(cat.current_db.clone()) {
+                    fail bd.types.DbError.new(.Binder, "Catalog \"${cat.current_db}\" does not exist!")
+                }
+                if name == "current_schema" {
+                    return .Text(cat.current_schema.clone())
+                }
+                return .Text(cat.current_db.clone())
+            }
             if name == "bit_length" && vals.len() == 1 && arg_tys.get_cloned(0) is .Some(.Bit) {
                 match vals.get_cloned(0) {
                     .Some(.Text(s)) => return .Int(s.len().to_i64()),
@@ -1250,7 +1271,7 @@ priv fn eval(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Expr, co
             outer[i].clone()
         }
         .ScalarSubquery { rel } => {
-            let cur = row_vals(cols, row)
+            let cur = eval_outer_vals(cols, row, outer)
             let (rcols, rn) = run_rel_o(cat, rel.view(), cur.view_of())?
             if rcols.len() != 1 {
                 fail bd.types.DbError.new(.InvalidInput, "Subquery returns ${rcols.len()} columns - expected 1")
@@ -1263,7 +1284,7 @@ priv fn eval(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Expr, co
         }
         .InSubquery { arg, rel, negated } => {
             let v = eval(cat, outer, arg.view(), cols, row)?
-            let cur = row_vals(cols, row)
+            let cur = eval_outer_vals(cols, row, outer)
             let (rcols, rn) = run_rel_o(cat, rel.view(), cur.view_of())?
             if rcols.len() != 1 {
                 fail bd.types.DbError.new(.InvalidInput, "Subquery returns ${rcols.len()} columns - expected 1")
@@ -1288,7 +1309,7 @@ priv fn eval(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Expr, co
             .Bool(negated)
         }
         .Exists { rel, negated } => {
-            let cur = row_vals(cols, row)
+            let cur = eval_outer_vals(cols, row, outer)
             let (_rcols, rn) = run_rel_o(cat, rel.view(), cur.view_of())?
             let exists = rn > 0
             .Bool(if negated { !exists } else { exists })
@@ -2835,6 +2856,50 @@ priv fn run_join(cat: bd.types.Catalog, schema: bd.types.Schema, left: Box<bd.pl
     (out, count)
 }
 
+priv fn run_lateral(cat: bd.types.Catalog, schema: bd.types.Schema, left: Box<bd.plan.Rel>, right: Box<bd.plan.Rel>, kind: bd.plan.JoinKind, on: Option<bd.plan.Expr>, outer: [bd.types.Value], mut prof: Profile) -> (Vec<bd.types.Column>, u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let (lcols, ln) = run_rel_p(cat, left.view(), outer, mut prof)?
+    let lw = lcols.len()
+    let rwidth = schema.len() - lw
+    let lref: [bd.types.Column] = lcols.view_of()
+    let out = new_cols(schema)
+    let count: u64 = 0
+    for i in 0..ln {
+        let rowvals = eval_outer_vals(lref, i, outer)
+        let (rcols, rn) = run_rel_p(cat, right.view(), rowvals.view_of(), mut prof)?
+        let rref: [bd.types.Column] = rcols.view_of()
+        if kind is .Cross {
+            for j in 0..rn {
+                copy_cols_to(mut out, 0, lref, i)?
+                copy_cols_to(mut out, lw, rref, j)?
+                count += 1
+            }
+            continue
+        }
+        let matched = false
+        for j in 0..rn {
+            let ok = match on {
+                .Some(oe) => match value_truth(eval_join_cond(cat, outer, oe, lref, i, rref, j)?) {
+                    .Some(true) => true,
+                    _ => false
+                },
+                .None => true
+            }
+            if ok {
+                matched = true
+                copy_cols_to(mut out, 0, lref, i)?
+                copy_cols_to(mut out, lw, rref, j)?
+                count += 1
+            }
+        }
+        if !matched && kind is .Left {
+            copy_cols_to(mut out, 0, lref, i)?
+            pad_cols(mut out, lw, rwidth)
+            count += 1
+        }
+    }
+    (out, count)
+}
+
 priv fn win_val_f64(v: bd.types.Value) -> f64 {
     match v.as_f64() {
         .Some(x) => x,
@@ -4293,6 +4358,18 @@ priv fn subst_work_rel(move rel: bd.plan.Rel, tag: str, rows: Vec<Vec<bd.plan.Ex
                 on: oon
             }
         },
+        .Lateral { left, right, kind, on } => {
+            let oon: Option<bd.plan.Expr> = match on {
+                .Some(e) => .Some(subst_work_expr(e, tag.clone(), rows.clone())),
+                .None => .None
+            }
+            bd.plan.Node.Lateral {
+                left: Box.new(subst_work_rel(left.view().to_owned(), tag.clone(), rows.clone()))
+                right: Box.new(subst_work_rel(right.view().to_owned(), tag, rows))
+                kind: kind
+                on: oon
+            }
+        },
         .Order { input, keys } => {
             let ok: Vec<bd.plan.OrderKey> = Vec.with_capacity(keys.len())
             for i in 0..keys.len() {
@@ -4790,6 +4867,7 @@ priv fn run_rel_m(cat: bd.types.Catalog, rel: bd.plan.Rel, outer: [bd.types.Valu
         }
         .Aggregate { input, groups, aggs } => run_aggregate(cat, schema, input, groups, aggs, outer, smask, opts, mut prof, mut spill)?,
         .Join { left, right, kind, on } => run_join(cat, schema, left, right, kind, on, outer, mut prof)?,
+        .Lateral { left, right, kind, on } => run_lateral(cat, schema, left, right, kind, on, outer, mut prof)?,
         .Order { input, keys } => run_order(cat, schema, input, keys, outer, smask, opts, mut prof, mut spill)?,
         .Limit { input, limit, offset, percent } => run_limit(cat, input, limit, offset, percent, outer, smask, opts, mut prof, mut spill)?,
         .Distinct { input, keys } => run_distinct(cat, schema, input, keys, outer, smask, opts, mut prof, mut spill)?,
@@ -5835,7 +5913,107 @@ priv fn exec_stmt_writes_database(stmt: bd.plan.Statement) -> bool {
         .Copy { .. } => false,
         .Analyze { .. } => false,
         .Transaction { .. } => false,
+        .Use { .. } => false,
         _ => true
+    }
+}
+
+/// Default ATTACH alias: first non-empty dot-segment of the basename (matches
+/// DuckDB: foo.bar.duckdb -> foo, .hidden.duckdb -> hidden, :memory: -> memory).
+priv fn attach_default_alias(path: str) -> str {
+    if path == ":memory:" { return "memory".clone() }
+    let base = ""
+    for p in path.split("/") { base = p.clone() }
+    for seg in base.split(".") {
+        if !seg.is_empty() { return seg.clone() }
+    }
+    "memory".clone()
+}
+
+priv fn fs_path_exists(path: str) -> bool needs { std.sys.Fs } {
+    let er: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(path)
+    match er {
+        .Ok(b) => b,
+        .Err(_) => false
+    }
+}
+
+priv fn attach_abs_path(path: str) -> str needs { std.sys.Fs } {
+    let r: Result<str, std.sys.IoError> = try std.path.resolve(path)
+    match r {
+        .Ok(s) => s,
+        .Err(_) => std.path.normalize(path)
+    }
+}
+
+priv fn attach_parent_exists(path: str) -> bool needs { std.sys.Fs } {
+    let r: Result<str, std.NotFound> = try std.path.parent(path)
+    match r {
+        .Ok(p) => p.is_empty() || fs_path_exists(p),
+        .Err(_) => true
+    }
+}
+
+/// Remove every table/view/schema belonging to an attached database.
+priv fn remove_db_objects(mut catalog: bd.types.Catalog, db: str) {
+    let i = catalog.tables.len()
+    while i > 0 {
+        i -= 1
+        let loc = bd.types.catalog_split_stored(catalog.tables[i].name.clone())
+        if bd.types.cat_ident_eq(loc.0, db) {
+            let _ = catalog.tables.try_remove(i)
+        }
+    }
+    let j = catalog.views.len()
+    while j > 0 {
+        j -= 1
+        let loc = bd.types.catalog_split_stored(catalog.views[j].name.clone())
+        if bd.types.cat_ident_eq(loc.0, db) {
+            let _ = catalog.views.try_remove(j)
+        }
+    }
+    let _ = catalog.remove_db_entry(db)
+}
+
+/// Guard writes against attached DBs: READ_ONLY replicates DuckDB's wording;
+/// file-backed DBs are readable only through the v2 reader (writes are not persisted).
+priv fn guard_attached_write(catalog: bd.types.Catalog, db: str, kind: str) fails { bd.types.DbError } {
+    match catalog.find_db(db.clone()) {
+        .Some(i) => {
+            let d = catalog.dbs[i].clone()
+            if d.readonly {
+                fail bd.types.DbError.new(.InvalidInput, "Cannot execute statement of type \"${kind}\" on database \"${d.name}\" which is attached in read-only mode!")
+            }
+            if d.file_backed {
+                fail bd.types.DbError.new(.NotImplemented, "writes to attached database \"${d.name}\" are not implemented yet")
+            }
+        },
+        .None => {}
+    }
+}
+
+priv fn guard_name_write(catalog: bd.types.Catalog, name: str, kind: str) fails { bd.types.DbError } {
+    let loc = bd.types.catalog_split_stored(name.clone())
+    guard_attached_write(catalog, loc.0, kind)?
+}
+
+/// Reject writes to READ_ONLY or file-backed attached databases before execution.
+priv fn guard_stmt_write(catalog: bd.types.Catalog, stmt: bd.plan.Statement) fails { bd.types.DbError } {
+    match stmt {
+        .CreateTable { name, .. } => guard_name_write(catalog, name.clone(), "CREATE")?,
+        .CreateTableAs { name, .. } => guard_name_write(catalog, name.clone(), "CREATE")?,
+        .CreateView { name, .. } => guard_name_write(catalog, name.clone(), "CREATE")?,
+        .DropTable { name, .. } => guard_name_write(catalog, name.clone(), "DROP")?,
+        .DropView { name, .. } => guard_name_write(catalog, name.clone(), "DROP")?,
+        .Insert { table, .. } => guard_name_write(catalog, table.clone(), "INSERT")?,
+        .Update { table, .. } => guard_name_write(catalog, table.clone(), "UPDATE")?,
+        .Delete { table, .. } => guard_name_write(catalog, table.clone(), "DELETE")?,
+        .Truncate { table } => guard_name_write(catalog, table.clone(), "DELETE")?,
+        .AlterTable { table, .. } => guard_name_write(catalog, table.clone(), "ALTER")?,
+        .Merge { table, .. } => guard_name_write(catalog, table.clone(), "INSERT")?,
+        .CreateSchema { db, .. } => guard_attached_write(catalog, db.clone(), "CREATE")?,
+        .DropSchema { db, .. } => guard_attached_write(catalog, db.clone(), "DROP")?,
+        _ => {}
     }
 }
 
@@ -5873,6 +6051,7 @@ priv fn execute_stmt(mut catalog: bd.types.Catalog, mut settings: bd.types.Setti
         if exec_stmt_writes_database(stmt.clone()) {
             bd.storage.txn_check_write(catalog)?
         }
+        guard_stmt_write(catalog.clone(), stmt.clone())?
         match stmt {
         .Transaction { kind } => {
             match kind {
@@ -6787,6 +6966,171 @@ priv fn execute_stmt(mut catalog: bd.types.Catalog, mut settings: bd.types.Setti
         }
         .CopyFrom { table, path, format, read_opts } => {
             copy_from(mut catalog, table, path, format, read_opts)?
+            .Done
+        }
+        .Attach { path, alias, readonly, or_replace, if_not_exists } => {
+            let al = match alias { .Some(a) => a.clone(), .None => attach_default_alias(path.clone()) }
+            if if_not_exists && catalog.has_db(al.clone()) {
+                return .Done
+            }
+            let is_mem = path == ":memory:"
+            let abs = if is_mem { "".clone() } else { attach_abs_path(path.clone()) }
+            if !is_mem {
+                let existing_name = ""
+                let existing_file = false
+                let existing_ro = false
+                for i in 0..catalog.dbs.len() {
+                    match catalog.dbs[i].path.clone() {
+                        .Some(p) => {
+                            if p == abs.clone() {
+                                existing_name = catalog.dbs[i].name.clone()
+                                existing_file = true
+                                existing_ro = catalog.dbs[i].readonly
+                            }
+                        },
+                        .None => {}
+                    }
+                }
+                if existing_file && !(existing_ro && readonly) {
+                    fail bd.types.DbError.new(.ResourceInUse, "Unique file handle conflict: Cannot attach \"${al}\" - the database file \"${abs}\" is already attached by database \"${existing_name}\"")
+                }
+                if readonly && !fs_path_exists(abs.clone()) {
+                    fail bd.types.DbError.new(.Io, "Cannot open database \"${abs}\" in read-only mode: database does not exist")
+                }
+                if !fs_path_exists(abs.clone()) && !attach_parent_exists(abs.clone()) {
+                    fail bd.types.DbError.new(.Io, "Cannot open file \"${abs}\": No such file or directory")
+                }
+            }
+            if catalog.has_db(al.clone()) {
+                if or_replace {
+                    match catalog.find_db(al.clone()) {
+                        .Some(idx) => {
+                            let existing_mem = catalog.dbs[idx].path is .None
+                            if is_mem && existing_mem {
+                                return .Done
+                            }
+                            remove_db_objects(mut catalog, catalog.db_name(al.clone()))
+                        },
+                        .None => {
+                            // builtin memory/temp/system: replacing with :memory: keeps it
+                            if is_mem { return .Done }
+                            remove_db_objects(mut catalog, catalog.db_name(al.clone()))
+                        }
+                    }
+                } else {
+                    fail bd.types.DbError.new(.Binder, "Failed to attach database: database with name \"${al}\" already exists")
+                }
+            }
+            if is_mem {
+                if readonly { fail bd.types.DbError.new(.Catalog, "Cannot launch in-memory database in read-only mode!") }
+                catalog.add_db(bd.types.CatalogDb { name: al.clone(), path: .None, typ: "duckdb".clone(), readonly: false, internal: false, encrypted: false, oid: 0, file_backed: false })
+                return .Done
+            }
+            let exists = fs_path_exists(abs.clone())
+            if exists {
+                let tnames = bd.storage.duckdb_list_tables(abs.clone())?
+                for tname in tnames {
+                    let tb0 = bd.storage.read_duckdb(abs.clone(), tname.clone())?
+                    let canon = bd.types.catalog_canonical(al.clone(), "main".clone(), tname.clone())
+                    let tb = tb0
+                    tb.name = canon.clone()
+                    catalog.add_table(tb)
+                }
+            }
+            catalog.add_db(bd.types.CatalogDb { name: al.clone(), path: .Some(abs.clone()), typ: "duckdb".clone(), readonly: readonly, internal: false, encrypted: false, oid: 0, file_backed: true })
+            .Done
+        }
+        .Detach { name, if_exists } => {
+            if !catalog.has_db(name.clone()) {
+                if if_exists { return .Done }
+                fail bd.types.DbError.new(.Binder, "Failed to detach database with name \"${name}\": database not found")
+            }
+            let stored = catalog.db_name(name.clone())
+            if bd.types.cat_ident_eq(stored.clone(), catalog.current_db.clone()) {
+                fail bd.types.DbError.new(.Binder, "Cannot detach database \"${stored}\" because it is the default database. Select a different database using `USE` to allow detaching this database")
+            }
+            if catalog.find_db(name.clone()) is .None {
+                return .Done
+            }
+            if catalog.txn.active {
+                catalog.txn.detached_dbs.push(stored.clone())
+            }
+            remove_db_objects(mut catalog, stored)
+            .Done
+        }
+        .Use { db, schema } => {
+            catalog.current_db = db.clone()
+            catalog.current_schema = schema.clone()
+            .Done
+        }
+        .CreateSchema { db, name, if_not_exists } => {
+            if catalog.has_schema(db.clone(), name.clone()) {
+                if if_not_exists { return .Done }
+                fail bd.types.DbError.new(.Catalog, "Schema with name \"${name}\" already exists!")
+            }
+            if !catalog.has_db(db.clone()) {
+                fail bd.types.DbError.new(.Catalog, "Schema with name ${db} does not exist!")
+            }
+            catalog.add_schema_entry(db.clone(), name.clone())
+            .Done
+        }
+        .DropSchema { db, name, if_exists, cascade } => {
+            if bd.types.cat_ident_eq(name.clone(), "main") {
+                fail bd.types.DbError.new(.Catalog, "Cannot drop entry \"main\" because it is an internal system entry")
+            }
+            let found = false
+            let k = catalog.schemas.len()
+            while k > 0 {
+                k -= 1
+                if bd.types.cat_ident_eq(catalog.schemas[k].db.clone(), db.clone()) && bd.types.cat_ident_eq(catalog.schemas[k].name.clone(), name.clone()) {
+                    found = true
+                }
+            }
+            if !found {
+                if if_exists { return .Done }
+                fail bd.types.DbError.new(.Catalog, "Schema with name ${name} does not exist!")
+            }
+            let dep_views: Vec<str> = Vec.new()
+            for i in 0..catalog.views.len() {
+                let loc = bd.types.catalog_split_stored(catalog.views[i].name.clone())
+                if bd.types.cat_ident_eq(loc.0, db.clone()) && bd.types.cat_ident_eq(loc.1, name.clone()) {
+                    dep_views.push(catalog.views[i].name.clone())
+                }
+            }
+            let dep_tables: Vec<str> = Vec.new()
+            for i in 0..catalog.tables.len() {
+                let loc = bd.types.catalog_split_stored(catalog.tables[i].name.clone())
+                if bd.types.cat_ident_eq(loc.0, db.clone()) && bd.types.cat_ident_eq(loc.1, name.clone()) {
+                    dep_tables.push(catalog.tables[i].name.clone())
+                }
+            }
+            if (dep_views.len() > 0 || dep_tables.len() > 0) && !cascade {
+                let msg = "Cannot drop entry \"${name}\" because there are entries that depend on it."
+                for vn in dep_views {
+                    let obj = bd.types.catalog_split_stored(vn.clone()).2
+                    msg.push("\nview \"${obj}\" depends on schema \"${name}\".")
+                }
+                for tn in dep_tables {
+                    let obj = bd.types.catalog_split_stored(tn.clone()).2
+                    msg.push("\ntable \"${obj}\" depends on schema \"${name}\".")
+                }
+                msg.push("\nUse DROP...CASCADE to drop all dependents.")
+                fail bd.types.DbError.new(.Dependency, msg)
+            }
+            for vn in dep_views {
+                let _ = catalog.remove_view(vn)
+            }
+            for tn in dep_tables {
+                let _ = catalog.remove_table(tn.clone())
+                remove_table_key_labels(mut catalog, tn)
+            }
+            let kk = catalog.schemas.len()
+            while kk > 0 {
+                kk -= 1
+                if bd.types.cat_ident_eq(catalog.schemas[kk].db.clone(), db.clone()) && bd.types.cat_ident_eq(catalog.schemas[kk].name.clone(), name.clone()) {
+                    let _ = catalog.schemas.try_remove(kk)
+                }
+            }
             .Done
         }
         .Analyze { target } => {
