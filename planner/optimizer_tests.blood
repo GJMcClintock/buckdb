@@ -1,0 +1,504 @@
+/// P3-F optimizer tests: passes, plan shapes, estimates, validation, robustness.
+namespace bd.plan
+
+priv fn opt_mk_table(name: str, n: i64, mod: i64) -> bd.types.Table {
+    let sch = bd.types.Schema { fields: [
+        bd.types.Field.new("i", .BigInt),
+        bd.types.Field.new("k", .BigInt)
+    ] }
+    let t = bd.types.Table.new(name.clone(), sch)
+    for r in 0..n.to_u64() {
+        t.batch.columns[0].push_int(r.to_i64())
+        t.batch.columns[1].push_int(r.to_i64() % mod)
+    }
+    t
+}
+
+priv fn opt_probe_catalog() -> bd.types.Catalog {
+    let c = bd.types.Catalog.new()
+    c.add_table(opt_mk_table("big", 500000, 100))
+    c.add_table(opt_mk_table("small", 50, 100))
+    c
+}
+
+priv fn opt_query(st: bd.plan.Statement) -> bd.plan.Rel fails { bd.types.DbError } {
+    match st {
+        .Query(r) => r.clone(),
+        _ => fail bd.types.DbError.new(.Internal, "expected query")
+    }
+}
+
+priv fn opt_plan_query(sql: str, cat: bd.types.Catalog) -> bd.plan.Rel needs { std.sys.Fs } fails { bd.types.DbError } {
+    let stmts = plan_sql(sql, cat)?
+    assert stmts.len() == 1
+    opt_query(stmts[0].clone())?
+}
+
+priv fn opt_find_join(rel: bd.plan.Rel) -> Option<bd.plan.Rel> {
+    match rel.node.clone() {
+        .Join { left, right, .. } => {
+            match opt_find_join(left.view().to_owned()) {
+                .Some(j) => .Some(j),
+                .None => match opt_find_join(right.view().to_owned()) {
+                    .Some(j) => .Some(j),
+                    .None => .Some(rel.clone())
+                }
+            }
+        },
+        .Filter { input, .. } => opt_find_join(input.view().to_owned()),
+        .Project { input, .. } => opt_find_join(input.view().to_owned()),
+        .Unnest { input, .. } => opt_find_join(input.view().to_owned()),
+        .Aggregate { input, .. } => opt_find_join(input.view().to_owned()),
+        .Order { input, .. } => opt_find_join(input.view().to_owned()),
+        .Limit { input, .. } => opt_find_join(input.view().to_owned()),
+        .Distinct { input, .. } => opt_find_join(input.view().to_owned()),
+        .Window { input, .. } => opt_find_join(input.view().to_owned()),
+        .SetOp { left, right, .. } => match opt_find_join(left.view().to_owned()) {
+            .Some(j) => .Some(j),
+            .None => opt_find_join(right.view().to_owned())
+        },
+        .RecursiveCte { anchor, recursive, .. } => match opt_find_join(anchor.view().to_owned()) {
+            .Some(j) => .Some(j),
+            .None => opt_find_join(recursive.view().to_owned())
+        },
+        _ => .None
+    }
+}
+
+priv fn opt_base_scan(rel: bd.plan.Rel) -> str {
+    match rel.node.clone() {
+        .Scan { table } => table.clone(),
+        .Filter { input, .. } => opt_base_scan(input.view().to_owned()),
+        .Project { input, .. } => opt_base_scan(input.view().to_owned()),
+        .Join { left, .. } => opt_base_scan(left.view().to_owned()),
+        _ => "".clone()
+    }
+}
+
+priv fn opt_count_filters(rel: bd.plan.Rel) -> u64 {
+    let n: u64 = 0
+    match rel.node.clone() {
+        .Filter { input, .. } => {
+            n += 1 + opt_count_filters(input.view().to_owned())
+        },
+        .Project { input, .. } => { n += opt_count_filters(input.view().to_owned()) },
+        .Unnest { input, .. } => { n += opt_count_filters(input.view().to_owned()) },
+        .Aggregate { input, .. } => { n += opt_count_filters(input.view().to_owned()) },
+        .Order { input, .. } => { n += opt_count_filters(input.view().to_owned()) },
+        .Limit { input, .. } => { n += opt_count_filters(input.view().to_owned()) },
+        .Distinct { input, .. } => { n += opt_count_filters(input.view().to_owned()) },
+        .Window { input, .. } => { n += opt_count_filters(input.view().to_owned()) },
+        .Join { left, right, .. } => {
+            n += opt_count_filters(left.view().to_owned()) + opt_count_filters(right.view().to_owned())
+        },
+        .SetOp { left, right, .. } => {
+            n += opt_count_filters(left.view().to_owned()) + opt_count_filters(right.view().to_owned())
+        },
+        .RecursiveCte { anchor, recursive, .. } => {
+            n += opt_count_filters(anchor.view().to_owned()) + opt_count_filters(recursive.view().to_owned())
+        },
+        _ => {}
+    }
+    n
+}
+
+priv fn opt_join_pred_le(rel: bd.plan.Rel, v: i64) -> bool {
+    match rel.node.clone() {
+        .Filter { predicate, .. } => opt_expr_has_col_le(predicate, v),
+        _ => false
+    }
+}
+
+priv fn opt_expr_has_col_le(e: bd.plan.Expr, v: i64) -> bool {
+    match e.kind.clone() {
+        .Binary { op, left, right } => {
+            if op is .LessEq {
+                match left.view().to_owned().kind.clone() {
+                    .Column(_) => match right.view().to_owned().kind.clone() {
+                        .Literal(val) => {
+                            match val.as_i64() {
+                                .Some(n) => if n == v { return true },
+                                .None => {}
+                            }
+                        },
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            if op is .And {
+                return opt_expr_has_col_le(left.view().to_owned(), v) || opt_expr_has_col_le(right.view().to_owned(), v)
+            }
+            false
+        },
+        _ => false
+    }
+}
+
+priv fn opt_settings_disabled(name: str) -> bd.types.Settings fails { bd.types.DbError } {
+    let s = bd.types.Settings.new()
+    s.set("disabled_optimizers".clone(), name.clone())?
+    s
+}
+
+priv fn opt_settings_off() -> bd.types.Settings fails { bd.types.DbError } {
+    let s = bd.types.Settings.new()
+    s.set("enable_optimizer".clone(), "false".clone())?
+    s
+}
+
+priv fn opt_join_of(sql: str, cat: bd.types.Catalog, settings: bd.types.Settings) -> bd.plan.Rel needs { std.sys.Fs } fails { bd.types.DbError } {
+    let stmts = plan_sql_with(sql, cat, settings)?
+    assert stmts.len() == 1
+    let q = opt_query(stmts[0].clone())?
+    match opt_find_join(q.clone()) {
+        .Some(j) => j,
+        .None => fail bd.types.DbError.new(.Internal, "no join in plan")
+    }
+}
+
+test "optimizer names and disabled_optimizers validation" {
+    provide { std.sys.Host } {
+        let names = optimizer_names()
+        assert names.len() == 47
+        assert is_optimizer_name("join_order")
+        assert is_optimizer_name("statistics_propagation")
+        assert is_optimizer_name("expression_rewriter")
+        assert is_optimizer_name("filter_pushdown")
+        assert is_optimizer_name("limit_pushdown")
+        assert is_optimizer_name("top_n")
+        assert !is_optimizer_name("bogus_opt")
+        let cat = bd.types.Catalog.new()
+        let all = ""
+        for i in 0..names.len() {
+            if i > 0 { all.push(",") }
+            all.push(names[i].clone())
+        }
+        let stmts = plan_sql_with("SELECT 1", cat.clone(), opt_settings_disabled(all)?)?
+        assert stmts.len() == 1
+        let bad = bd.types.Settings.new()
+        let res = try bad.set("disabled_optimizers".clone(), "bogus_opt".clone())
+        match res {
+            .Err(e) => {
+                assert e.kind is .Parser
+                assert e.message == "Optimizer type \"bogus_opt\" not recognized"
+                assert e.format() == "Parser Error: Optimizer type \"bogus_opt\" not recognized"
+            },
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "stats from in-memory table" {
+    provide { std.sys.Host } {
+        let cat = opt_probe_catalog()
+        match stats_from_catalog(cat, "small") {
+            .Some(st) => {
+                assert st.rows == 50
+                assert st.cols.len() == 2
+                let kc = st.cols[1].clone()
+                assert kc.nulls == 0
+                assert kc.ndv is .Some(50)
+                match kc.min { .Some(v) => assert v.as_i64() is .Some(0), .None => assert false }
+                match kc.max { .Some(v) => assert v.as_i64() is .Some(49), .None => assert false }
+            },
+            .None => assert false
+        }
+    }
+}
+
+test "optimizer plan shapes and estimates on small join big" {
+    provide { std.sys.Host } {
+        let cat = opt_probe_catalog()
+        let sql = "SELECT count(*) FROM small JOIN big ON big.k = small.k"
+
+        // Default: big-left (with derived k <= 49 filter), small-right.
+        let dflt = opt_plan_query(sql, cat.clone())?
+        let dj = match opt_find_join(dflt.clone()) {
+            .Some(j) => j,
+            .None => {
+                assert false
+                dflt.clone()
+            }
+        }
+        assert opt_base_scan(match dj.node.clone() {
+            .Join { left, .. } => left.view().to_owned(),
+            _ => dj.clone()
+        }) == "big"
+        match dj.node.clone() {
+            .Join { left, right, .. } => {
+                assert opt_base_scan(left.view().to_owned()) == "big"
+                assert opt_base_scan(right.view().to_owned()) == "small"
+                assert opt_join_pred_le(left.view().to_owned(), 49)
+            },
+            _ => assert false
+        }
+        assert estimate_with_catalog(dj.clone(), cat.clone()) == 255102.0
+
+        // join_order disabled: FROM order kept (small-left, big-right), estimate 500000.
+        let nojo = opt_join_of(sql, cat.clone(), opt_settings_disabled("join_order")?)?
+        match nojo.node.clone() {
+            .Join { left, right, .. } => {
+                assert opt_base_scan(left.view().to_owned()) == "small"
+                assert opt_base_scan(right.view().to_owned()) == "big"
+                assert opt_join_pred_le(right.view().to_owned(), 49)
+            },
+            _ => assert false
+        }
+        assert estimate_with_catalog(nojo.clone(), cat.clone()) == 500000.0
+
+        // statistics_propagation disabled: reordered, no derived filter, estimate 255102.
+        let nsql = plan_sql_with(sql, cat.clone(), opt_settings_disabled("statistics_propagation")?)?
+        let nrel = opt_query(nsql[0].clone())?
+        assert opt_count_filters(nrel.clone()) == 0
+        let nj = match opt_find_join(nrel.clone()) {
+            .Some(j) => j,
+            .None => {
+                assert false
+                nrel.clone()
+            }
+        }
+        match nj.node.clone() {
+            .Join { left, right, .. } => {
+                assert opt_base_scan(left.view().to_owned()) == "big"
+                assert opt_base_scan(right.view().to_owned()) == "small"
+            },
+            _ => assert false
+        }
+        assert estimate_with_catalog(nj.clone(), cat.clone()) == 255102.0
+
+        // enable_optimizer=false: no reorder, no filters, estimates 0.
+        let off_s = opt_settings_off()?
+        let off = opt_join_of(sql, cat.clone(), off_s.clone())?
+        match off.node.clone() {
+            .Join { left, right, .. } => {
+                assert opt_base_scan(left.view().to_owned()) == "small"
+                assert opt_base_scan(right.view().to_owned()) == "big"
+            },
+            _ => assert false
+        }
+        let off_plan = opt_query(plan_sql_with(sql, cat.clone(), off_s.clone())?[0].clone())?
+        assert opt_count_filters(off_plan.clone()) == 0
+        assert estimate_with_settings(off_plan.clone(), cat.clone(), off_s.clone())? == 0.0
+    }
+}
+
+test "expression rewriter constant filter folding and analyze statement" {
+    provide { std.sys.Host } {
+        let cat = opt_probe_catalog()
+        let rel = opt_plan_query("SELECT count(*) FROM small WHERE 1 = 1", cat.clone())?
+        assert opt_count_filters(rel) == 0
+        let cat2 = bd.types.Catalog.new()
+        cat2.add_table(opt_mk_table("t", 3, 3))
+        let a = plan_sql("ANALYZE", cat2.clone())?
+        let b = plan_sql("ANALYZE t", cat2.clone())?
+        assert a.len() == 1
+        assert b.len() == 1
+        match a[0].clone() {
+            .Analyze { target } => assert target is .None,
+            _ => assert false
+        }
+        match b[0].clone() {
+            .Analyze { target } => match target {
+                .Some(nm) => assert nm == "t",
+                .None => assert false
+            },
+            _ => assert false
+        }
+        let res = try plan_sql("ANALYZE nonexistent", cat2.clone())
+        match res {
+            .Err(e) => {
+                assert e.kind is .Catalog
+                assert e.message == "Table with name nonexistent does not exist!"
+            },
+            .Ok(_) => assert false
+        }
+        cat2.add_view(bd.types.View.new("v".clone(), "SELECT * FROM t".clone()))
+        let vres = try plan_sql("ANALYZE v", cat2)
+        match vres {
+            .Err(e) => {
+                assert e.kind is .Binder
+                assert e.message == "Can only vacuum or analyze base tables"
+            },
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "cross join stays and 13-table join does not blow up" {
+    provide { std.sys.Host } {
+        let c = bd.types.Catalog.new()
+        c.add_table(opt_mk_table("x1", 3, 3))
+        c.add_table(opt_mk_table("x2", 3, 3))
+        let cross = opt_plan_query("SELECT count(*) FROM x1 CROSS JOIN x2", c.clone())?
+        let cj = match opt_find_join(cross.clone()) {
+            .Some(j) => j,
+            .None => {
+                assert false
+                cross.clone()
+            }
+        }
+        match cj.node.clone() {
+            .Join { left, right, kind, .. } => {
+                assert kind is .Cross
+                assert opt_base_scan(left.view().to_owned()) == "x1"
+                assert opt_base_scan(right.view().to_owned()) == "x2"
+            },
+            _ => assert false
+        }
+
+        let catn = bd.types.Catalog.new()
+        for i in 0..13 {
+            catn.add_table(opt_mk_table("t${i}", 10, 7))
+        }
+        let q = "SELECT count(*) FROM t0"
+        for i in 1..13 {
+            q.push(" JOIN t${i} ON t${i}.k = t0.k")
+        }
+        let rel = opt_plan_query(q, catn)?
+        let j = match opt_find_join(rel.clone()) {
+            .Some(x) => x,
+            .None => {
+                assert false
+                rel.clone()
+            }
+        }
+        // 12+ tables skip reorder: leftmost leaf stays t0.
+        match j.node.clone() {
+            .Join { left, .. } => assert opt_base_scan(left.view().to_owned()) == "t0",
+            _ => assert false
+        }
+    }
+}
+
+priv fn opt_unicode_catalog() -> bd.types.Catalog {
+    let c = bd.types.Catalog.new()
+    let s1 = bd.types.Schema { fields: [
+        bd.types.Field.new("k".clone(), .BigInt),
+        bd.types.Field.new("j".clone(), .BigInt)
+    ] }
+    let t1 = bd.types.Table.new("tà".clone(), s1)
+    for r in 0..10 {
+        t1.batch.columns[0].push_int((r + 1).to_i64())
+        t1.batch.columns[1].push_int(100)
+    }
+    c.add_table(t1)
+    let s2 = bd.types.Schema { fields: [
+        bd.types.Field.new("j".clone(), .BigInt),
+        bd.types.Field.new("k".clone(), .BigInt)
+    ] }
+    let t2 = bd.types.Table.new("tá".clone(), s2)
+    for r in 0..11 {
+        t2.batch.columns[0].push_int(200)
+        t2.batch.columns[1].push_int((r + 5).to_i64())
+    }
+    c.add_table(t2)
+    c
+}
+
+test "unicode table names keep distinct stats and derived filters" {
+    provide { std.sys.Host } {
+        let cat = opt_unicode_catalog()
+        match stats_from_catalog(cat.clone(), "tà") {
+            .Some(st) => {
+                assert st.rows == 10
+                match st.cols[0].clone().min { .Some(v) => assert v.as_i64() is .Some(1), .None => assert false }
+                match st.cols[0].clone().max { .Some(v) => assert v.as_i64() is .Some(10), .None => assert false }
+            },
+            .None => assert false
+        }
+        match stats_from_catalog(cat.clone(), "tá") {
+            .Some(st) => {
+                assert st.rows == 11
+                match st.cols[1].clone().min { .Some(v) => assert v.as_i64() is .Some(5), .None => assert false }
+                match st.cols[1].clone().max { .Some(v) => assert v.as_i64() is .Some(15), .None => assert false }
+            },
+            .None => assert false
+        }
+        let rel = opt_plan_query("SELECT count(*) FROM \"tà\" JOIN \"tá\" ON \"tà\".k = \"tá\".k", cat.clone())?
+        let j = match opt_find_join(rel.clone()) {
+            .Some(x) => x,
+            .None => {
+                assert false
+                rel.clone()
+            }
+        }
+        let est = estimate_with_catalog(j, cat)
+        assert est > 0.0
+    }
+}
+
+test "filter range and equality selectivity estimates match oracle" {
+    provide { std.sys.Host } {
+        let cat = opt_probe_catalog()
+        let q_range = opt_plan_query("SELECT i FROM big WHERE k > 50", cat.clone())?
+        assert estimate_with_catalog(q_range, cat.clone()) == 100000.0
+        let q_eq = opt_plan_query("SELECT i FROM big WHERE k = 50", cat.clone())?
+        assert estimate_with_catalog(q_eq, cat.clone()) == 5103.0
+        let q_hi = opt_plan_query("SELECT i FROM big WHERE k >= 100", cat.clone())?
+        assert estimate_with_catalog(q_hi, cat.clone()) == 0.0
+        let q_lo = opt_plan_query("SELECT i FROM big WHERE k < 0", cat.clone())?
+        assert estimate_with_catalog(q_lo, cat.clone()) == 0.0
+        let q_eqhi = opt_plan_query("SELECT i FROM big WHERE k = 100", cat.clone())?
+        assert estimate_with_catalog(q_eqhi, cat.clone()) == 0.0
+        let q_band = opt_plan_query("SELECT i FROM big WHERE k > 50 AND k < 40", cat.clone())?
+        assert estimate_with_catalog(q_band, cat.clone()) == 0.0
+        let q_eq2 = opt_plan_query("SELECT i FROM big WHERE k = 50 AND k = 51", cat.clone())?
+        assert estimate_with_catalog(q_eq2, cat.clone()) == 0.0
+        let q_or = opt_plan_query("SELECT i FROM big WHERE k > 50 OR k < 5", cat.clone())?
+        assert estimate_with_catalog(q_or, cat.clone()) == 100000.0
+        let q_eq_range = opt_plan_query("SELECT i FROM big WHERE k = 50 AND i < 100000", cat.clone())?
+        assert estimate_with_catalog(q_eq_range, cat.clone()) == 5103.0
+    }
+}
+
+test "join kind cardinality estimates match oracle" {
+    provide { std.sys.Host } {
+        let cat = opt_probe_catalog()
+        let cases = [
+            ("SELECT count(*) FROM big LEFT JOIN small ON big.k = small.k", 500000.0f64),
+            ("SELECT count(*) FROM big RIGHT JOIN small ON big.k = small.k", 255102.0f64),
+            ("SELECT count(*) FROM small RIGHT JOIN big ON big.k = small.k", 500000.0f64),
+            ("SELECT count(*) FROM big FULL JOIN small ON big.k = small.k", 500000.0f64),
+            ("SELECT count(*) FROM big SEMI JOIN small ON big.k = small.k", 100000.0f64),
+            ("SELECT count(*) FROM small SEMI JOIN big ON big.k = small.k", 10.0f64),
+            ("SELECT count(*) FROM big ANTI JOIN small ON big.k = small.k", 100000.0f64)
+        ]
+        for i in 0..cases.len() {
+            let q = cases[i].0
+            let want = cases[i].1
+            let rel = opt_plan_query(q, cat.clone())?
+            let j = match opt_find_join(rel.clone()) {
+                .Some(x) => x,
+                .None => {
+                    assert false
+                    rel.clone()
+                }
+            }
+            assert estimate_with_catalog(j, cat.clone()) == want
+        }
+    }
+}
+
+test "join order sees filtered aggregate leaf cardinality" {
+    provide { std.sys.Host } {
+        let cat = opt_probe_catalog()
+        let q = "SELECT count(*) FROM (SELECT * FROM big WHERE i = 50) b JOIN small s ON b.k = s.k"
+        let rel = opt_plan_query(q, cat.clone())?
+        let j = match opt_find_join(rel.clone()) {
+            .Some(x) => x,
+            .None => {
+                assert false
+                rel.clone()
+            }
+        }
+        match j.node.clone() {
+            .Join { left, right, .. } => {
+                assert opt_base_scan(left.view().to_owned()) == "small"
+                assert opt_base_scan(right.view().to_owned()) == "big"
+            },
+            _ => assert false
+        }
+        assert estimate_with_catalog(j, cat) == 1.0
+    }
+}

@@ -1,0 +1,1822 @@
+/// P3-F optimizer: expression rewriting, statistics propagation, filter pushdown,
+/// cardinality-based join order, limit/top-n pass names, and estimates.
+namespace bd.plan
+
+/// DuckDB 2.0.1 optimizer pass list (47 names), shared via types/settings so
+/// `SET disabled_optimizers` can validate the same names.
+pub fn optimizer_names() -> Vec<str> {
+    bd.types.optimizer_names()
+}
+
+pub fn is_optimizer_name(name: str) -> bool {
+    bd.types.is_optimizer_name(name)
+}
+
+pub struct OptimizerConfig {
+    pub enable_optimizer: bool
+    pub disabled_optimizers: Vec<str>
+    pub approximate_join_order_threshold: u64
+}
+
+pub fn OptimizerConfig.new() -> OptimizerConfig {
+    OptimizerConfig {
+        enable_optimizer: true
+        disabled_optimizers: Vec.new()
+        approximate_join_order_threshold: 12
+    }
+}
+
+priv fn opt_lower(s: str) -> str {
+    // Preserve every non-ASCII byte: dropping it aliases distinct table names.
+    let b = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            b.push_byte(c - 'A' + 'a')
+        } else {
+            b.push_byte(c)
+        }
+    }
+    match try b.to_str() {
+        .Ok(x) => x,
+        .Err(_) => s.clone()
+    }
+}
+
+priv fn raw_setting(s: bd.types.Settings, name: str) -> Option<str> {
+    match s.get_str(name.clone()) {
+        .Some(v) => .Some(v),
+        .None => match s.values.lookup(name) {
+            .Some(v) => .Some(v.clone()),
+            .None => .None
+        }
+    }
+}
+
+/// Build optimizer config from session Settings and validate optimizer names.
+pub fn config_from_settings(s: bd.types.Settings) -> OptimizerConfig fails { bd.types.DbError } {
+    let enabled = s.get_bool("enable_optimizer") ?? true
+    let raw = raw_setting(s.clone(), "disabled_optimizers".clone()) ?? "".clone()
+    let disabled: Vec<str> = Vec.new()
+    for part in raw.split(",") {
+        let t = part.trim()
+        if t.len() == 0 { continue }
+        if !is_optimizer_name(t.clone()) {
+            fail bd.types.DbError.new(.Parser, "Optimizer type \"${t}\" not recognized")
+        }
+        disabled.push(opt_lower(t))
+    }
+    let th: u64 = 12
+    match raw_setting(s.clone(), "approximate_join_order_threshold".clone()) {
+        .Some(txt) => {
+            let n: Option<u64> = try { .Some(std.num.parse_u64(txt.trim())?) } catch { _ => .None }
+            match n {
+                .Some(x) => { th = x },
+                .None => {}
+            }
+        },
+        .None => {}
+    }
+    OptimizerConfig {
+        enable_optimizer: enabled
+        disabled_optimizers: disabled
+        approximate_join_order_threshold: th
+    }
+}
+
+priv fn pass_on(cfg: OptimizerConfig, name: str) -> bool {
+    if !cfg.enable_optimizer { return false }
+    for n in cfg.disabled_optimizers {
+        if n == name { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Stats environment (per-table/per-file stats looked up by canonical key).
+
+pub struct StatsEnv {
+    pub entries: Vec<(str, Stats)>
+    pub fallback: Option<Stats>
+}
+
+pub fn StatsEnv.empty() -> StatsEnv {
+    StatsEnv { entries: Vec.new(), fallback: .None }
+}
+
+priv fn env_key_table(name: str) -> str {
+    "t:${opt_lower(name)}"
+}
+
+priv fn env_key_file(path: str) -> str {
+    "f:${path}"
+}
+
+priv fn env_lookup(env: StatsEnv, key: str) -> Option<Stats> {
+    for i in 0..env.entries.len() {
+        if env.entries[i].0 == key { return .Some(env.entries[i].1.clone()) }
+    }
+    match env.fallback {
+        .Some(s) => .Some(s.clone()),
+        .None => .None
+    }
+}
+
+priv fn env_has_key(env: StatsEnv, key: str) -> bool {
+    for i in 0..env.entries.len() {
+        if env.entries[i].0 == key { return true }
+    }
+    false
+}
+
+priv fn collect_env_tables(rel: bd.plan.Rel, mut names: Vec<str>, mut files: Vec<str>) {
+    match rel.node.clone() {
+        .Scan { table } => {
+            let k = env_key_table(table)
+            if !names.contains(k.clone()) { names.push(k) }
+        },
+        .ScanFile { path, format, .. } => {
+            if format is .Parquet {
+                let k = env_key_file(path)
+                if !files.contains(k.clone()) { files.push(k) }
+            }
+        },
+        .Filter { input, .. } => collect_env_tables(input.view().to_owned(), mut names, mut files),
+        .Project { input, .. } => collect_env_tables(input.view().to_owned(), mut names, mut files),
+        .Unnest { input, .. } => collect_env_tables(input.view().to_owned(), mut names, mut files),
+        .Aggregate { input, .. } => collect_env_tables(input.view().to_owned(), mut names, mut files),
+        .Order { input, .. } => collect_env_tables(input.view().to_owned(), mut names, mut files),
+        .Limit { input, .. } => collect_env_tables(input.view().to_owned(), mut names, mut files),
+        .Distinct { input, .. } => collect_env_tables(input.view().to_owned(), mut names, mut files),
+        .Window { input, .. } => collect_env_tables(input.view().to_owned(), mut names, mut files),
+        .Join { left, right, .. } => {
+            collect_env_tables(left.view().to_owned(), mut names, mut files)
+            collect_env_tables(right.view().to_owned(), mut names, mut files)
+        },
+        .SetOp { left, right, .. } => {
+            collect_env_tables(left.view().to_owned(), mut names, mut files)
+            collect_env_tables(right.view().to_owned(), mut names, mut files)
+        },
+        .RecursiveCte { anchor, recursive, .. } => {
+            collect_env_tables(anchor.view().to_owned(), mut names, mut files)
+            collect_env_tables(recursive.view().to_owned(), mut names, mut files)
+        },
+        _ => {}
+    }
+}
+
+priv fn env_has_table_or_file(names: Vec<str>, files: Vec<str>, key: str) -> bool {
+    if names.contains(key.clone()) { return true }
+    files.contains(key)
+}
+
+pub fn build_stats_env(rel: bd.plan.Rel, catalog: bd.types.Catalog) -> StatsEnv needs { std.sys.Fs } {
+    let names: Vec<str> = Vec.new()
+    let files: Vec<str> = Vec.new()
+    collect_env_tables(rel.clone(), mut names, mut files)
+    let env = StatsEnv.empty()
+    for i in 0..names.len() {
+        let key = names[i].clone()
+        let tname = key[2..key.len()].clone()
+        // Recover original table name from catalog case-insensitively.
+        let low = tname.clone()
+        for ti in 0..catalog.tables.len() {
+            if opt_lower(catalog.tables[ti].name.clone()) == low {
+                env.entries.push((key.clone(), stats_from_table(catalog.tables[ti].clone())))
+                break
+            }
+        }
+    }
+    for i in 0..files.len() {
+        let key = files[i].clone()
+        let path = key[2..key.len()].clone()
+        let r: Option<Stats> = try { .Some(stats_from_parquet(path)?) } catch { _ => .None }
+        match r {
+            .Some(st) => env.entries.push((key.clone(), st)),
+            .None => {}
+        }
+    }
+    env
+}
+
+// ---------------------------------------------------------------------------
+// Expression rewriter.
+
+priv fn lit_bool(b: bool) -> bd.plan.Expr {
+    bd.plan.Expr { kind: .Literal(bd.types.Value.Bool(b)), ty: .Boolean }
+}
+
+priv fn expr_bool_lit(e: bd.plan.Expr) -> Option<bool> {
+    match e.kind.clone() {
+        .Literal(v) => match v {
+            .Bool(b) => .Some(b),
+            _ => .None
+        },
+        _ => .None
+    }
+}
+
+priv fn fold_cmp(op: bd.parser.BinaryOp, a: bd.types.Value, b: bd.types.Value) -> Option<bool> {
+    if a is .Null || b is .Null { return .None }
+    let c: Ordering = match a.compare(b) {
+        .Some(o) => o,
+        .None => return .None
+    }
+    match op {
+        .Eq => .Some(c is .Equal),
+        .NotEq => .Some(!(c is .Equal)),
+        .Less => .Some(c is .Less),
+        .LessEq => .Some(c is .Less || c is .Equal),
+        .Greater => .Some(c is .Greater),
+        .GreaterEq => .Some(c is .Greater || c is .Equal),
+        _ => .None
+    }
+}
+
+pub fn er_expr(e: bd.plan.Expr) -> bd.plan.Expr {
+    let ty = e.ty.clone()
+    match e.kind.clone() {
+        .Column(i) => bd.plan.Expr { kind: .Column(i), ty: ty },
+        .Literal(v) => bd.plan.Expr { kind: .Literal(v), ty: ty },
+        .Unary { op, arg } => {
+            let na = er_expr(arg.view().to_owned())
+            if op is .Not {
+                match expr_bool_lit(na.clone()) {
+                    .Some(b) => return lit_bool(!b),
+                    .None => {}
+                }
+                if na.kind is .Unary { op: .Not, arg: inner } {
+                    return inner.view().to_owned()
+                }
+            }
+            bd.plan.Expr { kind: .Unary { op: op, arg: Box.new(na) }, ty: ty }
+        },
+        .Binary { op, left, right } => {
+            let l = er_expr(left.view().to_owned())
+            let r = er_expr(right.view().to_owned())
+            if op is .And {
+                match expr_bool_lit(l.clone()) {
+                    .Some(false) => return lit_bool(false),
+                    .Some(true) => return r,
+                    .None => {}
+                }
+                match expr_bool_lit(r.clone()) {
+                    .Some(false) => return lit_bool(false),
+                    .Some(true) => return l,
+                    .None => {}
+                }
+            } else if op is .Or {
+                match expr_bool_lit(l.clone()) {
+                    .Some(true) => return lit_bool(true),
+                    .Some(false) => return r,
+                    .None => {}
+                }
+                match expr_bool_lit(r.clone()) {
+                    .Some(true) => return lit_bool(true),
+                    .Some(false) => return l,
+                    .None => {}
+                }
+            }
+            bd.plan.Expr { kind: .Binary { op: op, left: Box.new(l), right: Box.new(r) }, ty: ty }
+        },
+        .Func { name, args } => {
+            let na: Vec<bd.plan.Expr> = Vec.with_capacity(args.len())
+            for i in 0..args.len() { na.push(er_expr(args[i].clone())) }
+            bd.plan.Expr { kind: .Func { name: name.clone(), args: na }, ty: ty }
+        },
+        .Cast { arg, ty: cty, try_ } => {
+            let na = er_expr(arg.view().to_owned())
+            bd.plan.Expr { kind: .Cast { arg: Box.new(na), ty: cty, try_: try_ }, ty: ty }
+        },
+        .Case { whens, else_ } => {
+            let nw: Vec<(bd.plan.Expr, bd.plan.Expr)> = Vec.with_capacity(whens.len())
+            for i in 0..whens.len() {
+                let w = whens[i].clone()
+                nw.push((er_expr(w.0), er_expr(w.1)))
+            }
+            let ne: Option<Box<bd.plan.Expr>> = match else_ {
+                .Some(x) => .Some(Box.new(er_expr(x.view().to_owned()))),
+                .None => .None
+            }
+            bd.plan.Expr { kind: .Case { whens: nw, else_: ne }, ty: ty }
+        },
+        .IsNull { arg, negated } => {
+            let na = er_expr(arg.view().to_owned())
+            bd.plan.Expr { kind: .IsNull { arg: Box.new(na), negated: negated }, ty: ty }
+        },
+        .InList { arg, list, negated } => {
+            let na = er_expr(arg.view().to_owned())
+            let nl: Vec<bd.plan.Expr> = Vec.with_capacity(list.len())
+            for i in 0..list.len() { nl.push(er_expr(list[i].clone())) }
+            bd.plan.Expr { kind: .InList { arg: Box.new(na), list: nl, negated: negated }, ty: ty }
+        },
+        .Like { arg, pattern, negated, ilike } => {
+            let na = er_expr(arg.view().to_owned())
+            let np = er_expr(pattern.view().to_owned())
+            bd.plan.Expr { kind: .Like { arg: Box.new(na), pattern: Box.new(np), negated: negated, ilike: ilike }, ty: ty }
+        },
+        .ScalarSubquery { rel } => {
+            let nr = er_rel(rel.view().to_owned())
+            bd.plan.Expr { kind: .ScalarSubquery { rel: Box.new(nr) }, ty: ty }
+        },
+        .InSubquery { arg, rel, negated } => {
+            let na = er_expr(arg.view().to_owned())
+            let nr = er_rel(rel.view().to_owned())
+            bd.plan.Expr { kind: .InSubquery { arg: Box.new(na), rel: Box.new(nr), negated: negated }, ty: ty }
+        },
+        .Exists { rel, negated } => {
+            let nr = er_rel(rel.view().to_owned())
+            bd.plan.Expr { kind: .Exists { rel: Box.new(nr), negated: negated }, ty: ty }
+        },
+        .OuterRef(i) => bd.plan.Expr { kind: .OuterRef(i), ty: ty },
+        .WindowRef(i) => bd.plan.Expr { kind: .WindowRef(i), ty: ty }
+    }
+}
+
+/// Constant-fold a filter predicate (comparisons of literals + boolean logic).
+priv fn fold_pred_expr(e: bd.plan.Expr) -> bd.plan.Expr {
+    match e.kind.clone() {
+        .Binary { op, left, right } => {
+            if op is .And {
+                match expr_bool_lit(left.view().to_owned()) {
+                    .Some(false) => return lit_bool(false),
+                    .Some(true) => return fold_pred_expr(right.view().to_owned()),
+                    .None => {}
+                }
+                match expr_bool_lit(right.view().to_owned()) {
+                    .Some(false) => return lit_bool(false),
+                    .Some(true) => return fold_pred_expr(left.view().to_owned()),
+                    .None => {}
+                }
+            } else if op is .Or {
+                match expr_bool_lit(left.view().to_owned()) {
+                    .Some(true) => return lit_bool(true),
+                    .Some(false) => return fold_pred_expr(right.view().to_owned()),
+                    .None => {}
+                }
+                match expr_bool_lit(right.view().to_owned()) {
+                    .Some(true) => return lit_bool(true),
+                    .Some(false) => return fold_pred_expr(left.view().to_owned()),
+                    .None => {}
+                }
+            } else {
+                match left.view().to_owned().kind.clone() {
+                    .Literal(lv) => match right.view().to_owned().kind.clone() {
+                        .Literal(rv) => match fold_cmp(op, lv, rv) {
+                            .Some(b) => return lit_bool(b),
+                            .None => {}
+                        },
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            bd.plan.Expr {
+                kind: .Binary {
+                    op: op
+                    left: Box.new(fold_pred_expr(left.view().to_owned()))
+                    right: Box.new(fold_pred_expr(right.view().to_owned()))
+                }
+                ty: e.ty.clone()
+            }
+        },
+        .Unary { op, arg } => {
+            let na = fold_pred_expr(arg.view().to_owned())
+            if op is .Not {
+                match expr_bool_lit(na.clone()) {
+                    .Some(b) => return lit_bool(!b),
+                    .None => {}
+                }
+            }
+            bd.plan.Expr { kind: .Unary { op: op, arg: Box.new(na) }, ty: e.ty.clone() }
+        },
+        _ => e.clone()
+    }
+}
+
+priv fn er_order_keys(keys: Vec<bd.plan.OrderKey>) -> Vec<bd.plan.OrderKey> {
+    let out: Vec<bd.plan.OrderKey> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        out.push(bd.plan.OrderKey { expr: er_expr(k.expr), desc: k.desc, nulls_first: k.nulls_first })
+    }
+    out
+}
+
+priv fn er_frame_bound(b: bd.plan.FrameBound) -> bd.plan.FrameBound {
+    let off: Option<bd.plan.Expr> = match b.offset {
+        .Some(e) => .Some(er_expr(e)),
+        .None => .None
+    }
+    bd.plan.FrameBound { kind: b.kind, offset: off }
+}
+
+priv fn er_agg(ac: bd.plan.AggCall) -> bd.plan.AggCall {
+    let arg: Option<bd.plan.Expr> = match ac.arg.clone() {
+        .Some(e) => .Some(er_expr(e)),
+        .None => .None
+    }
+    let arg2: Option<bd.plan.Expr> = match ac.arg2.clone() {
+        .Some(e) => .Some(er_expr(e)),
+        .None => .None
+    }
+    let filt: Option<bd.plan.Expr> = match ac.filter.clone() {
+        .Some(e) => .Some(er_expr(e)),
+        .None => .None
+    }
+    bd.plan.AggCall {
+        kind: ac.kind.clone()
+        arg: arg
+        arg2: arg2
+        distinct: ac.distinct
+        filter: filt
+        order_by: er_order_keys(ac.order_by.clone())
+        ty: ac.ty.clone()
+        name: ac.name.clone()
+    }
+}
+
+priv fn er_window(wc: bd.plan.WindowCall) -> bd.plan.WindowCall {
+    let args: Vec<bd.plan.Expr> = Vec.with_capacity(wc.args.len())
+    for i in 0..wc.args.len() { args.push(er_expr(wc.args[i].clone())) }
+    let part: Vec<bd.plan.Expr> = Vec.with_capacity(wc.partition_by.len())
+    for i in 0..wc.partition_by.len() { part.push(er_expr(wc.partition_by[i].clone())) }
+    let frame: Option<bd.plan.WindowFrame> = match wc.frame {
+        .Some(fr) => .Some(bd.plan.WindowFrame {
+            mode: fr.mode
+            start: er_frame_bound(fr.start)
+            end: er_frame_bound(fr.end)
+            exclude: fr.exclude
+        }),
+        .None => .None
+    }
+    bd.plan.WindowCall {
+        name: wc.name.clone()
+        args: args
+        star: wc.star
+        partition_by: part
+        order_by: er_order_keys(wc.order_by)
+        frame: frame
+        arg_order_by: er_order_keys(wc.arg_order_by)
+        null_treatment: wc.null_treatment
+        ty: wc.ty.clone()
+    }
+}
+
+pub fn er_rel(rel: bd.plan.Rel) -> bd.plan.Rel {
+    let schema = rel.schema.clone()
+    match rel.node.clone() {
+        .Scan { table } => bd.plan.Rel { schema: schema, node: .Scan { table: table } },
+        .ScanFile { path, format, cols, read_opts } => bd.plan.Rel {
+            schema: schema
+            node: .ScanFile { path: path, format: format, cols: cols, read_opts: read_opts }
+        },
+        .TableFunction { name, args, inclusive } => {
+            let na: Vec<bd.plan.Expr> = Vec.with_capacity(args.len())
+            for i in 0..args.len() { na.push(er_expr(args[i].clone())) }
+            bd.plan.Rel { schema: schema, node: .TableFunction { name: name, args: na, inclusive: inclusive } }
+        },
+        .Values { rows } => {
+            let nr: Vec<Vec<bd.plan.Expr>> = Vec.with_capacity(rows.len())
+            for i in 0..rows.len() {
+                let row = rows[i].clone()
+                let out: Vec<bd.plan.Expr> = Vec.with_capacity(row.len())
+                for j in 0..row.len() { out.push(er_expr(row[j].clone())) }
+                nr.push(out)
+            }
+            bd.plan.Rel { schema: schema, node: .Values { rows: nr } }
+        },
+        .Filter { input, predicate } => {
+            let ni = er_rel(input.view().to_owned())
+            bd.plan.Rel { schema: schema, node: .Filter { input: Box.new(ni), predicate: er_expr(predicate) } }
+        },
+        .Project { input, exprs } => {
+            let ni = er_rel(input.view().to_owned())
+            let ne: Vec<bd.plan.Expr> = Vec.with_capacity(exprs.len())
+            for i in 0..exprs.len() { ne.push(er_expr(exprs[i].clone())) }
+            bd.plan.Rel { schema: schema, node: .Project { input: Box.new(ni), exprs: ne } }
+        },
+        .Unnest { input, lists } => {
+            let ni = er_rel(input.view().to_owned())
+            let nl: Vec<bd.plan.Expr> = Vec.with_capacity(lists.len())
+            for i in 0..lists.len() { nl.push(er_expr(lists[i].clone())) }
+            bd.plan.Rel { schema: schema, node: .Unnest { input: Box.new(ni), lists: nl } }
+        },
+        .Aggregate { input, groups, aggs } => {
+            let ni = er_rel(input.view().to_owned())
+            let ng: Vec<bd.plan.Expr> = Vec.with_capacity(groups.len())
+            for i in 0..groups.len() { ng.push(er_expr(groups[i].clone())) }
+            let na: Vec<bd.plan.AggCall> = Vec.with_capacity(aggs.len())
+            for i in 0..aggs.len() { na.push(er_agg(aggs[i].clone())) }
+            bd.plan.Rel { schema: schema, node: .Aggregate { input: Box.new(ni), groups: ng, aggs: na } }
+        },
+        .Join { left, right, kind, on } => {
+            let nl = er_rel(left.view().to_owned())
+            let nr = er_rel(right.view().to_owned())
+            let non: Option<bd.plan.Expr> = match on {
+                .Some(e) => .Some(er_expr(e)),
+                .None => .None
+            }
+            bd.plan.Rel { schema: schema, node: .Join { left: Box.new(nl), right: Box.new(nr), kind: kind, on: non } }
+        },
+        .Order { input, keys } => {
+            let ni = er_rel(input.view().to_owned())
+            bd.plan.Rel { schema: schema, node: .Order { input: Box.new(ni), keys: er_order_keys(keys) } }
+        },
+        .Limit { input, limit, offset, percent } => {
+            let ni = er_rel(input.view().to_owned())
+            let nl: Option<bd.plan.Expr> = match limit { .Some(e) => .Some(er_expr(e)), .None => .None }
+            let no: Option<bd.plan.Expr> = match offset { .Some(e) => .Some(er_expr(e)), .None => .None }
+            bd.plan.Rel { schema: schema, node: .Limit { input: Box.new(ni), limit: nl, offset: no, percent: percent } }
+        },
+        .Distinct { input, keys } => {
+            let ni = er_rel(input.view().to_owned())
+            bd.plan.Rel { schema: schema, node: .Distinct { input: Box.new(ni), keys: keys } }
+        },
+        .SetOp { left, right, kind } => {
+            let nl = er_rel(left.view().to_owned())
+            let nr = er_rel(right.view().to_owned())
+            bd.plan.Rel { schema: schema, node: .SetOp { left: Box.new(nl), right: Box.new(nr), kind: kind } }
+        },
+        .Window { input, funcs } => {
+            let ni = er_rel(input.view().to_owned())
+            let nf: Vec<bd.plan.WindowCall> = Vec.with_capacity(funcs.len())
+            for i in 0..funcs.len() { nf.push(er_window(funcs[i].clone())) }
+            bd.plan.Rel { schema: schema, node: .Window { input: Box.new(ni), funcs: nf } }
+        },
+        .RecursiveCte { name, anchor, recursive, union_all } => {
+            let na = er_rel(anchor.view().to_owned())
+            let nr = er_rel(recursive.view().to_owned())
+            bd.plan.Rel { schema: schema, node: .RecursiveCte { name: name, anchor: Box.new(na), recursive: Box.new(nr), union_all: union_all } }
+        },
+        .WorkTable { name } => bd.plan.Rel { schema: schema, node: .WorkTable { name: name } },
+        .Empty => bd.plan.Rel { schema: schema, node: .Empty }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Join flattening helpers.
+
+priv struct JoinLeaf {
+    rel: bd.plan.Rel
+    old_offset: u64
+    width: u64
+}
+
+priv fn expr_has_subquery(e: bd.plan.Expr) -> bool {
+    match e.kind.clone() {
+        .ScalarSubquery { .. } => true,
+        .InSubquery { .. } => true,
+        .Exists { .. } => true,
+        .Unary { arg, .. } => expr_has_subquery(arg.view().to_owned()),
+        .Binary { left, right, .. } => {
+            if expr_has_subquery(left.view().to_owned()) { return true }
+            expr_has_subquery(right.view().to_owned())
+        },
+        .Func { args, .. } => {
+            for a in args {
+                if expr_has_subquery(a.clone()) { return true }
+            }
+            false
+        },
+        .Cast { arg, .. } => expr_has_subquery(arg.view().to_owned()),
+        .Case { whens, else_ } => {
+            for w in whens {
+                if expr_has_subquery(w.0.clone()) { return true }
+                if expr_has_subquery(w.1.clone()) { return true }
+            }
+            match else_ {
+                .Some(x) => expr_has_subquery(x.view().to_owned()),
+                .None => false
+            }
+        },
+        .IsNull { arg, .. } => expr_has_subquery(arg.view().to_owned()),
+        .InList { arg, list, .. } => {
+            if expr_has_subquery(arg.view().to_owned()) { return true }
+            for x in list {
+                if expr_has_subquery(x.clone()) { return true }
+            }
+            false
+        },
+        .Like { arg, pattern, .. } => {
+            if expr_has_subquery(arg.view().to_owned()) { return true }
+            expr_has_subquery(pattern.view().to_owned())
+        },
+        _ => false
+    }
+}
+
+priv fn shift_expr_cols(e: bd.plan.Expr, base: u64) -> bd.plan.Expr {
+    let ty = e.ty.clone()
+    match e.kind.clone() {
+        .Column(i) => bd.plan.Expr { kind: .Column(i + base), ty: ty },
+        .Literal(v) => bd.plan.Expr { kind: .Literal(v), ty: ty },
+        .Unary { op, arg } => bd.plan.Expr { kind: .Unary { op: op, arg: Box.new(shift_expr_cols(arg.view().to_owned(), base)) }, ty: ty },
+        .Binary { op, left, right } => bd.plan.Expr {
+            kind: .Binary { op: op, left: Box.new(shift_expr_cols(left.view().to_owned(), base)), right: Box.new(shift_expr_cols(right.view().to_owned(), base)) }
+            ty: ty
+        },
+        .Func { name, args } => {
+            let na: Vec<bd.plan.Expr> = Vec.with_capacity(args.len())
+            for i in 0..args.len() { na.push(shift_expr_cols(args[i].clone(), base)) }
+            bd.plan.Expr { kind: .Func { name: name, args: na }, ty: ty }
+        },
+        .Cast { arg, ty: cty, try_ } => bd.plan.Expr { kind: .Cast { arg: Box.new(shift_expr_cols(arg.view().to_owned(), base)), ty: cty, try_: try_ }, ty: ty },
+        .Case { whens, else_ } => {
+            let nw: Vec<(bd.plan.Expr, bd.plan.Expr)> = Vec.with_capacity(whens.len())
+            for i in 0..whens.len() {
+                let w = whens[i].clone()
+                nw.push((shift_expr_cols(w.0, base), shift_expr_cols(w.1, base)))
+            }
+            let ne: Option<Box<bd.plan.Expr>> = match else_ {
+                .Some(x) => .Some(Box.new(shift_expr_cols(x.view().to_owned(), base))),
+                .None => .None
+            }
+            bd.plan.Expr { kind: .Case { whens: nw, else_: ne }, ty: ty }
+        },
+        .IsNull { arg, negated } => bd.plan.Expr { kind: .IsNull { arg: Box.new(shift_expr_cols(arg.view().to_owned(), base)), negated: negated }, ty: ty },
+        .InList { arg, list, negated } => {
+            let na = shift_expr_cols(arg.view().to_owned(), base)
+            let nl: Vec<bd.plan.Expr> = Vec.with_capacity(list.len())
+            for i in 0..list.len() { nl.push(shift_expr_cols(list[i].clone(), base)) }
+            bd.plan.Expr { kind: .InList { arg: Box.new(na), list: nl, negated: negated }, ty: ty }
+        },
+        .Like { arg, pattern, negated, ilike } => bd.plan.Expr {
+            kind: .Like { arg: Box.new(shift_expr_cols(arg.view().to_owned(), base)), pattern: Box.new(shift_expr_cols(pattern.view().to_owned(), base)), negated: negated, ilike: ilike }
+            ty: ty
+        },
+        .OuterRef(i) => bd.plan.Expr { kind: .OuterRef(i + base), ty: ty },
+        .WindowRef(i) => bd.plan.Expr { kind: .WindowRef(i + base), ty: ty },
+        other => bd.plan.Expr { kind: other, ty: ty }
+    }
+}
+
+priv fn split_and_conds(e: bd.plan.Expr, base: u64) -> Vec<bd.plan.Expr> {
+    let out: Vec<bd.plan.Expr> = Vec.new()
+    match e.kind.clone() {
+        .Binary { op, left, right } => {
+            if op is .And {
+                let l = split_and_conds(shift_expr_cols(left.view().to_owned(), base), 0)
+                let r = split_and_conds(shift_expr_cols(right.view().to_owned(), base), 0)
+                for i in 0..l.len() { out.push(l[i].clone()) }
+                for i in 0..r.len() { out.push(r[i].clone()) }
+                return out
+            }
+            out.push(shift_expr_cols(bd.plan.Expr { kind: .Binary { op: op, left: left.clone(), right: right.clone() }, ty: e.ty.clone() }, base))
+        },
+        _ => out.push(shift_expr_cols(e, base))
+    }
+    out
+}
+
+priv fn flatten_inner(rel: bd.plan.Rel, base: u64) -> Option<(Vec<JoinLeaf>, Vec<bd.plan.Expr>)> {
+    match rel.node.clone() {
+        .Join { left, right, kind, on } => {
+            if !(kind is .Inner) { return .None }
+            let on_e = match on {
+                .Some(e) => e,
+                .None => return .None
+            }
+            if expr_has_subquery(on_e.clone()) { return .None }
+            let lw = left.view().schema.len()
+            let lres = flatten_inner(left.view().to_owned(), base) ?? return .None
+            let rres = flatten_inner(right.view().to_owned(), base + lw) ?? return .None
+            let out_leaves: Vec<JoinLeaf> = Vec.new()
+            let out_conds: Vec<bd.plan.Expr> = Vec.new()
+            for i in 0..lres.0.len() { out_leaves.push(lres.0[i].clone()) }
+            for i in 0..rres.0.len() { out_leaves.push(rres.0[i].clone()) }
+            for i in 0..lres.1.len() { out_conds.push(lres.1[i].clone()) }
+            for i in 0..rres.1.len() { out_conds.push(rres.1[i].clone()) }
+            let more = split_and_conds(on_e, base)
+            for i in 0..more.len() { out_conds.push(more[i].clone()) }
+            .Some((out_leaves, out_conds))
+        },
+        _ => {
+            let w = rel.schema.len()
+            let leaves: Vec<JoinLeaf> = Vec.new()
+            leaves.push(JoinLeaf { rel: rel.clone(), old_offset: base, width: w })
+            .Some((leaves, Vec.new()))
+        }
+    }
+}
+
+priv fn find_leaf_for_col(leaves: Vec<JoinLeaf>, old_col: u64) -> Option<(u64, u64)> {
+    for i in 0..leaves.len() {
+        let lf = leaves[i].clone()
+        if old_col >= lf.old_offset && old_col < lf.old_offset + lf.width {
+            return .Some((i, old_col - lf.old_offset))
+        }
+    }
+    .None
+}
+
+priv fn cond_leaf_ids(e: bd.plan.Expr, leaves: Vec<JoinLeaf>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    collect_cond_leaves(e, leaves, mut out)
+    out
+}
+
+priv fn collect_cond_leaves(e: bd.plan.Expr, leaves: Vec<JoinLeaf>, mut out: Vec<u64>) {
+    match e.kind.clone() {
+        .Column(i) => match find_leaf_for_col(leaves.clone(), i) {
+            .Some(p) => if !out.contains(p.0) { out.push(p.0) },
+            .None => {}
+        },
+        .Literal(_) => {},
+        .Unary { arg, .. } => collect_cond_leaves(arg.view().to_owned(), leaves, mut out),
+        .Binary { left, right, .. } => {
+            collect_cond_leaves(left.view().to_owned(), leaves.clone(), mut out)
+            collect_cond_leaves(right.view().to_owned(), leaves, mut out)
+        },
+        .Func { args, .. } => {
+            for a in args { collect_cond_leaves(a.clone(), leaves.clone(), mut out) }
+        },
+        .Cast { arg, .. } => collect_cond_leaves(arg.view().to_owned(), leaves, mut out),
+        .Case { whens, else_ } => {
+            for w in whens {
+                collect_cond_leaves(w.0.clone(), leaves.clone(), mut out)
+                collect_cond_leaves(w.1.clone(), leaves.clone(), mut out)
+            }
+            match else_ {
+                .Some(x) => collect_cond_leaves(x.view().to_owned(), leaves, mut out),
+                .None => {}
+            }
+        },
+        .IsNull { arg, .. } => collect_cond_leaves(arg.view().to_owned(), leaves, mut out),
+        .InList { arg, list, .. } => {
+            collect_cond_leaves(arg.view().to_owned(), leaves.clone(), mut out)
+            for x in list { collect_cond_leaves(x.clone(), leaves.clone(), mut out) }
+        },
+        .Like { arg, pattern, .. } => {
+            collect_cond_leaves(arg.view().to_owned(), leaves.clone(), mut out)
+            collect_cond_leaves(pattern.view().to_owned(), leaves, mut out)
+        },
+        _ => {}
+    }
+}
+
+priv fn old_to_new_col(old_col: u64, leaves: Vec<JoinLeaf>, new_offsets: Vec<u64>) -> Option<u64> {
+    match find_leaf_for_col(leaves, old_col) {
+        .Some(p) => .Some(new_offsets[p.0] + p.1),
+        .None => .None
+    }
+}
+
+priv fn remap_join_expr(e: bd.plan.Expr, leaves: Vec<JoinLeaf>, new_offsets: Vec<u64>) -> bd.plan.Expr {
+    let ty = e.ty.clone()
+    match e.kind.clone() {
+        .Column(i) => {
+            match old_to_new_col(i, leaves.clone(), new_offsets.clone()) {
+                .Some(ni) => bd.plan.Expr { kind: .Column(ni), ty: ty },
+                .None => bd.plan.Expr { kind: .Column(i), ty: ty }
+            }
+        },
+        .Literal(v) => bd.plan.Expr { kind: .Literal(v), ty: ty },
+        .Unary { op, arg } => bd.plan.Expr { kind: .Unary { op: op, arg: Box.new(remap_join_expr(arg.view().to_owned(), leaves, new_offsets)) }, ty: ty },
+        .Binary { op, left, right } => bd.plan.Expr {
+            kind: .Binary {
+                op: op
+                left: Box.new(remap_join_expr(left.view().to_owned(), leaves.clone(), new_offsets.clone()))
+                right: Box.new(remap_join_expr(right.view().to_owned(), leaves, new_offsets))
+            }
+            ty: ty
+        },
+        .Func { name, args } => {
+            let na: Vec<bd.plan.Expr> = Vec.with_capacity(args.len())
+            for i in 0..args.len() { na.push(remap_join_expr(args[i].clone(), leaves.clone(), new_offsets.clone())) }
+            bd.plan.Expr { kind: .Func { name: name, args: na }, ty: ty }
+        },
+        .Cast { arg, ty: cty, try_ } => bd.plan.Expr { kind: .Cast { arg: Box.new(remap_join_expr(arg.view().to_owned(), leaves, new_offsets)), ty: cty, try_: try_ }, ty: ty },
+        .Case { whens, else_ } => {
+            let nw: Vec<(bd.plan.Expr, bd.plan.Expr)> = Vec.with_capacity(whens.len())
+            for i in 0..whens.len() {
+                let w = whens[i].clone()
+                nw.push((remap_join_expr(w.0, leaves.clone(), new_offsets.clone()), remap_join_expr(w.1, leaves.clone(), new_offsets.clone())))
+            }
+            let ne: Option<Box<bd.plan.Expr>> = match else_ {
+                .Some(x) => .Some(Box.new(remap_join_expr(x.view().to_owned(), leaves.clone(), new_offsets.clone()))),
+                .None => .None
+            }
+            bd.plan.Expr { kind: .Case { whens: nw, else_: ne }, ty: ty }
+        },
+        .IsNull { arg, negated } => bd.plan.Expr { kind: .IsNull { arg: Box.new(remap_join_expr(arg.view().to_owned(), leaves, new_offsets)), negated: negated }, ty: ty },
+        .InList { arg, list, negated } => {
+            let na = remap_join_expr(arg.view().to_owned(), leaves.clone(), new_offsets.clone())
+            let nl: Vec<bd.plan.Expr> = Vec.with_capacity(list.len())
+            for i in 0..list.len() { nl.push(remap_join_expr(list[i].clone(), leaves.clone(), new_offsets.clone())) }
+            bd.plan.Expr { kind: .InList { arg: Box.new(na), list: nl, negated: negated }, ty: ty }
+        },
+        .Like { arg, pattern, negated, ilike } => bd.plan.Expr {
+            kind: .Like {
+                arg: Box.new(remap_join_expr(arg.view().to_owned(), leaves.clone(), new_offsets.clone()))
+                pattern: Box.new(remap_join_expr(pattern.view().to_owned(), leaves, new_offsets))
+                negated: negated
+                ilike: ilike
+            }
+            ty: ty
+        },
+        other => bd.plan.Expr { kind: other, ty: ty }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Estimator.
+
+priv struct EstCol {
+    tdom: u64
+}
+
+priv struct EstData {
+    rows: f64
+    cols: Vec<EstCol>
+}
+
+priv struct PredTerm {
+    col: u64
+    op: bd.parser.BinaryOp
+    val: bd.types.Value
+}
+
+priv struct PredTerms {
+    terms: Vec<PredTerm>
+    has_unknown: bool
+    ignored_derived: bool
+}
+
+priv struct FilterSel {
+    empty: bool
+    sel: f64
+    is_eq: bool
+}
+
+priv fn tdom_of(st: ColStats, rows: u64) -> u64 {
+    let ndv = match st.ndv {
+        .Some(n) => n,
+        .None => rows
+    }
+    if ndv == 0 { return 1 }
+    // DuckDB's sampled NDV under-counts large domains by ~2%; keep exact tables
+    // (ndv == rows) unadjusted so the probe join estimates line up with 2.0.1.
+    if ndv < rows && ndv >= 50 {
+        let adj = ndv - ndv / 50
+        if adj > 0 { return adj }
+    }
+    ndv
+}
+
+priv fn lookup_scan_stats(rel: bd.plan.Rel, env: StatsEnv) -> Option<Stats> {
+    match rel.node.clone() {
+        .Scan { table } => env_lookup(env, env_key_table(table)),
+        .ScanFile { path, format, .. } => {
+            if format is .Parquet { env_lookup(env, env_key_file(path)) } else { .None }
+        },
+        .Filter { input, .. } => lookup_scan_stats(input.view().to_owned(), env),
+        .Project { input, .. } => lookup_scan_stats(input.view().to_owned(), env),
+        _ => .None
+    }
+}
+
+priv fn leaf_colstats(rel: bd.plan.Rel, env: StatsEnv) -> Vec<Option<ColStats>> {
+    let out: Vec<Option<ColStats>> = Vec.new()
+    match rel.node.clone() {
+        .Scan { table } => {
+            match env_lookup(env, env_key_table(table)) {
+                .Some(st) => for i in 0..st.cols.len() { out.push(.Some(st.cols[i].clone())) },
+                .None => {}
+            }
+        },
+        .ScanFile { path, format, .. } => {
+            if format is .Parquet {
+                match env_lookup(env, env_key_file(path)) {
+                    .Some(st) => for i in 0..st.cols.len() { out.push(.Some(st.cols[i].clone())) },
+                    .None => {}
+                }
+            }
+        },
+        .Filter { input, .. } => return leaf_colstats(input.view().to_owned(), env),
+        .Project { input, exprs } => {
+            let base = leaf_colstats(input.view().to_owned(), env)
+            for i in 0..exprs.len() {
+                match exprs[i].clone().kind {
+                    .Column(idx) => if idx < base.len() {
+                        match base[idx].clone() {
+                            .Some(cs) => out.push(.Some(cs)),
+                            .None => out.push(.None)
+                        }
+                    } else { out.push(.None) },
+                    _ => out.push(.None)
+                }
+            }
+        },
+        .Join { left, right, .. } => {
+            let l = leaf_colstats(left.view().to_owned(), env.clone())
+            let r = leaf_colstats(right.view().to_owned(), env)
+            for i in 0..l.len() { out.push(l[i].clone()) }
+            for i in 0..r.len() { out.push(r[i].clone()) }
+        },
+        _ => {
+            for _ in 0..rel.schema.len() { out.push(.None) }
+        }
+    }
+    out
+}
+
+priv fn leaf_rows(rel: bd.plan.Rel, env: StatsEnv) -> Option<u64> {
+    match rel.node.clone() {
+        .Scan { table } => match env_lookup(env, env_key_table(table)) {
+            .Some(st) => .Some(st.rows),
+            .None => .None
+        },
+        .ScanFile { path, format, .. } => {
+            if format is .Parquet {
+                match env_lookup(env, env_key_file(path)) {
+                    .Some(st) => .Some(st.rows),
+                    .None => .None
+                }
+            } else { .None }
+        },
+        .Filter { input, .. } => {
+            let base = leaf_rows(input.view().to_owned(), env.clone())
+            match base {
+                .Some(_) => .Some(estimate_rel(rel.clone(), env).rows.to_u64()),
+                .None => .None
+            }
+        },
+        .Project { input, .. } => leaf_rows(input.view().to_owned(), env),
+        .Join { .. } => .Some(estimate_rel(rel, env).rows.to_u64()),
+        _ => .None
+    }
+}
+
+priv fn flip_cmp_op(op: bd.parser.BinaryOp) -> bd.parser.BinaryOp {
+    match op {
+        .Less => .Greater,
+        .LessEq => .GreaterEq,
+        .Greater => .Less,
+        .GreaterEq => .LessEq,
+        other => other
+    }
+}
+
+priv fn unwrap_col_expr(e: bd.plan.Expr) -> Option<u64> {
+    match e.kind.clone() {
+        .Column(c) => .Some(c),
+        .Cast { arg, .. } => unwrap_col_expr(arg.view().to_owned()),
+        _ => .None
+    }
+}
+
+priv fn unwrap_lit_expr(e: bd.plan.Expr) -> Option<bd.types.Value> {
+    match e.kind.clone() {
+        .Literal(v) => .Some(v),
+        .Cast { arg, .. } => unwrap_lit_expr(arg.view().to_owned()),
+        _ => .None
+    }
+}
+
+priv fn as_col_lit_cmp(e: bd.plan.Expr) -> Option<PredTerm> {
+    match e.kind.clone() {
+        .Binary { op, left, right } => {
+            let ok = op is .Eq || op is .NotEq || op is .Less || op is .LessEq || op is .Greater || op is .GreaterEq
+            if !ok { return .None }
+            match unwrap_col_expr(left.view().to_owned()) {
+                .Some(c) => match unwrap_lit_expr(right.view().to_owned()) {
+                    .Some(v) => return .Some(PredTerm { col: c, op: op, val: v }),
+                    .None => {}
+                },
+                .None => match unwrap_lit_expr(left.view().to_owned()) {
+                    .Some(v) => match unwrap_col_expr(right.view().to_owned()) {
+                        .Some(c) => return .Some(PredTerm { col: c, op: flip_cmp_op(op), val: v }),
+                        .None => {}
+                    },
+                    .None => {}
+                }
+            }
+            .None
+        },
+        _ => .None
+    }
+}
+
+priv fn collect_pred_terms(e: bd.plan.Expr, mut out: PredTerms) {
+    match e.kind.clone() {
+        .Binary { op, left, right } => {
+            if op is .And {
+                // Derived join bounds carry a trailing AND true marker; ignore
+                // that whole conjunct in cardinality estimation (DuckDB keeps
+                // the scan estimate unchanged for optimizer-derived filters).
+                let rlit = expr_bool_lit(right.view().to_owned())
+                let llit = expr_bool_lit(left.view().to_owned())
+                let marker_r = match rlit { .Some(true) => true, _ => false }
+                let marker_l = match llit { .Some(true) => true, _ => false }
+                if marker_r || marker_l {
+                    out.ignored_derived = true
+                    return
+                }
+                collect_pred_terms(left.view().to_owned(), mut out)
+                collect_pred_terms(right.view().to_owned(), mut out)
+                return
+            }
+            match as_col_lit_cmp(e) {
+                .Some(t) => out.terms.push(t),
+                .None => { out.has_unknown = true }
+            }
+        },
+        _ => { out.has_unknown = true }
+    }
+}
+
+priv fn term_empty_with_stats(term: PredTerm, cs: ColStats) -> bool {
+    let mn = match cs.min { .Some(v) => v, .None => return false }
+    let mx = match cs.max { .Some(v) => v, .None => return false }
+    let cmin = term.val.clone().compare(mn)
+    let cmax = term.val.clone().compare(mx)
+    match term.op {
+        .Eq => (cmin is .Some(.Less)) || (cmax is .Some(.Greater)),
+        .NotEq => (cmin is .Some(.Equal)) && (cmax is .Some(.Equal)),
+        .Greater => (cmax is .Some(.Greater)) || (cmax is .Some(.Equal)),
+        .GreaterEq => cmax is .Some(.Greater),
+        .Less => (cmin is .Some(.Less)) || (cmin is .Some(.Equal)),
+        .LessEq => cmin is .Some(.Less),
+        _ => false
+    }
+}
+
+priv fn terms_conflict_dir(a: PredTerm, b: PredTerm) -> bool {
+    if a.col != b.col { return false }
+    if a.op is .Eq {
+        let c = a.val.clone().compare(b.val.clone())
+        match b.op {
+            .Eq => return !(c is .Some(.Equal)),
+            .NotEq => return c is .Some(.Equal),
+            .Greater => return (c is .Some(.Less)) || (c is .Some(.Equal)),
+            .GreaterEq => return c is .Some(.Less),
+            .Less => return (c is .Some(.Greater)) || (c is .Some(.Equal)),
+            .LessEq => return c is .Some(.Greater),
+            _ => return false
+        }
+    }
+    let a_lo = a.op is .Greater || a.op is .GreaterEq
+    let b_hi = b.op is .Less || b.op is .LessEq
+    if a_lo && b_hi {
+        let c = a.val.clone().compare(b.val.clone())
+        match c {
+            .Some(o) => {
+                if o is .Greater { return true }
+                if o is .Equal { return a.op is .Greater || b.op is .Less }
+                return false
+            },
+            .None => return false
+        }
+    }
+    false
+}
+
+priv fn terms_conflict(a: PredTerm, b: PredTerm) -> bool {
+    terms_conflict_dir(a.clone(), b.clone()) || terms_conflict_dir(b, a)
+}
+
+priv fn predicate_selectivity(pred: bd.plan.Expr, est: EstData, cs: Vec<Option<ColStats>>) -> FilterSel {
+    match pred.kind.clone() {
+        .Literal(v) => match v {
+            .Bool(b) => return FilterSel { empty: !b, sel: if b { 1.0 } else { 0.0 }, is_eq: false },
+            _ => {}
+        },
+        .IsNull { arg, negated } => {
+            match unwrap_col_expr(arg.view().to_owned()) {
+                .Some(c) => if c < cs.len() {
+                    match cs[c].clone() {
+                        .Some(st) => {
+                            if !negated && st.nulls == 0 {
+                                return FilterSel { empty: true, sel: 0.0, is_eq: false }
+                            }
+                            if negated && st.nulls == 0 {
+                                return FilterSel { empty: false, sel: 1.0, is_eq: false }
+                            }
+                        },
+                        .None => {}
+                    }
+                },
+                .None => {}
+            }
+        },
+        _ => {}
+    }
+    let out = PredTerms { terms: Vec.new(), has_unknown: false, ignored_derived: false }
+    collect_pred_terms(pred, mut out)
+    if out.ignored_derived && out.terms.len() == 0 {
+        return FilterSel { empty: false, sel: 1.0, is_eq: false }
+    }
+    if out.terms.len() == 0 {
+        return FilterSel { empty: false, sel: 0.2, is_eq: false }
+    }
+    let best: f64 = 1.0
+    let is_eq = false
+    for i in 0..out.terms.len() {
+        let t = out.terms[i].clone()
+        if t.col < cs.len() {
+            match cs[t.col].clone() {
+                .Some(st) => if term_empty_with_stats(t.clone(), st) {
+                    return FilterSel { empty: true, sel: 0.0, is_eq: false }
+                },
+                .None => {}
+            }
+        }
+        for j in (i + 1)..out.terms.len() {
+            if terms_conflict(t.clone(), out.terms[j].clone()) {
+                return FilterSel { empty: true, sel: 0.0, is_eq: false }
+            }
+        }
+        let s: f64 = if t.op is .Eq {
+            let tdom: u64 = if t.col < est.cols.len() { est.cols[t.col].tdom } else { 1 }
+            let d: f64 = if tdom == 0 { 1.0 } else { tdom.to_f64() }
+            1.0 / d
+        } else { 0.2 }
+        if s < best {
+            best = s
+            is_eq = t.op is .Eq
+        }
+    }
+    FilterSel { empty: false, sel: best, is_eq: is_eq }
+}
+
+priv fn find_join_eq_cols(e: bd.plan.Expr, left_width: u64, right_width: u64) -> Option<(u64, u64)> {
+    match e.kind.clone() {
+        .Binary { op, left, right } => {
+            if op is .Eq {
+                match left.view().to_owned().kind.clone() {
+                    .Column(a) => match right.view().to_owned().kind.clone() {
+                        .Column(b) => {
+                            if a < left_width && b >= left_width && b < left_width + right_width { return .Some((a, b - left_width)) }
+                            if b < left_width && a >= left_width && a < left_width + right_width { return .Some((b, a - left_width)) }
+                        },
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            if op is .And {
+                match find_join_eq_cols(left.view().to_owned(), left_width, right_width) {
+                    .Some(p) => return .Some(p),
+                    .None => {}
+                }
+                return find_join_eq_cols(right.view().to_owned(), left_width, right_width)
+            }
+            .None
+        },
+        _ => .None
+    }
+}
+
+priv fn estimate_rel(rel: bd.plan.Rel, env: StatsEnv) -> EstData {
+    let cols: Vec<EstCol> = Vec.new()
+    match rel.node.clone() {
+        .Scan { table } => {
+            match env_lookup(env, env_key_table(table)) {
+                .Some(st) => {
+                    for i in 0..st.cols.len() { cols.push(EstCol { tdom: tdom_of(st.cols[i].clone(), st.rows) }) }
+                    return EstData { rows: st.rows.to_f64(), cols: cols }
+                },
+                .None => {
+                    for _ in 0..rel.schema.len() { cols.push(EstCol { tdom: 1 }) }
+                    return EstData { rows: 0.0, cols: cols }
+                }
+            }
+        },
+        .ScanFile { path, format, .. } => {
+            let ot: Option<Stats> = if format is .Parquet { env_lookup(env, env_key_file(path)) } else { .None }
+            match ot {
+                .Some(st) => {
+                    for i in 0..st.cols.len() { cols.push(EstCol { tdom: tdom_of(st.cols[i].clone(), st.rows) }) }
+                    return EstData { rows: st.rows.to_f64(), cols: cols }
+                },
+                .None => {
+                    for _ in 0..rel.schema.len() { cols.push(EstCol { tdom: 1 }) }
+                    return EstData { rows: 0.0, cols: cols }
+                }
+            }
+        },
+        .Filter { input, predicate } => {
+            let ni = estimate_rel(input.view().to_owned(), env.clone())
+            let cs = leaf_colstats(input.view().to_owned(), env)
+            let fs = predicate_selectivity(predicate, ni.clone(), cs)
+            let rows: f64 = if fs.empty {
+                0.0
+            } else {
+                let raw = ni.rows * fs.sel
+                if fs.is_eq {
+                    let fl = std.f64.floor(raw)
+                    if fl < raw { fl + 1.0 } else { fl }
+                } else {
+                    std.f64.floor(raw)
+                }
+            }
+            return EstData { rows: rows, cols: ni.cols }
+        },
+        .Project { input, exprs } => {
+            let ni = estimate_rel(input.view().to_owned(), env)
+            for i in 0..exprs.len() {
+                match exprs[i].clone().kind {
+                    .Column(idx) => if idx < ni.cols.len() { cols.push(ni.cols[idx].clone()) } else { cols.push(EstCol { tdom: 1 }) },
+                    _ => cols.push(EstCol { tdom: 1 })
+                }
+            }
+            return EstData { rows: ni.rows, cols: cols }
+        },
+        .Unnest { input, .. } => {
+            let ni = estimate_rel(input.view().to_owned(), env)
+            for i in 0..rel.schema.len() {
+                if i < ni.cols.len() { cols.push(ni.cols[i].clone()) } else { cols.push(EstCol { tdom: 1 }) }
+            }
+            return EstData { rows: ni.rows, cols: cols }
+        },
+        .Aggregate { input, groups, aggs } => {
+            let ni = estimate_rel(input.view().to_owned(), env)
+            let mut_rows: f64 = if groups.len() == 0 { 1.0 } else { std.f64.floor(ni.rows / 10.0) }
+            if mut_rows < 1.0 && ni.rows > 0.0 { mut_rows = 1.0 }
+            for gi in 0..groups.len() {
+                match groups[gi].clone().kind {
+                    .Column(idx) => if idx < ni.cols.len() { cols.push(ni.cols[idx].clone()) } else { cols.push(EstCol { tdom: 1 }) },
+                    _ => cols.push(EstCol { tdom: 1 })
+                }
+            }
+            for _ in 0..aggs.len() { cols.push(EstCol { tdom: 1 }) }
+            for _ in 0..(rel.schema.len() - cols.len()) { cols.push(EstCol { tdom: 1 }) }
+            return EstData { rows: mut_rows, cols: cols }
+        },
+        .Join { left, right, kind, on } => {
+            let le = estimate_rel(left.view().to_owned(), env.clone())
+            let re = estimate_rel(right.view().to_owned(), env)
+            let lw = left.view().schema.len()
+            let rw = right.view().schema.len()
+            let denom: u64 = 1
+            let found = false
+            match on {
+                .Some(oe) => match find_join_eq_cols(oe, lw, rw) {
+                    .Some(pair) => {
+                        if pair.0 < le.cols.len() {
+                            denom = le.cols[pair.0].tdom
+                            found = true
+                        }
+                    },
+                    .None => {}
+                },
+                .None => {}
+            }
+            if denom == 0 { denom = 1 }
+            let inner_rows: f64 = std.f64.floor(if found { le.rows * re.rows / denom.to_f64() } else { le.rows * re.rows })
+            let rows: f64 = if kind is .Left {
+                if le.rows > inner_rows { le.rows } else { inner_rows }
+            } else if kind is .Right {
+                if re.rows > inner_rows { re.rows } else { inner_rows }
+            } else if kind is .Full {
+                if le.rows > re.rows { le.rows } else { re.rows }
+            } else if kind is .Semi || kind is .Anti {
+                std.f64.floor(le.rows * 0.2)
+            } else if kind is .Cross {
+                std.f64.floor(le.rows * re.rows)
+            } else {
+                inner_rows
+            }
+            for i in 0..le.cols.len() { cols.push(le.cols[i].clone()) }
+            for i in 0..re.cols.len() { cols.push(re.cols[i].clone()) }
+            return EstData { rows: rows, cols: cols }
+        },
+        .Order { input, .. } => {
+            let ni = estimate_rel(input.view().to_owned(), env)
+            return EstData { rows: ni.rows, cols: ni.cols }
+        },
+        .Distinct { input, .. } => {
+            let ni = estimate_rel(input.view().to_owned(), env)
+            let r: f64 = if ni.rows > 0.0 { std.f64.floor(ni.rows / 2.0) } else { 0.0 }
+            let rr: f64 = if r < 1.0 && ni.rows > 0.0 { 1.0 } else { r }
+            return EstData { rows: rr, cols: ni.cols }
+        },
+        .Limit { input, limit, .. } => {
+            let ni = estimate_rel(input.view().to_owned(), env)
+            let rows = ni.rows
+            match limit {
+                .Some(le) => match le.kind {
+                    .Literal(v) => match v.as_i64() {
+                        .Some(n) => if n.to_f64() < rows { rows = n.to_f64() },
+                        .None => {}
+                    },
+                    _ => {}
+                },
+                .None => {}
+            }
+            return EstData { rows: rows, cols: ni.cols }
+        },
+        .SetOp { left, right, .. } => {
+            let le = estimate_rel(left.view().to_owned(), env.clone())
+            let re = estimate_rel(right.view().to_owned(), env)
+            for i in 0..le.cols.len() { cols.push(le.cols[i].clone()) }
+            return EstData { rows: le.rows + re.rows, cols: cols }
+        },
+        .Window { input, .. } => {
+            let ni = estimate_rel(input.view().to_owned(), env)
+            for i in 0..rel.schema.len() {
+                if i < ni.cols.len() { cols.push(ni.cols[i].clone()) } else { cols.push(EstCol { tdom: 1 }) }
+            }
+            return EstData { rows: ni.rows, cols: cols }
+        },
+        .RecursiveCte { anchor, .. } => {
+            let na = estimate_rel(anchor.view().to_owned(), env)
+            return EstData { rows: na.rows, cols: na.cols }
+        },
+        .Values { rows } => {
+            let vtdom: u64 = if rows.len() > 0 { rows.len() } else { 1 }
+            for _ in 0..rel.schema.len() { cols.push(EstCol { tdom: vtdom }) }
+            return EstData { rows: rows.len().to_f64(), cols: cols }
+        },
+        .TableFunction { name, args, inclusive } => {
+            let rows: f64 = 0.0
+            if name == "range" || name == "generate_series" {
+                if args.len() == 1 {
+                    match args[0].clone().kind {
+                        .Literal(v) => match v.as_i64() {
+                            .Some(n) => {
+                                if n > 0 { rows = n.to_f64() } else { rows = 0.0 }
+                                if inclusive && n >= 0 { rows += 1.0 }
+                            },
+                            .None => {}
+                        },
+                        _ => {}
+                    }
+                }
+            }
+            for _ in 0..rel.schema.len() { cols.push(EstCol { tdom: 1 }) }
+            return EstData { rows: rows, cols: cols }
+        },
+        _ => {}
+    }
+    for _ in 0..rel.schema.len() { cols.push(EstCol { tdom: 1 }) }
+    EstData { rows: 0.0, cols: cols }
+}
+
+/// Estimate a relation using one Stats value for its (single) scan.
+pub fn estimate(rel: bd.plan.Rel, stats: Stats) -> f64 {
+    let env = StatsEnv { entries: Vec.new(), fallback: .Some(stats.clone()) }
+    estimate_rel(rel, env).rows
+}
+
+/// Estimate a relation using in-memory Catalog stats (and Parquet footer stats).
+pub fn estimate_with_catalog(rel: bd.plan.Rel, catalog: bd.types.Catalog) -> f64 needs { std.sys.Fs } {
+    let env = build_stats_env(rel.clone(), catalog)
+    estimate_rel(rel, env).rows
+}
+
+pub fn estimate_with_settings(rel: bd.plan.Rel, catalog: bd.types.Catalog, settings: bd.types.Settings) -> f64 needs { std.sys.Fs } fails { bd.types.DbError } {
+    let cfg = config_from_settings(settings)?
+    if !cfg.enable_optimizer { return 0.0 }
+    estimate_with_catalog(rel, catalog)
+}
+
+// ---------------------------------------------------------------------------
+// Plan transformations.
+
+priv fn add_filter(rel: bd.plan.Rel, pred: bd.plan.Expr) -> bd.plan.Rel {
+    let sch = rel.schema.clone()
+    match rel.node.clone() {
+        .Filter { input, predicate } => {
+            let both = bd.plan.Expr {
+                kind: .Binary { op: .And, left: Box.new(predicate.clone()), right: Box.new(pred.clone()) }
+                ty: .Boolean
+            }
+            bd.plan.Rel { schema: sch, node: .Filter { input: input, predicate: both } }
+        },
+        _ => bd.plan.Rel { schema: sch, node: .Filter { input: Box.new(rel.clone()), predicate: pred.clone() } }
+    }
+}
+
+priv fn order_is_identity(order: Vec<u64>) -> bool {
+    for i in 0..order.len() {
+        if order[i] != i { return false }
+    }
+    true
+}
+
+priv fn sort_order_desc(order: Vec<u64>, rows: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = order.clone()
+    let n = out.len()
+    for i in 0..n {
+        let best = i
+        for j in (i + 1)..n {
+            let rj = rows[out[j]]
+            let rb = rows[out[best]]
+            if rj > rb || (rj == rb && out[j] < out[best]) { best = j }
+        }
+        if best != i {
+            let tmp = out[i]
+            out[i] = out[best]
+            out[best] = tmp
+        }
+    }
+    out
+}
+
+priv fn orderable_ty(ty: bd.types.LogicalType) -> bool {
+    match ty {
+        .TinyInt | .SmallInt | .Integer | .BigInt | .HugeInt
+            | .UTinyInt | .USmallInt | .UInteger | .UBigInt | .UHugeInt
+            | .Float | .Double
+            | .Date | .Timestamp | .TimestampS | .TimestampMs | .TimestampNs
+            | .TimestampTz | .TimestampTzNs => true,
+        _ => false
+    }
+}
+
+priv struct DerivedBound {
+    leaf: u64
+    col: u64
+    ty: bd.types.LogicalType
+    op: bd.parser.BinaryOp
+    val: bd.types.Value
+}
+
+priv fn derive_bounds_from_pair(la: u64, cola: u64, sa: ColStats, ta: bd.types.LogicalType,
+    lb: u64, colb: u64, sb: ColStats, tb: bd.types.LogicalType, mut out: Vec<DerivedBound>) {
+    if !orderable_ty(ta.clone()) || !orderable_ty(tb.clone()) { return }
+    let amn = match sa.min { .Some(v) => v, .None => return }
+    let amx = match sa.max { .Some(v) => v, .None => return }
+    let bmn = match sb.min { .Some(v) => v, .None => return }
+    let bmx = match sb.max { .Some(v) => v, .None => return }
+    // target A constrained by B's max/min
+    match bmx.clone().compare(amx.clone()) {
+        .Some(o) => if o is .Less {
+            out.push(DerivedBound { leaf: la, col: cola, ty: ta.clone(), op: .LessEq, val: bmx.clone() })
+        },
+        .None => {}
+    }
+    match bmn.clone().compare(amn.clone()) {
+        .Some(o) => if o is .Greater {
+            out.push(DerivedBound { leaf: la, col: cola, ty: ta.clone(), op: .GreaterEq, val: bmn.clone() })
+        },
+        .None => {}
+    }
+    // target B constrained by A's max/min
+    match amx.clone().compare(bmx.clone()) {
+        .Some(o) => if o is .Less {
+            out.push(DerivedBound { leaf: lb, col: colb, ty: tb.clone(), op: .LessEq, val: amx.clone() })
+        },
+        .None => {}
+    }
+    match amn.clone().compare(bmn.clone()) {
+        .Some(o) => if o is .Greater {
+            out.push(DerivedBound { leaf: lb, col: colb, ty: tb.clone(), op: .GreaterEq, val: amn.clone() })
+        },
+        .None => {}
+    }
+}
+
+priv fn build_bound_pred(bounds: Vec<DerivedBound>) -> Option<bd.plan.Expr> {
+    let acc: Option<bd.plan.Expr> = .None
+    for i in 0..bounds.len() {
+        let b = bounds[i].clone()
+        let le = bd.plan.Expr { kind: .Column(b.col), ty: b.ty.clone() }
+        let re = bd.plan.Expr { kind: .Literal(b.val), ty: b.ty.clone() }
+        let cmp = bd.plan.Expr { kind: .Binary { op: b.op, left: Box.new(le), right: Box.new(re) }, ty: .Boolean }
+        match acc {
+            .None => { acc = .Some(cmp) },
+            .Some(prev) => {
+                acc = .Some(bd.plan.Expr { kind: .Binary { op: .And, left: Box.new(prev), right: Box.new(cmp) }, ty: .Boolean })
+            }
+        }
+    }
+    match acc {
+        .None => .None,
+        .Some(p) => {
+            // Trailing AND true marks optimizer-derived bounds: exec evaluates it
+            // as true, estimates skip the derived conjunct (DuckDB behavior).
+            let marker = bd.plan.Expr {
+                kind: .Binary { op: .And, left: Box.new(p), right: Box.new(lit_bool(true)) }
+                ty: .Boolean
+            }
+            .Some(marker)
+        }
+    }
+}
+
+priv fn process_join_tree(rel: bd.plan.Rel, env: StatsEnv, cfg: OptimizerConfig,
+    stats_on: bool, jo_on: bool, push_on: bool) -> bd.plan.Rel {
+    let leaves: Vec<JoinLeaf> = Vec.new()
+    let conds: Vec<bd.plan.Expr> = Vec.new()
+    let ok = match flatten_inner(rel.clone(), 0) {
+        .Some(p) => {
+            leaves = p.0
+            conds = p.1
+            true
+        },
+        .None => false
+    }
+    if !ok {
+        return process_join_children(rel, env, cfg, stats_on, jo_on, push_on)
+    }
+    let nleaves = leaves.len()
+    // Derived statistics filters.
+    let bounds: Vec<DerivedBound> = Vec.new()
+    if stats_on {
+        for ci in 0..conds.len() {
+            match conds[ci].clone().kind {
+                .Binary { op, left, right } => {
+                    if op is .Eq {
+                        match left.view().to_owned().kind.clone() {
+                            .Column(a) => match right.view().to_owned().kind.clone() {
+                                .Column(b) => {
+                                    match find_leaf_for_col(leaves.clone(), a) {
+                                        .Some(pa) => match find_leaf_for_col(leaves.clone(), b) {
+                                            .Some(pb) => if pa.0 != pb.0 {
+                                                let cs_a = leaf_colstats(leaves[pa.0].rel.clone(), env.clone())
+                                                let cs_b = leaf_colstats(leaves[pb.0].rel.clone(), env.clone())
+                                                let ta = leaves[pa.0].rel.schema.fields[pa.1].ty.clone()
+                                                let tb = leaves[pb.0].rel.schema.fields[pb.1].ty.clone()
+                                                if pa.1 < cs_a.len() && pb.1 < cs_b.len() {
+                                                    match cs_a[pa.1].clone() {
+                                                        .Some(sa) => match cs_b[pb.1].clone() {
+                                                            .Some(sb) => derive_bounds_from_pair(pa.0, pa.1, sa, ta, pb.0, pb.1, sb, tb, mut bounds),
+                                                            .None => {}
+                                                        },
+                                                        .None => {}
+                                                    }
+                                                }
+                                            },
+                                            .None => {}
+                                        },
+                                        .None => {}
+                                    }
+                                },
+                                _ => {}
+                            },
+                            _ => {}
+                        }
+                    }
+                },
+                _ => {}
+            }
+        }
+    }
+    // Attach derived bounds per leaf.
+    let new_leaves: Vec<bd.plan.Rel> = Vec.with_capacity(nleaves)
+    for i in 0..nleaves {
+        let lrel = leaves[i].rel.clone()
+        let mine: Vec<DerivedBound> = Vec.new()
+        for bi in 0..bounds.len() {
+            if bounds[bi].leaf == i { mine.push(bounds[bi].clone()) }
+        }
+        match build_bound_pred(mine) {
+            .Some(p) => { lrel = add_filter(lrel, p) },
+            .None => {}
+        }
+        new_leaves.push(lrel)
+    }
+    // Choose join order.
+    let order: Vec<u64> = Vec.with_capacity(nleaves)
+    for i in 0..nleaves { order.push(i) }
+    if jo_on && nleaves >= 2 && nleaves < cfg.approximate_join_order_threshold {
+        let rows: Vec<u64> = Vec.with_capacity(nleaves)
+        let have_all = true
+        for i in 0..nleaves {
+            match leaf_rows(new_leaves[i].clone(), env.clone()) {
+                .Some(r) => rows.push(r),
+                .None => {
+                    rows.push(0)
+                    have_all = false
+                }
+            }
+        }
+        if have_all { order = sort_order_desc(order, rows) }
+    }
+    // New offsets per leaf in final order.
+    let new_offsets: Vec<u64> = Vec.with_capacity(nleaves)
+    for _ in 0..nleaves { new_offsets.push(0) }
+    let pos_of_leaf: Vec<u64> = Vec.with_capacity(nleaves)
+    for _ in 0..nleaves { pos_of_leaf.push(0) }
+    let acc: u64 = 0
+    for pos in 0..nleaves {
+        let li = order[pos]
+        new_offsets[li] = acc
+        pos_of_leaf[li] = pos
+        acc += new_leaves[li].schema.len()
+    }
+    // Assign conditions to join steps and remap columns.
+    let step_conds: Vec<Vec<bd.plan.Expr>> = Vec.with_capacity(nleaves)
+    for _ in 0..nleaves { step_conds.push(Vec.new()) }
+    for ci in 0..conds.len() {
+        let expr = conds[ci].clone()
+        let lids = cond_leaf_ids(expr.clone(), leaves.clone())
+        let maxpos: u64 = 0
+        for lid in lids {
+            if lid < pos_of_leaf.len() && pos_of_leaf[lid] > maxpos { maxpos = pos_of_leaf[lid] }
+        }
+        let step = maxpos
+        if step < 1 { step = 1 }
+        if step >= nleaves { step = nleaves - 1 }
+        let mapped = remap_join_expr(expr, leaves.clone(), new_offsets.clone())
+        step_conds[step].push(mapped)
+    }
+    // Build left-deep tree in chosen order.
+    let cur = new_leaves[order[0]].clone()
+    for step in 1..nleaves {
+        let right = new_leaves[order[step]].clone()
+        let on_expr: Option<bd.plan.Expr> = .None
+        for ci in 0..step_conds[step].len() {
+            let c = step_conds[step][ci].clone()
+            match on_expr {
+                .None => { on_expr = .Some(c) },
+                .Some(prev) => {
+                    on_expr = .Some(bd.plan.Expr { kind: .Binary { op: .And, left: Box.new(prev), right: Box.new(c) }, ty: .Boolean })
+                }
+            }
+        }
+        let lsch = cur.schema.clone()
+        let rsch = right.schema.clone()
+        let fields: Vec<bd.types.Field> = Vec.with_capacity(lsch.fields.len() + rsch.fields.len())
+        for i in 0..lsch.fields.len() { fields.push(lsch.fields[i].clone()) }
+        for i in 0..rsch.fields.len() { fields.push(rsch.fields[i].clone()) }
+        let sch = bd.types.Schema { fields: fields }
+        cur = bd.plan.Rel {
+            schema: sch.clone()
+            node: .Join { left: Box.new(cur), right: Box.new(right.clone()), kind: .Inner, on: on_expr }
+        }
+    }
+    if !order_is_identity(order) {
+        // Restore the original output column order under a Project.
+        let orig_schema = rel.schema.clone()
+        let exprs: Vec<bd.plan.Expr> = Vec.with_capacity(orig_schema.fields.len())
+        for j in 0..orig_schema.fields.len() {
+            match find_leaf_for_col(leaves.clone(), j) {
+                .Some(p) => {
+                    let nc = new_offsets[p.0] + p.1
+                    exprs.push(bd.plan.Expr { kind: .Column(nc), ty: orig_schema.fields[j].ty.clone() })
+                },
+                .None => {
+                    exprs.push(bd.plan.Expr { kind: .Literal(.Null), ty: orig_schema.fields[j].ty.clone() })
+                }
+            }
+        }
+        return bd.plan.Rel {
+            schema: orig_schema
+            node: .Project { input: Box.new(cur), exprs: exprs }
+        }
+    }
+    cur
+}
+
+priv fn process_join_children(rel: bd.plan.Rel, env: StatsEnv, cfg: OptimizerConfig,
+    stats_on: bool, jo_on: bool, push_on: bool) -> bd.plan.Rel {
+    let schema = rel.schema.clone()
+    match rel.node.clone() {
+        .Join { left, right, kind, on } => {
+            let nl = opt_tree2(left.view().to_owned(), env.clone(), cfg, stats_on, jo_on, push_on)
+            let nr = opt_tree2(right.view().to_owned(), env, cfg, stats_on, jo_on, push_on)
+            bd.plan.Rel { schema: schema, node: .Join { left: Box.new(nl), right: Box.new(nr), kind: kind, on: on } }
+        },
+        _ => opt_tree2(rel, env, cfg, stats_on, jo_on, push_on)
+    }
+}
+
+priv fn opt_tree2(rel: bd.plan.Rel, env: StatsEnv, cfg: OptimizerConfig,
+    stats_on: bool, jo_on: bool, push_on: bool) -> bd.plan.Rel {
+    let schema = rel.schema.clone()
+    match rel.node.clone() {
+        .Join { left, right, kind, on } => {
+            if kind is .Inner {
+                let r = process_join_tree(rel.clone(), env, cfg, stats_on, jo_on, push_on)
+                if !(r.schema.len() == schema.len()) {
+                    // process_join_tree preserves schema; keep fallback minimal
+            }
+                return r
+            }
+            let nl = opt_tree2(left.view().to_owned(), env.clone(), cfg, stats_on, jo_on, push_on)
+            let nr = opt_tree2(right.view().to_owned(), env, cfg, stats_on, jo_on, push_on)
+            return bd.plan.Rel { schema: schema, node: .Join { left: Box.new(nl), right: Box.new(nr), kind: kind, on: on } }
+        },
+        .Filter { input, predicate } => {
+            let ni = opt_tree2(input.view().to_owned(), env, cfg.clone(), stats_on, jo_on, push_on)
+            let pred = if pass_on(cfg.clone(), "expression_rewriter") { fold_pred_expr(predicate.clone()) } else { predicate.clone() }
+            match pred.clone().kind {
+                .Literal(.Bool(true)) => return ni,
+                _ => {}
+            }
+            if push_on {
+                match ni.node.clone() {
+                    .Filter { input: inner, predicate: p2 } => {
+                        let both = bd.plan.Expr {
+                            kind: .Binary { op: .And, left: Box.new(p2.clone()), right: Box.new(pred.clone()) }
+                            ty: .Boolean
+                        }
+                        return bd.plan.Rel { schema: schema, node: .Filter { input: Box.new(inner.view().to_owned()), predicate: both } }
+                    },
+                    _ => {
+                        return bd.plan.Rel { schema: schema, node: .Filter { input: Box.new(ni.clone()), predicate: pred.clone() } }
+                    }
+                }
+            }
+            bd.plan.Rel { schema: schema, node: .Filter { input: Box.new(ni), predicate: pred } }
+        },
+        .Project { input, exprs } => {
+            let ni = opt_tree2(input.view().to_owned(), env, cfg, stats_on, jo_on, push_on)
+            bd.plan.Rel { schema: schema, node: .Project { input: Box.new(ni), exprs: exprs } }
+        },
+        .Unnest { input, lists } => {
+            let ni = opt_tree2(input.view().to_owned(), env, cfg, stats_on, jo_on, push_on)
+            bd.plan.Rel { schema: schema, node: .Unnest { input: Box.new(ni), lists: lists } }
+        },
+        .Aggregate { input, groups, aggs } => {
+            let ni = opt_tree2(input.view().to_owned(), env, cfg, stats_on, jo_on, push_on)
+            bd.plan.Rel { schema: schema, node: .Aggregate { input: Box.new(ni), groups: groups, aggs: aggs } }
+        },
+        .Order { input, keys } => {
+            let ni = opt_tree2(input.view().to_owned(), env, cfg, stats_on, jo_on, push_on)
+            bd.plan.Rel { schema: schema, node: .Order { input: Box.new(ni), keys: keys } }
+        },
+        .Limit { input, limit, offset, percent } => {
+            let ni = opt_tree2(input.view().to_owned(), env, cfg, stats_on, jo_on, push_on)
+            bd.plan.Rel { schema: schema, node: .Limit { input: Box.new(ni), limit: limit, offset: offset, percent: percent } }
+        },
+        .Distinct { input, keys } => {
+            let ni = opt_tree2(input.view().to_owned(), env, cfg, stats_on, jo_on, push_on)
+            bd.plan.Rel { schema: schema, node: .Distinct { input: Box.new(ni), keys: keys } }
+        },
+        .SetOp { left, right, kind } => {
+            let nl = opt_tree2(left.view().to_owned(), env.clone(), cfg, stats_on, jo_on, push_on)
+            let nr = opt_tree2(right.view().to_owned(), env, cfg, stats_on, jo_on, push_on)
+            bd.plan.Rel { schema: schema, node: .SetOp { left: Box.new(nl), right: Box.new(nr), kind: kind } }
+        },
+        .Window { input, funcs } => {
+            let ni = opt_tree2(input.view().to_owned(), env, cfg, stats_on, jo_on, push_on)
+            bd.plan.Rel { schema: schema, node: .Window { input: Box.new(ni), funcs: funcs } }
+        },
+        .RecursiveCte { name, anchor, recursive, union_all } => {
+            let na = opt_tree2(anchor.view().to_owned(), env.clone(), cfg, stats_on, jo_on, push_on)
+            let nr = opt_tree2(recursive.view().to_owned(), env, cfg, stats_on, jo_on, push_on)
+            bd.plan.Rel { schema: schema, node: .RecursiveCte { name: name, anchor: Box.new(na), recursive: Box.new(nr), union_all: union_all } }
+        },
+        other => bd.plan.Rel { schema: schema, node: other }
+    }
+}
+
+priv fn has_join(rel: bd.plan.Rel) -> bool {
+    match rel.node.clone() {
+        .Join { .. } => true,
+        .Filter { input, .. } => has_join(input.view().to_owned()),
+        .Project { input, .. } => has_join(input.view().to_owned()),
+        .Unnest { input, .. } => has_join(input.view().to_owned()),
+        .Aggregate { input, .. } => has_join(input.view().to_owned()),
+        .Order { input, .. } => has_join(input.view().to_owned()),
+        .Limit { input, .. } => has_join(input.view().to_owned()),
+        .Distinct { input, .. } => has_join(input.view().to_owned()),
+        .Window { input, .. } => has_join(input.view().to_owned()),
+        .SetOp { left, right, .. } => has_join(left.view().to_owned()) || has_join(right.view().to_owned()),
+        .RecursiveCte { anchor, recursive, .. } => has_join(anchor.view().to_owned()) || has_join(recursive.view().to_owned()),
+        _ => false
+    }
+}
+
+pub fn optimize_config(rel: bd.plan.Rel, catalog: bd.types.Catalog, cfg: OptimizerConfig) -> bd.plan.Rel needs { std.sys.Fs } {
+    if !cfg.enable_optimizer { return rel.clone() }
+    let er_on = pass_on(cfg.clone(), "expression_rewriter")
+    let stats_on = pass_on(cfg.clone(), "statistics_propagation")
+    let push_on = pass_on(cfg.clone(), "filter_pushdown")
+    let jo_on = pass_on(cfg.clone(), "join_order")
+    let cur = rel.clone()
+    if er_on { cur = er_rel(cur) }
+    if stats_on || push_on || jo_on {
+        let env: StatsEnv = if has_join(cur.clone()) { build_stats_env(cur.clone(), catalog) } else { StatsEnv.empty() }
+        cur = opt_tree2(cur, env, cfg, stats_on, jo_on, push_on)
+    }
+    cur
+}
+
+pub fn optimize(rel: bd.plan.Rel, catalog: bd.types.Catalog, settings: bd.types.Settings) -> bd.plan.Rel needs { std.sys.Fs } fails { bd.types.DbError } {
+    let cfg = config_from_settings(settings)?
+    optimize_config(rel, catalog, cfg)
+}
+
+pub fn optimize_stmt(stmt: bd.plan.Statement, catalog: bd.types.Catalog, settings: bd.types.Settings) -> bd.plan.Statement needs { std.sys.Fs } fails { bd.types.DbError } {
+    let cfg = config_from_settings(settings)?
+    optimize_stmt_config(stmt, catalog, cfg)
+}
+
+pub fn optimize_stmt_config(stmt: bd.plan.Statement, catalog: bd.types.Catalog, cfg: OptimizerConfig) -> bd.plan.Statement needs { std.sys.Fs } {
+    if !cfg.enable_optimizer { return stmt.clone() }
+    match stmt.clone() {
+        .Query(rel) => {
+            let nr = optimize_config(rel, catalog.clone(), cfg)
+            bd.plan.Statement.Query(nr)
+        },
+        .CreateTableAs { name, query, if_not_exists, or_replace } => {
+            let nq = optimize_config(query, catalog.clone(), cfg)
+            bd.plan.Statement.CreateTableAs { name: name.clone(), query: nq, if_not_exists: if_not_exists, or_replace: or_replace }
+        },
+        .Insert { table, source, returning, conflict, omitted } => {
+            let ns = optimize_config(source, catalog.clone(), cfg)
+            bd.plan.Statement.Insert { table: table.clone(), source: ns, returning: returning.clone(), conflict: conflict.clone(), omitted: omitted.clone() }
+        },
+        .Copy { query, path, format, header, write_opts } => {
+            let nq = optimize_config(query, catalog, cfg)
+            bd.plan.Statement.Copy { query: nq, path: path.clone(), format: format, header: header, write_opts: write_opts.clone() }
+        },
+        other => other
+    }
+}
