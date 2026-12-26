@@ -263,6 +263,9 @@ pub fn try_parallel_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, in
     let src = bd.storage.ParquetSource.open(path.clone())?
     let nrg = src.num_row_groups()
     if nrg <= 1 { return .None }
+    // shortcut: limited-memory queries fall back to the serial spill path, so
+    // the in-memory parallel merge never has to meet a tight memory_limit.
+    if prof.memory.is_limited() { return .None }
     let want = scan_want(ncols, cols, smask)
     let outer_v: Vec<bd.types.Value> = Vec.with_capacity(outer.len())
     for i in 0..outer.len() { outer_v.push(outer[i].clone()) }
@@ -275,6 +278,11 @@ pub fn try_parallel_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, in
         },
         _ => .None
     }
+    let rg_keep: Vec<bool> = match pe {
+        .Some(p) => prune_keep_rg(src.row_group_stats(), p.clone()),
+        .None => Vec.new()
+    }
+    let have_keep = rg_keep.len() == nrg
     let fast = false
     let pred_want = no_cols(ncols)
     let post_want = no_cols(ncols)
@@ -312,17 +320,22 @@ pub fn try_parallel_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, in
         }
         fast = usable
     }
-    let sched = schedule_morsels(nrg, opts.threads)
     let prof_on = prof.is_enabled()
     // Largest row groups first so the work-stealing tail is the small morsels.
     let morder: Vec<u64> = Vec.with_capacity(nrg)
-    for rg in 0..nrg { morder.push(rg) }
+    for rg in 0..nrg {
+        if have_keep && !rg_keep[rg] { continue }
+        morder.push(rg)
+    }
+    let nrgs = morder.len()
+    if nrgs == 0 { return .None }
+    let sched = schedule_morsels(nrgs, opts.threads)
     morder.sort_by { a, b =>
         let ra = src.num_rows_in(a)
         let rb = src.num_rows_in(b)
         if ra > rb { .Less } else if ra < rb { .Greater } else { .Equal }
     }
-    let nworkers = if sched.threads > nrg { nrg } else { sched.threads }
+    let nworkers = if sched.threads > nrgs { nrgs } else { sched.threads }
     let slots: Vec<u64> = Vec.with_capacity(nworkers)
     for s in 0..nworkers { slots.push(s) }
     // Workers pull morsels from one shared counter instead of fixed per-worker
@@ -334,21 +347,21 @@ pub fn try_parallel_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, in
     let results = std.tasks.par_map(slots.view_of(), |_slot| {
         let wp = if prof_on { Profile.attached() } else { Profile.disabled() }
         let r: Result<Vec<(u64, AggPartials)>, bd.types.DbError> = try {
-            let out: Vec<(u64, AggPartials)> = Vec.with_capacity(nrg)
+            let out: Vec<(u64, AggPartials)> = Vec.with_capacity(nrgs)
             loop {
                 let i = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
-                if i >= nrg { break }
+                if i >= nrgs { break }
                 let rg = morder[i]
                 let part = run_morsel(cat, outer_v.view_of(), input, schema, groups, aggs, src, rg, want.view_of(), fast, pe_expr, pred_want.view_of(), post_want.view_of(), fschema, mut wp)?
-                out.push((rg, move part))
+                out.push((i, move part))
             }
             .Ok(out)
         } catch { e => .Err(e) }
         (r, wp.counters)
     })
-    let parts: Vec<AggPartials> = Vec.with_capacity(nrg)
-    let positions: Vec<u64> = Vec.with_capacity(nrg)
-    for _ in 0..nrg { positions.push(0u64) }
+    let parts: Vec<AggPartials> = Vec.with_capacity(nrgs)
+    let positions: Vec<u64> = Vec.with_capacity(nrgs)
+    for _ in 0..nrgs { positions.push(0u64) }
     let idx: u64 = 0
     for (r, c) in move results {
         if prof_on {
@@ -366,8 +379,8 @@ pub fn try_parallel_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, in
         match r {
             .Ok(ps) => {
                 for pair in move ps {
-                    let rg = pair.0
-                    positions[rg] = idx
+                    let pos = pair.0
+                    positions[pos] = idx
                     idx += 1
                     parts.push(move pair.1)
                 }
@@ -375,14 +388,16 @@ pub fn try_parallel_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, in
             .Err(e) => fail e
         }
     }
-    if idx != nrg {
-        fail bd.types.DbError.new(.Internal, "parallel workers returned ${idx} partials for ${nrg} row groups")
+    if idx != nrgs {
+        fail bd.types.DbError.new(.Internal, "parallel workers returned ${idx} partials for ${nrgs} row groups")
     }
     // merge_order names morsels in deterministic order (morsel order for pio,
     // static worker-major otherwise); positions maps them to their part index.
     let mo = merge_order(sched, opts.preserve_order)
     let order: Vec<u64> = Vec.with_capacity(mo.len())
-    for i in 0..mo.len() { order.push(positions[mo[i]]) }
+    for i in 0..mo.len() {
+        if mo[i] < nrgs { order.push(positions[mo[i]]) }
+    }
     let rt = merge_partials(schema, groups, aggs, parts, order)?
     let ngroups = rt.group_count()
     let (cols, n) = rt.finalize()?

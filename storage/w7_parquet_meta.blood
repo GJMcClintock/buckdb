@@ -1,0 +1,488 @@
+/// W7 Parquet footer metadata tables: parquet_metadata() and parquet_schema().
+/// Flat (non-nested) files only; nested footer reconstruction is not available
+/// from the flat metadata parser yet and fails with an honest NotImplemented.
+namespace bd.storage
+
+priv fn w7pm_codec_label(c: parquet.CompressionCodec) -> str {
+    match c {
+        .Uncompressed => "UNCOMPRESSED",
+        .Snappy => "SNAPPY",
+        .Gzip => "GZIP",
+        .Lzo => "LZO",
+        .Brotli => "BROTLI",
+        .Lz4 => "LZ4",
+        .Zstd => "ZSTD",
+        .Lz4Raw => "LZ4_RAW",
+    }
+}
+
+priv fn w7pm_enc_label(e: parquet.Encoding) -> str {
+    match e {
+        .Plain => "PLAIN",
+        .PlainDictionary => "PLAIN_DICTIONARY",
+        .Rle => "RLE",
+        .BitPacked => "BIT_PACKED",
+        .DeltaBinaryPacked => "DELTA_BINARY_PACKED",
+        .DeltaLengthByteArray => "DELTA_LENGTH_BYTE_ARRAY",
+        .DeltaByteArray => "DELTA_BYTE_ARRAY",
+        .RleDictionary => "RLE_DICTIONARY",
+        .ByteStreamSplit => "BYTE_STREAM_SPLIT",
+    }
+}
+
+priv fn w7pm_encodings(es: Vec<parquet.Encoding>) -> str {
+    let out = ""
+    for i in 0..es.len() {
+        if i > 0 { out.push(", ") }
+        out.push(w7pm_enc_label(es[i]))
+    }
+    out
+}
+
+priv fn w7pm_page_type_label(code: i64) -> str {
+    if code == 0 { return "DATA_PAGE" }
+    if code == 1 { return "INDEX_PAGE" }
+    if code == 2 { return "DICTIONARY_PAGE" }
+    if code == 3 { return "DATA_PAGE_V2" }
+    "UNKNOWN"
+}
+
+priv fn w7pm_enc_code_label(code: i64) -> str {
+    if code == 0 { return "PLAIN" }
+    if code == 2 { return "PLAIN_DICTIONARY" }
+    if code == 3 { return "RLE" }
+    if code == 4 { return "BIT_PACKED" }
+    if code == 5 { return "DELTA_BINARY_PACKED" }
+    if code == 6 { return "DELTA_LENGTH_BYTE_ARRAY" }
+    if code == 7 { return "DELTA_BYTE_ARRAY" }
+    if code == 8 { return "RLE_DICTIONARY" }
+    if code == 9 { return "BYTE_STREAM_SPLIT" }
+    "UNKNOWN"
+}
+
+struct W7PmEncStat {
+    page_type: i64
+    encoding: i64
+    count: i64
+}
+
+struct W7PmExtra {
+    enc_stats: Option<Vec<W7PmEncStat>>
+    nan_count: Option<i64>
+}
+
+/// Read the footer fields the package metadata model omits: ColumnMetaData
+/// encoding_stats (13) and Statistics nan_count (9), indexed [row_group][column].
+priv fn w7pm_footer_extras(path: str) -> Vec<Vec<W7PmExtra>> needs { std.sys.Fs } fails { bd.types.DbError } {
+    let out: Vec<Vec<W7PmExtra>> = Vec.new()
+    let fd = open_input(path.clone())?
+    defer std.sys.Fs.close_quiet(move fd)
+    let file_len = file_len_of(fd, path.clone())?
+    if file_len < 12 { return out }
+    let tail = read_at_checked(fd, file_len - 8, 8, path.clone())?
+    let raw_len: i32 = std.bytes.load_i32_le(tail.view_of(), 0)
+    if raw_len <= 0 || raw_len.to_u64() > file_len - 12 { return out }
+    let flen: u64 = raw_len.to_u64()
+    let footer = read_at_checked(fd, file_len - 8 - flen, flen, path)?
+    let data: [u8] = footer.view_of()
+    let c = TCur { p: 0 }
+    let last: i64 = 0
+    loop {
+        let fh = t_field(data, mut c, mut last)?
+        if fh.wt == CT_STOP { break }
+        if fh.id == 4 && fh.wt == CT_LIST {
+            let (et, cnt) = t_list_header(data, mut c)?
+            if et != CT_STRUCT { fail thrift_err("unexpected row groups list type") }
+            for _ in 0..cnt { out.push(w7pm_x_row_group(data, mut c)?) }
+        } else {
+            t_skip_value(data, mut c, fh.wt, 2)?
+        }
+    }
+    out
+}
+
+priv fn w7pm_x_row_group(data: [u8], mut c: TCur) -> Vec<W7PmExtra> fails { bd.types.DbError } {
+    let out: Vec<W7PmExtra> = Vec.new()
+    let last: i64 = 0
+    loop {
+        let fh = t_field(data, mut c, mut last)?
+        if fh.wt == CT_STOP { break }
+        if fh.id == 1 && fh.wt == CT_LIST {
+            let (et, cnt) = t_list_header(data, mut c)?
+            if et != CT_STRUCT { fail thrift_err("unexpected columns list type") }
+            for _ in 0..cnt { out.push(w7pm_x_column_chunk(data, mut c)?) }
+        } else {
+            t_skip_value(data, mut c, fh.wt, 2)?
+        }
+    }
+    out
+}
+
+priv fn w7pm_x_column_chunk(data: [u8], mut c: TCur) -> W7PmExtra fails { bd.types.DbError } {
+    let found: Option<W7PmExtra> = .None
+    let last: i64 = 0
+    loop {
+        let fh = t_field(data, mut c, mut last)?
+        if fh.wt == CT_STOP { break }
+        if fh.id == 3 && fh.wt == CT_STRUCT {
+            found = .Some(w7pm_x_col_meta(data, mut c)?)
+        } else {
+            t_skip_value(data, mut c, fh.wt, 2)?
+        }
+    }
+    match found { .Some(v) => v, .None => W7PmExtra { enc_stats: .None, nan_count: .None } }
+}
+
+priv fn w7pm_x_col_meta(data: [u8], mut c: TCur) -> W7PmExtra fails { bd.types.DbError } {
+    let enc_stats: Option<Vec<W7PmEncStat>> = .None
+    let nan_count: Option<i64> = .None
+    let last: i64 = 0
+    loop {
+        let fh = t_field(data, mut c, mut last)?
+        if fh.wt == CT_STOP { break }
+        if fh.id == 13 && fh.wt == CT_LIST {
+            let (et, cnt) = t_list_header(data, mut c)?
+            if et != CT_STRUCT { fail thrift_err("unexpected encoding_stats list type") }
+            let items: Vec<W7PmEncStat> = Vec.new()
+            for _ in 0..cnt { items.push(w7pm_x_enc_stat(data, mut c)?) }
+            enc_stats = .Some(items)
+        } else if fh.id == 12 && fh.wt == CT_STRUCT {
+            nan_count = w7pm_x_stats_nan(data, mut c)?
+        } else {
+            t_skip_value(data, mut c, fh.wt, 2)?
+        }
+    }
+    W7PmExtra { enc_stats: enc_stats, nan_count: nan_count }
+}
+
+priv fn w7pm_x_stats_nan(data: [u8], mut c: TCur) -> Option<i64> fails { bd.types.DbError } {
+    let nan: Option<i64> = .None
+    let last: i64 = 0
+    loop {
+        let fh = t_field(data, mut c, mut last)?
+        if fh.wt == CT_STOP { break }
+        if fh.id == 9 && (fh.wt == CT_I64 || fh.wt == CT_I32) {
+            nan = .Some(t_i64(data, mut c)?)
+        } else {
+            t_skip_value(data, mut c, fh.wt, 2)?
+        }
+    }
+    nan
+}
+
+priv fn w7pm_x_enc_stat(data: [u8], mut c: TCur) -> W7PmEncStat fails { bd.types.DbError } {
+    let page_type: i64 = 0
+    let encoding: i64 = 0
+    let count: i64 = 0
+    let last: i64 = 0
+    loop {
+        let fh = t_field(data, mut c, mut last)?
+        if fh.wt == CT_STOP { break }
+        if fh.id == 1 && (fh.wt == CT_I64 || fh.wt == CT_I32) {
+            page_type = t_i64(data, mut c)?
+        } else if fh.id == 2 && (fh.wt == CT_I64 || fh.wt == CT_I32) {
+            encoding = t_i64(data, mut c)?
+        } else if fh.id == 3 && (fh.wt == CT_I64 || fh.wt == CT_I32) {
+            count = t_i64(data, mut c)?
+        } else {
+            t_skip_value(data, mut c, fh.wt, 2)?
+        }
+    }
+    W7PmEncStat { page_type: page_type, encoding: encoding, count: count }
+}
+
+/// parquet.thrift ConvertedType enum label (DuckDB's converted_type strings).
+priv fn w7pm_converted_label(c: i32) -> str {
+    if c == 0 { return "UTF8" }
+    if c == 1 { return "MAP" }
+    if c == 2 { return "MAP_KEY_VALUE" }
+    if c == 3 { return "LIST" }
+    if c == 4 { return "ENUM" }
+    if c == 5 { return "DECIMAL" }
+    if c == 6 { return "DATE" }
+    if c == 7 { return "TIME_MILLIS" }
+    if c == 8 { return "TIME_MICROS" }
+    if c == 9 { return "TIMESTAMP_MILLIS" }
+    if c == 10 { return "TIMESTAMP_MICROS" }
+    if c == 11 { return "UINT_8" }
+    if c == 12 { return "UINT_16" }
+    if c == 13 { return "UINT_32" }
+    if c == 14 { return "UINT_64" }
+    if c == 15 { return "INT_8" }
+    if c == 16 { return "INT_16" }
+    if c == 17 { return "INT_32" }
+    if c == 18 { return "INT_64" }
+    if c == 19 { return "JSON" }
+    if c == 20 { return "BSON" }
+    if c == 21 { return "INTERVAL" }
+    ""
+}
+
+/// DuckDB type name for a flat leaf schema element.
+priv fn w7pm_duck_type(el: parquet.SchemaElement) -> Option<str> {
+    match el.phys_type {
+        .None => .None,
+        .Some(pt) => {
+            match el.converted_type {
+                .Some(c) => {
+                    if c == 0 { return .Some("VARCHAR") }
+                    if c == 5 {
+                        let sc = match el.scale { .Some(v) => v, .None => 0 }
+                        let pr = match el.precision { .Some(v) => v, .None => 0 }
+                        return .Some("DECIMAL(${pr},${sc})")
+                    }
+                    if c == 6 { return .Some("DATE") }
+                    if c == 7 || c == 8 { return .Some("TIME") }
+                    if c == 9 || c == 10 { return .Some("TIMESTAMP") }
+                    if c == 11 { return .Some("UTINYINT") }
+                    if c == 12 { return .Some("USMALLINT") }
+                    if c == 13 { return .Some("UINTEGER") }
+                    if c == 14 { return .Some("UBIGINT") }
+                    if c == 15 { return .Some("TINYINT") }
+                    if c == 16 { return .Some("SMALLINT") }
+                    if c == 17 { return .Some("INTEGER") }
+                    if c == 18 { return .Some("BIGINT") }
+                    if c == 19 { return .Some("JSON") }
+                    .None
+                },
+                .None => {
+                    match pt {
+                        .Boolean => .Some("BOOLEAN"),
+                        .Int32 => .Some("INTEGER"),
+                        .Int64 => .Some("BIGINT"),
+                        .Int96 => .Some("TIMESTAMP"),
+                        .Float => .Some("FLOAT"),
+                        .Double => .Some("DOUBLE"),
+                        .ByteArray => .Some("BLOB"),
+                        .FixedLenByteArray => .Some("BLOB"),
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn w7pm_stat_val(b: [u8], leaf: parquet.LeafColumn) -> bd.types.Value {
+    if b.len() == 0 { return .Null }
+    match pq_decode_stat(b, leaf) {
+        .Some(v) => .Text(v.format(.Varchar)),
+        .None => .Null
+    }
+}
+
+priv fn w7pm_meta_schema() -> bd.types.Schema {
+    let dbl_fields: Vec<bd.types.Field> = [
+        bd.types.Field.new("xmin", .Double),
+        bd.types.Field.new("xmax", .Double),
+        bd.types.Field.new("ymin", .Double),
+        bd.types.Field.new("ymax", .Double),
+        bd.types.Field.new("zmin", .Double),
+        bd.types.Field.new("zmax", .Double),
+        bd.types.Field.new("mmin", .Double),
+        bd.types.Field.new("mmax", .Double),
+    ]
+    let enc_fields: Vec<bd.types.Field> = [
+        bd.types.Field.new("page_type", .Varchar),
+        bd.types.Field.new("encoding", .Varchar),
+        bd.types.Field.new("count", .Integer),
+    ]
+    bd.types.Schema { fields: [
+        bd.types.Field.new("file_name", .Varchar),
+        bd.types.Field.new("row_group_id", .BigInt),
+        bd.types.Field.new("row_group_num_rows", .BigInt),
+        bd.types.Field.new("row_group_num_columns", .BigInt),
+        bd.types.Field.new("row_group_bytes", .BigInt),
+        bd.types.Field.new("column_id", .BigInt),
+        bd.types.Field.new("file_offset", .BigInt),
+        bd.types.Field.new("num_values", .BigInt),
+        bd.types.Field.new("path_in_schema", .Varchar),
+        bd.types.Field.new("type", .Varchar),
+        bd.types.Field.new("stats_min", .Varchar),
+        bd.types.Field.new("stats_max", .Varchar),
+        bd.types.Field.new("stats_null_count", .BigInt),
+        bd.types.Field.new("stats_distinct_count", .BigInt),
+        bd.types.Field.new("stats_min_value", .Varchar),
+        bd.types.Field.new("stats_max_value", .Varchar),
+        bd.types.Field.new("compression", .Varchar),
+        bd.types.Field.new("encodings", .Varchar),
+        bd.types.Field.new("index_page_offset", .BigInt),
+        bd.types.Field.new("dictionary_page_offset", .BigInt),
+        bd.types.Field.new("data_page_offset", .BigInt),
+        bd.types.Field.new("total_compressed_size", .BigInt),
+        bd.types.Field.new("total_uncompressed_size", .BigInt),
+        bd.types.Field.new("key_value_metadata", .Map(Box.new(.Blob), Box.new(.Blob))),
+        bd.types.Field.new("bloom_filter_offset", .BigInt),
+        bd.types.Field.new("bloom_filter_length", .BigInt),
+        bd.types.Field.new("min_is_exact", .Boolean),
+        bd.types.Field.new("max_is_exact", .Boolean),
+        bd.types.Field.new("row_group_compressed_bytes", .BigInt),
+        bd.types.Field.new("geo_bbox", .Struct(dbl_fields)),
+        bd.types.Field.new("geo_types", .List(Box.new(.Varchar))),
+        bd.types.Field.new("encoding_stats", .List(Box.new(.Struct(enc_fields)))),
+        bd.types.Field.new("stats_nan_count", .BigInt),
+        bd.types.Field.new("column_index_offset", .BigInt),
+        bd.types.Field.new("column_index_length", .BigInt),
+        bd.types.Field.new("offset_index_offset", .BigInt),
+        bd.types.Field.new("offset_index_length", .BigInt),
+    ] }
+}
+
+/// Flat parquet_metadata() rows: one row per column chunk.
+/// shortcut: bloom/encoding/column-index extras stay NULL (not in the footer model).
+pub fn w7_parquet_metadata_table(paths: Vec<str>) -> bd.types.Table needs { std.sys.Fs } fails { bd.types.DbError } {
+    let fields = w7pm_meta_schema()
+    let t = bd.types.Table.new("parquet_metadata", fields)
+    for pi in 0..paths.len() {
+        let path = paths[pi].clone()
+        let mo = w7pm_open(path.clone())?
+        let meta = mo
+        let extras = w7pm_footer_extras(path.clone())?
+        let leaves = meta.leaves.clone()
+        let kvs: Vec<(bd.types.Value, bd.types.Value)> = []
+        for rg in 0..meta.row_groups.len() {
+            let group = meta.row_groups[rg].clone()
+            for ci in 0..group.columns.len() {
+                let chunk = group.columns[ci].clone()
+                let cm = match chunk.meta_data {
+                    .Some(m) => m,
+                    .None => fail bd.types.DbError.new(.InvalidInput, "parquet metadata: column chunk without metadata")
+                }
+                let leaf = leaves.get_cloned(ci) ?? parquet.LeafColumn { col_index: ci, name: "".clone(), phys_type: cm.phys_type, repetition: .Optional, type_length: 0, is_unsigned: false, is_non_lex_bytes: false, has_type_defined_order: false }
+                let st_opt = cm.statistics
+                let smin: bd.types.Value = .Null
+                let smax: bd.types.Value = .Null
+                let sminv: bd.types.Value = .Null
+                let smaxv: bd.types.Value = .Null
+                let nullc: bd.types.Value = .Null
+                let distc: bd.types.Value = .Null
+                let minex: bd.types.Value = .Null
+                let maxex: bd.types.Value = .Null
+                match st_opt {
+                    .Some(st) => {
+                        if st.has_min_value { smin = w7pm_stat_val(st.min_value.view_of(), leaf) }
+                        if st.has_max_value { smax = w7pm_stat_val(st.max_value.view_of(), leaf) }
+                        if st.has_legacy_min { sminv = w7pm_stat_val(st.legacy_min.view_of(), leaf) }
+                        if st.has_legacy_max { smaxv = w7pm_stat_val(st.legacy_max.view_of(), leaf) }
+                        match st.null_count { .Some(x) => nullc = .Int(x), .None => {} }
+                        match st.distinct_count { .Some(x) => distc = .Int(x), .None => {} }
+                        match st.is_min_value_exact { .Some(b) => minex = .Bool(b), .None => {} }
+                        match st.is_max_value_exact { .Some(b) => maxex = .Bool(b), .None => {} }
+                    },
+                    .None => {}
+                }
+                let dict_off: bd.types.Value = match cm.dictionary_page_offset { .Some(x) => .Int(x), .None => .Null }
+                let idx_off: bd.types.Value = match cm.index_page_offset { .Some(x) => .Int(x), .None => .Null }
+                let rg_comp: bd.types.Value = match group.total_compressed_size { .Some(x) => .Int(x), .None => .Null }
+                let extra: Option<W7PmExtra> = if rg < extras.len() && ci < extras[rg].len() {
+                    .Some(extras[rg][ci].clone())
+                } else { .None }
+                let enc_v: bd.types.Value = match extra.clone() {
+                    .Some(ex) => match ex.enc_stats {
+                        .Some(items) => {
+                            let vals: Vec<bd.types.Value> = []
+                            for k in 0..items.len() {
+                                let it = items[k].clone()
+                                vals.push(.Struct([
+                                    .Text(w7pm_page_type_label(it.page_type)),
+                                    .Text(w7pm_enc_code_label(it.encoding)),
+                                    .Int(it.count)
+                                ]))
+                            }
+                            .List(vals)
+                        },
+                        .None => .Null
+                    },
+                    .None => .Null
+                }
+                let nan_v: bd.types.Value = match extra {
+                    .Some(ex) => match ex.nan_count {
+                        .Some(x) => .Int(x),
+                        .None => .Null
+                    },
+                    .None => .Null
+                }
+                let row: Vec<bd.types.Value> = [
+                    .Text(path.clone()), .Int(rg.to_i64()), .Int(group.num_rows),
+                    .Int(group.columns.len().to_i64()), .Int(group.total_byte_size),
+                    .Int(ci.to_i64()), .Int(chunk.file_offset), .Int(cm.num_values),
+                    .Text(std.text.join(cm.path_in_schema.clone(), ", ")), .Text(cm.phys_type.label()),
+                    smin, smax, nullc, distc, sminv, smaxv,
+                    .Text(w7pm_codec_label(cm.codec)), .Text(w7pm_encodings(cm.encodings)),
+                    idx_off, dict_off, .Int(cm.data_page_offset),
+                    .Int(cm.total_compressed_size), .Int(cm.total_uncompressed_size),
+                    .Map(kvs.clone()), .Null, .Null, minex, maxex, rg_comp,
+                    .Null, .Null, enc_v, nan_v, .Null, .Null, .Null, .Null
+                ]
+                t.push_row(row)?
+            }
+        }
+    }
+    t
+}
+
+priv fn w7pm_open(path: str) -> parquet.FileMetaData needs { std.sys.Fs } fails { bd.types.DbError } {
+    let fd = open_input(path.clone())?
+    defer std.sys.Fs.close_quiet(move fd)
+    let file_len = file_len_of(fd, path.clone())?
+    let mo = parquet_meta_fd(fd, file_len, path)?
+    match mo.nested {
+        .Some(_) => fail bd.types.DbError.new(.NotImplemented, "parquet_metadata/parquet_schema for nested files is not implemented yet"),
+        .None => mo.meta
+    }
+}
+
+priv fn w7pm_schema_schema() -> bd.types.Schema {
+    bd.types.Schema { fields: [
+        bd.types.Field.new("file_name", .Varchar),
+        bd.types.Field.new("name", .Varchar),
+        bd.types.Field.new("type", .Varchar),
+        bd.types.Field.new("type_length", .Varchar),
+        bd.types.Field.new("repetition_type", .Varchar),
+        bd.types.Field.new("num_children", .BigInt),
+        bd.types.Field.new("converted_type", .Varchar),
+        bd.types.Field.new("scale", .BigInt),
+        bd.types.Field.new("precision", .BigInt),
+        bd.types.Field.new("field_id", .BigInt),
+        bd.types.Field.new("logical_type", .Varchar),
+        bd.types.Field.new("duckdb_type", .Varchar),
+        bd.types.Field.new("column_id", .BigInt),
+    ] }
+}
+
+/// Flat parquet_schema() rows: one row per SchemaElement in footer order.
+/// shortcut: logical_type is NULL except JSON (logical type model not in SchemaElement).
+pub fn w7_parquet_schema_table(paths: Vec<str>) -> bd.types.Table needs { std.sys.Fs } fails { bd.types.DbError } {
+    let t = bd.types.Table.new("parquet_schema", w7pm_schema_schema())
+    for pi in 0..paths.len() {
+        let path = paths[pi].clone()
+        let meta = w7pm_open(path.clone())?
+        for i in 0..meta.schema.len() {
+            let el = meta.schema[i].clone()
+            let tyv: bd.types.Value = match el.phys_type { .Some(pt) => .Text(pt.label()), .None => .Null }
+            let tlv: bd.types.Value = match el.type_length { .Some(v) => .Text("${v}"), .None => .Null }
+            let repv: bd.types.Value = match el.repetition { .Some(r) => .Text(r.label()), .None => .Null }
+            let nchv: bd.types.Value = match el.num_children { .Some(v) => .Int(v.to_i64()), .None => .Null }
+            let convv: bd.types.Value = match el.converted_type {
+                .Some(c) => {
+                    let lab = w7pm_converted_label(c)
+                    if lab.is_empty() { .Null } else { .Text(lab) }
+                },
+                .None => .Null
+            }
+            let scalev: bd.types.Value = match el.scale { .Some(v) => .Int(v.to_i64()), .None => .Null }
+            let precv: bd.types.Value = match el.precision { .Some(v) => .Int(v.to_i64()), .None => .Null }
+            let fidv: bd.types.Value = match el.field_id { .Some(v) => .Int(v.to_i64()), .None => .Null }
+            let ltv: bd.types.Value = match el.converted_type {
+                .Some(19) => .Text("JsonType()".clone()),
+                _ => .Null
+            }
+            let ddtv: bd.types.Value = match w7pm_duck_type(el.clone()) { .Some(s) => .Text(s), .None => .Null }
+            let row: Vec<bd.types.Value> = [
+                .Text(path.clone()), .Text(el.name.clone()), tyv, tlv, repv, nchv,
+                convv, scalev, precv, fidv, ltv, ddtv, .Int(i.to_i64())
+            ]
+            t.push_row(row)?
+        }
+    }
+    t
+}

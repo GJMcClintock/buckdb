@@ -658,3 +658,162 @@ test "p3k spill_ok gate is false for distinct ordered and extension aggregates" 
     let el: Vec<bd.plan.AggCall> = [e]
     assert !sp.spill_ok(el)
 }
+
+test "storageio ORDER BY spill under memory_limit threads 1 and 8 matches in-memory and cleans up" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let q = "SELECT i, s FROM (SELECT range AS i, CASE WHEN range % 5 = 0 THEN NULL ELSE 'v' || CAST(range % 7 AS VARCHAR) END AS s FROM range(3000)) x ORDER BY s ASC NULLS FIRST, i DESC LIMIT 20"
+        let cat1 = bd.types.Catalog.new()
+        let p1 = bd.plan.plan_sql(q, cat1)?
+        let want = sk_out_batch(execute_with(mut cat1, mut bd.types.Settings.new(), p1[0].clone())?)?;
+        let ok = std.test.with_temp_dir("buckdb_spill_order_", { dir =>
+            for th in [1u64, 8u64] {
+                let cat2 = bd.types.Catalog.new()
+                let p2 = bd.plan.plan_sql(q, cat2)?
+                let s = bd.types.Settings.new()
+                s.set("temp_directory", dir.clone())?
+                s.set("memory_limit", "64KB")?
+                if th == 1u64 { s.set("threads", "1")? } else { s.set("threads", "8")? }
+                let got = sk_out_batch(execute_with(mut cat2, mut s, p2[0].clone())?)?;
+                assert got.len() == want.len()
+                assert got.width() == want.width()
+                for r in 0..want.len() {
+                    for c in 0..want.width() {
+                        assert sk_val_eq(got.column(c).get(r), want.column(c).get(r))
+                    }
+                }
+                assert std.sys.Fs.list(dir.clone())?.len() == 0
+            }
+            true
+        })?;
+        assert ok
+    }
+}
+
+test "storageio GROUP BY limit range(200000) spills under memory_limit threads 1 and 8" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let q = "SELECT k, count(*) AS c FROM (SELECT range % 2000 AS k FROM range(200000)) x GROUP BY k ORDER BY k LIMIT 11"
+        let cat1 = bd.types.Catalog.new()
+        let p1 = bd.plan.plan_sql(q, cat1)?
+        let want = sk_out_batch(execute_with(mut cat1, mut bd.types.Settings.new(), p1[0].clone())?)?;
+        let ok = std.test.with_temp_dir("buckdb_spill_gblim_", { dir =>
+            for th in [1u64, 8u64] {
+                let cat2 = bd.types.Catalog.new()
+                let p2 = bd.plan.plan_sql(q, cat2)?
+                let s = bd.types.Settings.new()
+                s.set("temp_directory", dir.clone())?
+                s.set("memory_limit", "64KB")?
+                if th == 1u64 { s.set("threads", "1")? } else { s.set("threads", "8")? }
+                let got = sk_out_batch(execute_with(mut cat2, mut s, p2[0].clone())?)?;
+                assert got.len() == want.len()
+                assert got.width() == want.width()
+                for r in 0..want.len() {
+                    for c in 0..want.width() {
+                        assert sk_val_eq(got.column(c).get(r), want.column(c).get(r))
+                    }
+                }
+                assert std.sys.Fs.list(dir.clone())?.len() == 0
+            }
+            true
+        })?;
+        assert ok
+    }
+}
+
+test "storageio sort runs list live temp files, merge consumes them, errors clean up" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let ok = std.test.with_temp_dir("buckdb_spill_sortruns_", { dir =>
+            let s = bd.types.Settings.new()
+            s.set("temp_directory", dir.clone())?
+            let sp = SpillSession.from_settings(s)?
+            let r1: Vec<SortSpillRow> = [
+                SortSpillRow { keys: [.Int(1i64)], vals: [.Int(1i64), .Text("a")], seq: 0u64 },
+                SortSpillRow { keys: [.Int(5i64)], vals: [.Int(5i64), .Text("e")], seq: 1u64 }
+            ]
+            let r2: Vec<SortSpillRow> = [
+                SortSpillRow { keys: [.Int(2i64)], vals: [.Int(2i64), .Text("b")], seq: 2u64 },
+                SortSpillRow { keys: [.Int(3i64)], vals: [.Int(3i64), .Text("c")], seq: 3u64 }
+            ]
+            sort_spill_write_run(mut sp, r1)?
+            sort_spill_write_run(mut sp, r2)?
+            let tbls = sp.tables()
+            assert tbls.len() == 2u64
+            assert tbls[0].size > 0u64
+            let paths: Vec<str> = Vec.with_capacity(tbls.len())
+            for t in 0..tbls.len() { paths.push(tbls[t].path.clone()) }
+            let keys: Vec<bd.plan.OrderKey> = Vec.with_capacity(1u64)
+            keys.push(bd.plan.OrderKey { expr: sk_col(0u64, .BigInt), desc: false, nulls_first: false })
+            let schema = bd.types.Schema { fields: [
+                bd.types.Field.new("k", .BigInt), bd.types.Field.new("v", .Varchar)
+            ] }
+            let (out, n) = sort_spill_merge(mut sp, paths, keys, schema)?
+            assert n == 4u64
+            assert out[1].get(0).compare(.Text("a")) is .Some(.Equal)
+            assert out[1].get(3).compare(.Text("e")) is .Some(.Equal)
+            assert sp.tables().len() == 0u64
+            sp.cleanup()
+            assert std.sys.Fs.list(dir.clone())?.len() == 0
+
+            // Corrupt run: merge returns a clean DbError and cleanup removes files.
+            let s2 = bd.types.Settings.new()
+            s2.set("temp_directory", dir.clone())?
+            let sp2 = SpillSession.from_settings(s2)?
+            let bad: Vec<SortSpillRow> = [SortSpillRow { keys: [.Int(9i64)], vals: [.Int(9i64), .Text("z")], seq: 0u64 }]
+            sort_spill_write_run(mut sp2, bad)?
+            let dead_path = sp2.tables()[0].path.clone()
+            let junk = std.bytes.Writer.new()
+            junk.push_u64_le(0u64)
+            junk.push_u64_le(0u64)
+            junk.push_u64_le(0u64)
+            let _ = std.sys.Fs.write(dead_path.clone(), junk.into_vec())?
+            let keys2: Vec<bd.plan.OrderKey> = Vec.with_capacity(1u64)
+            keys2.push(bd.plan.OrderKey { expr: sk_col(0u64, .BigInt), desc: false, nulls_first: false })
+            let schema2 = bd.types.Schema { fields: [
+                bd.types.Field.new("k", .BigInt), bd.types.Field.new("v", .Varchar)
+            ] }
+            let dead_paths: Vec<str> = Vec.with_capacity(1u64)
+            dead_paths.push(dead_path.clone())
+            match try sort_spill_merge(mut sp2, dead_paths, keys2, schema2) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.format().contains("sort run magic")
+            }
+            sp2.cleanup()
+            assert std.sys.Fs.list(dir.clone())?.len() == 0
+            true
+        })?;
+        assert ok
+    }
+}
+
+test "storageio duckdb_temporary_files schema and empty after cleanup" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let st = bd.plan.plan_sql("SELECT path, size FROM duckdb_temporary_files()", cat)?
+        match execute_with(mut cat, mut bd.types.Settings.new(), st[0].clone())? {
+            .Rows(rs) => {
+                assert rs.schema.fields.len() == 2u64
+                assert rs.schema.fields[0].name == "path"
+                assert rs.schema.fields[0].ty is .Varchar
+                assert rs.schema.fields[1].name == "size"
+                assert rs.schema.fields[1].ty is .BigInt
+                assert rs.batch.len() == 0u64
+            },
+            .Done => assert false
+        }
+        let ok = std.test.with_temp_dir("buckdb_spill_tmpfiles_", { dir =>
+            let s = bd.types.Settings.new()
+            s.set("temp_directory", dir.clone())?
+            s.set("memory_limit", "64KB")?
+            s.set("max_temp_directory_size", "16B")?
+            let cat2 = bd.types.Catalog.new()
+            let q = "SELECT range AS i FROM range(2000) ORDER BY i DESC"
+            let st2 = bd.plan.plan_sql(q, cat2)?
+            match try execute_with(mut cat2, mut s, st2[0].clone()) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.kind is .OutOfMemory
+            }
+            assert std.sys.Fs.list(dir.clone())?.len() == 0
+            true
+        })?;
+        assert ok
+    }
+}

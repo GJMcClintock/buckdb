@@ -1,0 +1,246 @@
+/// Storage-IO v2 row-group pruning tests: footer stats parsing, conservative
+/// may-match evaluator (three-valued NOT, identity-only casts, unary-negative
+/// constants, NaN/missing/all-null skipping, RG boundaries) and EXPLAIN row
+/// group counts.
+namespace bd.exec
+
+priv fn pq_sql(sql: str) -> bd.types.Outcome needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let cat = bd.types.Catalog.new()
+    let stmts = bd.plan.plan_sql(sql, cat)?
+    assert stmts.len() == 1
+    execute_with(mut cat, mut bd.types.Settings.new(), stmts[0].clone())?
+}
+
+priv fn pq_count(sql: str) -> i64 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    match pq_sql(sql)? {
+        .Rows(rs) => match rs.batch.column(0).get(0) {
+            .Int(x) => x,
+            _ => { assert false; 0i64 }
+        },
+        .Done => { assert false; 0i64 }
+    }
+}
+
+priv fn pq_explain_text(sql: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    match pq_sql(sql)? {
+        .Rows(rs) => match rs.batch.column(1).get(0) {
+            .Text(s) => s,
+            _ => { assert false; "" }
+        },
+        .Done => { assert false; "" }
+    }
+}
+
+priv fn pq_explain_json(sql: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    match pq_sql(sql)? {
+        .Rows(rs) => match rs.batch.column(1).get(0) {
+            .Text(s) => s,
+            _ => { assert false; "" }
+        },
+        .Done => { assert false; "" }
+    }
+}
+
+priv fn pq_col(i: u64, ty: bd.types.LogicalType) -> bd.plan.Expr {
+    bd.plan.Expr { kind: .Column(i), ty: ty.clone() }
+}
+
+priv fn pq_lit(v: bd.types.Value, ty: bd.types.LogicalType) -> bd.plan.Expr {
+    bd.plan.Expr { kind: .Literal(v.clone()), ty: ty.clone() }
+}
+
+priv fn pq_bin(op: bd.parser.BinaryOp, left: bd.plan.Expr, right: bd.plan.Expr, ty: bd.types.LogicalType) -> bd.plan.Expr {
+    bd.plan.Expr { kind: .Binary { op: op, left: Box.new(left.clone()), right: Box.new(right.clone()) }, ty: ty.clone() }
+}
+
+priv fn pq_un(op: bd.parser.UnaryOp, arg: bd.plan.Expr, ty: bd.types.LogicalType) -> bd.plan.Expr {
+    bd.plan.Expr { kind: .Unary { op: op, arg: Box.new(arg.clone()) }, ty: ty.clone() }
+}
+
+priv fn pq_keep_all(keep: Vec<bool>) -> bool {
+    for i in 0..keep.len() {
+        if !keep[i] { return false }
+    }
+    true
+}
+
+test "storageio parquet pruning SQL results match oracle on RG boundaries, NOT, cast" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let p = "tests/fixtures/p3/i_multi_rg.parquet"
+        assert pq_count("SELECT count(*) FROM read_parquet('${p}') WHERE NOT (id > 2048)")? == 2049i64
+        assert pq_count("SELECT count(*) FROM read_parquet('${p}') WHERE NOT (id = 5)")? == 8191i64
+        assert pq_count("SELECT count(*) FROM read_parquet('${p}') WHERE NOT (id = 1 AND id = 2)")? == 8192i64
+        assert pq_count("SELECT count(*) FROM read_parquet('${p}') WHERE NOT (id = 1 OR id > 8000)")? == 8000i64
+        assert pq_count("SELECT count(*) FROM read_parquet('${p}') WHERE CAST(id AS VARCHAR) = '5'")? == 1i64
+        assert pq_count("SELECT count(*) FROM read_parquet('${p}') WHERE id = 2048")? == 1i64
+        assert pq_count("SELECT count(*) FROM read_parquet('${p}') WHERE id = 8191")? == 1i64
+        assert pq_count("SELECT count(*) FROM read_parquet('${p}') WHERE id = 8192")? == 0i64
+        assert pq_count("SELECT count(*) FROM read_parquet('${p}') WHERE id >= 2048 AND id <= 4095")? == 2048i64
+        assert pq_count("SELECT count(*) FROM read_parquet('${p}') WHERE id BETWEEN 2048 AND 4096")? == 2049i64
+        assert pq_count("SELECT count(*) FROM read_parquet('${p}') WHERE id IN (1, 2048, 8191, 9000)")? == 3i64
+        assert pq_count("SELECT count(*) FROM read_parquet('${p}') WHERE id < -100")? == 0i64
+        assert pq_count("SELECT count(*) FROM read_parquet('${p}') WHERE id = -0.0")? == 1i64
+        assert pq_count("SELECT count(*) FROM read_parquet('${p}') WHERE s LIKE 'a%'")? == 1582i64
+        assert pq_count("SELECT count(*) FROM read_parquet('${p}') WHERE v IS NOT NULL")? == 7835i64
+    }
+}
+
+test "storageio RG footer stats parse and pruning keeps exact RG boundaries" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let src = bd.storage.ParquetSource.open("tests/fixtures/p3/i_multi_rg.parquet")?
+        assert src.num_row_groups() == 4u64
+        let stats = src.row_group_stats()
+        assert stats.len() == 4u64
+        for rg in 0..4 {
+            assert stats[rg].rows == 2048u64
+            assert stats[rg].cols.len() == 6u64
+        }
+        let big: bd.types.LogicalType = .BigInt
+        let boo: bd.types.LogicalType = .Boolean
+        let col = pq_col(0u64, big.clone())
+        // id > 5000 -> only RG2 and RG3
+        let k1 = prune_keep_rg(stats.clone(), pq_bin(.Greater, col.clone(), pq_lit(.Int(5000i64), big.clone()), boo.clone()))
+        assert !k1[0] && !k1[1] && k1[2] && k1[3]
+        // NOT (id > 2048) = id <= 2048 -> RG0 (0..2047) and RG1 (2048..4095)
+        let inner = pq_bin(.Greater, col.clone(), pq_lit(.Int(2048i64), big.clone()), boo.clone())
+        let k2 = prune_keep_rg(stats.clone(), pq_un(.Not, inner, boo.clone()))
+        assert k2[0] && k2[1] && !k2[2] && !k2[3]
+        // RG boundary equality/inclusivity
+        let k3 = prune_keep_rg(stats.clone(), pq_bin(.Eq, col.clone(), pq_lit(.Int(2048i64), big.clone()), boo.clone()))
+        assert !k3[0] && k3[1] && !k3[2] && !k3[3]
+        let k4 = prune_keep_rg(stats.clone(), pq_bin(.Eq, col.clone(), pq_lit(.Int(8192i64), big.clone()), boo.clone()))
+        assert !pq_keep_all(k4)
+        let k5 = prune_keep_rg(stats.clone(), pq_bin(.LessEq, col.clone(), pq_lit(.Int(0i64), big.clone()), boo.clone()))
+        assert k5[0] && !k5[1] && !k5[2] && !k5[3]
+        // Non-order-preserving cast must not prune: CAST(id AS VARCHAR) = '5'
+        let cast = bd.plan.Expr { kind: .Cast { arg: Box.new(col.clone()), ty: .Varchar, try_: false }, ty: .Varchar }
+        let k6 = prune_keep_rg(stats.clone(), pq_bin(.Eq, cast, pq_lit(.Text("5"), .Varchar), boo.clone()))
+        assert pq_keep_all(k6)
+        // Unary-negative constant: id < -100 can never match
+        let neg = pq_un(.Neg, pq_lit(.Int(100i64), big.clone()), big.clone())
+        let k7 = prune_keep_rg(stats.clone(), pq_bin(.Less, col.clone(), neg, boo.clone()))
+        assert !pq_keep_all(k7)
+        // Missing/minus-null string stats: skip pruning (keep all)
+        let scol = pq_col(2u64, .Varchar)
+        let k8 = prune_keep_rg(stats.clone(), pq_bin(.Eq, scol, pq_lit(.Text("x".clone()), .Varchar), boo.clone()))
+        assert pq_keep_all(k8)
+        // AND / OR / NOT combinations on boundaries
+        let c1 = pq_bin(.Eq, col.clone(), pq_lit(.Int(1i64), big.clone()), boo.clone())
+        let c2 = pq_bin(.Eq, col.clone(), pq_lit(.Int(2i64), big.clone()), boo.clone())
+        let k9 = prune_keep_rg(stats.clone(), pq_un(.Not, pq_bin(.And, c1.clone(), c2.clone(), boo.clone()), boo.clone()))
+        assert pq_keep_all(k9)
+        let big1 = pq_bin(.Greater, col.clone(), pq_lit(.Int(8000i64), big.clone()), boo.clone())
+        let k10 = prune_keep_rg(stats.clone(), pq_un(.Not, pq_bin(.Or, c1.clone(), big1.clone(), boo.clone()), boo.clone()))
+        assert pq_keep_all(k10)
+        // IS NULL with null_count=0 must not scan RG0; fixture 's' has nulls so keep
+        let scs = stats[0].cols[2].clone()
+        assert scs.null_count is .Some(_)
+        let isn = bd.plan.Expr { kind: .IsNull { arg: Box.new(scol.clone()), negated: false }, ty: boo.clone() }
+        assert prune_keep_rg(stats.clone(), isn)[0]
+    }
+}
+
+test "storageio prune evaluator handles decimals, NaN, missing stats, min==max, nulls" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let boo: bd.types.LogicalType = .Boolean
+        let dec_ty: bd.types.LogicalType = .Decimal { width: 18u8, scale: 3u8 }
+        let d = bd.types.Decimal128 { value: bd.types.I128.from_i64(-512000i64), width: 18u8, scale: 3u8 }
+        let dmax = bd.types.Decimal128 { value: bd.types.I128.from_i64(-511000i64), width: 18u8, scale: 3u8 }
+        let dec_stats = bd.storage.PqRgStats { rows: 100u64, cols: [
+            bd.storage.PqRgColStats { min: .Some(.Decimal(d.clone())), max: .Some(.Decimal(dmax.clone())), null_count: .Some(0u64) }
+        ] }
+        let dcol = pq_col(0u64, dec_ty.clone())
+        // decimal < -511.000: min -512, max -511 => matches at least one row -> keep
+        let lit = bd.types.Decimal128 { value: bd.types.I128.from_i64(511000i64), width: 18u8, scale: 3u8 }
+        let nl = pq_un(.Neg, pq_lit(.Decimal(lit), dec_ty.clone()), dec_ty.clone())
+        assert prune_keep_rg([dec_stats.clone()], pq_bin(.Less, dcol.clone(), nl.clone(), boo.clone()))[0]
+        // decimal >= -511.000 stays true with unary negated literal
+        assert prune_keep_rg([dec_stats.clone()], pq_bin(.GreaterEq, dcol.clone(), nl.clone(), boo.clone()))[0]
+        // min == max RG
+        let mm = bd.storage.PqRgStats { rows: 10u64, cols: [
+            bd.storage.PqRgColStats { min: .Some(.Int(7i64)), max: .Some(.Int(7i64)), null_count: .Some(0u64) }
+        ] }
+        let ic = pq_col(0u64, .BigInt)
+        assert prune_keep_rg([mm.clone()], pq_bin(.Eq, ic.clone(), pq_lit(.Int(7i64), .BigInt), boo.clone()))[0]
+        assert !prune_keep_rg([mm.clone()], pq_bin(.Eq, ic.clone(), pq_lit(.Int(8i64), .BigInt), boo.clone()))[0]
+        assert !prune_keep_rg([mm.clone()], pq_bin(.NotEq, ic.clone(), pq_lit(.Int(7i64), .BigInt), boo.clone()))[0]
+        assert !prune_keep_rg([mm.clone()], pq_bin(.Greater, ic.clone(), pq_lit(.Int(7i64), .BigInt), boo.clone()))[0]
+        assert prune_keep_rg([mm.clone()], pq_bin(.GreaterEq, ic.clone(), pq_lit(.Int(7i64), .BigInt), boo.clone()))[0]
+        // NaN bound is skipped (keep)
+        let nan = std.f64.from_bits(0x7ff8000000000000u64)
+        let nan_st = bd.storage.PqRgStats { rows: 10u64, cols: [
+            bd.storage.PqRgColStats { min: .Some(.Double(nan)), max: .Some(.Double(1.0)), null_count: .Some(0u64) }
+        ] }
+        let dc = pq_col(0u64, .Double)
+        assert prune_keep_rg([nan_st.clone()], pq_bin(.Greater, dc.clone(), pq_lit(.Double(5.0), .Double), boo.clone()))[0]
+        assert prune_keep_rg([nan_st.clone()], pq_bin(.Eq, dc.clone(), pq_lit(.Double(nan), .Double), boo.clone()))[0]
+        // missing stats and all-null stats keep; IS NULL uses null_count when bounds exist
+        let missing = bd.storage.PqRgStats { rows: 10u64, cols: [
+            bd.storage.PqRgColStats { min: .None, max: .None, null_count: .None }
+        ] }
+        assert prune_keep_rg([missing.clone()], pq_bin(.Eq, ic.clone(), pq_lit(.Int(1i64), .BigInt), boo.clone()))[0]
+        let allnull = bd.storage.PqRgStats { rows: 10u64, cols: [
+            bd.storage.PqRgColStats { min: .None, max: .None, null_count: .Some(10u64) }
+        ] }
+        let isnull = bd.plan.Expr { kind: .IsNull { arg: Box.new(ic.clone()), negated: false }, ty: boo.clone() }
+        let notnull = bd.plan.Expr { kind: .IsNull { arg: Box.new(ic.clone()), negated: true }, ty: boo.clone() }
+        assert prune_keep_rg([allnull.clone()], isnull.clone())[0]
+        assert prune_keep_rg([allnull.clone()], notnull.clone())[0]
+        let nonulls = bd.storage.PqRgStats { rows: 10u64, cols: [
+            bd.storage.PqRgColStats { min: .Some(.Int(0i64)), max: .Some(.Int(9i64)), null_count: .Some(0u64) }
+        ] }
+        assert !prune_keep_rg([nonulls.clone()], isnull.clone())[0]
+        assert prune_keep_rg([nonulls.clone()], notnull.clone())[0]
+        let withnulls = bd.storage.PqRgStats { rows: 10u64, cols: [
+            bd.storage.PqRgColStats { min: .Some(.Int(0i64)), max: .Some(.Int(9i64)), null_count: .Some(3u64) }
+        ] }
+        assert prune_keep_rg([withnulls.clone()], isnull.clone())[0]
+        assert prune_keep_rg([withnulls.clone()], notnull.clone())[0]
+        // scalar equality includes max equal to min==max boundary and IN list
+        let inlist = bd.plan.Expr { kind: .InList { arg: Box.new(ic.clone()), list: [pq_lit(.Int(20i64), .BigInt)], negated: false }, ty: boo.clone() }
+        assert !prune_keep_rg([mm.clone()], inlist)[0]
+        // LIKE prefix pruning: all stats strings "abc".."abd", pattern "a%" keeps, "z%" prunes
+        let strst = bd.storage.PqRgStats { rows: 10u64, cols: [
+            bd.storage.PqRgColStats { min: .Some(.Text("abc")), max: .Some(.Text("abd")), null_count: .Some(0u64) }
+        ] }
+        let stc = pq_col(0u64, .Varchar)
+        let like_a = bd.plan.Expr { kind: .Like { arg: Box.new(stc.clone()), pattern: Box.new(pq_lit(.Text("a%"), .Varchar)), negated: false, ilike: false }, ty: boo.clone() }
+        let like_z = bd.plan.Expr { kind: .Like { arg: Box.new(stc.clone()), pattern: Box.new(pq_lit(.Text("z%"), .Varchar)), negated: false, ilike: false }, ty: boo.clone() }
+        assert prune_keep_rg([strst.clone()], like_a)[0]
+        assert !prune_keep_rg([strst.clone()], like_z)[0]
+    }
+}
+
+test "storageio EXPLAIN ANALYZE row groups scanned reports actual pruned count" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let p = "tests/fixtures/p3/i_multi_rg.parquet"
+        let t1 = pq_explain_text("EXPLAIN ANALYZE SELECT count(*) FROM read_parquet('${p}') WHERE id > 5000")?
+        assert t1.contains("Row Groups Scanned: 2 / 4")
+        let t2 = pq_explain_text("EXPLAIN ANALYZE SELECT count(*) FROM read_parquet('${p}') WHERE id = 5")?
+        assert t2.contains("Row Groups Scanned: 1 / 4")
+        let t3 = pq_explain_text("EXPLAIN ANALYZE SELECT count(*) FROM read_parquet('${p}') WHERE NOT (id > 2048)")?
+        assert t3.contains("Row Groups Scanned: 2 / 4")
+        // cast shape must not claim pruning
+        let t4 = pq_explain_text("EXPLAIN ANALYZE SELECT count(*) FROM read_parquet('${p}') WHERE CAST(id AS VARCHAR) = '5'")?
+        assert t4.contains("Row Groups Scanned: 4 / 4")
+        // filter_is_always_true shape: all row groups really scanned
+        let t5 = pq_explain_text("EXPLAIN ANALYZE SELECT count(*) FROM read_parquet('${p}') WHERE id >= 0")?
+        assert t5.contains("Row Groups Scanned: 4 / 4")
+        // all groups pruned must report 0, not fall back to total
+        let t6 = pq_explain_text("EXPLAIN ANALYZE SELECT count(*) FROM read_parquet('${p}') WHERE id > 9000")?
+        assert t6.contains("Row Groups Scanned: 0 / 4")
+        // ordered string_agg takes the serial fallback path; still records 0
+        let t7 = pq_explain_text("EXPLAIN ANALYZE SELECT string_agg(CAST(id AS VARCHAR), ',' ORDER BY id) FROM read_parquet('${p}') WHERE id > 9000")?
+        assert t7.contains("Row Groups Scanned: 0 / 4")
+        let ts = "tests/fixtures/p3/i_multi_rg_ts.parquet"
+        // temporal aggregate fallback (selected ts, predicate on id) records 0
+        let t8 = pq_explain_text("EXPLAIN ANALYZE SELECT min(ts) FROM read_parquet('${ts}') WHERE id > 9000")?
+        assert t8.contains("Row Groups Scanned: 0 / 2")
+        let j1 = pq_explain_json("EXPLAIN (ANALYZE, FORMAT JSON) SELECT string_agg(CAST(id AS VARCHAR), ',' ORDER BY id) FROM read_parquet('${p}') WHERE id > 9000")?
+        assert j1.contains("\"row_groups_scanned\":0")
+        assert j1.contains("\"total_row_groups_to_scan\":4")
+        let j2 = pq_explain_json("EXPLAIN (ANALYZE, FORMAT JSON) SELECT min(ts) FROM read_parquet('${ts}') WHERE id > 9000")?
+        assert j2.contains("\"row_groups_scanned\":0")
+        assert j2.contains("\"total_row_groups_to_scan\":2")
+    }
+}

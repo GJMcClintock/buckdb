@@ -84,6 +84,9 @@ CANONICAL = [
      "query": "SELECT l_returnflag, l_linestatus, sum(l_quantity) AS s "
               f"FROM read_parquet('{P}') WHERE l_shipdate <= DATE '1998-12-01' "
               "GROUP BY 1,2 ORDER BY 1,2"},
+    {"name": "prune_multi_rg", "setup": [], "optimizer_on": True,
+     "query": "SELECT count(*) FROM read_parquet('tests/fixtures/p3/i_multi_rg.parquet') WHERE id > 5000",
+     "note": "row-group stats pruning: 2 of 4 row groups scanned"},
     {"name": "values_limit", "setup": [],
      "query": "SELECT * FROM (VALUES (1),(2),(3)) t(i) LIMIT 2"},
     {"name": "distinct_limit", "setup": [],
@@ -126,8 +129,9 @@ def capture_all(optimizer_on=False):
     result = {}
     for case in CANONICAL:
         con = duckdb.connect()
+        opt_on = optimizer_on or case.get("optimizer_on", False)
         try:
-            modes = capture_query(con, case["setup"], case["query"], optimizer_on)
+            modes = capture_query(con, case["setup"], case["query"], opt_on)
         finally:
             con.close()
         result[case["name"]] = {
@@ -135,7 +139,7 @@ def capture_all(optimizer_on=False):
             "query": case["query"],
             "setup": list(case["setup"]),
             "oracle_version": version,
-            "oracle_setup": [] if optimizer_on else list(ORACLE_SETUP),
+            "oracle_setup": [] if opt_on else list(ORACLE_SETUP),
             **modes,
         }
     con = duckdb.connect()

@@ -42,6 +42,8 @@ pub struct SpillFile {
     pub seq: u64
     pub bytes: u64
     pub records: u64
+    /// 0 = aggregate partition block, 1 = ORDER BY sorted run.
+    pub kind: u8
 }
 
 pub struct SpillTableStat {
@@ -631,7 +633,7 @@ pub fn SpillContext.add_partition(mut s: SpillContext, bucket: u64, records: Vec
     }
     s.next_file_seq += 1u64
     let nrec = records.len()
-    s.files.push(SpillFile { path: path, bucket: bucket, seq: fseq, bytes: blen, records: nrec })
+    s.files.push(SpillFile { path: path, bucket: bucket, seq: fseq, bytes: blen, records: nrec, kind: 0u8 })
     s.metrics.total_bytes_spilled = std.u64.saturating_add(s.metrics.total_bytes_spilled, blen)
     s.metrics.bytes_written = std.u64.saturating_add(s.metrics.bytes_written, blen)
     s.metrics.spill_files += 1u64
@@ -821,7 +823,13 @@ pub fn agg_finalize_spill(move rt: AggRuntime, mut sp: SpillSession, mut prof: P
     let parts: Vec<AggPartials> = Vec.with_capacity(sp.ctx.files.len() + 1u64)
     // Consume this aggregate's files: delete and clear so a nested aggregate
     // sharing the session never re-merges a child's partitions with its aggs.
+    // ORDER BY sort runs (kind 1) and later aggregates' files stay untouched.
+    let keep_files: Vec<SpillFile> = Vec.new()
     for i in 0..sp.ctx.files.len() {
+        if sp.ctx.files[i].kind != 0u8 {
+            keep_files.push(sp.ctx.files[i].clone())
+            continue
+        }
         let path = sp.ctx.files[i].path.clone()
         let recs = sp.ctx.read_table(path.clone(), aggs.clone(), gcount)?
         let _ = try std.sys.Fs.remove(path)
@@ -833,7 +841,7 @@ pub fn agg_finalize_spill(move rt: AggRuntime, mut sp: SpillSession, mut prof: P
         }
         parts.push(AggPartials { keys: keys, states: states, gcount: gcount, acount: aggs.len() })
     }
-    sp.ctx.files.clear()
+    sp.ctx.files = keep_files
     parts.push(rt.partials())
     let order: Vec<u64> = Vec.with_capacity(parts.len())
     for i in 0..parts.len() { order.push(i) }
@@ -841,4 +849,253 @@ pub fn agg_finalize_spill(move rt: AggRuntime, mut sp: SpillSession, mut prof: P
     let _ = prof.memory.free("agg_chunk")
     let _ = prof.memory.free("agg_groups")
     merged.finalize()?
+}
+
+// ---------------------------------------------------------------------------
+// ORDER BY spill: sorted runs + k-way streaming merge.
+//
+// shortcut: the ORDER BY input is still materialised by run_rel_m before
+// chunking and the sorted output columns are materialised for the caller, so
+// only the merge state is bounded by memory_limit; upgrade to a streaming scan
+// pipeline when huge ORDER BYs need fully bounded memory.
+// shortcut: sorted runs use per-row pread framing; upgrade to buffered readers
+// when merge I/O dominates.
+// shortcut: tight memory limits (is_limited, < 1 GiB) bypass the parallel
+// aggregate and streaming pipeline paths and spill serially; upgrade to
+// parallel spill partitions when threads must spill in parallel.
+
+pub const SPILL_SORT_MAGIC: u64 = 0x4244_5352_554E_3031u64
+pub const SPILL_SORT_VERSION: u32 = 1u32
+
+pub struct SortSpillRow {
+    pub keys: Vec<bd.types.Value>
+    pub vals: Vec<bd.types.Value>
+    pub seq: u64
+}
+
+priv fn sort_fs_read(path: str, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { bd.types.DbError } {
+    let fd = match try std.sys.Fs.open(path.clone(), .Read) {
+        .Ok(f) => f,
+        .Err(e) => fail spill_io_error("Cannot read temporary file \"${path}\"", e)
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    match try std.sys.Fs.read_exact_at(fd, at, len) {
+        .Ok(b) => b,
+        .Err(e) => fail spill_io_error("Cannot read temporary file \"${path}\"", e)
+    }
+}
+
+pub fn sort_spill_row_bytes(cols: [bd.types.Column], kv: [Vec<bd.types.Value>], r: u64) -> u64 {
+    let total: u64 = 0
+    for c in 0..cols.len() {
+        total = std.u64.saturating_add(total, spill_val_bytes(cols[c].get(r)))
+    }
+    for k in 0..kv.len() {
+        total = std.u64.saturating_add(total, spill_val_bytes(kv[k][r].clone()))
+    }
+    total
+}
+
+priv fn sort_enc_row(mut w: std.bytes.Writer, rec: SortSpillRow) {
+    let pw = std.bytes.Writer.new()
+    pw.push_u64_le(rec.seq)
+    pw.push_u64_le(rec.keys.len())
+    for k in 0..rec.keys.len() {
+        enc_value(mut pw, rec.keys[k].clone())
+    }
+    pw.push_u64_le(rec.vals.len())
+    for v in 0..rec.vals.len() {
+        enc_value(mut pw, rec.vals[v].clone())
+    }
+    let payload = pw.into_vec()
+    w.push_u64_le(payload.len())
+    w.push_bytes(payload.view_of())
+}
+
+/// Encode sorted rows into a new sort-run temp file and track it in the session.
+pub fn sort_spill_write_run(mut sp: SpillSession, rows: Vec<SortSpillRow>) -> () needs { std.sys.Fs } fails { bd.types.DbError } {
+    if rows.len() == 0 { return }
+    sp.ctx.ensure()?
+    let hw = std.bytes.Writer.new()
+    hw.push_u64_le(SPILL_SORT_MAGIC)
+    hw.push_u32_le(SPILL_SORT_VERSION)
+    hw.push_u32_le(0u32)
+    hw.push_u64_le(rows.len())
+    for i in 0..rows.len() {
+        sort_enc_row(mut hw, SortSpillRow {
+            keys: rows[i].keys.clone(),
+            vals: rows[i].vals.clone(),
+            seq: rows[i].seq
+        })
+    }
+    let bytes = hw.into_vec()
+    let blen = bytes.len()
+    let cur = sp.ctx.temp_dir_size()
+    let new_total = std.u64.saturating_add(cur, blen)
+    if sp.ctx.limit_temp_dir && new_total > sp.ctx.max_temp_dir_size {
+        fail spill_offload_error(blen, cur, sp.ctx.max_temp_dir_size)
+    }
+    let fseq = sp.ctx.next_file_seq
+    let path = std.path.join(sp.ctx.root_dir.clone(), "storage_sort_${fseq}.tmp")
+    match try std.sys.Fs.write(path.clone(), bytes) {
+        .Ok(_) => {},
+        .Err(e) => fail spill_io_error("Failed to write temporary file \"${path}\"", e)
+    }
+    sp.ctx.next_file_seq += 1u64
+    let nrec = rows.len()
+    sp.ctx.files.push(SpillFile { path: path, bucket: 0u64, seq: fseq, bytes: blen, records: nrec, kind: 1u8 })
+    sp.ctx.metrics.total_bytes_spilled = std.u64.saturating_add(sp.ctx.metrics.total_bytes_spilled, blen)
+    sp.ctx.metrics.bytes_written = std.u64.saturating_add(sp.ctx.metrics.bytes_written, blen)
+    sp.ctx.metrics.spill_files += 1u64
+    sp.ctx.metrics.spilled_records = std.u64.saturating_add(sp.ctx.metrics.spilled_records, nrec)
+    let sz = sp.ctx.temp_dir_size()
+    if sz > sp.ctx.metrics.peak_temp_dir_size { sp.ctx.metrics.peak_temp_dir_size = sz }
+}
+
+priv struct SortCursor {
+    path: str
+    pos: u64
+    remaining: u64
+    keys: Vec<bd.types.Value>
+    vals: Vec<bd.types.Value>
+    seq: u64
+    has: bool
+}
+
+priv fn sort_cursor_open(path: str, mut sp: SpillSession) -> SortCursor needs { std.sys.Fs } fails { bd.types.DbError } {
+    let hdr = sort_fs_read(path.clone(), 0u64, 24u64)?
+    sp.ctx.metrics.bytes_read = std.u64.saturating_add(sp.ctx.metrics.bytes_read, hdr.len())
+    let r = SpillReader.new(hdr.view_of())
+    let magic = sr_u64(mut r, "sort header magic")?
+    if magic != SPILL_SORT_MAGIC { fail rs_fail("bad sort run magic") }
+    let ver = sr_u32(mut r, "sort header version")?
+    if ver != SPILL_SORT_VERSION { fail rs_fail("unsupported sort run version ${ver}") }
+    let _reserved = sr_u32(mut r, "sort header reserved")?
+    let count = sr_u64(mut r, "sort header rows")?
+    SortCursor { path: path.clone(), pos: 24u64, remaining: count, keys: Vec.new(), vals: Vec.new(), seq: 0u64, has: false }
+}
+
+priv fn sort_cursor_advance(mut c: SortCursor, mut sp: SpillSession) -> () needs { std.sys.Fs } fails { bd.types.DbError } {
+    if c.remaining == 0u64 {
+        c.has = false
+        return
+    }
+    let lb = sort_fs_read(c.path.clone(), c.pos, 8u64)?
+    sp.ctx.metrics.bytes_read = std.u64.saturating_add(sp.ctx.metrics.bytes_read, 8u64)
+    let plen = std.bytes.load_u64_le(lb.view_of(), 0u64)
+    if plen > 67_108_864u64 { fail rs_fail("sort row payload too large") }
+    let pb = sort_fs_read(c.path.clone(), c.pos + 8u64, plen)?
+    sp.ctx.metrics.bytes_read = std.u64.saturating_add(sp.ctx.metrics.bytes_read, plen)
+    c.pos += 8u64 + plen
+    c.remaining -= 1u64
+    let r = SpillReader.new(pb.view_of())
+    let seq = sr_u64(mut r, "sort row seq")?
+    let kc = sr_u64(mut r, "sort row key count")?
+    if kc > 1024u64 { fail rs_fail("sort row key count out of range") }
+    let keys: Vec<bd.types.Value> = Vec.with_capacity(kc)
+    for _ in 0..kc {
+        keys.push(dec_value(mut r, 0u64)?)
+    }
+    let vc = sr_u64(mut r, "sort row value count")?
+    if vc > 4096u64 { fail rs_fail("sort row value count out of range") }
+    let vals: Vec<bd.types.Value> = Vec.with_capacity(vc)
+    for _ in 0..vc {
+        vals.push(dec_value(mut r, 0u64)?)
+    }
+    c.keys = keys
+    c.vals = vals
+    c.seq = seq
+    c.has = true
+}
+
+priv fn sort_cursor_lt(a: SortCursor, b: SortCursor, keys: [bd.plan.OrderKey]) -> bool {
+    for k in 0..keys.len() {
+        let o = cmp_sort_value(a.keys[k].clone(), b.keys[k].clone(), keys[k].desc, keys[k].nulls_first)
+        if o is .Less { return true }
+        if o is .Greater { return false }
+    }
+    a.seq < b.seq
+}
+
+priv fn priv_sift_down(cursors: [SortCursor], mut heap: Vec<u64>, start: u64, hn: u64, keys: [bd.plan.OrderKey]) {
+    let pos = start
+    loop {
+        let l = pos * 2u64 + 1u64
+        if l >= hn { break }
+        let r = l + 1u64
+        let smallest = pos
+        if sort_cursor_lt(cursors[heap[l]], cursors[heap[smallest]], keys) { smallest = l }
+        if r < hn && sort_cursor_lt(cursors[heap[r]], cursors[heap[smallest]], keys) { smallest = r }
+        if smallest == pos { break }
+        let tmp = heap[pos]
+        heap[pos] = heap[smallest]
+        heap[smallest] = tmp
+        pos = smallest
+    }
+}
+
+priv fn priv_sift_all(cursors: [SortCursor], mut heap: Vec<u64>, keys: [bd.plan.OrderKey]) {
+    let n = heap.len()
+    if n == 0u64 { return }
+    let i = n / 2u64
+    while i > 0u64 {
+        i -= 1u64
+        priv_sift_down(cursors, mut heap, i, n, keys)
+    }
+}
+
+/// K-way streaming merge of sorted run files into the final output columns.
+/// Only one row per active run is held in memory; a min-heap over run cursors
+/// keeps selection O(log runs) per output row.
+pub fn sort_spill_merge(mut sp: SpillSession, paths: Vec<str>, keys: Vec<bd.plan.OrderKey>, schema: bd.types.Schema) -> (Vec<bd.types.Column>, u64) needs { std.sys.Fs } fails { bd.types.DbError } {
+    let cursors: Vec<SortCursor> = Vec.with_capacity(paths.len())
+    for i in 0..paths.len() {
+        let c = sort_cursor_open(paths[i].clone(), mut sp)?
+        cursors.push(move c)
+    }
+    for i in 0..cursors.len() {
+        if cursors[i].remaining > 0u64 {
+            sort_cursor_advance(mut cursors[i], mut sp)?
+        }
+    }
+    let out = new_cols(schema.clone())
+    let kref: [bd.plan.OrderKey] = keys.view_of()
+    let heap: Vec<u64> = Vec.with_capacity(cursors.len())
+    for i in 0..cursors.len() {
+        if cursors[i].has { heap.push(i) }
+    }
+    priv_sift_all(cursors.view_of(), mut heap, kref)
+    let nrows: u64 = 0
+    let hn = heap.len()
+    while hn > 0u64 {
+        let bi = heap[0]
+        for c in 0..out.len() {
+            if c < cursors[bi].vals.len() {
+                push_typed(mut out[c], cursors[bi].vals[c].clone())?
+            } else {
+                push_typed(mut out[c], .Null)?
+            }
+        }
+        nrows += 1u64
+        sort_cursor_advance(mut cursors[bi], mut sp)?
+        if !cursors[bi].has {
+            heap[0] = heap[hn - 1u64]
+            hn -= 1u64
+        }
+        if hn > 0u64 {
+            priv_sift_down(cursors.view_of(), mut heap, 0u64, hn, kref)
+        }
+    }
+    // Consume all ORDER BY sort runs (kind 1); aggregate blocks stay.
+    let keep_files: Vec<SpillFile> = Vec.new()
+    for i in 0..sp.ctx.files.len() {
+        if sp.ctx.files[i].kind == 1u8 {
+            let p = sp.ctx.files[i].path.clone()
+            let _ = try std.sys.Fs.remove(p)
+        } else {
+            keep_files.push(sp.ctx.files[i].clone())
+        }
+    }
+    sp.ctx.files = keep_files
+    (out, nrows)
 }

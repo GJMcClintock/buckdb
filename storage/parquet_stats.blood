@@ -71,6 +71,201 @@ priv fn pq_stat_max(st: parquet.Statistics) -> [u8] {
     []
 }
 
+/// Per-row-group footer statistics exposed to the executor row-group pruner.
+/// `min`/`max` are None when the stats are missing, unusable (NaN, corrupt
+/// bounds, all-null group); callers must keep the row group in that case.
+pub struct PqRgColStats {
+    pub min: Option<bd.types.Value>
+    pub max: Option<bd.types.Value>
+    pub null_count: Option<u64>
+}
+
+pub struct PqRgStats {
+    pub rows: u64
+    pub cols: Vec<PqRgColStats>
+}
+
+priv fn pq_dec_from_phys_i64(x: i64, width: u8, scale: u8) -> bd.types.Value {
+    .Decimal(bd.types.Decimal128 { value: bd.types.I128.from_i64(x), width: width, scale: scale })
+}
+
+/// Decode one footer statistic into the same Value representation the column
+/// decoder produces for `ty` (DATE/TIMESTAMP as Int micros/days, DECIMAL as
+/// Decimal128, unsigned as UInt, strings as Text).
+priv fn pq_decode_stat_typed(b: [u8], leaf: parquet.LeafColumn, ty: bd.types.LogicalType) -> Option<bd.types.Value> {
+    let pt = leaf.phys_type
+    match ty.clone() {
+        .Boolean => {
+            if pt != .Boolean || b.len() < 1 { return .None }
+            .Some(.Bool(b[0] != 0))
+        },
+        .Decimal { width, scale } => {
+            match pt {
+                .Int32 => {
+                    if b.len() < 4 { return .None }
+                    let iv = std.bytes.load_i32_le(b, 0).to_i64()
+                    .Some(pq_dec_from_phys_i64(iv, width, scale))
+                },
+                .Int64 => {
+                    if b.len() < 8 { return .None }
+                    .Some(pq_dec_from_phys_i64(std.bytes.load_i64_le(b, 0), width, scale))
+                },
+                .FixedLenByteArray | .ByteArray => {
+                    match try bd.types.I128.from_be_signed(b) {
+                        .Ok(iv) => .Some(.Decimal(bd.types.Decimal128 { value: iv, width: width, scale: scale })),
+                        .Err(_) => .None
+                    }
+                },
+                _ => .None
+            }
+        },
+        .UTinyInt | .USmallInt | .UInteger => {
+            if pt != .Int32 || b.len() < 4 { return .None }
+            let raw = std.bytes.load_u32_le(b, 0).to_u64()
+            let masked = if ty is .UTinyInt { raw & 0xffu64 }
+                else if ty is .USmallInt { raw & 0xffffu64 }
+                else { raw }
+            .Some(.UInt(masked))
+        },
+        .UBigInt => {
+            if pt != .Int64 || b.len() < 8 { return .None }
+            .Some(.UInt(std.bytes.load_u64_le(b, 0)))
+        },
+        .Float => .None,
+        .Double => {
+            if pt != .Double || b.len() < 8 { return .None }
+            let d = std.f64.from_bits(std.bytes.load_u64_le(b, 0))
+            if std.f64.is_nan(d) { return .None }
+            .Some(.Double(d))
+        },
+        .Varchar | .Json => {
+            if pt != .ByteArray { return .None }
+            .Some(.Text(std.text.from_utf8_lossy(b)))
+        },
+        .TinyInt | .SmallInt | .Integer | .BigInt | .Date | .Time | .TimeNs
+        | .Timestamp | .TimestampS | .TimestampMs | .TimestampNs | .TimestampTz | .TimestampTzNs => {
+            let raw: i64 = if pt == .Int32 {
+                if b.len() < 4 { return .None }
+                std.bytes.load_i32_le(b, 0).to_i64()
+            } else if pt == .Int64 {
+                if b.len() < 8 { return .None }
+                std.bytes.load_i64_le(b, 0)
+            } else {
+                return .None
+            }
+            .Some(.Int(raw))
+        },
+        _ => .None
+    }
+}
+
+/// Flat per-row-group column statistics from an opened ParquetSource. Nested
+/// files return an empty vector (no pruning).
+pub fn ParquetSource.row_group_stats(p: ParquetSource) -> Vec<PqRgStats> {
+    match p.nested {
+        .Some(_) => return Vec.new(),
+        .None => {}
+    }
+    let out: Vec<PqRgStats> = Vec.with_capacity(p.meta.row_groups.len())
+    for rg in 0..p.meta.row_groups.len() {
+        let grp = p.meta.row_groups[rg]
+        let rows: u64 = if grp.num_rows > 0 { grp.num_rows.to_u64() } else { 0 }
+        let cols: Vec<PqRgColStats> = Vec.with_capacity(p.meta.leaves.len())
+        for ci in 0..p.meta.leaves.len() {
+            let leaf = p.meta.leaves[ci]
+            let ty = if ci < p.schema.fields.len() { p.schema.fields[ci].ty.clone() } else { bd.types.LogicalType.Null }
+            let none_cs = PqRgColStats { min: .None, max: .None, null_count: .None }
+            if ci >= grp.columns.len() {
+                cols.push(none_cs)
+                continue
+            }
+            let cm_opt = grp.columns[ci].meta_data
+            let st_opt: Option<parquet.Statistics> = match cm_opt {
+                .Some(cm) => cm.statistics,
+                .None => .None
+            }
+            let st = match st_opt {
+                .Some(x) => x,
+                .None => {
+                    cols.push(none_cs)
+                    continue
+                }
+            }
+            let nc: Option<u64> = match st.null_count {
+                .Some(v) => if v >= 0 { .Some(v.to_u64()) } else { .None },
+                .None => .None
+            }
+            // all-null row groups have no usable bounds.
+            if nc is .Some(c) && c >= rows {
+                cols.push(PqRgColStats { min: .None, max: .None, null_count: nc })
+                continue
+            }
+            let min_b = pq_stat_min(st.clone())
+            let max_b = pq_stat_max(st.clone())
+            let min_v: Option<bd.types.Value> = if min_b.len() > 0 { pq_decode_stat_typed(min_b, leaf, ty.clone()) } else { .None }
+            let max_v: Option<bd.types.Value> = if max_b.len() > 0 { pq_decode_stat_typed(max_b, leaf, ty.clone()) } else { .None }
+            let usable = min_v is .Some(_) && max_v is .Some(_)
+            if !usable {
+                cols.push(PqRgColStats { min: .None, max: .None, null_count: nc })
+                continue
+            }
+            // Millis-stored TIME/TIMESTAMP stats need the same scaling as the
+            // column decoder so they compare against bound constants.
+            let se = if ci + 1 < p.meta.schema.len() { p.meta.schema[ci + 1] } else { p.meta.schema[0] }
+            let ct: i64 = match se.converted_type { .Some(c) => c.to_i64(), .None => -1 }
+            let tu: u16 = if ci + 1 < p.time_units.len() { p.time_units[ci + 1] } else { 0 }
+            let tkind: u16 = tu % 4
+            let tunit: u16 = (tu / 4) % 4
+            let scale_ms = ((ty is .Timestamp || ty is .TimestampTz) && (ct == CT_TS_MILLIS || (tkind == 2 && tunit == 1)))
+                || (ty is .Time && (ct == CT_TIME_MILLIS || (tkind == 1 && tunit == 1)))
+            let mut_ok = true
+            if scale_ms {
+                match min_v {
+                    .Some(mv) => match mv {
+                        .Int(x) => match try std.i64.checked_mul(x, 1000) {
+                            .Ok(y) => min_v = .Some(.Int(y)),
+                            .Err(_) => mut_ok = false
+                        },
+                        _ => mut_ok = false
+                    },
+                    .None => mut_ok = false
+                }
+                match max_v {
+                    .Some(mv) => match mv {
+                        .Int(x) => match try std.i64.checked_mul(x, 1000) {
+                            .Ok(y) => max_v = .Some(.Int(y)),
+                            .Err(_) => mut_ok = false
+                        },
+                        _ => mut_ok = false
+                    },
+                    .None => mut_ok = false
+                }
+            }
+            if !mut_ok {
+                cols.push(PqRgColStats { min: .None, max: .None, null_count: nc })
+                continue
+            }
+            let bad = false
+            match (min_v.clone(), max_v.clone()) {
+                (.Some(mn), .Some(mx)) => {
+                    match mn.compare(mx) {
+                        .Some(o) => if o is .Greater { bad = true },
+                        .None => bad = true
+                    }
+                },
+                _ => bad = true
+            }
+            if bad {
+                cols.push(PqRgColStats { min: .None, max: .None, null_count: nc })
+            } else {
+                cols.push(PqRgColStats { min: min_v, max: max_v, null_count: nc })
+            }
+        }
+        out.push(PqRgStats { rows: rows, cols: cols })
+    }
+    out
+}
+
 /// Read flat-column statistics from a Parquet footer without decoding data pages.
 pub fn read_parquet_stats(path: str) -> PqStats needs { std.sys.Fs } fails { bd.types.DbError } {
     let fd = open_input(path)?

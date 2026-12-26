@@ -1156,16 +1156,17 @@ priv fn plan_stmt_raw(stmt: bd.parser.Stmt, catalog: bd.types.Catalog, settings:
                         }
                     }
                 }
+                let cc: u64 = 0
                 match wq {
-                    .Some(qq) => { let _ = bind_query(qq, tcat, ctx)? }
+                    .Some(qq) => { let wrel = bind_query(qq, tcat, ctx)?; cc = wrel.schema.fields.len() }
                     .None => fail bd.types.DbError.new(.Internal, "recursive view wrapper did not parse as a query")
                 }
-                Statement.CreateView { name: canon.clone(), sql: wrapper, or_replace: or_replace, if_not_exists: if_not_exists, secure: secure, temporary: temp }
+                Statement.CreateView { name: canon.clone(), sql: wrapper, or_replace: or_replace, if_not_exists: if_not_exists, secure: secure, temporary: temp, column_count: cc }
             } else {
                 if columns.len() > 0 { fail bd.types.DbError.new(.NotImplemented, "CREATE VIEW column lists are not implemented yet") }
-                let _ = bind_query(query.clone(), tcat, ctx)?
-                let sql = macro_clean_sql(render_query(query))
-                Statement.CreateView { name: canon.clone(), sql: sql, or_replace: or_replace, if_not_exists: if_not_exists, secure: secure, temporary: temp }
+                let vrel = bind_query(query.clone(), tcat, ctx)?
+                let sql = view_meta_sql(view_strip_db(render_query(query), vloc.0.clone()))
+                Statement.CreateView { name: canon.clone(), sql: sql, or_replace: or_replace, if_not_exists: if_not_exists, secure: secure, temporary: temp, column_count: vrel.schema.fields.len() }
             }
         }
         .CreateType { name, labels, kind, fields, query, if_not_exists, or_replace, alias_type } => {
@@ -8521,8 +8522,12 @@ priv fn w7f_pq_meta_rel(nm: str, args: Vec<bd.parser.Expr>) -> Rel needs { std.s
     let paths = w7f_resolve(patterns, ".parquet".clone())?
     let t = if nm == "parquet_file_metadata" {
         bd.functions.w7_parquet_file_metadata_table(paths)?
-    } else {
+    } else if nm == "parquet_kv_metadata" {
         bd.functions.w7_parquet_kv_metadata_table(paths)?
+    } else if nm == "parquet_schema" {
+        bd.storage.w7_parquet_schema_table(paths)?
+    } else {
+        bd.storage.w7_parquet_metadata_table(paths)?
     }
     w7f_table_rel(t)
 }
@@ -8653,6 +8658,94 @@ priv fn w7f_query_table_rel(args: Vec<bd.parser.Expr>, catalog: bd.types.Catalog
     }
 }
 
+priv fn w7f_const_int(e: bd.parser.Expr) -> Option<i64> {
+    match e {
+        .Literal(.Int(x)) => .Some(x),
+        .Unary { op, arg } => match op {
+            .Neg => match w7f_const_int(arg.view().to_owned()) {
+                .Some(x) => .Some(-x),
+                .None => .None
+            },
+            _ => .None
+        },
+        _ => .None
+    }
+}
+
+priv fn w7f_repeat_val(e: bd.parser.Expr) -> Option<(bd.types.Value, bd.types.LogicalType)> {
+    match e {
+        .Literal(l) => {
+            let ex: Option<bd.plan.Expr> = try { .Some(literal_expr(l)?) } catch { _ => .None }
+            match ex {
+                .Some(e2) => match e2.kind {
+                    .Literal(v) => .Some((v, e2.ty)),
+                    _ => .None
+                },
+                .None => .None
+            }
+        },
+        .Unary { op, arg } => match op {
+            .Neg => {
+                let inner: bd.parser.Expr = arg.view().to_owned()
+                let ex: Option<bd.plan.Expr> = match inner {
+                    .Literal(.Int(x)) => try { .Some(literal_expr(.Int(-x))?) } catch { _ => .None },
+                    .Literal(.Decimal(t)) => try { .Some(literal_expr(.Decimal("-${t}".clone()))?) } catch { _ => .None },
+                    .Literal(.Float(f)) => try { .Some(literal_expr(.Float(-f))?) } catch { _ => .None },
+                    .Literal(.BigInt(t)) => try { .Some(bigint_literal_from_text(t.clone(), true)?) } catch { _ => .None },
+                    _ => .None
+                }
+                match ex {
+                    .Some(e2) => match e2.kind {
+                        .Literal(v) => .Some((v, e2.ty)),
+                        _ => .None
+                    },
+                    .None => .None
+                }
+            },
+            _ => .None
+        },
+        _ => .None
+    }
+}
+
+/// repeat_row(*args ANY, num_rows BIGINT): constant args repeated num_rows times.
+/// shortcut: args must be literal constants (unary minus allowed); column
+/// references in FROM are not supported until lateral repeat_row is needed.
+priv fn w7f_repeat_row_rel(args: Vec<bd.parser.Expr>) -> Rel fails { bd.types.DbError } {
+    let (pos, named) = w7f_split_args(args)
+    w7f_named_only(named.clone(), ["num_rows".clone()], "repeat_row".clone())?
+    let nr_expr = match w7f_named(named, "num_rows".clone()) {
+        .Some(v) => v.clone(),
+        .None => fail bd.types.DbError.new(.Binder, "No function matches the given name and argument types 'repeat_row(...)'. You might need to add explicit type casts.\n\tCandidate functions:\n\trepeat_row(*args ANY, num_rows BIGINT)")
+    }
+    if pos.len() == 0 {
+        fail bd.types.DbError.new(.Binder, "repeat_rows requires at least one column to be specified")
+    }
+    let nr: i64 = match w7f_const_int(nr_expr) {
+        .Some(x) => x,
+        .None => fail bd.types.DbError.new(.Binder, "No function matches the given name and argument types 'repeat_row(...)'. You might need to add explicit type casts.\n\tCandidate functions:\n\trepeat_row(*args ANY, num_rows BIGINT)")
+    }
+    if nr < 0 {
+        fail bd.types.DbError.new(.Binder, "num_rows cannot be less than zero")
+    }
+    let fields: Vec<bd.types.Field> = Vec.with_capacity(pos.len())
+    let row: Vec<bd.types.Value> = Vec.with_capacity(pos.len())
+    for i in 0..pos.len() {
+        match w7f_repeat_val(pos[i].clone()) {
+            .Some(pair) => {
+                fields.push(bd.types.Field.new("column${i}", pair.1.clone()))
+                row.push(pair.0.clone())
+            },
+            .None => fail bd.types.DbError.new(.Binder, "repeat_row argument ${i} must be a constant expression")
+        }
+    }
+    let t = bd.types.Table.new("repeat_row", bd.types.Schema { fields: fields })
+    for _ in 0..nr.to_u64() {
+        t.push_row(row.clone())?
+    }
+    w7f_table_rel(t)
+}
+
 priv fn bind_w7_files_rel(nm: str, disp: str, args: Vec<bd.parser.Expr>, catalog: bd.types.Catalog, ctx: Ctx) -> Rel needs { std.sys.Fs } fails { bd.types.DbError } {
     let _ = disp
     let _ = ctx
@@ -8661,8 +8754,12 @@ priv fn bind_w7_files_rel(nm: str, disp: str, args: Vec<bd.parser.Expr>, catalog
     if nm == "sniff_csv" { return w7f_sniff_rel(args)? }
     if nm == "read_csv_auto" { return w7f_read_csv_auto_rel(args, catalog)? }
     if nm == "read_parquet" || nm == "parquet_scan" { return w7f_read_parquet_rel(nm.clone(), args, catalog)? }
-    if nm == "parquet_file_metadata" || nm == "parquet_kv_metadata" { return w7f_pq_meta_rel(nm.clone(), args)? }
+    if nm == "parquet_file_metadata" || nm == "parquet_kv_metadata"
+        || nm == "parquet_metadata" || nm == "parquet_schema" {
+        return w7f_pq_meta_rel(nm.clone(), args)?
+    }
     if nm == "read_duckdb" { return w7f_read_duckdb_rel(args)? }
+    if nm == "repeat_row" { return w7f_repeat_row_rel(args)? }
     if nm == "query" { return w7f_query_rel(args, catalog)? }
     if nm == "query_table" { return w7f_query_table_rel(args, catalog)? }
     fail bd.types.DbError.new(.NotImplemented, "table function ${nm} is not implemented yet")

@@ -1,0 +1,266 @@
+/// Storage-IO v2: Parquet row-group statistics pruning.
+///
+/// Conservative may-match analysis over footer min/max/null counts. A row
+/// group is kept unless the predicate provably has no TRUE row in it, so
+/// missing/all-null/NaN stats, unsupported casts or expressions always keep
+/// the group.
+///
+/// shortcut: only identity casts around a column are pruned through; an
+/// order-preserving cast whitelist can replace this when cast-heavy queries
+/// need pruning.
+/// shortcut: hive/glob read_parquet materialises through Values in the binder,
+/// so pruning applies to single-file ScanFile Parquet plans only; upgrade with
+/// a multi-file scan node when hive pruning matters.
+namespace bd.exec
+
+/// Numeric/text/boolean ordering with None for incompatible or NaN operands.
+priv fn prune_cmp(a: bd.types.Value, b: bd.types.Value) -> Option<Ordering> {
+    if a is .Null || b is .Null { return .None }
+    if a is .Double(x) && std.f64.is_nan(x) { return .None }
+    if b is .Double(y) && std.f64.is_nan(y) { return .None }
+    let an = match a {
+        .Int(_) | .UInt(_) | .Double(_) | .Decimal(_) => true,
+        _ => false
+    }
+    let bn = match b {
+        .Int(_) | .UInt(_) | .Double(_) | .Decimal(_) => true,
+        _ => false
+    }
+    if an && bn { return compare_values(a, b) }
+    match (a, b) {
+        (.Bool(x), .Bool(y)) => .Some(if x == y { Ordering.Equal } else if x { Ordering.Greater } else { Ordering.Less }),
+        (.Text(x), .Text(y)) => .Some(std.text.cmp(x, y)),
+        _ => .None
+    }
+}
+
+priv fn prune_cmp_bound(cs: bd.storage.PqRgColStats, op: bd.parser.BinaryOp, c: bd.types.Value) -> bool {
+    let mn = match cs.min { .Some(x) => x, .None => return true }
+    let mx = match cs.max { .Some(x) => x, .None => return true }
+    let cmp_mn = prune_cmp(mn.clone(), c.clone())
+    let cmp_mx = prune_cmp(mx.clone(), c.clone())
+    if cmp_mn is .None || cmp_mx is .None { return true }
+    let lo = match cmp_mn { .Some(o) => o, .None => return true }
+    let hi = match cmp_mx { .Some(o) => o, .None => return true }
+    match op {
+        .Eq => !(lo is .Greater) && !(hi is .Less),
+        .NotEq => !((lo is .Equal) && (hi is .Equal)),
+        .Less => lo is .Less,
+        .LessEq => (lo is .Less) || (lo is .Equal),
+        .Greater => hi is .Greater,
+        .GreaterEq => (hi is .Greater) || (hi is .Equal),
+        _ => true
+    }
+}
+
+/// Column index if the expression is a plain column (or identity cast of one).
+priv fn prune_col_index(e: bd.plan.Expr) -> Option<u64> {
+    match e.kind {
+        .Column(i) => .Some(i),
+        .Cast { arg, ty, .. } => {
+            if arg.view().ty == ty { return prune_col_index(arg.view().to_owned()) }
+            .None
+        },
+        _ => .None
+    }
+}
+
+priv fn prune_like_prefix(p: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < p.len() {
+        let c = p.byte(i)
+        if c == '%' || c == '_' { break }
+        if c == '\\' && i + 1 < p.len() {
+            out.push_byte(p.byte(i + 1))
+            i += 2
+            continue
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out
+}
+
+/// True when some row in `rg` could satisfy `pred` (or NOT pred when neg).
+priv fn prune_may_match(pred: bd.plan.Expr, neg: bool, rg: bd.storage.PqRgStats) -> bool {
+    let ncols = rg.cols.len()
+    match pred.kind {
+        .Unary { op, arg } => {
+            if op is .Not { return prune_may_match(arg.view().to_owned(), !neg, rg) }
+            true
+        },
+        .Literal(v) => {
+            let t = match value_truth(v) {
+                .Some(b) => b,
+                .None => return false
+            }
+            if neg { !t } else { t }
+        },
+        .Binary { op, left, right } => {
+            if op is .And {
+                if neg {
+                    // NOT (A AND B) = NOT A OR NOT B
+                    return prune_may_match(left.view().to_owned(), true, rg.clone())
+                        || prune_may_match(right.view().to_owned(), true, rg)
+                }
+                return prune_may_match(left.view().to_owned(), false, rg.clone())
+                    && prune_may_match(right.view().to_owned(), false, rg)
+            }
+            if op is .Or {
+                if neg {
+                    // NOT (A OR B) = NOT A AND NOT B
+                    return prune_may_match(left.view().to_owned(), true, rg.clone())
+                        && prune_may_match(right.view().to_owned(), true, rg)
+                }
+                return prune_may_match(left.view().to_owned(), false, rg.clone())
+                    || prune_may_match(right.view().to_owned(), false, rg)
+            }
+            if !is_cmp_op(op) { return true }
+            let eff = if neg { negate_cmp_op(op) } else { op }
+            let ci: Option<u64> = prune_col_index(left.view().to_owned())
+            let cv: Option<bd.types.Value> = if ci is .Some(_) { try_const(right.view().to_owned()) } else { .None }
+            if ci is .Some(i) && cv is .Some(v) {
+                if i >= ncols { return true }
+                return prune_cmp_bound(rg.cols[i].clone(), eff, v)
+            }
+            let cj: Option<u64> = prune_col_index(right.view().to_owned())
+            let lv: Option<bd.types.Value> = if cj is .Some(_) { try_const(left.view().to_owned()) } else { .None }
+            if cj is .Some(j) && lv is .Some(v) {
+                if j >= ncols { return true }
+                return prune_cmp_bound(rg.cols[j].clone(), flip_cmp_op(eff), v)
+            }
+            true
+        },
+        .IsNull { arg, negated } => {
+            let eff_neg = if neg { !negated } else { negated }
+            let ci: Option<u64> = match arg.view().kind { .Column(i) => .Some(i), _ => .None }
+            match ci {
+                .Some(i) => {
+                    if i >= ncols { return true }
+                    let cs = rg.cols[i].clone()
+                    // skip pruning when bounds are missing (incl. all-null groups)
+                    if cs.min is .None || cs.max is .None { return true }
+                    match cs.null_count {
+                        .Some(nc) => {
+                            if eff_neg { nc < rg.rows } else { nc > 0 }
+                        },
+                        .None => true
+                    }
+                },
+                .None => true
+            }
+        },
+        .InList { arg, list, negated } => {
+            let eff_neg = if neg { !negated } else { negated }
+            let ci: Option<u64> = prune_col_index(arg.view().to_owned())
+            if ci is .None { return true }
+            let i = match ci { .Some(x) => x, .None => return true }
+            if i >= ncols { return true }
+            let cs = rg.cols[i].clone()
+            if list.len() == 0 {
+                if eff_neg { return true }
+                return false
+            }
+            if eff_neg {
+                for k in 0..list.len() {
+                    match try_const(list[k].clone()) {
+                        .Some(v) => if !prune_cmp_bound(cs.clone(), .NotEq, v) { return false },
+                        .None => return true
+                    }
+                }
+                true
+            } else {
+                for k in 0..list.len() {
+                    match try_const(list[k].clone()) {
+                        .Some(v) => if prune_cmp_bound(cs.clone(), .Eq, v) { return true },
+                        .None => return true
+                    }
+                }
+                false
+            }
+        },
+        .Like { arg, pattern, negated, ilike } => {
+            let eff_neg = if neg { !negated } else { negated }
+            if eff_neg || ilike { return true }
+            let ci: Option<u64> = prune_col_index(arg.view().to_owned())
+            if ci is .None { return true }
+            let i = match ci { .Some(x) => x, .None => return true }
+            if i >= ncols { return true }
+            let pv = match try_const(pattern.view().to_owned()) { .Some(v) => v, .None => return true }
+            let pat = match pv { .Text(s) => s, _ => return true }
+            let prefix = prune_like_prefix(pat)
+            if prefix.is_empty() { return true }
+            let cs = rg.cols[i].clone()
+            let mn = match cs.min { .Some(v) => v, .None => return true }
+            let mx = match cs.max { .Some(v) => v, .None => return true }
+            let (mns, mxs) = match (mn, mx) {
+                (.Text(a), .Text(b)) => (a, b),
+                _ => return true
+            }
+            if std.text.cmp(mxs.clone(), prefix.clone()) is .Less { return false }
+            // Any string starting with prefix is < prefix with its last byte +1.
+            let last = prefix.byte(prefix.len() - 1)
+            if last < 255u8 {
+                let ub = ""
+                for k in 0..prefix.len() - 1 { ub.push_byte(prefix.byte(k)) }
+                ub.push_byte(last + 1)
+                if !(std.text.cmp(mns.clone(), ub) is .Less) { return false }
+            }
+            true
+        },
+        _ => true
+    }
+}
+
+priv fn negate_cmp_op(op: bd.parser.BinaryOp) -> bd.parser.BinaryOp {
+    match op {
+        .Less => .GreaterEq,
+        .LessEq => .Greater,
+        .Greater => .LessEq,
+        .GreaterEq => .Less,
+        .Eq => .NotEq,
+        .NotEq => .Eq,
+        _ => op
+    }
+}
+
+/// One keep flag per row group: false only when `pred` is provably unsatisfiable.
+pub fn prune_keep_rg(stats: Vec<bd.storage.PqRgStats>, pred: bd.plan.Expr) -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity(stats.len())
+    for rg in 0..stats.len() {
+        out.push(prune_may_match(pred.clone(), false, stats[rg].clone()))
+    }
+    out
+}
+
+/// Keep flags for a list of conjunct filters (all must have a matching row).
+pub fn prune_keep_rg_preds(stats: Vec<bd.storage.PqRgStats>, preds: Vec<bd.plan.Expr>) -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity(stats.len())
+    for rg in 0..stats.len() {
+        let keep = true
+        for pi in 0..preds.len() {
+            if keep && !prune_may_match(preds[pi].clone(), false, stats[rg].clone()) {
+                keep = false
+            }
+        }
+        out.push(keep)
+    }
+    out
+}
+
+/// Count row groups a filter over `path` would keep (EXPLAIN ANALYZE).
+pub fn prune_count_kept(path: str, pred: bd.plan.Expr) -> u64 needs { std.sys.Fs } {
+    let src = match try bd.storage.ParquetSource.open(path) {
+        .Ok(s) => s,
+        .Err(_) => return 0
+    }
+    let stats = src.row_group_stats()
+    let keep = prune_keep_rg(stats, pred)
+    let n = keep.len()
+    let cnt: u64 = 0
+    for i in 0..n {
+        if keep[i] { cnt += 1 }
+    }
+    cnt
+}

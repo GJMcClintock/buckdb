@@ -3,9 +3,10 @@
 Oracle: DuckDB 2.0.1. The W7 catalog names are table/metadata/pragma-only (no
 scalar names); these cases cover the table-function dispatch hook and the
 oracle-matched in-memory catalog metadata/pragma subset implemented in
-functions/w7_tables.blood. OID columns and system/internal views are excluded or
-filtered because buckdb synthesizes OIDs and does not materialize DuckDB's
-internal catalog views; see docs/w7-scope.md.
+functions/w7_tables.blood. duckdb_functions()/duckdb_types()/duckdb_keywords()
+are the full DuckDB 2.0.1 snapshots (functions/w7_catalog_data.blood); duckdb_views()
+includes the 47 internal system views plus user/attached views. OID columns remain
+excluded or filtered because buckdb synthesizes OIDs (except static system views).
 """
 
 CASES = [
@@ -512,4 +513,174 @@ CASES = [
      "setup": ["CREATE SECRET s (TYPE http, BEARER_TOKEN 'x')"],
      "query": "SELECT name, type, provider, persistent, storage, scope, secret_string LIKE '%bearer_token=redacted%' AS redacted FROM duckdb_secrets() WHERE name='s'",
      "note": "duckdb_secrets metadata and redaction for temporary secret"},
+    # --- full catalog introspection snapshots (DuckDB 2.0.1) ---
+    {"name": "w7_intro_functions_null_param_list",
+     "query": "SELECT count(*) AS n FROM duckdb_functions() WHERE parameter_types = [NULL::VARCHAR]",
+     "note": "singleton [NULL] parameter_types lists decode as one NULL item (67 rows)"},
+    {"name": "w7_intro_functions_catalog_counts",
+     "query": "SELECT count(*) AS rows, count(DISTINCT function_name) AS names FROM duckdb_functions()",
+     "note": "full 3327-row / 1166-name function/macro/pragma catalog snapshot"},
+    {"name": "w7_intro_functions_type_split",
+     "query": "SELECT function_type, count(*) AS n FROM duckdb_functions() GROUP BY function_type ORDER BY function_type",
+     "note": "scalar/aggregate/table/macro/pragma/window/table_macro split"},
+    {"name": "w7_intro_functions_alias_casing",
+     "query": "SELECT function_name, alias_of, function_type, return_type, "
+              "array_to_string(parameters, ',') AS params, extension_name "
+              "FROM duckdb_functions() WHERE function_name IN ('formatReadableSize','format_bytes','repeat_row','parquet_metadata','parquet_schema','pg_get_viewdef') "
+              "ORDER BY function_name, function_type",
+     "note": "camelCase alias names and macro/table entries preserved"},
+    {"name": "w7_intro_types_catalog_counts",
+     "query": "SELECT count(*) AS rows, count(DISTINCT type_name) AS names, "
+              "count(DISTINCT logical_type) AS logicals FROM duckdb_types()",
+     "note": "full 317-row / 85-type-name / 41-logical-type type snapshot"},
+    {"name": "w7_intro_types_sampled_rows",
+     "query": "SELECT database_name, type_name, type_size, logical_type, type_category, "
+              "extension_name, varargs FROM duckdb_types() WHERE type_name IN "
+              "('int','integer','bigint','double','list','map','struct','json','timestamp with time zone') "
+              "ORDER BY database_name, type_name, type_size, logical_type",
+     "note": "sampled builtin type rows across memory/system databases"},
+    {"name": "w7_intro_keywords_catalog_counts",
+     "query": "SELECT count(*) AS rows, count(DISTINCT keyword_name) AS names FROM duckdb_keywords()",
+     "note": "full 508-row / 502-distinct-name keyword table (6 dual-category)"},
+    {"name": "w7_intro_keywords_sampled_rows",
+     "query": "SELECT keyword_name, keyword_category FROM duckdb_keywords() WHERE keyword_name IN "
+              "('select','from','and','int','varchar','by','join','null','struct','columns','try_cast','generated','tuple','map') "
+              "ORDER BY keyword_name, keyword_category",
+     "note": "reserved/column_name/type_function/unreserved and dual-category keywords"},
+    {"name": "w7_intro_system_views_rows",
+     "query": "SELECT database_name, schema_name, view_name, internal, temporary, column_count, is_bound "
+              "FROM duckdb_views() WHERE internal ORDER BY schema_name, view_name",
+     "note": "47 internal information_schema/main/pg_catalog views on a fresh database"},
+    {"name": "w7_intro_user_view_columns",
+     "setup": ["CREATE TABLE t(a INT, b VARCHAR)", "CREATE VIEW v AS SELECT a, b FROM t"],
+     "query": "SELECT database_name, schema_name, view_name, internal, temporary, column_count, is_bound "
+              "FROM duckdb_views() WHERE NOT internal ORDER BY view_name",
+     "note": "user view column_count/is_bound from the bound query"},
+    {"name": "w7_intro_pg_get_viewdef",
+     "setup": ["CREATE TABLE t(a INT, b VARCHAR)", "CREATE VIEW v AS SELECT a, b FROM t"],
+     "query": "SELECT view_name, sql, pg_get_viewdef(view_oid) AS def FROM duckdb_views() "
+              "WHERE NOT internal ORDER BY view_name",
+     "note": "pg_get_viewdef returns the literal oracle CREATE VIEW text"},
+    {"name": "w7_intro_pg_get_viewdef_null",
+     "query": "SELECT pg_get_viewdef(NULL) IS NULL AS n1, pg_get_viewdef(1) IS NULL AS n2",
+     "note": "pg_get_viewdef returns NULL for NULL or unknown oid"},
+    {"name": "w7_intro_pg_get_constraintdef",
+     "setup": ["CREATE TABLE t(a INTEGER PRIMARY KEY, b VARCHAR NOT NULL CHECK (a > 0))"],
+     "query": "SELECT constraint_type, pg_get_constraintdef((table_oid*1000000)+constraint_index) AS def "
+              "FROM duckdb_constraints() ORDER BY constraint_type, def",
+     "note": "pg_get_constraintdef composites (table_oid*1e6)+constraint_index"},
+    {"name": "w7_intro_temporary_files_empty",
+     "query": "SELECT count(*) AS n FROM duckdb_temporary_files()",
+     "note": "fresh session has no spill temp files (oracle 0 rows)"},
+    {"name": "w7_intro_repeat_row_values",
+     "query": "SELECT column0, column1, column2, column3 FROM repeat_row(1, 'x', true, NULL, num_rows := 3)",
+     "note": "repeat_row variadic constants repeated num_rows times"},
+    {"name": "w7_intro_repeat_row_decimal_bigint",
+     "query": "SELECT typeof(column0) AS t0, column0, typeof(column1) AS t1, column1, "
+              "typeof(column2) AS t2, column2, typeof(column3) AS t3, column3 "
+              "FROM repeat_row(1.5, 3000000000, -1.5, 1.50, num_rows := 1)",
+     "note": "repeat_row literal typing mirrors normal literals: DECIMAL and BIGINT"},
+    {"name": "w7_intro_repeat_row_zero",
+     "query": "SELECT count(*) AS n FROM repeat_row('a', num_rows := 0)",
+     "note": "num_rows 0 yields zero rows"},
+    {"name": "w7_intro_repeat_row_missing_named_error",
+     "query": "SELECT * FROM repeat_row('a')",
+     "expect_error": "No function matches",
+     "note": "num_rows named argument is required"},
+    {"name": "w7_intro_repeat_row_no_columns_error",
+     "query": "SELECT * FROM repeat_row(num_rows := 3)",
+     "expect_error": "requires at least one column",
+     "note": "repeat_row requires at least one value column"},
+    {"name": "w7_intro_repeat_row_negative_error",
+     "query": "SELECT * FROM repeat_row('a', num_rows := -1)",
+     "expect_error": "num_rows cannot be less than zero",
+     "note": "negative num_rows is a binder error"},
+    {"name": "w7_intro_parquet_metadata_sampled",
+     "query": "SELECT file_name, row_group_id, row_group_num_rows, row_group_num_columns, "
+              "row_group_bytes, column_id, file_offset, num_values, path_in_schema, type, "
+              "stats_min, stats_max, stats_null_count, stats_distinct_count, stats_min_value, "
+              "stats_max_value, compression, encodings, index_page_offset, dictionary_page_offset, "
+              "data_page_offset, total_compressed_size, total_uncompressed_size, min_is_exact, "
+              "max_is_exact, row_group_compressed_bytes "
+              "FROM parquet_metadata('tests/fixtures/v20/p6_codec_snappy.parquet') "
+              "ORDER BY row_group_id, column_id",
+     "note": "parquet_metadata sampled columns from the flat footer parser"},
+    {"name": "w7_intro_parquet_metadata_encoding_stats",
+     "query": "SELECT row_group_id, column_id, path_in_schema, CAST(encoding_stats AS VARCHAR) AS encoding_stats, stats_nan_count "
+              "FROM parquet_metadata('tests/fixtures/v20/p6_codec_snappy.parquet') "
+              "ORDER BY row_group_id, column_id",
+     "note": "footer encoding_stats and DOUBLE stats_nan_count from Statistics field 9"},
+    {"name": "w7_intro_parquet_metadata_encoding_dict",
+     "query": "SELECT row_group_id, column_id, path_in_schema, CAST(encoding_stats AS VARCHAR) AS encoding_stats, stats_nan_count "
+              "FROM parquet_metadata('tests/fixtures/dict.parquet') "
+              "ORDER BY row_group_id, column_id",
+     "note": "DICTIONARY_PAGE PLAIN + DATA_PAGE RLE_DICTIONARY encoding_stats"},
+    {"name": "w7_intro_attached_view_sql",
+     "setup": ["ATTACH 'tests/fixtures/v20/duckdb2_v2.duckdb' AS fx (READ_ONLY)"],
+     "query": "SELECT schema_name, view_name, sql FROM duckdb_views() WHERE NOT internal "
+              "ORDER BY schema_name, view_name",
+     "note": "attached view SQL unquotes simple identifiers, quotes keywords/parenthesizes"},
+    {"name": "w7_intro_attached_views_sql",
+     "setup": ["ATTACH 'tests/fixtures/v20/w7_attach_views.duckdb' AS av (READ_ONLY)"],
+     "query": "SELECT database_name, schema_name, view_name, sql, pg_get_viewdef(view_oid) AS def "
+              "FROM duckdb_views() WHERE NOT internal ORDER BY schema_name, view_name",
+     "note": "attached views from main and non-main schemas with oracle schema-only prefix"},
+    {"name": "w7_intro_attached_utf8_view_sql",
+     "setup": ["ATTACH 'tests/fixtures/v20/w7_attach_views.duckdb' AS av (READ_ONLY)"],
+     "query": "SELECT database_name, schema_name, view_name, sql, pg_get_viewdef(view_oid) AS def "
+              "FROM duckdb_views() WHERE NOT internal AND view_name = 'vcafe'",
+     "note": "attached oracle view over quoted non-ASCII table/column"},
+    {"name": "w7_intro_view_utf8_quoted_body",
+     "setup": ["CREATE TABLE \"café\"(\"café\" INT)",
+               "CREATE VIEW v AS SELECT \"café\" FROM \"café\"",
+               "CREATE VIEW \"v café\" AS SELECT 1 AS a"],
+     "query": "SELECT view_name, sql FROM duckdb_views() WHERE NOT internal ORDER BY view_name",
+     "note": "runtime CREATE VIEW keeps quoted non-ASCII identifiers and names without trapping"},
+    {"name": "w7_intro_view_name_quoting",
+     "setup": ["CREATE TABLE qt(a INT, b INT)",
+               "CREATE VIEW plainv AS SELECT a, b FROM qt",
+               "CREATE VIEW \"select\" AS SELECT 2 AS b",
+               "CREATE VIEW \"My View\" AS SELECT 3 AS c",
+               "CREATE VIEW \"a\"\"b\" AS SELECT 4 AS d",
+               "CREATE VIEW \"MixedCase\" AS SELECT 5 AS e",
+               "CREATE VIEW \"order\" AS SELECT 6 AS f",
+               "CREATE VIEW \"1v\" AS SELECT 7 AS g",
+               "CREATE SCHEMA \"order\"",
+               "CREATE VIEW \"order\".\"select\" AS SELECT 8 AS h",
+               "CREATE VIEW \"order\".plainw AS SELECT 9 AS i",
+               "CREATE SCHEMA \"My Schema\"",
+               "CREATE VIEW \"My Schema\".\"My View\" AS SELECT 10 AS j",
+               "CREATE VIEW \"My Schema\".simple2 AS SELECT 11 AS k"],
+     "query": "SELECT schema_name, view_name, sql FROM duckdb_views() WHERE NOT internal "
+              "ORDER BY schema_name, view_name",
+     "note": "CREATE VIEW names quote keywords/spaces/quotes/non-plain; schema prefix quoted when needed"},
+    {"name": "w7_intro_attached_runtime_views_sql",
+     "setup": ["ATTACH ':memory:' AS rv",
+               "USE rv",
+               "CREATE TABLE t(a INT)",
+               "CREATE VIEW v AS SELECT a FROM t",
+               "CREATE VIEW v2 AS SELECT a FROM main.t",
+               "CREATE SCHEMA s2",
+               "CREATE TABLE s2.t(a INT)",
+               "CREATE VIEW s2.vs AS SELECT a FROM s2.t",
+               "CREATE VIEW \"select\" AS SELECT 2 AS b",
+               "ATTACH ':memory:' AS rv2",
+               "CREATE TABLE rv2.main.t2 AS SELECT 3 AS a",
+               "CREATE VIEW main.v_from_rv2 AS SELECT a FROM rv2.main.t2",
+               "CREATE VIEW rv2.main.v_in_rv2 AS SELECT a FROM rv2.main.t2"],
+     "query": "SELECT database_name, schema_name, view_name, sql, pg_get_viewdef(view_oid) AS def "
+              "FROM duckdb_views() WHERE NOT internal ORDER BY database_name, schema_name, view_name",
+     "note": "runtime views in attached db: db prefix stripped from name and own-db body refs, other db kept"},
+    {"name": "w7_intro_parquet_metadata_multirg",
+     "query": "SELECT file_name, row_group_id, column_id, stats_min, stats_max, compression, "
+              "encodings, row_group_bytes, row_group_compressed_bytes "
+              "FROM parquet_metadata('tests/fixtures/v20/w7_multirg.parquet') "
+              "ORDER BY row_group_id, column_id",
+     "note": "multi-row-group parquet metadata rows"},
+    {"name": "w7_intro_parquet_schema_sampled",
+     "query": "SELECT file_name, name, type, type_length, repetition_type, num_children, "
+              "converted_type, scale, precision, field_id, logical_type, duckdb_type, column_id "
+              "FROM parquet_schema('tests/fixtures/v20/p6_codec_snappy.parquet') "
+              "ORDER BY column_id",
+     "note": "parquet_schema elements with converted/duckdb type names"},
 ]

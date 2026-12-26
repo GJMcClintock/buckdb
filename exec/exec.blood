@@ -1122,6 +1122,105 @@ priv fn eval_hof(cat: bd.types.Catalog, outer: [bd.types.Value], name: str, args
     hof_cast(mut_acc, if has_init { bty.clone() } else { bty.clone() }, res_ty, cat.timezone.clone())?
 }
 
+/// Extract the query text from a stored `CREATE VIEW ... AS <query>` catalog SQL.
+priv fn attach_view_query(sql: str) -> str {
+    let s = sql.trim().clone()
+    let low = lower_ascii(s.clone())
+    if !low.starts_with("create ") { return sql.clone() }
+    let n = low.len()
+    let i: u64 = 0
+    while i + 4 <= n {
+        let c = low.byte(i)
+        if c == '\'' || c == '"' {
+            i += 1
+            while i < n {
+                if low.byte(i) == c {
+                    if i + 1 < n && low.byte(i + 1) == c { i += 2; continue }
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+            continue
+        }
+        if c == ' ' && low.byte(i + 1) == 'a' && low.byte(i + 2) == 's' && low.byte(i + 3) == ' ' {
+            let q = s[i + 4..s.len()].trim().clone()
+            while q.len() > 0 && q.byte(q.len() - 1) == ';' {
+                q = q[0..q.len() - 1].trim().clone()
+            }
+            return q
+        }
+        i += 1
+    }
+    sql.clone()
+}
+
+priv fn attach_parse_query(q: str) -> bd.parser.Query fails { bd.types.DbError } {
+    let stmts = bd.parser.parse_sql(q)?
+    for i in 0..stmts.len() {
+        match stmts[i].clone() {
+            .Query(qq) => return qq,
+            _ => {}
+        }
+    }
+    fail bd.types.DbError.new(.Parser, "attached view SQL has no query")
+}
+
+/// Rewrite an attached view's stored SQL to oracle duckdb_views().sql form:
+/// parsed/re-rendered (unquoted-when-simple) with the stored database prefix
+/// stripped from three-part identifiers.
+priv fn attach_view_norm_query(raw: str, stored_db: str) -> str {
+    let q = attach_view_query(raw)
+    let pq: Option<bd.parser.Query> = try { .Some(attach_parse_query(q.clone())?) } catch { _ => .None }
+    match pq {
+        .Some(qu) => bd.plan.view_strip_db(bd.plan.view_meta_sql(bd.plan.render_query(qu)), stored_db.clone()),
+        .None => bd.plan.view_strip_db(q, stored_db.clone())
+    }
+}
+
+/// DuckDB 2.0.1's catalog-backed pg_get_viewdef / pg_get_constraintdef macros,
+/// resolved against the same duckdb_views()/duckdb_constraints() rows W7 emits.
+priv fn w7_pg_get_def(cat: bd.types.Catalog, nm: str, vals: Vec<bd.types.Value>) -> bd.types.Value needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let a0 = vals.get_cloned(0) ?? bd.types.Value.Null
+    let oid: i64 = match a0 {
+        .Null => return .Null,
+        .Int(x) => x,
+        .UInt(x) => x.to_i64(),
+        _ => return .Null
+    }
+    if nm == "pg_get_viewdef" {
+        let (cols, n) = bd.functions.w7_table_run(cat.clone(), "duckdb_views".clone(), Vec.new())?
+        for r in 0..n {
+            match cols[5].get(r) {
+                .Int(vo) => {
+                    if vo == oid {
+                        match cols[11].get(r) {
+                            .Text(s) => return .Text(s.clone()),
+                            _ => return .Null
+                        }
+                    }
+                },
+                _ => {}
+            }
+        }
+        return .Null
+    }
+    let (cols, n) = bd.functions.w7_table_run(cat.clone(), "duckdb_constraints".clone(), Vec.new())?
+    let want_t = oid / 1000000
+    let want_c = oid % 1000000
+    for r in 0..n {
+        let to = match cols[5].get(r) { .Int(x) => x, _ => -1 }
+        let ci = match cols[6].get(r) { .Int(x) => x, _ => -1 }
+        if to == want_t && ci == want_c {
+            match cols[8].get(r) {
+                .Text(s) => return .Text(s.clone()),
+                _ => return .Null
+            }
+        }
+    }
+    .Null
+}
+
 priv fn eval(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Expr, cols: [bd.types.Column], row: u64, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> bd.types.Value needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
     let res_ty = e.ty.clone()
     match e.kind {
@@ -1421,6 +1520,9 @@ priv fn eval(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Expr, co
                 }
                 return cat.settings.get_variable(vname)
             }
+            if name == "pg_get_viewdef" || name == "pg_get_constraintdef" {
+                return w7_pg_get_def(cat, name.clone(), vals.clone())?
+            }
             if bd.functions.w9a_should_dispatch(name.clone(), arg_tys.clone()) {
                 return bd.functions.w9a_eval_typed_rt(name, vals, arg_tys, res_ty)?
             }
@@ -1715,6 +1817,24 @@ priv fn flip_cmp_op(op: bd.parser.BinaryOp) -> bd.parser.BinaryOp {
 priv fn try_const(e: bd.plan.Expr) -> Option<bd.types.Value> {
     match e.kind {
         .Literal(v) => .Some(v.clone()),
+        .Unary { op, arg } => {
+            if op is .Neg {
+                match try_const(arg.view()) {
+                    .Some(v) => match v {
+                        .Int(x) => match try std.i64.checked_neg(x) {
+                            .Ok(y) => .Some(.Int(y)),
+                            .Err(_) => .None
+                        },
+                        .Double(x) => .Some(.Double(-x)),
+                        .Decimal(d) => .Some(.Decimal(bd.types.Decimal128.neg(d))),
+                        _ => .None
+                    },
+                    .None => .None
+                }
+            } else {
+                .None
+            }
+        }
         .Cast { arg, ty, try_ } => {
             let from_ty = arg.view().ty
             if bd.types.is_new_temporal(ty.clone()) || bd.types.is_new_temporal(from_ty.clone())
@@ -2220,6 +2340,59 @@ priv fn filter_cols(cat: bd.types.Catalog, outer: [bd.types.Value], predicate: b
 }
 
 priv fn run_filter(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd.plan.Rel>, predicate: bd.plan.Expr, outer: [bd.types.Value], smask: [bool], opts: ParallelOpts, mut prof: Profile, mut spill: SpillSession, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> (Vec<bd.types.Column>, u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    // Direct Filter -> Parquet ScanFile: apply footer row-group pruning and
+    // filter each surviving group without materialising the whole file.
+    let dpath: str = ""
+    let dcols: Option<Vec<u64>> = .None
+    match input.view().node {
+        .ScanFile { path, format, cols, .. } => {
+            if format is .Parquet {
+                dpath = path.clone()
+                dcols = cols.clone()
+            }
+        },
+        _ => {}
+    }
+    if !dpath.is_empty() {
+        let prof_on = prof.is_enabled()
+        let ev = if prof_on { prof.enter("Read Parquet", "PARQUET_SCAN") } else { PROFILE_NO_PARENT }
+        let src = bd.storage.ParquetSource.open(dpath)?
+        let ncols = input.view().schema.len()
+        let want = scan_want(ncols, dcols, smask)
+        let want_ref: [bool] = want.view_of()
+        let nrg = src.num_row_groups()
+        let keep = prune_keep_rg(src.row_group_stats(), predicate.clone())
+        let have_keep = keep.len() == nrg
+        let out = new_cols(schema)
+        let n: u64 = 0
+        let scanned_rgs: u64 = 0
+        let scanned_rows: u64 = 0
+        for rg in 0..nrg {
+            if have_keep && !keep[rg] { continue }
+            let (pcols, pn) = src.read_group(rg, want_ref)?
+            let pcols_ref: [bd.types.Column] = pcols.view_of()
+            validate_scan_cols(pcols_ref)?
+            let mask = pred_mask(cat, outer, predicate.clone(), pcols_ref, pn)?
+            let selvec = mask_to_sel(mask.view_of(), [])
+            let sel_ref: [u32] = selvec.view_of()
+            for k in 0..out.len() {
+                if k < pcols.len() && pcols[k].len() > 0 {
+                    for si in 0..selvec.len() {
+                        let r = selvec[si].to_u64()
+                        push_typed(mut out[k], pcols[k].get(r))?
+                    }
+                }
+            }
+            n += selvec.len()
+            scanned_rgs += 1u64
+            scanned_rows += pn
+        }
+        if prof_on {
+            prof.note_scan_rgs(ev, scanned_rgs)
+            prof.leave(ev, scanned_rows, 0)
+        }
+        return (out, n)
+    }
     let (icols, inrows) = run_rel_m(cat, input.view(), outer, smask, opts, mut prof, mut spill, seqs)?
     let icols_ref: [bd.types.Column] = icols.view_of()
     filter_cols(cat, outer, predicate, icols_ref, inrows, schema, seqs)?
@@ -2428,13 +2601,14 @@ priv fn chain_prof_enter(rel: bd.plan.Rel, mut prof: Profile, mut ids: Vec<u64>)
     }
 }
 
-priv fn chain_prof_leave(mut prof: Profile, ids: Vec<u64>, rows: Vec<u64>) needs { std.sys.Clock } {
+priv fn chain_prof_leave(mut prof: Profile, ids: Vec<u64>, rows: Vec<u64>, rgs: u64) needs { std.sys.Clock } {
     let i = ids.len()
     while i > 0 {
         i -= 1
         let r = if i < rows.len() { rows[i] } else { 0 }
         prof.leave(ids[i], r, 0)
     }
+    if ids.len() > 0 { prof.note_scan_rgs(ids[ids.len() - 1], rgs) }
 }
 
 priv fn run_chain_rg(cat: bd.types.Catalog, outer: [bd.types.Value], rel: bd.plan.Rel, src: bd.storage.ParquetSource, rg: u64, want: [bool], depth: u64, mut chain_rows: Vec<u64>, mut prof: Profile, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> (Vec<bd.types.Column>, u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
@@ -2578,7 +2752,10 @@ priv fn run_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box
                     let pred_want_ref: [bool] = pred_want.view_of()
                     let ev_filter = if prof_on { prof.enter("Filter", "FILTER") } else { PROFILE_NO_PARENT }
                     let ev_scan = if prof_on { prof.enter("Read Parquet", "PARQUET_SCAN") } else { PROFILE_NO_PARENT }
+                    let rg_keep = prune_keep_rg(src.row_group_stats(), pe.clone())
+                    let have_keep = rg_keep.len() == nrg
                     for rg in 0..nrg {
+                        if have_keep && !rg_keep[rg] { continue }
                         let t0 = if prof_on { std.sys.Clock.now() } else { 0u64 }
                         let (pcols, pn) = src.read_group(rg, pred_want_ref)?
                         let t1 = if prof_on { std.sys.Clock.now() } else { 0u64 }
@@ -2627,6 +2804,7 @@ priv fn run_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box
                         p_sel += sel
                     }
                     if prof_on {
+                        prof.note_scan_rgs(ev_scan, p_rgs)
                         prof.leave(ev_scan, p_rows, 0)
                         prof.leave(ev_filter, p_sel, 0)
                         prof.record_fast_phases(p_pred, p_filt, p_dec, p_copy, p_agg, p_rgs, p_rows, p_sel)
@@ -2644,7 +2822,13 @@ priv fn run_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box
                 let chain_ids: Vec<u64> = Vec.new()
                 if prof_on { chain_prof_enter(input.view().to_owned(), mut prof, mut chain_ids) }
                 let chain_rows: Vec<u64> = Vec.new()
+                let fb_keep: Vec<bool> = match fpred {
+                    .Some(fp) => prune_keep_rg(src.row_group_stats(), fp.clone()),
+                    .None => Vec.new()
+                }
+                let have_fb = fb_keep.len() == nrg
                 for rg in 0..nrg {
+                    if have_fb && !fb_keep[rg] { continue }
                     let t0 = if prof_on { std.sys.Clock.now() } else { 0u64 }
                     let (icols, inrows) = run_chain_rg(cat, outer, input.view(), src, rg, want_ref, 0, mut chain_rows, mut prof, seqs)?
                     let t1 = if prof_on { std.sys.Clock.now() } else { 0u64 }
@@ -2688,7 +2872,7 @@ priv fn run_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box
                     }
                 }
                 if prof_on {
-                    chain_prof_leave(mut prof, chain_ids, chain_rows)
+                    chain_prof_leave(mut prof, chain_ids, chain_rows, p_rgs)
                     prof.record_serial_phases(p_pred, p_agg, p_rgs, p_rows, p_sel)
                     prof.emit_serial_phase()
                 }
@@ -4389,17 +4573,68 @@ priv fn run_order(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd.
         }
         kv.push(move col)
     }
+    let kv_ref: [Vec<bd.types.Value>] = kv.view_of()
+    let kref: [bd.plan.OrderKey] = keys.view_of()
+    // Sorted-run chunk budget: larger than the merge budget so tight limits do
+    // not create hundreds of tiny run files; merge state stays one row per run.
+    let budget: u64 = if std.u64.saturating_mul(prof.memory.limit(), 8u64) > 262_144u64 { std.u64.saturating_mul(prof.memory.limit(), 8u64) } else { 262_144u64 }
+    let must_spill = prof.memory.is_limited() && inrows > 0u64 && {
+        let est: u64 = 0
+        for r in 0..inrows {
+            est = std.u64.saturating_add(est, sort_spill_row_bytes(icols_ref, kv_ref, r) + 32u64)
+        }
+        !prof.memory.try_reserve("order_by", est)
+    }
+    if must_spill {
+        let paths: Vec<str> = Vec.new()
+        let start: u64 = 0
+        while start < inrows {
+            let end = start + 1u64
+            let bytes = sort_spill_row_bytes(icols_ref, kv_ref, start) + 32u64
+            while end < inrows {
+                let rb = sort_spill_row_bytes(icols_ref, kv_ref, end) + 32u64
+                if std.u64.saturating_add(bytes, rb) > budget { break }
+                bytes = std.u64.saturating_add(bytes, rb)
+                end += 1u64
+            }
+            let idx: Vec<u64> = Vec.with_capacity(end - start)
+            for r in start..end { idx.push(r) }
+            idx.sort_by { a, b =>
+                let o = cmp_order_row(kv_ref, kref, a, b)
+                if o is .Equal {
+                    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+                } else { o }
+            }
+            let rows: Vec<SortSpillRow> = Vec.with_capacity(idx.len())
+            for i in 0..idx.len() {
+                let r = idx[i]
+                let rvals: Vec<bd.types.Value> = Vec.with_capacity(icols_ref.len())
+                for c in 0..icols_ref.len() { rvals.push(icols_ref[c].get(r)) }
+                let rkeys: Vec<bd.types.Value> = Vec.with_capacity(kcount)
+                for k in 0..kcount { rkeys.push(kv_ref[k][r].clone()) }
+                rows.push(SortSpillRow { keys: rkeys, vals: rvals, seq: r })
+            }
+            sort_spill_write_run(mut spill, rows)?
+            paths.push(spill.ctx.files[spill.ctx.files.len() - 1].path.clone())
+            start = end
+        }
+        return sort_spill_merge(mut spill, paths, keys.clone(), schema.clone())?
+    }
     let idx: Vec<u64> = Vec.with_capacity(inrows)
     for r in 0..inrows {
         idx.push(r)
     }
-    let kv_ref: [Vec<bd.types.Value>] = kv.view_of()
-    let kref: [bd.plan.OrderKey] = keys.view_of()
-    idx.sort_by { a, b => cmp_order_row(kv_ref, kref, a, b) }
+    idx.sort_by { a, b =>
+        let o = cmp_order_row(kv_ref, kref, a, b)
+        if o is .Equal {
+            if a < b { .Less } else if a > b { .Greater } else { .Equal }
+        } else { o }
+    }
     let out = new_cols(schema)
     for i in 0..idx.len() {
         copy_cols_to(mut out, 0, icols_ref, idx[i])?
     }
+    let _ = prof.memory.free("order_by")
     (out, idx.len())
 }
 
@@ -5182,6 +5417,19 @@ priv fn run_rel_m(cat: bd.types.Catalog, rel: bd.plan.Rel, outer: [bd.types.Valu
             }
         }
         .TableFunction { name, args, inclusive } => {
+            if name == "duckdb_temporary_files" && args.len() == 0 {
+                let sch = bd.types.Schema { fields: [
+                    bd.types.Field.new("path", .Varchar),
+                    bd.types.Field.new("size", .BigInt)
+                ] }
+                let cols = new_cols(sch)
+                let rows = spill_tables(spill.ctx)
+                for i in 0..rows.len() {
+                    push_typed(mut cols[0], .Text(rows[i].path.clone()))?
+                    push_typed(mut cols[1], .Int(rows[i].size.to_i64()))?
+                }
+                return (cols, rows.len())
+            }
             if name == "duckdb_variables" && args.len() == 0 {
                 let sch = bd.types.Schema { fields: [
                     bd.types.Field.new("name", .Varchar),
@@ -7915,10 +8163,14 @@ priv fn execute_stmt_inner(mut catalog: bd.types.Catalog, mut settings: bd.types
                 .DropConstraint { .. } => fail bd.types.DbError.new(.NotImplemented, "No support for that ALTER TABLE option yet!")
             }
         }
-        .CreateView { name, sql, or_replace, if_not_exists, secure, temporary } => {
+        .CreateView { name, sql, or_replace, if_not_exists, secure, temporary, column_count } => {
             let nm = name.clone()
             let has_table = catalog.find(nm) is .Some(_)
             let has_view = catalog.contains_view(nm)
+            let vnew = bd.types.View.new(nm.clone(), sql.clone())
+            vnew.column_count = column_count
+            vnew.secure = secure
+            vnew.temporary = temporary
             if has_table {
                 if or_replace {
                     fail bd.types.DbError.new(.Catalog, "Existing object \"${nm}\" is of type Table, trying to replace with type View")
@@ -7928,19 +8180,13 @@ priv fn execute_stmt_inner(mut catalog: bd.types.Catalog, mut settings: bd.types
             }
             if has_view {
                 if or_replace {
-                    let vnew = bd.types.View.new(nm.clone(), sql.clone())
-                    vnew.secure = secure
-                    vnew.temporary = temporary
-                    catalog.replace_view(vnew)
+                    catalog.replace_view(vnew.clone())
                     return .Done
                 }
                 if if_not_exists { return .Done }
                 fail bd.types.DbError.new(.Catalog, "View with name \"${nm}\" already exists!")
             }
-            let v0 = bd.types.View.new(nm.clone(), sql.clone())
-            v0.secure = secure
-            v0.temporary = temporary
-            catalog.add_view(v0)
+            catalog.add_view(vnew)
             .Done
         }
         .DropView { name, if_exists } => {
@@ -8510,6 +8756,18 @@ priv fn execute_stmt_inner(mut catalog: bd.types.Catalog, mut settings: bd.types
                     let tb = tb0
                     tb.name = canon.clone()
                     catalog.add_table(tb)
+                }
+                // Views stored in the attached file (all schemas) join the catalog
+                // under the attached alias so duckdb_views()/SELECT see them.
+                for vdef in bd.storage.duckdb_list_views(abs.clone())? {
+                    let vdb = vdef.0.clone()
+                    let vschema = vdef.1.clone()
+                    let vname = vdef.2.clone()
+                    let canon = bd.types.catalog_canonical(al.clone(), vschema, vname)
+                    let vsql = attach_view_norm_query(vdef.3.clone(), vdb)
+                    let vw = bd.types.View.new(canon, vsql)
+                    vw.column_count = vdef.4
+                    catalog.add_view(vw)
                 }
             } else if !readonly {
                 bd.storage.duckdb_v2_ensure_file(abs.clone())?
