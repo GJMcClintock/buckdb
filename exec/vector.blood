@@ -1,0 +1,889 @@
+/// P3-B vector/morsel core: 2048-row chunks, selection vectors and typed kernels.
+///
+/// Mask convention (identical to exec's pred_mask): 0 = NULL, 1 = false,
+/// 2 = true. Selection vectors hold row indices and never contain NULL rows.
+/// Every fast path here is provably equivalent to the per-row `eval` path;
+/// decimal / int128 / text comparisons and unsupported arithmetic shapes fall
+/// back to `eval`/`eval_arith` so their errors and NULL rules are unchanged.
+/// Dict producers belong to P3-E; this file only exposes accessors.
+namespace bd.exec
+
+pub const VECTOR_SIZE: u64 = 2048
+
+pub struct DictText {
+    pub dict: Vec<str>
+    pub codes: Vec<u32>
+    pub validity: Vec<u64>
+    pub n: u64
+}
+
+pub fn DictText.new(move dict: Vec<str>, move codes: Vec<u32>, move validity: Vec<u64>, n: u64) -> DictText {
+    DictText { dict: dict, codes: codes, validity: validity, n: n }
+}
+
+pub fn DictText.len(d: DictText) -> u64 {
+    d.n
+}
+
+pub fn DictText.is_valid(d: DictText, i: u64) -> bool {
+    if i >= d.n { return false }
+    let w = i / 64
+    if w >= d.validity.len() { return false }
+    ((d.validity[w] >> (i % 64)) & 1) == 1
+}
+
+/// Raw code for row `i`; 0 when out of range (check `is_valid` first for NULL).
+pub fn DictText.code(d: DictText, i: u64) -> u32 {
+    if i >= d.codes.len() { return 0 }
+    d.codes[i]
+}
+
+/// Decoded text for row `i`, or None when NULL / out of range.
+pub fn DictText.text_at(d: DictText, i: u64) -> Option<str> {
+    if !d.is_valid(i) { return .None }
+    let c = d.code(i).to_u64()
+    if c >= d.dict.len() { return .None }
+    .Some(d.dict[c].clone())
+}
+
+pub fn DictText.value(d: DictText, i: u64) -> bd.types.Value {
+    match d.text_at(i) {
+        .Some(s) => .Text(s),
+        .None => .Null
+    }
+}
+
+pub fn DictText.to_column(d: DictText) -> bd.types.Column {
+    let out = bd.types.Column.with_capacity(.Varchar, d.n)
+    for i in 0..d.n {
+        match d.text_at(i) {
+            .Some(s) => out.push_text(s),
+            .None => out.push_null()
+        }
+    }
+    out
+}
+
+pub enum ChunkCol {
+    Plain(bd.types.Column)
+    Dict(DictText)
+}
+
+pub fn ChunkCol.ty(c: ChunkCol) -> bd.types.LogicalType {
+    match c {
+        .Plain(col) => col.ty(),
+        .Dict(_) => .Varchar
+    }
+}
+
+pub fn ChunkCol.len(c: ChunkCol) -> u64 {
+    match c {
+        .Plain(col) => col.len(),
+        .Dict(d) => d.len()
+    }
+}
+
+pub fn ChunkCol.is_valid(c: ChunkCol, i: u64) -> bool {
+    match c {
+        .Plain(col) => col.is_valid(i),
+        .Dict(d) => d.is_valid(i)
+    }
+}
+
+pub fn ChunkCol.get(c: ChunkCol, i: u64) -> bd.types.Value {
+    match c {
+        .Plain(col) => col.get(i),
+        .Dict(d) => d.value(i)
+    }
+}
+
+pub fn ChunkCol.to_column(c: ChunkCol) -> bd.types.Column {
+    match c {
+        .Plain(col) => gather(col, [], col.len()),
+        .Dict(d) => d.to_column()
+    }
+}
+
+pub struct Chunk {
+    pub cols: Vec<ChunkCol>
+    pub n: u64
+    pub sel: Vec<u32>
+}
+
+pub fn Chunk.new(move cols: Vec<ChunkCol>, n: u64) -> Chunk {
+    Chunk { cols: cols, n: n, sel: Vec.new() }
+}
+
+pub fn Chunk.from_columns(move cols: Vec<bd.types.Column>, n: u64) -> Chunk {
+    let out: Vec<ChunkCol> = Vec.with_capacity(cols.len())
+    for c in move cols { out.push(.Plain(move c)) }
+    Chunk { cols: out, n: n, sel: Vec.new() }
+}
+
+pub fn Chunk.with_sel(move cols: Vec<ChunkCol>, n: u64, move sel: Vec<u32>) -> Chunk {
+    Chunk { cols: cols, n: n, sel: sel }
+}
+
+pub fn Chunk.effective_len(c: Chunk) -> u64 {
+    sel_len(c.n, c.sel.view_of())
+}
+
+pub fn Chunk.is_identity(c: Chunk) -> bool {
+    c.sel.len() == 0
+}
+
+/// Physical row for output slot `slot` (identity selection when `sel` is empty).
+pub fn Chunk.row_at(c: Chunk, slot: u64) -> u64 {
+    if c.sel.len() == 0 { slot } else { c.sel[slot].to_u64() }
+}
+
+/// Raw (unselected) Plain columns; Dict columns are materialised to text.
+pub fn Chunk.plain_columns(c: Chunk) -> Vec<bd.types.Column> {
+    let out: Vec<bd.types.Column> = Vec.with_capacity(c.cols.len())
+    for k in 0..c.cols.len() {
+        out.push(c.cols[k].to_column())
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Selection helpers
+
+pub fn sel_len(n: u64, sel: [u32]) -> u64 {
+    if sel.len() == 0 { n } else { sel.len() }
+}
+
+pub fn sel_row(sel: [u32], slot: u64) -> u64 {
+    if sel.len() == 0 { slot } else { sel[slot].to_u64() }
+}
+
+/// Row indices where the predicate mask is true (2); NULL (0) is dropped.
+pub fn mask_to_sel(mask: [u8], sel: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    for slot in 0..mask.len() {
+        if mask[slot] == 2 {
+            if sel.len() == 0 { out.push(slot.to_u32()) } else { out.push(sel[slot]) }
+        }
+    }
+    out
+}
+
+pub fn sel_count(mask: [u8]) -> u64 {
+    let n: u64 = 0
+    for i in 0..mask.len() {
+        if mask[i] == 2 { n += 1 }
+    }
+    n
+}
+
+pub fn sel_and(a: [u8], b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(a.len())
+    for i in 0..a.len() {
+        let x = a[i]
+        let y = b[i]
+        out.push(if x == 2 && y == 2 { 2 } else if x == 1 || y == 1 { 1 } else { 0 })
+    }
+    out
+}
+
+pub fn sel_or(a: [u8], b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(a.len())
+    for i in 0..a.len() {
+        let x = a[i]
+        let y = b[i]
+        out.push(if x == 2 || y == 2 { 2 } else if x == 1 && y == 1 { 1 } else { 0 })
+    }
+    out
+}
+
+pub fn sel_not(a: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(a.len())
+    for i in 0..a.len() {
+        let x = a[i]
+        out.push(if x == 2 { 1 } else if x == 1 { 2 } else { 0 })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Comparison kernels
+
+priv fn cmp_code_i64(x: i64, y: i64, op: bd.parser.BinaryOp) -> u8 {
+    let t = match op {
+        .Eq => x == y,
+        .NotEq => x != y,
+        .Less => x < y,
+        .LessEq => x <= y,
+        .Greater => x > y,
+        .GreaterEq => x >= y,
+        _ => false
+    }
+    if t { 2 } else { 1 }
+}
+
+priv fn cmp_code_u64(x: u64, y: u64, op: bd.parser.BinaryOp) -> u8 {
+    let t = match op {
+        .Eq => x == y,
+        .NotEq => x != y,
+        .Less => x < y,
+        .LessEq => x <= y,
+        .Greater => x > y,
+        .GreaterEq => x >= y,
+        _ => false
+    }
+    if t { 2 } else { 1 }
+}
+
+/// DuckDB float order: NaN equals NaN and sorts after +inf.
+priv fn cmp_code_f64(x: f64, y: f64, op: bd.parser.BinaryOp) -> u8 {
+    let xn = std.f64.is_nan(x)
+    let yn = std.f64.is_nan(y)
+    let t = if xn && yn {
+        op is .Eq || op is .LessEq || op is .GreaterEq
+    } else if xn {
+        op is .Greater || op is .GreaterEq || op is .NotEq
+    } else if yn {
+        op is .Less || op is .LessEq || op is .NotEq
+    } else {
+        match op {
+            .Eq => x == y,
+            .NotEq => x != y,
+            .Less => x < y,
+            .LessEq => x <= y,
+            .Greater => x > y,
+            .GreaterEq => x >= y,
+            _ => false
+        }
+    }
+    if t { 2 } else { 1 }
+}
+
+priv fn cmp_code_bool(x: bool, y: bool, op: bd.parser.BinaryOp) -> u8 {
+    let t = match op {
+        .Eq => x == y,
+        .NotEq => x != y,
+        .Less => !x && y,
+        .LessEq => !x || y,
+        .Greater => x && !y,
+        .GreaterEq => x || !y,
+        _ => false
+    }
+    if t { 2 } else { 1 }
+}
+
+priv fn all_valid(c: bd.types.Column, n: u64) -> bool {
+    if n == 0 { return true }
+    let full = n / 64
+    let rem = n % 64
+    let need = full + (if rem > 0 { 1u64 } else { 0u64 })
+    if c.validity.len() < need { return false }
+    for w in 0..full {
+        if c.validity[w] != std.u64.MAX { return false }
+    }
+    if rem > 0 {
+        let mask: u64 = (1u64 << rem) - 1u64
+        if (c.validity[full] & mask) != mask { return false }
+    }
+    true
+}
+
+/// Typed `column op constant`. Some(mask) only for shapes provably equal to
+/// eval; decimal/int128/text return None so callers use the eval fallback.
+pub fn sel_cmp_const(col: bd.types.Column, sel: [u32], n: u64, op: bd.parser.BinaryOp, cv: bd.types.Value) -> Option<Vec<u8>> {
+    let m = sel_len(n, sel)
+    if cv is .Null {
+        let out: Vec<u8> = Vec.new()
+        let _ = out.write_zeroed_u8(m) { mut _dst => m }
+        return .Some(out)
+    }
+    let ty = col.ty()
+    let identity = sel.len() == 0
+    let bulk = identity && all_valid(col, n)
+    if ty is .Boolean {
+        if cv is .Bool(k) {
+            if bulk {
+                let out: Vec<u8> = Vec.new()
+                let _ = out.write_zeroed_u8(n) { mut dst =>
+                    for r in 0..n {
+                        let t = match op {
+                            .Eq => col.bools[r] == k,
+                            .NotEq => col.bools[r] != k,
+                            .Less => !col.bools[r] && k,
+                            .LessEq => !col.bools[r] || k,
+                            .Greater => col.bools[r] && !k,
+                            _ => col.bools[r] || !k
+                        }
+                        dst[r] = if t { 2 } else { 1 }
+                    }
+                    n
+                }
+                return .Some(out)
+            }
+            let out: Vec<u8> = Vec.with_capacity(m)
+            for slot in 0..m {
+                let row = sel_row(sel, slot)
+                if !col.is_valid(row) { out.push(0) } else { out.push(cmp_code_bool(col.bools[row], k, op)) }
+            }
+            return .Some(out)
+        }
+        return .None
+    }
+    if ty.is_float() {
+        if cv is .Double(k) {
+            if bulk {
+                let kn = std.f64.is_nan(k)
+                let out: Vec<u8> = Vec.new()
+                let _ = out.write_zeroed_u8(n) { mut dst =>
+                    for r in 0..n {
+                        let x = col.doubles[r]
+                        let xn = std.f64.is_nan(x)
+                        let t = if kn {
+                            if xn { op is .Eq || op is .LessEq || op is .GreaterEq } else { op is .Less || op is .LessEq || op is .NotEq }
+                        } else if xn {
+                            op is .Greater || op is .GreaterEq || op is .NotEq
+                        } else {
+                            match op {
+                                .Eq => x == k,
+                                .NotEq => x != k,
+                                .Less => x < k,
+                                .LessEq => x <= k,
+                                .Greater => x > k,
+                                _ => x >= k
+                            }
+                        }
+                        dst[r] = if t { 2 } else { 1 }
+                    }
+                    n
+                }
+                return .Some(out)
+            }
+            let out: Vec<u8> = Vec.with_capacity(m)
+            if identity {
+                let kn = std.f64.is_nan(k)
+                for r in 0..n {
+                    if !col.is_valid(r) {
+                        out.push(0)
+                    } else {
+                        let x = col.doubles[r]
+                        let xn = std.f64.is_nan(x)
+                        let t = if kn {
+                            if xn { op is .Eq || op is .LessEq || op is .GreaterEq } else { op is .Less || op is .LessEq || op is .NotEq }
+                        } else if xn {
+                            op is .Greater || op is .GreaterEq || op is .NotEq
+                        } else {
+                            match op {
+                                .Eq => x == k,
+                                .NotEq => x != k,
+                                .Less => x < k,
+                                .LessEq => x <= k,
+                                .Greater => x > k,
+                                _ => x >= k
+                            }
+                        }
+                        out.push(if t { 2 } else { 1 })
+                    }
+                }
+                return .Some(out)
+            }
+            for slot in 0..m {
+                let row = sel_row(sel, slot)
+                if !col.is_valid(row) { out.push(0) } else { out.push(cmp_code_f64(col.doubles[row], k, op)) }
+            }
+            return .Some(out)
+        }
+        return .None
+    }
+    if ty.is_unsigned() && !(ty is .UHugeInt) {
+        if cv is .UInt(k) {
+            if bulk {
+                let out: Vec<u8> = Vec.new()
+                let _ = out.write_zeroed_u8(n) { mut dst =>
+                    for r in 0..n {
+                        let x = col.uints[r]
+                        let t = match op {
+                            .Eq => x == k,
+                            .NotEq => x != k,
+                            .Less => x < k,
+                            .LessEq => x <= k,
+                            .Greater => x > k,
+                            _ => x >= k
+                        }
+                        dst[r] = if t { 2 } else { 1 }
+                    }
+                    n
+                }
+                return .Some(out)
+            }
+            let out: Vec<u8> = Vec.with_capacity(m)
+            for slot in 0..m {
+                let row = sel_row(sel, slot)
+                if !col.is_valid(row) { out.push(0) } else { out.push(cmp_code_u64(col.uints[row], k, op)) }
+            }
+            return .Some(out)
+        }
+        return .None
+    }
+    if ty.uses_int_storage() && !ty.is_decimal() {
+        if cv is .Int(k) {
+            if bulk {
+                let out: Vec<u8> = Vec.new()
+                let _ = out.write_zeroed_u8(n) { mut dst =>
+                    for r in 0..n {
+                        let x = col.ints[r]
+                        let t = match op {
+                            .Eq => x == k,
+                            .NotEq => x != k,
+                            .Less => x < k,
+                            .LessEq => x <= k,
+                            .Greater => x > k,
+                            _ => x >= k
+                        }
+                        dst[r] = if t { 2 } else { 1 }
+                    }
+                    n
+                }
+                return .Some(out)
+            }
+            let out: Vec<u8> = Vec.with_capacity(m)
+            if identity {
+                for r in 0..n {
+                    if !col.is_valid(r) {
+                        out.push(0)
+                    } else {
+                        let x = col.ints[r]
+                        let t = match op {
+                            .Eq => x == k,
+                            .NotEq => x != k,
+                            .Less => x < k,
+                            .LessEq => x <= k,
+                            .Greater => x > k,
+                            _ => x >= k
+                        }
+                        out.push(if t { 2 } else { 1 })
+                    }
+                }
+                return .Some(out)
+            }
+            for slot in 0..m {
+                let row = sel_row(sel, slot)
+                if !col.is_valid(row) { out.push(0) } else { out.push(cmp_code_i64(col.ints[row], k, op)) }
+            }
+            return .Some(out)
+        }
+        return .None
+    }
+    .None
+}
+
+/// Typed `left_col op right_col`, same logical type only.
+pub fn sel_cmp_col(left: bd.types.Column, right: bd.types.Column, sel: [u32], n: u64, op: bd.parser.BinaryOp) -> Option<Vec<u8>> {
+    let ty = left.ty()
+    if ty != right.ty() { return .None }
+    let m = sel_len(n, sel)
+    if ty is .Boolean {
+        let out: Vec<u8> = Vec.with_capacity(m)
+        for slot in 0..m {
+            let row = sel_row(sel, slot)
+            if !left.is_valid(row) || !right.is_valid(row) {
+                out.push(0)
+            } else {
+                out.push(cmp_code_bool(left.bools[row], right.bools[row], op))
+            }
+        }
+        return .Some(out)
+    }
+    if ty.is_float() {
+        let out: Vec<u8> = Vec.with_capacity(m)
+        for slot in 0..m {
+            let row = sel_row(sel, slot)
+            if !left.is_valid(row) || !right.is_valid(row) {
+                out.push(0)
+            } else {
+                out.push(cmp_code_f64(left.doubles[row], right.doubles[row], op))
+            }
+        }
+        return .Some(out)
+    }
+    if ty.is_unsigned() && !(ty is .UHugeInt) {
+        let out: Vec<u8> = Vec.with_capacity(m)
+        for slot in 0..m {
+            let row = sel_row(sel, slot)
+            if !left.is_valid(row) || !right.is_valid(row) {
+                out.push(0)
+            } else {
+                out.push(cmp_code_u64(left.uints[row], right.uints[row], op))
+            }
+        }
+        return .Some(out)
+    }
+    if ty.uses_int_storage() && !ty.is_decimal() {
+        let out: Vec<u8> = Vec.with_capacity(m)
+        for slot in 0..m {
+            let row = sel_row(sel, slot)
+            if !left.is_valid(row) || !right.is_valid(row) {
+                out.push(0)
+            } else {
+                out.push(cmp_code_i64(left.ints[row], right.ints[row], op))
+            }
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+/// Comparison mask for a predicate leaf, using the kernels when types match
+/// and falling back to `eval` (exact same semantics/errors) otherwise.
+pub fn pred_leaf_mask(cat: bd.types.Catalog, outer: [bd.types.Value], left: bd.plan.Expr, right: bd.plan.Expr, op: bd.parser.BinaryOp, cols: [bd.types.Column], n: u64) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let no_sel: Vec<u32> = Vec.new()
+    let sel_ref: [u32] = no_sel.view_of()
+    let lc: Option<u64> = match left.kind { .Column(i) => .Some(i), _ => .None }
+    let rc: Option<u64> = match right.kind { .Column(i) => .Some(i), _ => .None }
+    if lc is .Some(li) && rc is .Some(ri) {
+        match sel_cmp_col(cols[li], cols[ri], sel_ref, n, op) {
+            .Some(m) => return m,
+            .None => {}
+        }
+    }
+    if lc is .Some(li) {
+        match try_const(right) {
+            .Some(cv) => {
+                match sel_cmp_const(cols[li], sel_ref, n, op, cv) {
+                    .Some(m) => return m,
+                    .None => {}
+                }
+                let out: Vec<u8> = Vec.with_capacity(n)
+                for r in 0..n { out.push(cmp_tri(cols[li].get(r), cv.clone(), op)) }
+                return out
+            },
+            .None => {}
+        }
+    }
+    if rc is .Some(ri) {
+        match try_const(left) {
+            .Some(cv) => {
+                match sel_cmp_const(cols[ri], sel_ref, n, flip_cmp_op(op), cv) {
+                    .Some(m) => return m,
+                    .None => {}
+                }
+                let out: Vec<u8> = Vec.with_capacity(n)
+                for r in 0..n { out.push(cmp_tri(cv.clone(), cols[ri].get(r), op)) }
+                return out
+            },
+            .None => {}
+        }
+    }
+    let lv = try_const(left)
+    let rv = try_const(right)
+    if lv is .Some(a) && rv is .Some(b) {
+        let code = cmp_tri(a, b, op)
+        let out: Vec<u8> = Vec.with_capacity(n)
+        for _ in 0..n { out.push(code) }
+        return out
+    }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for r in 0..n {
+        let a = eval(cat.clone(), outer, left.clone(), cols, r)?
+        let b = eval(cat.clone(), outer, right.clone(), cols, r)?
+        out.push(cmp_tri(a, b, op))
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Gather / arithmetic kernels
+
+priv fn push_row_typed(mut out: bd.types.Column, src: bd.types.Column, row: u64) {
+    if !src.is_valid(row) { out.push_null(); return }
+    let ty = src.ty()
+    if ty is .Boolean && row < src.bools.len() { out.push_bool(src.bools[row]); return }
+    if ty.is_unsigned() && !(ty is .UHugeInt) && row < src.uints.len() { out.push_uint(src.uints[row]); return }
+    if ty.is_float() && row < src.doubles.len() { out.push_double(src.doubles[row]); return }
+    if ty.is_decimal() {
+        if row < src.ints.len() { out.push_int(src.ints[row]); return }
+        if row < src.vals.len() { out.push_nested(src.vals[row].clone()); return }
+    }
+    if ty.is_blob() && row < src.blobs.len() { out.push_blob(src.blobs[row].clone()); return }
+    if ty.uses_int_storage() && row < src.ints.len() { out.push_int(src.ints[row]); return }
+    if ty.is_text() && row < src.texts.len() { out.push_text(src.texts[row].clone()); return }
+    if row < src.vals.len() { out.push_nested(src.vals[row].clone()); return }
+    if row < src.texts.len() { out.push_text(src.texts[row].clone()); return }
+    if row < src.ints.len() { out.push_int(src.ints[row]); return }
+    if row < src.bools.len() { out.push_bool(src.bools[row]); return }
+    if row < src.uints.len() { out.push_uint(src.uints[row]); return }
+    if row < src.doubles.len() { out.push_double(src.doubles[row]); return }
+    if row < src.blobs.len() { out.push_blob(src.blobs[row].clone()); return }
+    out.push_null()
+}
+
+/// Materialise rows `sel` (or 0..n when sel is empty) from `src`.
+pub fn gather(src: bd.types.Column, sel: [u32], n: u64) -> bd.types.Column {
+    let count: u64 = if sel.len() == 0 { n } else { sel.len() }
+    let out = bd.types.Column.with_capacity(src.ty(), count)
+    if sel.len() == 0 {
+        for r in 0..n { push_row_typed(mut out, src, r) }
+    } else {
+        for i in 0..sel.len() { push_row_typed(mut out, src, sel[i].to_u64()) }
+    }
+    out
+}
+
+priv fn is_arith_op(op: bd.parser.BinaryOp) -> bool {
+    match op {
+        .Add | .Sub | .Mul | .Div | .IntDiv | .Mod => true,
+        _ => false
+    }
+}
+
+priv fn int_arith_fast(ty: bd.types.LogicalType) -> bool {
+    ty is .TinyInt || ty is .SmallInt || ty is .Integer || ty is .BigInt
+}
+
+/// `col op constant` with eval's checked arithmetic; unsupported shapes use
+/// eval_arith per row so DbError text is identical.
+pub fn arith_const(col: bd.types.Column, sel: [u32], n: u64, op: bd.parser.BinaryOp, cv: bd.types.Value, res_ty: bd.types.LogicalType) -> bd.types.Column needs { std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    // Temporal/interval arithmetic has eval() special cases outside eval_arith.
+    if !col.ty().is_numeric() || !res_ty.is_numeric() {
+        fail bd.types.DbError.new(.NotImplemented, "arith_const kernel requires numeric operands")
+    }
+    let m = sel_len(n, sel)
+    let out = bd.types.Column.with_capacity(res_ty.clone(), m)
+    if cv is .Null {
+        for _ in 0..m { out.push_null() }
+        return out
+    }
+    let ty = col.ty()
+    let fast_int = is_arith_op(op) && (op is .Add || op is .Sub || op is .Mul) && int_arith_fast(ty) && cv is .Int
+    let fast_float = is_arith_op(op) && (op is .Add || op is .Sub || op is .Mul) && ty.is_float() && cv is .Double
+    if fast_int {
+        let k: i64 = match cv { .Int(x) => x, _ => 0 }
+        let what = if op is .Add { "addition" } else if op is .Sub { "subtraction" } else { "multiplication" }
+        for slot in 0..m {
+            let row = sel_row(sel, slot)
+            if !col.is_valid(row) { out.push_null(); continue }
+            let x = col.ints[row]
+            let r = if op is .Add {
+                bd.types.checked_add_typed(x, k, res_ty.clone())?
+            } else if op is .Sub {
+                bd.types.checked_sub_typed(x, k, res_ty.clone())?
+            } else {
+                bd.types.checked_mul_typed(x, k, res_ty.clone())?
+            }
+            let v = arith_int_result(r, res_ty.clone(), what)?
+            push_typed(mut out, v)?
+        }
+        return out
+    }
+    if fast_float {
+        let k: f64 = match cv { .Double(x) => x, _ => 0.0 }
+        for slot in 0..m {
+            let row = sel_row(sel, slot)
+            if !col.is_valid(row) { out.push_null(); continue }
+            let x = col.doubles[row]
+            let r = if op is .Add { x + k } else if op is .Sub { x - k } else { x * k }
+            if res_ty is .Float {
+                out.push_double(bd.types.f32_round(r))
+            } else {
+                out.push_double(r)
+            }
+        }
+        return out
+    }
+    for slot in 0..m {
+        let row = sel_row(sel, slot)
+        let a = col.get(row)
+        let v = eval_arith(op, a, cv.clone(), res_ty.clone())?
+        push_typed(mut out, v)?
+    }
+    out
+}
+
+/// `left_col op right_col` with eval's checked arithmetic; unsupported shapes
+/// use eval_arith per row so DbError text is identical.
+pub fn arith_col_col(left: bd.types.Column, right: bd.types.Column, sel: [u32], n: u64, op: bd.parser.BinaryOp, res_ty: bd.types.LogicalType) -> bd.types.Column needs { std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    // Temporal/interval arithmetic has eval() special cases outside eval_arith.
+    if !left.ty().is_numeric() || !right.ty().is_numeric() || !res_ty.is_numeric() {
+        fail bd.types.DbError.new(.NotImplemented, "arith_col_col kernel requires numeric operands")
+    }
+    let m = sel_len(n, sel)
+    let out = bd.types.Column.with_capacity(res_ty.clone(), m)
+    let lty = left.ty()
+    let rty = right.ty()
+    let is_basic = is_arith_op(op) && (op is .Add || op is .Sub || op is .Mul)
+    let fast_int = is_basic && int_arith_fast(lty.clone()) && int_arith_fast(rty.clone())
+    let fast_float = is_basic && lty.is_float() && rty.is_float()
+    if fast_int {
+        let what = if op is .Add { "addition" } else if op is .Sub { "subtraction" } else { "multiplication" }
+        for slot in 0..m {
+            let row = sel_row(sel, slot)
+            if !left.is_valid(row) || !right.is_valid(row) { out.push_null(); continue }
+            let x = left.ints[row]
+            let y = right.ints[row]
+            let r = if op is .Add {
+                bd.types.checked_add_typed(x, y, res_ty.clone())?
+            } else if op is .Sub {
+                bd.types.checked_sub_typed(x, y, res_ty.clone())?
+            } else {
+                bd.types.checked_mul_typed(x, y, res_ty.clone())?
+            }
+            let v = arith_int_result(r, res_ty.clone(), what)?
+            push_typed(mut out, v)?
+        }
+        return out
+    }
+    if fast_float {
+        for slot in 0..m {
+            let row = sel_row(sel, slot)
+            if !left.is_valid(row) || !right.is_valid(row) { out.push_null(); continue }
+            let x = left.doubles[row]
+            let y = right.doubles[row]
+            let r = if op is .Add { x + y } else if op is .Sub { x - y } else { x * y }
+            if res_ty is .Float {
+                out.push_double(bd.types.f32_round(r))
+            } else {
+                out.push_double(r)
+            }
+        }
+        return out
+    }
+    for slot in 0..m {
+        let row = sel_row(sel, slot)
+        let a = left.get(row)
+        let b = right.get(row)
+        let v = eval_arith(op, a, b, res_ty.clone())?
+        push_typed(mut out, v)?
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Vector projection
+
+priv fn const_col(ty: bd.types.LogicalType, v: bd.types.Value, n: u64) -> bd.types.Column fails { bd.types.DbError } {
+    let out = bd.types.Column.with_capacity(ty, n)
+    for _ in 0..n { push_typed(mut out, v.clone())? }
+    out
+}
+
+priv fn project_fallback(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Expr, cols: [bd.types.Column], sel: [u32], n: u64) -> ChunkCol needs { std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let m = sel_len(n, sel)
+    let out = bd.types.Column.with_capacity(e.ty.clone(), m)
+    for slot in 0..m {
+        let row = sel_row(sel, slot)
+        let v = eval(cat.clone(), outer, e.clone(), cols, row)?
+        push_typed(mut out, v)?
+    }
+    .Plain(out)
+}
+
+/// Project one expression over a chunk, applying its selection vector.
+pub fn project_vec(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Expr, ch: Chunk) -> ChunkCol needs { std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let m = sel_len(ch.n, ch.sel.view_of())
+    let no_sel: Vec<u32> = Vec.new()
+    let sel_ref: [u32] = ch.sel.view_of()
+    match e.kind {
+        .Column(ci) => {
+            if ci >= ch.cols.len() {
+                fail bd.types.DbError.new(.Internal, "column index ${ci} out of range")
+            }
+            match ch.cols[ci] {
+                .Plain(col) => if col.len() == 0 { return .Plain(bd.types.Column.new(e.ty.clone())) } else { return .Plain(gather(col, sel_ref, ch.n)) },
+                .Dict(d) => {
+                    let mat = d.to_column()
+                    if mat.len() == 0 { return .Plain(bd.types.Column.new(e.ty.clone())) }
+                    return .Plain(gather(mat, sel_ref, ch.n))
+                }
+            }
+        },
+        .Literal(v) => return .Plain(const_col(e.ty.clone(), v.clone(), m)?),
+        .Binary { op, left, right } => {
+            if is_arith_op(op) && left.view().ty.is_numeric() && right.view().ty.is_numeric() && e.ty.is_numeric() {
+                let lc: Option<u64> = match left.view().kind { .Column(i) => .Some(i), _ => .None }
+                let rc: Option<u64> = match right.view().kind { .Column(i) => .Some(i), _ => .None }
+                if lc is .Some(li) && rc is .None {
+                    if li < ch.cols.len() {
+                        match try_const(right.view()) {
+                            .Some(cv) => {
+                                match ch.cols[li] {
+                                    .Plain(col) => return .Plain(arith_const(col, sel_ref, ch.n, op, cv, e.ty.clone())?),
+                                    .Dict(d) => {
+                                        let mat = d.to_column()
+                                        return .Plain(arith_const(mat, sel_ref, ch.n, op, cv, e.ty.clone())?)
+                                    }
+                                }
+                            },
+                            .None => {}
+                        }
+                    }
+                }
+                if lc is .Some(li) && rc is .Some(ri) && li < ch.cols.len() && ri < ch.cols.len() {
+                    match ch.cols[li] {
+                        .Plain(lc0) => match ch.cols[ri] {
+                            .Plain(rc0) => return .Plain(arith_col_col(lc0, rc0, sel_ref, ch.n, op, e.ty.clone())?),
+                            .Dict(dr) => {
+                                let rmat = dr.to_column()
+                                return .Plain(arith_col_col(lc0, rmat, sel_ref, ch.n, op, e.ty.clone())?)
+                            }
+                        },
+                        .Dict(dl) => {
+                            let lmat = dl.to_column()
+                            match ch.cols[ri] {
+                                .Plain(rc0) => return .Plain(arith_col_col(lmat, rc0, sel_ref, ch.n, op, e.ty.clone())?),
+                                .Dict(dr) => {
+                                    let rmat = dr.to_column()
+                                    return .Plain(arith_col_col(lmat, rmat, sel_ref, ch.n, op, e.ty.clone())?)
+                                }
+                            }
+                        }
+                    }
+                }
+                let lcc = project_vec(cat.clone(), outer, left.view(), ch.clone())?
+                let rcc = project_vec(cat.clone(), outer, right.view(), ch.clone())?
+                let lcol = lcc.to_column()
+                let rcol = rcc.to_column()
+                return .Plain(arith_col_col(lcol, rcol, no_sel.view_of(), m, op, e.ty.clone())?)
+            }
+        },
+        _ => {}
+    }
+    let cols: Vec<bd.types.Column> = ch.plain_columns()
+    let cols_ref: [bd.types.Column] = cols.view_of()
+    project_fallback(cat, outer, e, cols_ref, sel_ref, ch.n)?
+}
+
+/// Project one expression over raw identity-ordered columns (exec seam path).
+pub fn project_vec_cols(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Expr, cols: [bd.types.Column], n: u64) -> ChunkCol needs { std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let no_sel: Vec<u32> = Vec.new()
+    let sel_ref: [u32] = no_sel.view_of()
+    match e.kind {
+        .Column(ci) => {
+            if ci >= cols.len() {
+                fail bd.types.DbError.new(.Internal, "column index ${ci} out of range")
+            }
+            if cols[ci].len() == 0 { return .Plain(bd.types.Column.new(e.ty.clone())) }
+            return .Plain(gather(cols[ci], sel_ref, n))
+        },
+        .Literal(v) => return .Plain(const_col(e.ty.clone(), v.clone(), n)?),
+        .Binary { op, left, right } => {
+            if is_arith_op(op) && left.view().ty.is_numeric() && right.view().ty.is_numeric() && e.ty.is_numeric() {
+                let lc: Option<u64> = match left.view().kind { .Column(i) => .Some(i), _ => .None }
+                let rc: Option<u64> = match right.view().kind { .Column(i) => .Some(i), _ => .None }
+                if lc is .Some(li) && rc is .None && li < cols.len() {
+                    match try_const(right.view()) {
+                        .Some(cv) => return .Plain(arith_const(cols[li], sel_ref, n, op, cv, e.ty.clone())?),
+                        .None => {}
+                    }
+                }
+                if lc is .Some(li) && rc is .Some(ri) && li < cols.len() && ri < cols.len() {
+                    return .Plain(arith_col_col(cols[li], cols[ri], sel_ref, n, op, e.ty.clone())?)
+                }
+                let lcc = project_vec_cols(cat.clone(), outer, left.view(), cols, n)?
+                let rcc = project_vec_cols(cat.clone(), outer, right.view(), cols, n)?
+                let lcol = lcc.to_column()
+                let rcol = rcc.to_column()
+                return .Plain(arith_col_col(lcol, rcol, sel_ref, n, op, e.ty.clone())?)
+            }
+        },
+        _ => {}
+    }
+    project_fallback(cat, outer, e, cols, sel_ref, n)?
+}
