@@ -146,6 +146,13 @@ except ModuleNotFoundError as _exc:
         raise
 else:
     CASES_V02.extend(getattr(_modp8, "CASES", []))
+try:
+    _modcli = importlib.import_module("cases_cli")
+except ModuleNotFoundError as _exc:
+    if _exc.name != "cases_cli":
+        raise
+else:
+    CASES_V02.extend(getattr(_modcli, "CASES", []))
 
 
 # ---------------------------------------------------------------- case helpers

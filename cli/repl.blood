@@ -1,27 +1,87 @@
+namespace bd.cli
+
+/// Fold committed WALs into their database files on clean CLI exit.
+priv fn flush_catalog(cat: bd.types.Catalog, mut state: CliState) needs { std.sys.Fs, std.sys.Stdio } {
+    let _ = try {
+        bd.storage.duckdb_v2_checkpoint_all(cat)?
+        0u64
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("Error: ${e.format()}")
+            state.errors += 1
+            1u64
+        }
+    }
+}
+
 /// Line-oriented stdin REPL: prompt `D ` (TTY only), accumulate until a line ends with `;`,
 /// run it, keep catalog/mode/timer across statements, print errors to stderr and keep going.
 /// Dot commands run only when no SQL statement is being accumulated.
-namespace bd.cli
+pub fn history_path() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("DUCKDB_HISTORY") {
+        .Some(p) => p,
+        .None => match std.sys.Env.var("HOME") {
+            .Some(h) => {
+                let p = h.clone()
+                p.push("/.duckdb_history")
+                p
+            }
+            .None => ".duckdb_history".clone()
+        }
+    }
+}
 
-pub fn repl(move st: CliState) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
-    let cat = bd.types.Catalog.new()
+priv fn load_history(mut st: CliState) needs { std.sys.Env, std.sys.Fs } {
+    let path = history_path()
+    let content: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None
+    }
+    if content is .Some(t) {
+        for l in t.lines() {
+            if !l.trim().is_empty() { st.history.push(l.clone()) }
+        }
+    }
+}
+
+pub fn save_history(st: CliState) needs { std.sys.Env, std.sys.Fs } {
+    let path = history_path()
+    let out = ""
+    for l in st.history {
+        out.push(l.clone())
+        out.push("\n")
+    }
+    let _ = try { std.sys.Fs.write(path, std.bytes.of_str(out))? } catch { e => () }
+}
+
+pub fn repl(move st: CliState, mut cat: bd.types.Catalog) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
     let cur = std.bytes.Bytes.new()
     let sql = ""
     let state = st
+    load_history(mut state)
     let interactive = std.sys.Stdio.is_tty(0)
     while true {
-        if interactive { std.sys.Stdio.write_out("D ")? }
+        if interactive { write_state(mut state, state.prompt_main.clone())? }
         let chunk = std.bytes.Bytes.new()
         let n = std.sys.Stdio.read_in(mut chunk)?
         if n == 0 {
             if !cur.is_empty() {
-                sql.push(std.text.from_utf8_lossy(cur.view_of()))
-                sql.push("\n")
+                let line = std.text.from_utf8_lossy(cur.view_of())
+                cur.clear()
+                let trimmed = line.trim()
+                if !trimmed.is_empty() { state.history.push(trimmed.clone()) }
+                let action = process_line(line, state.bail, mut sql, mut cat, mut state)?
+                if action is .Some(code) {
+                    save_history(state)
+                    return code
+                }
             }
             if !sql.trim().is_empty() {
                 let ok = exec_sql(sql.clone(), false, mut cat, mut state)?
                 if !ok { state.errors += 1 }
             }
+            save_history(state)
+            flush_catalog(cat.clone(), mut state)
             return if state.errors > 0 { 1 } else { 0 }
         }
         let bytes = chunk.view_of()
@@ -30,8 +90,22 @@ pub fn repl(move st: CliState) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sy
             if c == '\n' {
                 let line = std.text.from_utf8_lossy(cur.view_of())
                 cur.clear()
-                let action = process_line(line, false, mut sql, mut cat, mut state)?
-                if action is .Some(code) { return code }
+                let trimmed = line.trim()
+                if !trimmed.is_empty() {
+                    state.history.push(trimmed.clone())
+                }
+                let err0 = state.errors
+                let action = process_line(line, state.bail, mut sql, mut cat, mut state)?
+                if action is .Some(code) {
+                    save_history(state)
+                    flush_catalog(cat.clone(), mut state)
+                    return code
+                }
+                if state.bail && state.errors != err0 {
+                    save_history(state)
+                    flush_catalog(cat.clone(), mut state)
+                    return 1
+                }
             } else if c != '\r' {
                 cur.push_byte(c)
             }
@@ -40,9 +114,10 @@ pub fn repl(move st: CliState) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sy
     0
 }
 
-priv fn process_line(line: str, stop_on_error: bool, mut sql: str, mut cat: bd.types.Catalog, mut state: CliState) -> Option<u8> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+priv fn process_line(line: str, stop_on_error: bool, mut sql: str, mut cat: bd.types.Catalog, mut state: CliState) -> Option<u8> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
     let t = line.trim()
     if t.is_empty() { return .None }
+    if state.echo { write_state(mut state, "${line}\n")? }
     if t == "quit" { return .Some(0) }
     if sql.is_empty() && t.starts_with(".") {
         return dispatch_dot(line, mut cat, mut state, stop_on_error)?
@@ -57,8 +132,8 @@ priv fn process_line(line: str, stop_on_error: bool, mut sql: str, mut cat: bd.t
     .None
 }
 
-/// Execute a `.read` script (SQL + dot commands); stops on the first SQL error.
-priv fn run_script(text: str, mut cat: bd.types.Catalog, mut state: CliState) -> Option<u8> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+/// Execute a `.read`/`-c`/`-f` script (SQL + dot commands); stops on the first error.
+pub fn run_script(text: str, mut cat: bd.types.Catalog, mut state: CliState) -> Option<u8> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
     let sql = ""
     let err0 = state.errors
     let start: u64 = 0
@@ -84,13 +159,159 @@ priv fn dot_usage(mut state: CliState, name: str, usage: str) needs { std.sys.St
     state.errors += 1
 }
 
+priv fn dot_bool(mut state: CliState, arg: str, name: str, usage: str) -> Option<bool> needs { std.sys.Stdio } {
+    let toks = split_args(arg)
+    if toks.len() != 1 {
+        dot_usage(mut state, name, usage)
+        return .None
+    }
+    match bool_value(toks[0].clone()) {
+        .Some(v) => .Some(v),
+        .None => {
+            std.sys.Stdio.eprintln("ERROR: Not a boolean value: \"${toks[0]}\". Assuming \"no\".")
+            .Some(false)
+        }
+    }
+}
+
 priv fn path_from_arg(arg: str) -> str {
     let toks = split_args(arg)
     if toks.len() == 0 { return "".clone() }
     toks[0].clone()
 }
 
-priv fn dispatch_dot(line: str, mut cat: bd.types.Catalog, mut state: CliState, stop_on_error: bool) -> Option<u8> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+priv fn history_text(st: CliState, arg: str) -> str {
+    let total = st.history.len()
+    let mut_start: u64 = 0
+    let raw = arg.trim()
+    if !raw.is_empty() {
+        let n = parse_u64_prefix(raw.clone())
+        if n < total { mut_start = total - n } else { mut_start = 0u64 }
+    }
+    let out = ""
+    let i = mut_start
+    while i < total {
+        let num = ""
+        std.text.push_u64(mut num, i + 1u64)
+        if num.len() < 5u64 { for _ in 0..(5u64 - num.len()) { out.push(" ") } }
+        out.push(num)
+        out.push("  ")
+        out.push(st.history[i].clone())
+        out.push("\n")
+        i += 1
+    }
+    out
+}
+
+priv fn table_dump_sql(mut cat: bd.types.Catalog, name: str, settings: bd.types.Settings) -> Option<str> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    let q = "SELECT * FROM ${quote_ident(name.clone())}"
+    let parsed = try { bd.parser.parse_sql(q)? } catch { e => return .None }
+    let stmt = match parsed.get_cloned(0) {
+        .Some(s) => s,
+        .None => return .None
+    }
+    let sset = settings.clone()
+    let out = try {
+        let planned = bd.plan.plan_stmt_with(stmt, cat, settings.clone())?
+        bd.exec.execute_with(mut cat, mut sset, planned)?
+    } catch { e => return .None }
+    match out {
+        .Done => .None,
+        .Rows(rs) => {
+            let res = ""
+            let nrows = rs.batch.len()
+            let ncols = rs.schema.fields.len()
+            for r in 0..nrows {
+                res.push("INSERT INTO main.")
+                res.push(quote_ident(name.clone()))
+                res.push(" VALUES(")
+                for c in 0..ncols {
+                    if c > 0 { res.push(",") }
+                    let v = rs.batch.columns[c].get(r)
+                    let ty = rs.schema.fields[c].ty
+                    if v.is_null() {
+                        res.push("NULL")
+                    } else if ty.is_numeric() {
+                        res.push(v.format(ty))
+                    } else if ty is .Boolean {
+                        res.push(v.format(ty))
+                    } else {
+                        res.push(sql_string_literal(v.format(ty)))
+                    }
+                }
+                res.push(");\n")
+            }
+            .Some(res)
+        }
+    }
+}
+
+priv fn system_pager() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("DUCKDB_PAGER") {
+        .Some(v) => if !v.is_empty() { return v.clone() },
+        .None => ()
+    }
+    match std.sys.Env.var("PAGER") {
+        .Some(v) => if !v.is_empty() { return v.clone() },
+        .None => ()
+    }
+    "less -SRX".clone()
+}
+
+priv fn card_type_text(ty: bd.types.LogicalType) -> str {
+    let low = ascii_lower(bd.types.LogicalType.name(ty))
+    if low.starts_with("decimal") { return "decimal".clone() }
+    low
+}
+
+priv fn table_row_count(mut cat: bd.types.Catalog, name: str, settings: bd.types.Settings) -> u64 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    let q = "SELECT count(*) AS c FROM ${quote_ident(name.clone())}"
+    let parsed = try { bd.parser.parse_sql(q)? } catch { e => return 0u64 }
+    let stmt = match parsed.get_cloned(0) {
+        .Some(s) => s,
+        .None => return 0u64
+    }
+    let sset = settings.clone()
+    let out = try {
+        let planned = bd.plan.plan_stmt_with(stmt, cat, settings.clone())?
+        bd.exec.execute_with(mut cat, mut sset, planned)?
+    } catch { e => return 0u64 }
+    match out {
+        .Done => 0u64,
+        .Rows(rs) => {
+            if rs.schema.fields.len() == 0 || rs.batch.len() == 0 { return 0u64 }
+            let v = rs.batch.columns[0].get(0)
+            if v.is_null() { return 0u64 }
+            parse_u64_prefix(v.format(rs.schema.fields[0].ty))
+        }
+    }
+}
+
+priv fn view_card_columns(mut cat: bd.types.Catalog, name: str, settings: bd.types.Settings) -> Vec<CardCol> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    let out: Vec<CardCol> = Vec.new()
+    let q = "SELECT * FROM ${quote_ident(name.clone())} LIMIT 0"
+    let parsed = try { bd.parser.parse_sql(q)? } catch { e => return out }
+    let stmt = match parsed.get_cloned(0) {
+        .Some(s) => s,
+        .None => return out
+    }
+    let sset = settings.clone()
+    let res = try {
+        let planned = bd.plan.plan_stmt_with(stmt, cat, settings.clone())?
+        bd.exec.execute_with(mut cat, mut sset, planned)?
+    } catch { e => return out }
+    match res {
+        .Done => out,
+        .Rows(rs) => {
+            for f in rs.schema.fields {
+                out.push(CardCol { name: f.name.clone(), ty: card_type_text(f.ty), sql_ty: bd.types.LogicalType.name(f.ty) })
+            }
+            out
+        }
+    }
+}
+
+priv fn dispatch_dot(line: str, mut cat: bd.types.Catalog, mut state: CliState, stop_on_error: bool) -> Option<u8> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
     let dc = parse_dot(line)
     if dc.name.is_empty() { return .None }
     if dc.name == "quit" {
@@ -109,7 +330,7 @@ priv fn dispatch_dot(line: str, mut cat: bd.types.Catalog, mut state: CliState, 
     if dc.name == "mode" {
         let toks = split_args(dc.arg)
         if toks.len() == 0 {
-            std.sys.Stdio.write_out("current output mode: ${state.mode}\n")?
+            write_state(mut state, "current output mode: ${state.mode}\n")?
             return .None
         }
         if toks.len() > 2 {
@@ -128,6 +349,9 @@ priv fn dispatch_dot(line: str, mut cat: bd.types.Catalog, mut state: CliState, 
             return .None
         }
         state.legacy_csv = false
+        state.legacy_box = false
+        state.agent = false
+        state.agent_label = "off".clone()
         if m == "csv" {
             state.mode = "csv".clone()
             state.colsep = ",".clone()
@@ -150,6 +374,17 @@ priv fn dispatch_dot(line: str, mut cat: bd.types.Catalog, mut state: CliState, 
         } else if m == "column" {
             state.mode = "column".clone()
             state.headers = true
+        } else if m == "quote" {
+            state.mode = "quote".clone()
+            state.colsep = ",".clone()
+            state.rowsep = "\n".clone()
+        } else if m == "tcl" {
+            state.mode = "tcl".clone()
+            state.colsep = " ".clone()
+            state.rowsep = "\n".clone()
+        } else if m == "line" {
+            state.mode = "line".clone()
+            state.rowsep = "\n".clone()
         } else if m == "insert" {
             state.mode = "insert".clone()
             if toks.len() <= 1 {
@@ -163,17 +398,9 @@ priv fn dispatch_dot(line: str, mut cat: bd.types.Catalog, mut state: CliState, 
         return .None
     }
     if dc.name == "headers" {
-        let toks = split_args(dc.arg)
-        if toks.len() != 1 {
-            dot_usage(mut state, dc.name, ".headers on|off")
-            return .None
-        }
-        match bool_value(toks[0].clone()) {
-            .Some(on) => state.headers = on,
-            .None => {
-                std.sys.Stdio.eprintln("ERROR: Not a boolean value: \"${toks[0]}\". Assuming \"no\".")
-                state.headers = false
-            }
+        match dot_bool(mut state, dc.arg.clone(), dc.name, ".headers on|off") {
+            .Some(v) => state.headers = v,
+            .None => ()
         }
         return .None
     }
@@ -202,7 +429,7 @@ priv fn dispatch_dot(line: str, mut cat: bd.types.Catalog, mut state: CliState, 
             let out = "current max rows: "
             std.text.push_u64(mut out, state.maxrows)
             out.push("\n")
-            std.sys.Stdio.write_out(out)?
+            write_state(mut state, out)?
             return .None
         }
         state.maxrows = parse_u64_prefix(a.clone())
@@ -219,7 +446,7 @@ priv fn dispatch_dot(line: str, mut cat: bd.types.Catalog, mut state: CliState, 
             let out = "current max rows: "
             std.text.push_u64(mut out, state.maxwidth)
             out.push("\n")
-            std.sys.Stdio.write_out(out)?
+            write_state(mut state, out)?
             return .None
         }
         state.maxwidth = parse_u64_prefix(toks[0])
@@ -243,7 +470,7 @@ priv fn dispatch_dot(line: str, mut cat: bd.types.Catalog, mut state: CliState, 
             dot_usage(mut state, dc.name, ".show ")
             return .None
         }
-        std.sys.Stdio.write_out(show_text(state))?
+        write_state(mut state, show_text(state))?
         return .None
     }
     if dc.name == "databases" {
@@ -251,15 +478,15 @@ priv fn dispatch_dot(line: str, mut cat: bd.types.Catalog, mut state: CliState, 
             dot_usage(mut state, dc.name, ".databases ")
             return .None
         }
-        std.sys.Stdio.write_out(databases_text_for(state.opened))?
+        write_state(mut state, databases_text_for(state.opened.clone()))?
         return .None
     }
     if dc.name == "print" {
-        std.sys.Stdio.write_out(print_text(dc.arg))?
+        write_state(mut state, print_text(dc.arg))?
         return .None
     }
     if dc.name == "help" {
-        std.sys.Stdio.write_out(help_text(dc.arg))?
+        write_state(mut state, help_text(dc.arg, state.agent_label.clone()))?
         return .None
     }
     if dc.name == "tables" {
@@ -268,11 +495,66 @@ priv fn dispatch_dot(line: str, mut cat: bd.types.Catalog, mut state: CliState, 
             dot_usage(mut state, dc.name, ".tables ?TABLE?")
             return .None
         }
-        let pat = if toks.len() > 0 { toks[0].clone() } else { "".clone() }
+        let pat = ""
+        if toks.len() > 0 {
+            pat.push("%")
+            pat.push(toks[0].clone())
+            pat.push("%")
+        }
         let names = bd.types.Catalog.names(cat)
         let vn = bd.types.Catalog.view_names(cat)
         for v in vn { names.push(v.clone()) }
-        std.sys.Stdio.write_out(tables_output(names, pat, state))?
+        let cards: Vec<CardTable> = Vec.new()
+        let ni: u64 = 0u64
+        while ni < names.len() {
+            let name = names[ni].clone()
+            ni += 1u64
+            if !pat.is_empty() && !like_match(name.clone(), pat.clone()) { continue }
+            let is_tbl = bd.types.Catalog.contains(cat, name.clone())
+            let cols: Vec<CardCol> = Vec.new()
+            let est_rows: u64 = 0u64
+            if is_tbl {
+                match bd.types.Catalog.schema_of(cat, name.clone()) {
+                    .Some(sch) => {
+                        for f in sch.fields {
+                            cols.push(CardCol { name: f.name.clone(), ty: card_type_text(f.ty), sql_ty: bd.types.LogicalType.name(f.ty) })
+                        }
+                    }
+                    .None => ()
+                }
+                est_rows = table_row_count(mut cat, name.clone(), state.settings.clone())
+            } else {
+                cols = view_card_columns(mut cat, name.clone(), state.settings.clone())
+            }
+            cards.push(CardTable { name: name.clone(), is_view: !is_tbl, est_valid: is_tbl, est_rows: est_rows, cols: cols })
+        }
+        let dbname = if state.opened.is_empty() || state.opened == ":memory:" { "memory".clone() }
+            else { db_name_from_path(state.opened.clone()) }
+        if state.agent {
+            let out = ""
+            for card in cards {
+                out.push("${dbname}.main.${card.name} ")
+                if card.is_view {
+                    out.push("(view):")
+                } else {
+                    out.push("(table, ~")
+                    std.text.push_u64(mut out, card.est_rows)
+                    out.push(" rows):")
+                }
+                let ci: u64 = 0u64
+                while ci < card.cols.len() {
+                    if ci == 0u64 { out.push(" ") } else { out.push(", ") }
+                    out.push(card.cols[ci].name.clone())
+                    out.push(" ")
+                    out.push(card.cols[ci].sql_ty.clone())
+                    ci += 1u64
+                }
+                out.push("\n")
+            }
+            write_state(mut state, out)?
+        } else {
+            write_state(mut state, tables_cards(cards, dbname, "main".clone(), state))?
+        }
         return .None
     }
     if dc.name == "schema" {
@@ -282,8 +564,8 @@ priv fn dispatch_dot(line: str, mut cat: bd.types.Catalog, mut state: CliState, 
         let has_pat = false
         for t in toks {
             if t.starts_with("--") {
-                if t == "--indent" { indent = true }
-                else if t == "--no-indent" { indent = false }
+                if t == "--indent" || t == "--format" { indent = true }
+                else if t == "--no-indent" || t == "--no-format" { indent = false }
                 else {
                     std.sys.Stdio.eprintln("Error: unknown option \"${t}\"\nUsage: .schema ?--indent|--no-indent? ?LIKE-PATTERN?")
                     state.errors += 1
@@ -299,13 +581,18 @@ priv fn dispatch_dot(line: str, mut cat: bd.types.Catalog, mut state: CliState, 
             }
         }
         if has_pat {
-            std.sys.Stdio.write_out(schema_like_indent(cat, pat, indent))?
+            write_state(mut state, schema_like_indent(cat, pat, indent))?
         } else {
-            std.sys.Stdio.write_out(schema_text_indent(cat, indent))?
+            write_state(mut state, schema_text_indent(cat, indent))?
         }
         return .None
     }
     if dc.name == "read" {
+        if state.safe_mode {
+            std.sys.Stdio.eprintln(".read cannot be used in -safe mode")
+            state.errors += 1
+            return .None
+        }
         let toks = split_args(dc.arg)
         if toks.len() != 1 {
             dot_usage(mut state, dc.name, ".read FILE")
@@ -343,82 +630,40 @@ priv fn dispatch_dot(line: str, mut cat: bd.types.Catalog, mut state: CliState, 
         return .None
     }
     if dc.name == "open" {
+        if state.safe_mode {
+            std.sys.Stdio.eprintln(".open cannot be used in -safe mode")
+            state.errors += 1
+            return .None
+        }
         let toks = split_args(dc.arg)
-        if toks.len() == 0 {
-            cat = bd.types.Catalog.new()
-            state.filename = "".clone()
-            state.opened = "".clone()
-            return .None
+        let ro = false
+        let newdb = false
+        let path = ""
+        let i = 0
+        while i < toks.len() {
+            let t = toks[i].clone()
+            if t == "--readonly" { ro = true }
+            else if t == "--new" { newdb = true }
+            else if t == "--nofollow" { }
+            else if t == "--sql" {
+                i += 1
+                if i < toks.len() { }
+            } else if t.starts_with("--") {
+                std.sys.Stdio.eprintln("Error: unknown option \"${t}\"")
+                state.errors += 1
+                return .None
+            } else {
+                path = t.clone()
+            }
+            i += 1
         }
-        let path = toks[0].clone()
-        if path.is_empty() {
-            cat = bd.types.Catalog.new()
-            state.filename = "".clone()
-            state.opened = "".clone()
-            return .None
-        }
-        if path == ":memory:" {
-            cat = bd.types.Catalog.new()
-            state.filename = ":memory:".clone()
-            state.opened = ":memory:".clone()
-            return .None
-        }
-        let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch { e => false }
-        if !exists {
-            cat = bd.types.Catalog.new()
-            state.filename = path.clone()
-            state.opened = path.clone()
+        flush_catalog(cat.clone(), mut state)
+        if newdb && !path.is_empty() {
             let empty: Vec<u8> = Vec.new()
             let _ = try { std.sys.Fs.write(path.clone(), empty)? } catch { e => () }
-            return .None
         }
-        let isdir: bool = try {
-            let s = std.sys.Fs.stat(path.clone())?
-            s.kind is .Dir
-        } catch { e => false }
-        if isdir {
-            cat = bd.types.Catalog.new()
-            state.filename = path.clone()
-            state.opened = ":memory:".clone()
-            std.sys.Stdio.eprintln("IO Error: Could not read from file \"${path}\": Is a directory")
-            return .None
-        }
-        let flen: u64 = try {
-            let s = std.sys.Fs.stat(path.clone())?
-            s.len
-        } catch { e => 0 }
-        if flen == 0 {
-            cat = bd.types.Catalog.new()
-            state.filename = path.clone()
-            state.opened = path.clone()
-            return .None
-        }
-        let listed: Option<Vec<str>> = try {
-            .Some(bd.storage.duckdb_list_tables(path.clone())?)
-        } catch { e => .None }
-        if listed is .None {
-            cat = bd.types.Catalog.new()
-            state.filename = path.clone()
-            state.opened = ":memory:".clone()
-            std.sys.Stdio.eprintln("IO Error: The file \"${path}\" exists, but it is not a valid DuckDB database file!")
-            return .None
-        }
-        let tnames = match listed {
-            .Some(v) => v,
-            .None => Vec.new()
-        }
-        cat = bd.types.Catalog.new()
-        state.filename = path.clone()
-        state.opened = path.clone()
-        for tn in tnames {
-            let loaded: Option<bd.types.Table> = try {
-                .Some(bd.storage.read_duckdb(path.clone(), tn.clone())?)
-            } catch { e => .None }
-            if loaded is .Some(t) {
-                let tbl = t.clone()
-                tbl.name = tn.clone()
-                cat.add_table(move tbl)
-            }
+        if !open_db_path(mut cat, mut state, path.clone(), ro) {
+            state.errors += 1
         }
         return .None
     }
@@ -448,6 +693,416 @@ priv fn dispatch_dot(line: str, mut cat: bd.types.Catalog, mut state: CliState, 
         }
         state.timer = on
         state.timer_digits = digits
+        return .None
+    }
+    if dc.name == "about" {
+        write_state(mut state, "DuckDB v2.0.1 (Cyanoptera)\n\nDuckDB is an in-process analytical database management system designed for fast execution of complex SQL queries. It runs embedded within its host process with no external dependencies, and is optimized for OLAP workloads using a columnar, vectorized execution engine.\n\nDeveloped and maintained by the DuckDB Foundation, available under the MIT License.\nFor more information, visit https://duckdb.org or https://github.com/duckdb/duckdb.\n\n")?
+        return .None
+    }
+    if dc.name == "version" {
+        write_state(mut state, "DuckDB v2.0.1 (Cyanoptera) 8d78114e90\nclang-21.1.8\n")?
+        return .None
+    }
+    if dc.name == "bail" {
+        match dot_bool(mut state, dc.arg.clone(), dc.name, ".bail on|off") {
+            .Some(v) => state.bail = v,
+            .None => ()
+        }
+        return .None
+    }
+    if dc.name == "echo" {
+        match dot_bool(mut state, dc.arg.clone(), dc.name, ".echo on|off") {
+            .Some(v) => state.echo = v,
+            .None => ()
+        }
+        return .None
+    }
+    if dc.name == "changes" {
+        match dot_bool(mut state, dc.arg.clone(), dc.name, ".changes on|off") {
+            .Some(v) => state.changes = v,
+            .None => ()
+        }
+        return .None
+    }
+    if dc.name == "columns" {
+        state.columns = true
+        return .None
+    }
+    if dc.name == "rows" {
+        state.columns = false
+        return .None
+    }
+    if dc.name == "multiline" {
+        state.multiline = true
+        return .None
+    }
+    if dc.name == "singleline" {
+        state.multiline = false
+        return .None
+    }
+    if dc.name == "safe_mode" {
+        state.safe_mode = true
+        return .None
+    }
+    if dc.name == "maxbytes" {
+        let toks = split_args(dc.arg)
+        if toks.len() == 0 {
+            let out = "current max bytes: "
+            std.text.push_u64(mut out, state.maxbytes)
+            out.push("\n")
+            write_state(mut state, out)?
+            return .None
+        }
+        if toks.len() > 1 {
+            dot_usage(mut state, dc.name, ".maxbytes COUNT")
+            return .None
+        }
+        state.maxbytes = parse_u64_prefix(toks[0])
+        return .None
+    }
+    if dc.name == "maxcellwidth" {
+        let toks = split_args(dc.arg)
+        if toks.len() == 0 {
+            let out = "current max cell width: "
+            std.text.push_u64(mut out, state.maxcellwidth)
+            out.push("\n")
+            write_state(mut state, out)?
+            return .None
+        }
+        if toks.len() > 1 {
+            dot_usage(mut state, dc.name, ".maxcellwidth COUNT")
+            return .None
+        }
+        state.maxcellwidth = parse_u64_prefix(toks[0])
+        return .None
+    }
+    if dc.name == "thousand_sep" {
+        let toks = split_args(dc.arg)
+        if toks.len() == 0 {
+            let out = "current thousand separator: "
+            out.push(state.thousand_sep)
+            out.push("\n")
+            write_state(mut state, out)?
+            return .None
+        }
+        state.thousand_sep = toks[0].clone()
+        return .None
+    }
+    if dc.name == "decimal_sep" {
+        let toks = split_args(dc.arg)
+        if toks.len() == 0 {
+            let out = "current decimal separator: "
+            out.push(state.decimal_sep)
+            out.push("\n")
+            write_state(mut state, out)?
+            return .None
+        }
+        state.decimal_sep = toks[0].clone()
+        return .None
+    }
+    if dc.name == "large_number_rendering" {
+        let toks = split_args(dc.arg)
+        if toks.len() != 1 {
+            dot_usage(mut state, dc.name, ".large_number_rendering MODE")
+            return .None
+        }
+        let m = toks[0].clone()
+        if m == "all" || m == "footer" || m == "off" {
+            state.large_number = m
+        } else {
+            std.sys.Stdio.eprintln("ERROR: Not a boolean value: \"${m}\". Assuming \"no\".")
+            state.large_number = "off".clone()
+        }
+        return .None
+    }
+    if dc.name == "highlight" || dc.name == "highlight_errors" || dc.name == "highlight_results" {
+        let usage = ".${dc.name} on|off"
+        let _ = dot_bool(mut state, dc.arg.clone(), dc.name.clone(), usage)
+        return .None
+    }
+    if dc.name == "highlight_mode" {
+        let toks = split_args(dc.arg)
+        if toks.len() != 1 || !(toks[0] == "mixed" || toks[0] == "dark" || toks[0] == "light") {
+            dot_usage(mut state, dc.name, ".highlight_mode mixed|dark|light")
+            return .None
+        }
+        state.highlight_mode = toks[0].clone()
+        return .None
+    }
+    if dc.name == "highlight_colors" {
+        if split_args(dc.arg).len() == 0 {
+            dot_usage(mut state, dc.name, ".highlight_colors OPTIONS")
+        }
+        return .None
+    }
+    if dc.name == "progress_bar" {
+        let toks = split_args(dc.arg)
+        let ok = (toks.len() == 1u64 && toks[0] == "--clear")
+            || (toks.len() == 2u64 && toks[0] == "--add")
+        if !ok {
+            dot_usage(mut state, dc.name, ".progress_bar OPTIONS")
+        }
+        return .None
+    }
+    if dc.name == "pager" {
+        let toks = split_args(dc.arg)
+        if toks.len() == 0 {
+            let txt = "Pager mode: ${state.pager_mode}\n"
+            if state.pager_mode == "automatic" {
+                txt.push("Trigger pager when rows exceed 50 or result set is wider than terminal")
+            }
+            if state.pager_mode != "off" || !state.pager_command.is_empty() {
+                txt.push("Pager command: ${state.pager_command}\n")
+            }
+            write_state(mut state, txt)?
+            return .None
+        }
+        let m = toks[0].clone()
+        if m == "on" {
+            state.pager_mode = "on".clone()
+            if state.pager_command.is_empty() { state.pager_command = system_pager() }
+        } else if m == "off" {
+            state.pager_mode = "off".clone()
+        } else if m == "automatic" {
+            state.pager_mode = "automatic".clone()
+        } else if m == "set_row_threshold" {
+            if toks.len() != 2u64 {
+                dot_usage(mut state, dc.name, ".pager OPTIONS")
+            }
+        } else {
+            if toks.len() != 1u64 {
+                dot_usage(mut state, dc.name, ".pager OPTIONS")
+                return .None
+            }
+            if state.safe_mode {
+                std.sys.Stdio.eprintln(".pager cannot be used in -safe mode")
+                state.errors += 1
+                return .None
+            }
+            state.pager_command = m
+        }
+        return .None
+    }
+    if dc.name == "prompt" {
+        let toks = split_args(dc.arg)
+        if toks.len() >= 1 { state.prompt_main = toks[0].clone() }
+        if toks.len() >= 2 { state.prompt_cont = toks[1].clone() }
+        return .None
+    }
+    if dc.name == "log" {
+        if state.safe_mode {
+            std.sys.Stdio.eprintln(".log cannot be used in -safe mode")
+            state.errors += 1
+            return .None
+        }
+        let toks = split_args(dc.arg)
+        if toks.len() != 1u64 {
+            dot_usage(mut state, dc.name, ".log FILE|off")
+            return .None
+        }
+        let lf = toks[0].clone()
+        if lf == "off" {
+            state.log_file = "".clone()
+        } else if lf == "stdout" || lf == "stderr" {
+            state.log_file = lf.clone()
+        } else {
+            state.log_file = lf.clone()
+            let empty: Vec<u8> = Vec.new()
+            let _ = try { std.sys.Fs.write(lf.clone(), empty)? } catch {
+                e => std.sys.Stdio.eprintln("Error: cannot open \"${lf}\"")
+            }
+        }
+        return .None
+    }
+    if dc.name == "output" {
+        if state.safe_mode {
+            std.sys.Stdio.eprintln(".output/.once/.excel cannot be used in -safe mode")
+            state.errors += 1
+            return .None
+        }
+        let toks = split_args(dc.arg)
+        if toks.len() > 1 {
+            dot_usage(mut state, dc.name, ".output ?FILE?")
+            return .None
+        }
+        state.once_file = "".clone()
+        if toks.len() == 0 {
+            state.output_file = "".clone()
+        } else {
+            state.output_file = toks[0].clone()
+            let empty: Vec<u8> = Vec.new()
+            let _ = try { std.sys.Fs.write(toks[0].clone(), empty)? } catch { e => () }
+        }
+        return .None
+    }
+    if dc.name == "once" {
+        if state.safe_mode {
+            std.sys.Stdio.eprintln(".output/.once/.excel cannot be used in -safe mode")
+            state.errors += 1
+            return .None
+        }
+        let toks = split_args(dc.arg)
+        if toks.len() > 1 {
+            dot_usage(mut state, dc.name, ".once ?FILE?")
+            return .None
+        }
+        state.output_file = "".clone()
+        if toks.len() == 0 {
+            state.once_file = "".clone()
+        } else {
+            state.once_file = toks[0].clone()
+            let empty: Vec<u8> = Vec.new()
+            let _ = try { std.sys.Fs.write(toks[0].clone(), empty)? } catch { e => () }
+        }
+        return .None
+    }
+    if dc.name == "shell" || dc.name == "system" {
+        if state.safe_mode {
+            std.sys.Stdio.eprintln(".sh/.system cannot be used in -safe mode")
+            state.errors += 1
+            return .None
+        }
+        if split_args(dc.arg).len() == 0 {
+            dot_usage(mut state, dc.name, ".${dc.name} CMD ARGS...")
+            return .None
+        }
+        std.sys.Stdio.eprintln("Error: .${dc.name} is not implemented")
+        state.errors += 1
+        return .None
+    }
+    if dc.name == "cd" {
+        if state.safe_mode {
+            std.sys.Stdio.eprintln(".cd cannot be used in -safe mode")
+            state.errors += 1
+            return .None
+        }
+        if split_args(dc.arg).len() != 1 {
+            dot_usage(mut state, dc.name, ".cd DIRECTORY")
+            return .None
+        }
+        std.sys.Stdio.eprintln("Error: .cd is not implemented")
+        state.errors += 1
+        return .None
+    }
+    if dc.name == "excel" {
+        if state.safe_mode {
+            std.sys.Stdio.eprintln(".output/.once/.excel cannot be used in -safe mode")
+            state.errors += 1
+            return .None
+        }
+        std.sys.Stdio.eprintln("Error: .excel is not implemented")
+        state.errors += 1
+        return .None
+    }
+    if dc.name == "indexes" {
+        return .None
+    }
+    if dc.name == "last" {
+        match state.last.clone() {
+            .Some(rs) => write_state(mut state, render_result(rs.schema, rs.batch, state))?,
+            .None => ()
+        }
+        return .None
+    }
+    if dc.name == "history" {
+        write_state(mut state, history_text(state, dc.arg.clone()))?
+        return .None
+    }
+    if dc.name == "import" {
+        if state.safe_mode {
+            std.sys.Stdio.eprintln(".import cannot be used in -safe mode")
+            state.errors += 1
+            return .None
+        }
+        let toks = split_args(dc.arg)
+        let pos: Vec<str> = Vec.new()
+        let fmt = "".clone()
+        let i = 0
+        while i < toks.len() {
+            let t = toks[i].clone()
+            if t == "--csv" { fmt = "csv".clone() }
+            else if t == "--json" { fmt = "json".clone() }
+            else if t == "--parquet" { fmt = "parquet".clone() }
+            else if t.starts_with("--") {
+                i += 1
+                if i < toks.len() && !toks[i].starts_with("--") { }
+            } else {
+                pos.push(t.clone())
+            }
+            i += 1
+        }
+        if pos.len() < 2 {
+            std.sys.Stdio.eprintln("ERROR: missing FILE argument. Usage:\n.import FILE TABLE\n")
+            state.errors += 1
+            return .None
+        }
+        let file = pos[0].clone()
+        let table = pos[1].clone()
+        let reader = "read_csv_auto"
+        if fmt == "json" || (fmt.is_empty() && file.ends_with(".json") || file.ends_with(".jsonl")) {
+            reader = "read_json_auto"
+        } else if fmt == "parquet" || (fmt.is_empty() && file.ends_with(".parquet")) {
+            reader = "read_parquet"
+        }
+        let q = ""
+        if bd.types.Catalog.contains(cat, table.clone()) {
+            q.push("INSERT INTO ")
+            q.push(quote_ident(table))
+            q.push(" SELECT * FROM ")
+            q.push(reader)
+            q.push("(")
+            q.push(sql_string_literal(file))
+            q.push(")")
+        } else {
+            q.push("CREATE TABLE ")
+            q.push(quote_ident(table))
+            q.push(" AS SELECT * FROM ")
+            q.push(reader)
+            q.push("(")
+            q.push(sql_string_literal(file))
+            q.push(")")
+        }
+        let ok = exec_sql(q, true, mut cat, mut state)?
+        if !ok { state.errors += 1 }
+        return .None
+    }
+    if dc.name == "dump" {
+        let toks = split_args(dc.arg)
+        let pats: Vec<str> = Vec.new()
+        for t in toks {
+            if !t.starts_with("--") { pats.push(t.clone()) }
+        }
+        let out = ""
+        let names = bd.types.Catalog.names(cat)
+        names.sort()
+        let block = ""
+        for name in names {
+            let mut_include = pats.len() == 0
+            for p in pats {
+                if like_match(name.clone(), p.clone()) { mut_include = true }
+            }
+            if mut_include {
+                if bd.types.Catalog.schema_of(cat, name.clone()) is .Some(sch) {
+                    let sc = render_schema(name.clone(), sch)
+                    if sc.len() > 0 {
+                        block.push(sc[..sc.len() - 1u64])
+                        block.push(";\n")
+                    }
+                    match table_dump_sql(mut cat, name.clone(), state.settings.clone()) {
+                        .Some(ins) => block.push(ins),
+                        .None => ()
+                    }
+                }
+            }
+        }
+        if block.is_empty() {
+            out.push("BEGIN TRANSACTION;\nCOMMIT;\n")
+        } else {
+            out.push("BEGIN TRANSACTION;\n")
+            out.push(block)
+            out.push("COMMIT;\n")
+        }
+        write_state(mut state, out)?
         return .None
     }
     std.sys.Stdio.eprintln("Unknown Command Error: Unrecognized command '${dc.name}'\nRun '.help' for more information.")

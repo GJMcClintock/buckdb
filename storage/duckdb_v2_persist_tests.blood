@@ -1,0 +1,136 @@
+/// P5 persistence wiring tests: multi-table writer, empty DB image, full-state
+/// WAL commits, WAL overlay reopen, and checkpoint iteration/removal.
+namespace bd.storage
+
+priv fn prst_exists(path: str) -> bool needs { std.sys.Fs } {
+    let er: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(path)
+    match er {
+        .Ok(b) => b
+        .Err(_) => false
+    }
+}
+
+priv fn prst_rm(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        let _ = std.sys.Fs.remove(path)?
+        0u64
+    } catch { _ => 0u64 }
+}
+
+priv fn prst_reset(path: str) needs { std.sys.Fs } {
+    prst_rm(path.clone())
+    prst_rm("${path}.wal")
+    prst_rm("${path}.wal.checkpoint")
+}
+
+priv fn prst_mk_table(name: str, vals: Vec<i64>) -> bd.types.Table fails { bd.types.DbError } {
+    let schema = bd.types.Schema { fields: [bd.types.Field.new("a", .Integer)] }
+    let t = bd.types.Table.new(move name.clone(), move schema)
+    for x in vals {
+        let row: Vec<bd.types.Value> = [bd.types.Value.Int(x)]
+        t.push_row(row)?
+    }
+    t
+}
+
+priv fn prst_mk_cat(path: str) -> bd.types.Catalog {
+    let cat = bd.types.Catalog.new()
+    cat.main_path = .Some(path.clone())
+    cat
+}
+
+test "duckdb v2 writer builds multi-table database and reads back" {
+    provide { std.sys.Host } {
+        let t1: bd.types.Table = prst_mk_table("t1", [1, 2])?
+        let t2: bd.types.Table = prst_mk_table("t2", [7])?
+        let tables: Vec<bd.types.Table> = [t1, t2]
+        let img: Vec<u8> = duckdb_v2_build_tables(tables, 16384)?
+        let path: str = "tests/fixtures/out_v2_writer_multi.duckdb"
+        prst_reset(path.clone())
+        let r: Result<(), std.sys.IoError> = try std.sys.Fs.write(path.clone(), img)
+        match r { .Ok(_) => {}, .Err(_) => fail bd.types.DbError.new(.Io, "cannot write $path") }
+        assert duckdb_list_tables(path.clone())? == ["t1", "t2"]
+        let r2 = read_duckdb(path, "t2")?
+        assert r2.row_count() == 1
+        assert r2.value(0, 0) is .Int(7)
+    }
+}
+
+test "duckdb v2 empty image is valid and has no tables" {
+    provide { std.sys.Host } {
+        let img: Vec<u8> = duckdb_v2_build_empty_image(0, 262144)?
+        assert img.len() == 12288
+        let path: str = "tests/fixtures/out_v2_writer_empty_header.duckdb"
+        prst_reset(path.clone())
+        let r: Result<(), std.sys.IoError> = try std.sys.Fs.write(path.clone(), img)
+        match r { .Ok(_) => {}, .Err(_) => fail bd.types.DbError.new(.Io, "cannot write $path") }
+        let f = dck2_open(img.view_of())?
+        assert f.db.block_count == 0
+        assert duckdb_list_tables(path.clone())? == Vec.new()
+        duckdb_v2_ensure_file(path.clone())?
+        assert std.sys.Fs.stat(path)?.len == 12288
+    }
+}
+
+test "duckdb v2 persist writes wal, replays overlay, and checkpoints multi-table" {
+    provide { std.sys.Host } {
+        let path: str = "tests/fixtures/out_v2_persist_flow.duckdb"
+        prst_reset(path.clone())
+        duckdb_v2_ensure_file(path.clone())?
+        assert duckdb_list_tables(path.clone())? == Vec.new()
+        let cat = prst_mk_cat(path.clone())
+        cat.add_table(prst_mk_table("p", [10, 20])?)
+        cat.add_table(prst_mk_table("q", [99])?)
+        duckdb_v2_persist_db(cat.clone(), "memory".clone())?
+        let wp: str = "${path}.wal"
+        assert prst_exists(wp.clone())
+        assert prst_exists(wp.clone()) && std.sys.Fs.stat(wp.clone())?.len > 0
+        // Base file is still header-only; reader facade replays the WAL overlay.
+        assert duckdb_list_tables(path.clone())? == ["p", "q"]
+        let rp = read_duckdb(path.clone(), "p")?
+        assert rp.row_count() == 2
+        assert rp.value(1, 0) is .Int(20)
+        duckdb_v2_checkpoint_all(cat.clone())?
+        assert !prst_exists(wp.clone())
+        let raw: Vec<u8> = std.sys.Fs.read(path.clone())?
+        let f = dck2_open(raw.view_of())?
+        assert f.db.iteration == 1
+        assert duckdb_list_tables(path.clone())? == ["p", "q"]
+        // Second commit after checkpoint updates base state via a fresh WAL.
+        let _ = cat.remove_table("p".clone())
+        cat.add_table(prst_mk_table("p", [30])?)
+        duckdb_v2_persist_db(cat.clone(), "memory".clone())?
+        assert prst_exists(wp.clone())
+        let rp2 = read_duckdb(path.clone(), "p")?
+        assert rp2.row_count() == 1
+        assert rp2.value(0, 0) is .Int(30)
+        duckdb_v2_checkpoint_all(cat.clone())?
+        let raw2: Vec<u8> = std.sys.Fs.read(path.clone())?
+        let f2 = dck2_open(raw2.view_of())?
+        assert f2.db.iteration == 2
+        let rp3 = read_duckdb(path.clone(), "p")?
+        assert rp3.row_count() == 1
+        assert rp3.value(0, 0) is .Int(30)
+    }
+}
+
+test "duckdb v2 persist checkpoint removes dropped table and handles empty result" {
+    provide { std.sys.Host } {
+        let path: str = "tests/fixtures/out_v2_persist_drop.duckdb"
+        prst_reset(path.clone())
+        duckdb_v2_ensure_file(path.clone())?
+        let cat = prst_mk_cat(path.clone())
+        cat.add_table(prst_mk_table("only", [1])?)
+        duckdb_v2_persist_db(cat.clone(), "memory".clone())?
+        duckdb_v2_checkpoint_all(cat.clone())?
+        assert duckdb_list_tables(path.clone())? == ["only"]
+        let _ = cat.remove_table("only".clone())
+        duckdb_v2_persist_db(cat.clone(), "memory".clone())?
+        assert duckdb_list_tables(path.clone())? == Vec.new()
+        duckdb_v2_checkpoint_all(cat.clone())?
+        assert duckdb_list_tables(path.clone())? == Vec.new()
+        let raw: Vec<u8> = std.sys.Fs.read(path.clone())?
+        let f = dck2_open(raw.view_of())?
+        assert f.db.block_count == 0
+    }
+}

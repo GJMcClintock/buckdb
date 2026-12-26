@@ -2583,6 +2583,12 @@ priv fn bind_plain(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog, c
     bind_expr_in(e, scope, catalog, ctx, clause, false, gs, mut sink, .None)?
 }
 
+pub fn expr_used_cols(e: bd.plan.Expr) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    expr_collect_cols(e, mut out)
+    out
+}
+
 priv fn expr_collect_cols(e: bd.plan.Expr, mut out: Vec<u64>) {
     match e.kind {
         .Column(i) => out.push(i),
@@ -3201,6 +3207,9 @@ priv fn bind_expr_go(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog,
             }
         }
         .Subquery(q) => {
+            if clause == "index expressions" {
+                fail bd.types.DbError.new(.Binder, "cannot use subquery in index expressions")
+            }
             if clause == "SET" {
                 fail bd.types.DbError.new(.Binder, "SET value cannot contain subqueries")
             }
@@ -3216,6 +3225,9 @@ priv fn bind_expr_go(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog,
             bd.plan.Expr { kind: .ScalarSubquery { rel: Box.new(r) }, ty: ty }
         }
         .Exists { query, negated } => {
+            if clause == "index expressions" {
+                fail bd.types.DbError.new(.Binder, "cannot use subquery in index expressions")
+            }
             let sctx = env_for_subquery(ctx, scope, agg_mode)
             let r = bind_query(query.view(), catalog, sctx.clone())?
             if (clause == "WHERE" || clause == "ON") && rel_lateral_agg(r.clone(), outer_mask(sctx, false)) {
@@ -3224,6 +3236,9 @@ priv fn bind_expr_go(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog,
             bd.plan.Expr { kind: .Exists { rel: Box.new(r), negated: negated }, ty: .Boolean }
         }
         .InSubquery { arg, query, negated } => {
+            if clause == "index expressions" {
+                fail bd.types.DbError.new(.Binder, "cannot use subquery in index expressions")
+            }
             match arg.view() {
                 .Tuple(_) => fail bd.types.DbError.new(.NotImplemented, "row-valued IN (subquery) is not implemented"),
                 _ => {}
@@ -3705,6 +3720,20 @@ priv fn bind_expr_func(e: bd.parser.Expr, name: str, args: Vec<bd.parser.Expr>, 
             let cast_e = bd.parser.Expr.Cast { arg: Box.new(list_e), type_name: "VARIANT".clone(), try_: false }
             return bind_expr_go(cast_e, scope, catalog, ctx, clause, agg_mode, groups, mut aggs, mut wins, alias)?
         }
+        let mmi = macro_find(catalog.clone(), nm.clone())
+        if mmi is .Some(mx) {
+            let m = catalog.macros[mx].clone()
+            if !m.table {
+                let mn = macro_min_args(m.params.clone())
+                if args.len() >= mn && args.len() <= m.params.len() {
+                    let sub_sql = macro_expand_sql(m.body_sql.clone(), m.params.clone(), args.clone())
+                    let pe = macro_parse_expr(sub_sql)?
+                    return bind_expr_go(pe, scope, catalog, ctx, clause, agg_mode, groups, mut aggs, mut wins, .None)?
+                }
+                let cand = macro_candidate_text(name.clone(), m.params.clone())
+                fail bd.types.DbError.new(.Binder, "Macro ${meta_ident(name.clone())}() does not support the supplied arguments. You might need to add explicit type casts.\nCandidate macros:\n\t${cand}")
+            }
+        }
         if nm == "grouping" {
             if !agg_mode {
                 fail bd.types.DbError.new(.Binder, "GROUPING is only allowed in aggregate queries")
@@ -4063,6 +4092,201 @@ priv fn bind_window_bound(b: bd.parser.FrameBound, catalog: bd.types.Catalog, ct
 
 /// Rewrite `WindowRef(i)` placeholders into `Column(base + i)` after a Window
 /// node's input width is known.
+pub fn macro_find(catalog: bd.types.Catalog, nm: str) -> Option<u64> {
+    let low = lower_ascii(nm)
+    let parts: Vec<str> = Vec.new()
+    for p in nm.split(".") { parts.push(p.clone()) }
+    for i in 0..catalog.macros.len() {
+        let m = catalog.macros[i].clone()
+        if parts.len() >= 2 {
+            let name_low = lower_ascii(m.name.clone())
+            let tail = lower_ascii(parts[parts.len() - 1].clone())
+            if name_low != tail { continue }
+            if parts.len() == 2 {
+                let a = lower_ascii(parts[0].clone())
+                if lower_ascii(m.schema.clone()) != a && lower_ascii(m.database.clone()) != a { continue }
+            } else if lower_ascii(m.database.clone()) != lower_ascii(parts[0].clone())
+                || lower_ascii(m.schema.clone()) != lower_ascii(parts[1].clone()) { continue }
+            return .Some(i)
+        }
+        if lower_ascii(bd.types.catalog_split_stored(m.name.clone()).2) == low {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Candidate signature text for macro arity diagnostics: meta-quoted name,
+/// parameter defaults included (`"add"(a, b := 10)`).
+pub fn macro_candidate_text(name: str, params: Vec<bd.types.MacroParam>) -> str {
+    let cand = "${meta_ident(name)}("
+    for pi in 0..params.len() {
+        if pi > 0 { cand.push(", ") }
+        cand.push(meta_ident(params[pi].name.clone()))
+        match params[pi].default_sql.clone() {
+            .Some(d) => {
+                cand.push(" := ")
+                cand.push(bd.types.cat_meta_sql(d))
+            },
+            .None => {}
+        }
+    }
+    cand.push(")")
+    cand
+}
+
+pub fn macro_min_args(params: Vec<bd.types.MacroParam>) -> u64 {
+    let n: u64 = 0
+    for i in 0..params.len() {
+        if params[i].default_sql is .None { n += 1 }
+    }
+    n
+}
+
+pub fn macro_expand_sql(body_sql: str, params: Vec<bd.types.MacroParam>, args: Vec<bd.parser.Expr>) -> str {
+    let names: Vec<str> = Vec.new()
+    let vals: Vec<str> = Vec.new()
+    for i in 0..params.len() {
+        names.push(params[i].name.clone())
+    }
+    for i in 0..params.len() {
+        if i < args.len() {
+            vals.push(render_expr(args[i].clone()))
+        } else {
+            let d0 = match params[i].default_sql.clone() { .Some(d) => d, .None => "NULL".clone() }
+            vals.push(macro_substitute(d0, names.clone(), vals.clone()))
+        }
+    }
+    macro_substitute(body_sql, names, vals)
+}
+
+pub fn macro_substitute(sql: str, names: Vec<str>, vals: Vec<str>) -> str {
+    let out = ""
+    let n = sql.len()
+    let i: u64 = 0
+    while i < n {
+        let c = sql.byte(i)
+        if c == '"' {
+            let st0 = i
+            i += 1
+            let content = ""
+            while i < n {
+                let d = sql.byte(i)
+                if d == '"' {
+                    if i + 1 < n && sql.byte(i + 1) == '"' {
+                        content.push(sql[i..i + 1])
+                        content.push(sql[i + 1..i + 2])
+                        i += 2
+                    } else {
+                        i += 1
+                        break
+                    }
+                } else {
+                    i += push_sql_char(mut content, sql, i)
+                }
+            }
+            let lowq = lower_ascii(content.clone())
+            let hiq: i64 = -1
+            for k in 0..names.len() {
+                if lower_ascii(names[k].clone()) == lowq { hiq = k.to_i64(); break }
+            }
+            if hiq >= 0 {
+                out.push("(")
+                out.push(vals[hiq.to_u64()].clone())
+                out.push(")")
+            } else {
+                out.push(sql[st0..i])
+            }
+        } else if c == '\'' {
+            let q = c
+            out.push(sql[i..i + 1])
+            i += 1
+            while i < n {
+                let d = sql.byte(i)
+                i += push_sql_char(mut out, sql, i)
+                if d == q {
+                    if i < n && sql.byte(i) == q {
+                        out.push(sql[i..i + 1])
+                        i += 1
+                    } else {
+                        break
+                    }
+                }
+            }
+        } else if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' {
+            let st = i
+            while i < n {
+                let d = sql.byte(i)
+                if (d >= 'a' && d <= 'z') || (d >= 'A' && d <= 'Z') || (d >= '0' && d <= '9') || d == '_' || d == '$' {
+                    i += 1
+                } else { break }
+            }
+            let word = sql[st..i]
+            let low = lower_ascii(word.clone())
+            let hi: i64 = -1
+            for k in 0..names.len() {
+                if lower_ascii(names[k].clone()) == low { hi = k.to_i64(); break }
+            }
+            if hi >= 0 {
+                out.push("(")
+                out.push(vals[hi.to_u64()].clone())
+                out.push(")")
+            } else {
+                out.push(word)
+            }
+        } else if (c >= '0' && c <= '9') {
+            let st = i
+            while i < n {
+                let d = sql.byte(i)
+                if (d >= '0' && d <= '9') || d == '.' || (d >= 'a' && d <= 'z') || (d >= 'A' && d <= 'Z') || d == '_' {
+                    i += 1
+                } else { break }
+            }
+            out.push(sql[st..i])
+        } else {
+            i += push_sql_char(mut out, sql, i)
+        }
+    }
+    out
+}
+
+/// Copy one UTF-8 character (not one byte) from `s[i]` to `out`; returns its
+/// byte width so byte slicing never splits a multibyte sequence.
+pub fn push_sql_char(mut out: str, s: str, i: u64) -> u64 {
+    let c = s.byte(i)
+    if c < 0x80 {
+        out.push(s[i..i + 1])
+        return 1
+    }
+    let d = std.text.decode_char(s, i)
+    out.push(s[i..i + d.len])
+    d.len
+}
+
+pub fn macro_parse_expr(sql: str) -> bd.parser.Expr fails { bd.types.DbError } {
+    let stmts = bd.parser.parse_sql("SELECT ${sql}")?
+    let st = match stmts.get_view(0) {
+        .Some(x) => x,
+        .None => fail bd.types.DbError.new(.Internal, "macro body produced no statement")
+    }
+    match st {
+        .Query(q) => match q.body {
+            .Select(sel) => {
+                let it = match sel.projection.get_view(0) {
+                    .Some(x) => x,
+                    .None => fail bd.types.DbError.new(.Internal, "macro body produced no projection")
+                }
+                match it {
+                    .Expr { expr, .. } => expr.clone(),
+                    .Star(_) => fail bd.types.DbError.new(.Binder, "Macro body cannot be a star expression")
+                }
+            },
+            _ => fail bd.types.DbError.new(.Internal, "macro body did not parse as a select")
+        },
+        _ => fail bd.types.DbError.new(.Internal, "macro body did not parse as a query")
+    }
+}
+
 pub fn resolve_window_expr(e: bd.plan.Expr, base: u64) -> bd.plan.Expr {
     let ty = e.ty.clone()
     match e.kind {

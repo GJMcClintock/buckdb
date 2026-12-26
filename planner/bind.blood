@@ -111,9 +111,11 @@ priv fn plan_stmt_raw(stmt: bd.parser.Stmt, catalog: bd.types.Catalog, settings:
             Statement.Query(rel)
         }
         .CreateTable { name, columns, constraints, if_not_exists, or_replace, temp } => {
-            if or_replace { fail bd.types.DbError.new(.NotImplemented, "CREATE OR REPLACE TABLE is not implemented yet") }
-            if temp { fail bd.types.DbError.new(.NotImplemented, "temporary tables are not implemented yet") }
-            let canon = create_canonical(catalog.clone(), name.clone())?
+            let canon = if temp && !name.contains(".") {
+                bd.types.catalog_canonical("temp".clone(), "main".clone(), name.clone())
+            } else {
+                create_canonical(catalog.clone(), name.clone())?
+            }
             let fields: Vec<bd.types.Field> = []
             let col_meta: Vec<bd.types.CatColumn> = []
             // Pass A: declare columns, validate DEFAULT expressions, record metadata.
@@ -127,7 +129,8 @@ priv fn plan_stmt_raw(stmt: bd.parser.Stmt, catalog: bd.types.Catalog, settings:
                         fail bd.types.DbError.new(.Parser, "Column ${col.name} must have a type or be defined as a GENERATED column.")
                     }
                     let not_null = col.not_null || col.pk
-                    fields.push(bd.types.Field { name: col.name.clone(), ty: ty.clone(), nullable: !not_null })
+                    let udtv: Option<str> = if col.type_name.len() > 0 { .Some(col.type_name.trim().clone()) } else { .None }
+                    fields.push(bd.types.Field { name: col.name.clone(), ty: ty.clone(), nullable: !not_null, udt: udtv })
                     let dsql: Option<str> = .None
                     if col.default is .Some(de) {
                         if col.generated is .Some(_) {
@@ -454,26 +457,27 @@ priv fn plan_stmt_raw(stmt: bd.parser.Stmt, catalog: bd.types.Catalog, settings:
                     constraints_out.push(bd.types.TableConstraint { index: constraints_out.len(), name: .Some(cname), kind: .NotNull, sql: csql, column_indexes: idxs, column_names: names })
                 }
             }
-            Statement.CreateTable { name: canon.clone(), schema: schema2, if_not_exists: if_not_exists, keys: keys, constraints: constraints_out, col_meta: col_meta }
+            Statement.CreateTable { name: canon.clone(), schema: schema2, if_not_exists: if_not_exists, keys: keys, constraints: constraints_out, col_meta: col_meta, or_replace: or_replace }
         }
         .CreateTableAs { name, query, as_columns, if_not_exists, or_replace, temp, with_data } => {
             if as_columns.len() > 0 { fail bd.types.DbError.new(.NotImplemented, "CTAS column name lists are not implemented yet") }
-            if temp { fail bd.types.DbError.new(.NotImplemented, "temporary tables are not implemented yet") }
             if !with_data { fail bd.types.DbError.new(.NotImplemented, "CREATE TABLE ... WITH NO DATA is not implemented yet") }
-            let canon = create_canonical(catalog.clone(), name.clone())?
+            let canon = if temp && !name.contains(".") {
+                bd.types.catalog_canonical("temp".clone(), "main".clone(), name.clone())
+            } else {
+                create_canonical(catalog.clone(), name.clone())?
+            }
             let rel = bind_query(query, catalog, ctx)?
             Statement.CreateTableAs { name: canon, query: rel, if_not_exists: if_not_exists, or_replace: or_replace }
         }
         .Drop { kind, names, if_exists, behavior } => {
-            if behavior is .Some(_) && !(kind is .Schema) {
-                fail bd.types.DbError.new(.NotImplemented, "DROP ... CASCADE/RESTRICT is not implemented yet")
-            }
             if names.len() != 1 { fail bd.types.DbError.new(.NotImplemented, "DROP of multiple objects is not implemented yet") }
             let nm: str = ""
             if names.len() > 0 {
                 let nm0 = names.get_view(0)
                 if nm0 is .Some(x) { nm = x.to_owned() }
             }
+            let cascade = behavior is .Some(true)
             if kind is .Table {
                 let tn = match catalog_lookup(catalog.clone(), nm.clone()) {
                     .Some(pair) => pair.0.clone(),
@@ -490,7 +494,6 @@ priv fn plan_stmt_raw(stmt: bd.parser.Stmt, catalog: bd.types.Catalog, settings:
             }
             else if kind is .Schema {
                 let parts = split_catalog_name(nm.clone())
-                let cascade = behavior is .Some(true)
                 if parts.len() == 1 {
                     Statement.DropSchema { db: catalog.current_db.clone(), name: parts[0].clone(), if_exists: if_exists, cascade: cascade }
                 } else if parts.len() == 2 && catalog.has_db(parts[0].clone()) {
@@ -500,6 +503,25 @@ priv fn plan_stmt_raw(stmt: bd.parser.Stmt, catalog: bd.types.Catalog, settings:
                 } else {
                     fail bd.types.DbError.new(.NotImplemented, "this DROP kind is not implemented yet")
                 }
+            }
+            else if kind is .Sequence {
+                let sn = drop_resolve_seq(catalog.clone(), nm.clone())
+                Statement.DropSequence { name: sn, if_exists: if_exists }
+            }
+            else if kind is .Index {
+                let ix = drop_resolve_index(catalog.clone(), nm.clone())
+                Statement.DropIndex { name: ix, if_exists: if_exists }
+            }
+            else if kind is .Macro || kind is .Function {
+                let mn = drop_resolve_macro(catalog.clone(), nm.clone())
+                Statement.DropMacro { name: mn, if_exists: if_exists }
+            }
+            else if kind is .Type {
+                let tn = drop_resolve_type(catalog.clone(), nm.clone())
+                Statement.DropType { name: tn, if_exists: if_exists, cascade: cascade }
+            }
+            else if kind is .Secret {
+                Statement.DropSecret { name: nm.clone(), if_exists: if_exists }
             }
             else { fail bd.types.DbError.new(.NotImplemented, "this DROP kind is not implemented yet") }
         }
@@ -843,7 +865,52 @@ priv fn plan_stmt_raw(stmt: bd.parser.Stmt, catalog: bd.types.Catalog, settings:
                             }
                             bd.plan.AlterColKind.DropNotNull
                         },
-                        .Type { .. } => fail bd.types.DbError.new(.NotImplemented, "ALTER COLUMN TYPE is not implemented yet")
+                        .Type { ty, using } => {
+                            if isgen { fail bd.types.DbError.new(.Binder, "Using generated columns in alter statement not supported") }
+                            for gj in 0..meta.len() {
+                                if gj == ci || !meta[gj].is_generated { continue }
+                                match meta[gj].generated_sql.clone() {
+                                    .Some(gsql) => if lower_ascii(gsql.clone()).contains(lower_ascii(name.clone())) {
+                                        fail bd.types.DbError.new(.Binder, "This column is referenced by the generated column \"${meta[gj].name}\", so its type can not be changed")
+                                    },
+                                    .None => {}
+                                }
+                            }
+                            for con in table_constraints_of(catalog.clone(), canon.clone()) {
+                                if con.kind is .PrimaryKey || con.kind is .Unique {
+                                    let hit = con.column_indexes.contains(ci)
+                                    for cn in con.column_names.clone() {
+                                        if lower_ascii(cn) == lower_ascii(name.clone()) { hit = true }
+                                    }
+                                    if hit {
+                                        fail bd.types.DbError.new(.Binder, "Cannot change the type of a column that has a UNIQUE or PRIMARY KEY constraint specified")
+                                    }
+                                }
+                            }
+                            for ixi in 0..catalog.indexes.len() {
+                                let ix = catalog.indexes[ixi].clone()
+                                if !bd.types.cat_ident_eq(ix.table.clone(), canon.clone()) { continue }
+                                let hit = ix.column_indexes.contains(ci)
+                                for ex in ix.expressions.clone() {
+                                    if ex.len() > 0 && lower_ascii(ex.clone()).contains(lower_ascii(name.clone())) { hit = true }
+                                }
+                                if hit {
+                                    fail bd.types.DbError.new(.Catalog, "Cannot change the type of this column: an index depends on it!")
+                                }
+                            }
+                            let tty = resolve_type_catalog(ty, catalog.clone())?
+                            let ue: Option<bd.plan.Expr> = match using {
+                                .Some(u) => {
+                                    let sc = single_scope(canon.clone(), sch.clone())
+                                    let eg: Vec<Group> = []
+                                    let sink: Vec<bd.plan.AggCall> = []
+                                    let be = bind_expr_in(u, sc, catalog.clone(), ctx.clone(), "ALTER COLUMN", false, eg, mut sink, .None)?
+                                    .Some(to_cast(be, tty.clone()))
+                                },
+                                .None => .None
+                            }
+                            bd.plan.AlterColKind.Type { ty: tty, using: ue }
+                        }
                     }
                     AlterAction.AlterColumn { name: name.clone(), kind: pk }
                 }
@@ -1058,9 +1125,11 @@ priv fn plan_stmt_raw(stmt: bd.parser.Stmt, catalog: bd.types.Catalog, settings:
             Statement.AlterTable { table: canon, action: pact }
         }
         .CreateView { name, columns, query, or_replace, if_not_exists, secure, recursive, temp } => {
-            if secure { fail bd.types.DbError.new(.NotImplemented, "CREATE SECURE VIEW is not implemented yet") }
-            if temp { fail bd.types.DbError.new(.NotImplemented, "temporary views are not implemented yet") }
-            let canon = create_canonical(catalog.clone(), name.clone())?
+            let canon = if temp && !name.contains(".") {
+                bd.types.catalog_canonical("temp".clone(), "main".clone(), name.clone())
+            } else {
+                create_canonical(catalog.clone(), name.clone())?
+            }
             let vloc = bd.types.catalog_split_stored(canon.clone())
             let tcat = catalog.clone()
             tcat.current_db = vloc.0.clone()
@@ -1091,18 +1160,43 @@ priv fn plan_stmt_raw(stmt: bd.parser.Stmt, catalog: bd.types.Catalog, settings:
                     .Some(qq) => { let _ = bind_query(qq, tcat, ctx)? }
                     .None => fail bd.types.DbError.new(.Internal, "recursive view wrapper did not parse as a query")
                 }
-                Statement.CreateView { name: canon.clone(), sql: wrapper, or_replace: or_replace, if_not_exists: if_not_exists }
+                Statement.CreateView { name: canon.clone(), sql: wrapper, or_replace: or_replace, if_not_exists: if_not_exists, secure: secure, temporary: temp }
             } else {
                 if columns.len() > 0 { fail bd.types.DbError.new(.NotImplemented, "CREATE VIEW column lists are not implemented yet") }
                 let _ = bind_query(query.clone(), tcat, ctx)?
-                let sql = render_query(query)
-                Statement.CreateView { name: canon.clone(), sql: sql, or_replace: or_replace, if_not_exists: if_not_exists }
+                let sql = macro_clean_sql(render_query(query))
+                Statement.CreateView { name: canon.clone(), sql: sql, or_replace: or_replace, if_not_exists: if_not_exists, secure: secure, temporary: temp }
             }
         }
-        .CreateType { name, labels, kind, fields, query, if_not_exists, or_replace } => {
-            if !(kind is .Enum) { fail bd.types.DbError.new(.NotImplemented, "CREATE TYPE ... AS STRUCT/UNION/query is not implemented yet") }
-            if fields.len() > 0 || query is .Some(_) { fail bd.types.DbError.new(.NotImplemented, "CREATE TYPE with fields or query is not implemented yet") }
-            Statement.CreateType { name: name.clone(), labels: labels.clone() }
+        .CreateType { name, labels, kind, fields, query, if_not_exists, or_replace, alias_type } => {
+            if kind is .EnumQuery {
+                let c2 = create_canonical(catalog.clone(), name.clone())?
+                let rel = match query {
+                    .Some(q) => bind_query(q, catalog.clone(), ctx)?,
+                    .None => fail bd.types.DbError.new(.Internal, "missing enum query")
+                }
+                Statement.CreateType { name: c2, labels: labels.clone(), kind: "enum_query".clone(), fields: [], alias: .None, query: .Some(rel), if_not_exists: if_not_exists, or_replace: or_replace, sql: "" }
+            } else if kind is .Struct || kind is .Union {
+                let c2 = create_canonical(catalog.clone(), name.clone())?
+                let flds: Vec<bd.types.Field> = Vec.new()
+                for i in 0..fields.len() {
+                    let pair = fields[i].clone()
+                    let fty = resolve_type_catalog(pair.1.clone(), catalog.clone())?
+                    let src: Option<str> = .Some(pair.1.trim().clone())
+                    flds.push(bd.types.Field { name: pair.0.clone(), ty: fty, udt: src })
+                }
+                let kname = if kind is .Struct { "struct".clone() } else { "union".clone() }
+                Statement.CreateType { name: c2, labels: [], kind: kname, fields: flds, alias: .None, query: .None, if_not_exists: if_not_exists, or_replace: or_replace, sql: "" }
+            } else if kind is .Alias {
+                let c2 = create_canonical(catalog.clone(), name.clone())?
+                let atn = match alias_type { .Some(a) => a, .None => fail bd.types.DbError.new(.InvalidInput, "missing alias type") }
+                let atr = atn.trim().clone()
+                let aty = resolve_type_catalog(atn, catalog.clone())?
+                Statement.CreateType { name: c2, labels: [], kind: "alias".clone(), fields: [], alias: .Some(aty), alias_name: .Some(atr), query: .None, if_not_exists: if_not_exists, or_replace: or_replace, sql: "" }
+            } else {
+                let c2 = create_canonical(catalog.clone(), name.clone())?
+                Statement.CreateType { name: c2, labels: labels.clone(), kind: "enum".clone(), fields: [], alias: .None, query: .None, if_not_exists: if_not_exists, or_replace: or_replace, sql: "" }
+            }
         }
         .Copy { query, target, format, header, options, columns } => {
             if columns.len() > 0 { fail bd.types.DbError.new(.NotImplemented, "COPY column lists are not implemented yet") }
@@ -1287,6 +1381,10 @@ priv fn plan_stmt_raw(stmt: bd.parser.Stmt, catalog: bd.types.Catalog, settings:
                 .Setting(sname) => {
                     if bd.types.setting_def(sname.clone()) is .Some(_) {
                         Statement.Query(p8_show_setting_rel(sname))
+                    } else if catalog_lookup(catalog.clone(), sname.clone()) is .Some(_) || view_lookup(catalog.clone(), sname.clone()) is .Some(_) {
+                        Statement.Query(describe_table_rel(catalog, sname.clone())?)
+                    } else if sname == "tables" || sname == "databases" || sname == "schemas" || sname == "variables" {
+                        Statement.Query(show_all_rel(catalog, ctx))
                     } else {
                         fail bd.types.DbError.new(.Catalog, "Table with name ${sname} does not exist!")
                     }
@@ -1390,6 +1488,33 @@ priv fn plan_stmt_raw(stmt: bd.parser.Stmt, catalog: bd.types.Catalog, settings:
                 }
             }
         },
+        .Checkpoint { force, db } => {
+            match db {
+                .Some(nm) => {
+                    if !catalog.has_db(nm.clone()) {
+                        fail bd.types.DbError.new(.Binder, "Database \"${nm}\" not found")
+                    }
+                    Statement.Checkpoint { force: force, db: .Some(catalog.db_name(nm)) }
+                },
+                .None => Statement.Checkpoint { force: force, db: .None }
+            }
+        },
+        .Vacuum { target } => {
+            match target {
+                .None => Statement.Vacuum { target: .None },
+                .Some(nm) => {
+                    match catalog_lookup(catalog.clone(), nm.clone()) {
+                        .Some(pair) => Statement.Vacuum { target: .Some(pair.0.clone()) },
+                        .None => {
+                            match view_lookup(catalog, nm.clone()) {
+                                .Some(_) => fail bd.types.DbError.new(.Binder, "Can only vacuum or analyze base tables"),
+                                .None => fail bd.types.DbError.new(.Catalog, "Table with name ${nm} does not exist!")
+                            }
+                        }
+                    }
+                }
+            }
+        },
         .Set { scope, target, values } => {
             let sc = match scope { .Some(x) => x.clone(), .None => "".clone() }
             match target {
@@ -1447,12 +1572,932 @@ priv fn plan_stmt_raw(stmt: bd.parser.Stmt, catalog: bd.types.Catalog, settings:
         .Detach { name, if_exists } => Statement.Detach { name: name.clone(), if_exists: if_exists },
         .Use { parts } => p5_bind_use(parts, catalog.clone())?,
         .CreateSchema { name, if_not_exists } => p5_bind_create_schema(name, if_not_exists, catalog.clone())?,
+        .CreateSequence { name, if_not_exists, options } => {
+            let canon = create_canonical(catalog.clone(), name.clone())?
+            let loc = bd.types.catalog_split_stored(canon.clone())
+            let (s_start, s_min, s_max) = bd.types.cat_sequence_defaults(1)
+            let inc: i64 = 1
+            let minv: i64 = s_min
+            let maxv: i64 = s_max
+            let have_min = false
+            let have_max = false
+            let start_o: Option<i64> = .None
+            let cycle = false
+            for i in 0..options.len() {
+                let opt = options[i].clone()
+                let on = lower_ascii(opt.0.clone())
+                if on == "start" { start_o = .Some(bind_opt_i64(opt.1.clone(), "START".clone())?) }
+                else if on == "increment" { inc = bind_opt_i64(opt.1.clone(), "INCREMENT".clone())? }
+                else if on == "minvalue" { minv = bind_opt_i64(opt.1.clone(), "MINVALUE".clone())?; have_min = true }
+                else if on == "maxvalue" { maxv = bind_opt_i64(opt.1.clone(), "MAXVALUE".clone())?; have_max = true }
+                else if on == "cycle" { cycle = true }
+                else if on == "nocycle" { cycle = false }
+                else if on == "nominvalue" { minv = if inc < 0 { -9_223_372_036_854_775_808 } else { 1 } }
+                else if on == "nomaxvalue" { maxv = if inc < 0 { -1 } else { 9_223_372_036_854_775_807 } }
+                else if on == "owned_by" {}
+                else { fail bd.types.DbError.new(.Parser, "syntax error at or near \"${opt.0}\"") }
+            }
+            if inc == 0 { fail bd.types.DbError.new(.Parser, "Increment must not be zero") }
+            if !have_min { let d = bd.types.cat_sequence_defaults(inc); minv = d.1 }
+            if !have_max { let d = bd.types.cat_sequence_defaults(inc); maxv = d.2 }
+            let st: i64 = match start_o {
+                .Some(v) => v,
+                .None => if inc > 0 { minv } else { maxv }
+            }
+            if minv >= maxv {
+                fail bd.types.DbError.new(.Parser, "MINVALUE (${minv}) must be less than MAXVALUE (${maxv})")
+            }
+            if st < minv {
+                fail bd.types.DbError.new(.Parser, "START value (${st}) cannot be less than MINVALUE (${minv})")
+            }
+            if st > maxv {
+                fail bd.types.DbError.new(.Parser, "START value (${st}) cannot be greater than MAXVALUE (${maxv})")
+            }
+            let sql = seq_sql_text(loc.2.clone(), inc, minv, maxv, st, cycle, st)
+            Statement.CreateSequence { name: canon, start: st, min: minv, max: maxv, increment: inc, cycle: cycle, temporary: bd.types.cat_ident_eq(loc.0.clone(), "temp".clone()), if_not_exists: if_not_exists, sql: sql }
+        }
+        .AlterSequence { name, options } => {
+            let _ = name
+            let _ = options
+            fail bd.types.DbError.new(.NotImplemented, "ALTER SEQUENCE option not yet supported")
+        }
+        .CreateMacro { name, params, table, body_expr, body_query, if_not_exists, or_replace } => {
+            let canon = create_canonical(catalog.clone(), name.clone())?
+            let loc = bd.types.catalog_split_stored(canon.clone())
+            let pms: Vec<bd.types.MacroParam> = Vec.new()
+            for i in 0..params.len() {
+                let pv = params[i].clone()
+                let mp = bd.types.MacroParam.new(pv.0.clone())
+                match pv.1 {
+                    .Some(de) => { mp.default_sql = .Some(render_expr(de)) },
+                    .None => {}
+                }
+                pms.push(move mp)
+            }
+            let bsql_raw = if table {
+                match body_query {
+                    .Some(q) => render_query(q),
+                    .None => fail bd.types.DbError.new(.Internal, "missing table macro body")
+                }
+            } else {
+                match body_expr {
+                    .Some(e) => render_expr(e),
+                    .None => fail bd.types.DbError.new(.Internal, "missing scalar macro body")
+                }
+            }
+            let bsql = macro_clean_sql(bsql_raw)
+            Statement.CreateMacro { name: canon, params: pms, table: table, body_sql: bsql, if_not_exists: if_not_exists, or_replace: or_replace }
+        }
+        .CreateIndex { name, table, unique, using, elements, where_, if_not_exists } => {
+            let ix_name = match name {
+                .Some(n) => n.clone(),
+                .None => fail bd.types.DbError.new(.NotImplemented, "Please provide an index name, e.g., CREATE INDEX my_name ...")
+            }
+            if using is .Some(_) {}
+            if where_.is_some() {
+                fail bd.types.DbError.new(.NotImplemented, "Creating partial indexes is not supported currently")
+            }
+            if view_lookup(catalog.clone(), table.clone()) is .Some(_) {
+                fail bd.types.DbError.new(.Binder, "can only create an index on a base table")
+            }
+            let tup = match catalog_lookup(catalog.clone(), table.clone()) {
+                .Some(p) => p.clone(),
+                .None => fail bd.types.DbError.new(.Catalog, "Table with name ${table} does not exist!")
+            }
+            let canon_t = tup.0.clone()
+            let sch = tup.1.clone()
+            let exprs: Vec<str> = Vec.new()
+            let cidx: Vec<u64> = Vec.new()
+            let has_expr = false
+            let any_col = false
+            let ix_scope = single_scope(canon_t.clone(), sch.clone())
+            for i in 0..elements.len() {
+                let ei = elements[i].clone()
+                match ei.expr.clone() {
+                    .Column { table: .None, name: cname } => {
+                        let ci = match find_column(sch.clone(), cname.clone()) {
+                            .Some(j) => j,
+                            .None => fail bd.types.DbError.new(.Binder, "Table \"${table}\" does not have a column named \"${cname}\"")
+                        }
+                        exprs.push(meta_ident(cname.clone()))
+                        cidx.push(ci)
+                        any_col = true
+                    },
+                    other => {
+                        has_expr = true
+                        let eg: Vec<Group> = []
+                        let sink: Vec<bd.plan.AggCall> = []
+                        let be = bind_expr_in(other.clone(), ix_scope.clone(), catalog.clone(), Ctx.top(), "index expressions", false, eg, mut sink, .None)?
+                        if expr_used_cols(be).len() > 0 { any_col = true }
+                        let txt = ast_render(other)
+                        exprs.push("(${txt})".clone())
+                    }
+                }
+            }
+            if has_expr { cidx = Vec.new() }
+            if elements.len() > 0 && !any_col {
+                fail bd.types.DbError.new(.Binder, "CREATE INDEX does not refer to any columns in the base table!")
+            }
+            let exp_sql = std.text.join(exprs.clone(), ", ")
+            let tloc = bd.types.catalog_split_stored(canon_t.clone())
+            let tdisp = if bd.types.cat_ident_eq(tloc.1.clone(), "main".clone()) {
+                meta_ident(tloc.2.clone())
+            } else {
+                "${meta_ident(tloc.1.clone())}.${meta_ident(tloc.2.clone())}"
+            }
+            let us = if unique { "UNIQUE " } else { "" }
+            let sql = "CREATE ${us}INDEX ${meta_ident(ix_name.clone())} ON ${tdisp}(${exp_sql});"
+            Statement.CreateIndex { name: ix_name, table: canon_t, unique: unique, expressions: exprs, column_indexes: cidx, sql: sql, if_not_exists: if_not_exists }
+        }
+        .CreateSecret { name, if_not_exists, temporary, storage, options, or_replace } => {
+            let st = bind_secret_entry(name.clone(), temporary, storage.clone(), options.clone())?
+            Statement.CreateSecret { entry: st, if_not_exists: if_not_exists, or_replace: or_replace }
+        }
+        .Comment { kind, parts, value } => {
+            let kd = lower_ascii(kind.clone())
+            if kd == "database" {
+                fail bd.types.DbError.new(.NotImplemented, "Adding comments to databases is not implemented")
+            }
+            if kd == "schema" {
+                fail bd.types.DbError.new(.NotImplemented, "Adding comments to schemas is not implemented")
+            }
+            let nm = join_parts(parts.clone())
+            let col: Option<str> = .None
+            if kd == "column" {
+                if parts.len() < 2 { fail bd.types.DbError.new(.Parser, "COMMENT ON COLUMN requires table.column") }
+                let tparts = parts[0..parts.len() - 1].clone()
+                let tname = join_parts(tparts)
+                let cname = parts[parts.len() - 1].clone()
+                let ip = match catalog_lookup(catalog.clone(), tname.clone()) {
+                    .Some(p) => p.0.clone(),
+                    .None => fail bd.types.DbError.new(.Catalog, "Table with name ${tname} does not exist!")
+                }
+                let sch = catalog.schema_of(ip.clone())
+                let s = match sch { .Some(x) => x, .None => bd.types.Schema.empty() }
+                match find_column(s.clone(), cname.clone()) {
+                    .Some(_) => {},
+                    .None => fail bd.types.DbError.new(.Binder, "Table \"${tname}\" does not have a column with name \"${cname}\"")
+                }
+                Statement.Comment { kind: kd, name: ip, column: .Some(cname), value: value.clone() }
+            } else if kd == "table" {
+                match catalog_lookup(catalog.clone(), nm.clone()) {
+                    .Some(p) => Statement.Comment { kind: kd, name: p.0.clone(), column: col, value: value.clone() },
+                    .None => match view_lookup(catalog.clone(), nm.clone()) {
+                        .Some(p) => Statement.Comment { kind: "view".clone(), name: p.0.clone(), column: col, value: value.clone() },
+                        .None => fail bd.types.DbError.new(.Catalog, "Table with name ${nm} does not exist!")
+                    }
+                }
+            } else if kd == "view" {
+                let vp = match view_lookup(catalog.clone(), nm.clone()) {
+                    .Some(p) => p.0.clone(),
+                    .None => fail bd.types.DbError.new(.Catalog, "View with name ${nm} does not exist!")
+                }
+                Statement.Comment { kind: kd, name: vp, column: col, value: value.clone() }
+            } else if kd == "sequence" || kd == "index" || kd == "macro" || kd == "macro table" || kd == "function" || kd == "type" {
+                let canon = create_canonical(catalog.clone(), nm.clone())?
+                Statement.Comment { kind: kd, name: canon, column: col, value: value.clone() }
+            } else {
+                fail bd.types.DbError.new(.Catalog, "Unsupported comment target ${kind}")
+            }
+        }
+        .CreateTrigger { name, table, timing, event, if_not_exists, or_replace, for_each, columns, body } => {
+            if timing == "instead" {
+                fail bd.types.DbError.new(.NotImplemented, "INSTEAD OF triggers are not yet supported")
+            }
+            if timing == "before" && for_each == "row" {
+                fail bd.types.DbError.new(.NotImplemented, "BEFORE FOR EACH ROW triggers are not yet supported")
+            }
+            if event == "update" && for_each == "row" {
+                fail bd.types.DbError.new(.NotImplemented, "UPDATE FOR EACH ROW triggers are not yet supported")
+            }
+            let tup = match catalog_lookup(catalog.clone(), table.clone()) {
+                .Some(p) => p.clone(),
+                .None => fail bd.types.DbError.new(.Catalog, "Table with name ${table} does not exist!")
+            }
+            let canon_t = tup.0.clone()
+            let loc = bd.types.catalog_split_stored(canon_t.clone())
+            let bst = body.view().to_owned()
+            if bst is .Update { if for_each == "row" { fail bd.types.DbError.new(.NotImplemented, "UPDATE trigger bodies in FOR EACH ROW triggers are not yet supported") } }
+            let tgt = trigger_stmt_target(bst.clone())
+            if tgt is .Some(tt) {
+                let tbare = bd.types.catalog_split_stored(tt.clone()).2
+                if bd.types.cat_ident_eq(tbare.clone(), loc.2.clone()) {
+                    fail bd.types.DbError.new(.NotImplemented, "Recursive trigger chains are not yet supported (trigger cycle detected through trigger \"${name}\" on table \"${loc.2}\")")
+                }
+                match catalog_lookup(catalog.clone(), tt.clone()) {
+                    .Some(_) => {},
+                    .None => fail bd.types.DbError.new(.Catalog, "Table with name ${tbare} does not exist!")
+                }
+            }
+            let allow_new = event != "delete"
+            let allow_old = event != "insert"
+            trigger_validate_body(bst.clone(), tup.1.clone(), allow_new, allow_old)?
+            if for_each == "row" && !trigger_stmt_refs_new_old(bst.clone()) {
+                fail bd.types.DbError.new(.Binder, "FOR EACH ROW trigger \"${name}\" on table \"${loc.2}\" must reference at least one NEW or OLD column in the trigger body (use FOR EACH STATEMENT if row data is not needed)")
+            }
+            let bsql = trigger_body_sql(bst.clone())?
+            let up = upper_ascii(timing.clone())
+            let ue = upper_ascii(event.clone())
+            let uf = upper_ascii(for_each.clone())
+            let ofpart = if columns.len() > 0 {
+                let ps = ""
+                for ci in 0..columns.len() {
+                    if ci > 0 { ps.push(", ") }
+                    ps.push(meta_ident(columns[ci].clone()))
+                }
+                " OF ${ps}"
+            } else { "".clone() }
+            let sql = "CREATE TRIGGER ${name} ${up} ${ue}${ofpart} ON ${loc.2} FOR EACH ${uf} ${bsql};"
+            let entry = bd.types.TriggerEntry { name: name.clone(), database: loc.0.clone(), schema: loc.1.clone(), table: canon_t, timing: timing.clone(), event: event.clone(), for_each: for_each.clone(), columns: columns.clone(), sql: sql, comment: .None, temporary: false }
+            Statement.CreateTrigger { entry: entry, if_not_exists: if_not_exists, or_replace: or_replace }
+        }
+        .DropTrigger { name, table, if_exists } => {
+            let tup = match catalog_lookup(catalog.clone(), table.clone()) {
+                .Some(p) => p.clone(),
+                .None => fail bd.types.DbError.new(.Catalog, "Table with name ${table} does not exist!")
+            }
+            Statement.DropTrigger { name: name.clone(), table: tup.0.clone(), if_exists: if_exists }
+        }
+        .AlterView { name, new_name, if_exists } => {
+            let vp = match view_lookup(catalog.clone(), name.clone()) {
+                .Some(p) => p.clone(),
+                .None => {
+                    if if_exists { return Statement.Query(empty_values_rel()) }
+                    fail bd.types.DbError.new(.Catalog, "View with name ${name} does not exist!")
+                }
+            }
+            let newc = create_canonical(catalog.clone(), new_name.clone())?
+            if catalog.find(newc.clone()) is .Some(_) || catalog.contains_view(newc.clone()) {
+                let np = bd.types.catalog_split_stored(newc.clone()).2
+                fail bd.types.DbError.new(.Catalog, "Could not rename \"${vp.0}\" to \"${np}\": another entry with this name already exists!")
+            }
+            Statement.AlterViewRename { old: vp.0.clone(), new: newc }
+        }
+        .Summarize { query } => {
+            let rel = bind_query(query.clone(), catalog, ctx)?
+            Statement.Summarize { query: rel }
+        }
         .Describe { target } => match target {
             .Table { name, .. } => Statement.Query(describe_table_rel(catalog, name.clone())?),
-            .Query(_) => fail bd.types.DbError.new(.NotImplemented, "DESCRIBE query is not implemented yet")
+            .Query(q) => {
+                let rel = bind_query(q.clone(), catalog, ctx)?
+                Statement.Query(describe_schema_rel(rel))
+            }
         },
         _ => fail bd.types.DbError.new(.NotImplemented, "this statement is not implemented yet")
     }
+}
+
+priv fn macro_simple_ident(c: str) -> bool {
+    if c.len() == 0 { return false }
+    let b0 = c.byte(0)
+    if !((b0 >= 'a' && b0 <= 'z') || b0 == '_') { return false }
+    for i in 0..c.len() {
+        let b = c.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_') { return false }
+    }
+    if c == "select" || c == "from" || c == "where" || c == "as" || c == "order" || c == "by"
+        || c == "group" || c == "table" || c == "insert" || c == "update" || c == "delete"
+        || c == "values" || c == "and" || c == "or" || c == "not" || c == "null" || c == "true"
+        || c == "false" || c == "case" || c == "when" || c == "then" || c == "else" || c == "end"
+        || c == "join" || c == "on" || c == "using" || c == "distinct" || c == "limit"
+        || c == "offset" || c == "with" || c == "union" || c == "all" || c == "create" || c == "drop"
+        || c == "alter" || c == "index" || c == "view" || c == "primary" || c == "key"
+        || c == "foreign" || c == "references" || c == "check" || c == "default" || c == "unique"
+        || c == "into" || c == "cast" { return false }
+    true
+}
+
+priv fn macro_clean_sql(sql: str) -> str {
+    let out = ""
+    let n = sql.len()
+    let i: u64 = 0
+    while i < n {
+        let c = sql.byte(i)
+        if c == '"' {
+            let st = i
+            i += 1
+            let content = ""
+            while i < n {
+                let d = sql.byte(i)
+                if d == '"' {
+                    if i + 1 < n && sql.byte(i + 1) == '"' {
+                        content.push(sql[i..i + 1])
+                        content.push(sql[i + 1..i + 2])
+                        i += 2
+                    } else { i += 1; break }
+                } else { i += push_sql_char(mut content, sql, i) }
+            }
+            if macro_simple_ident(content.clone()) { out.push(content) } else { out.push(sql[st..i]) }
+        } else if c == '\'' {
+            out.push(sql[i..i + 1])
+            i += 1
+            while i < n {
+                let d = sql.byte(i)
+                i += push_sql_char(mut out, sql, i)
+                if d == '\'' {
+                    if i < n && sql.byte(i) == '\'' { out.push(sql[i..i + 1]); i += 1 } else { break }
+                }
+            }
+        } else {
+            i += push_sql_char(mut out, sql, i)
+        }
+    }
+    out
+}
+
+priv fn trigger_stmt_target(s: bd.parser.Stmt) -> Option<str> {
+    match s {
+        .Insert { table, .. } => .Some(table.clone()),
+        .InsertSelect { table, .. } => .Some(table.clone()),
+        .Update { table, .. } => .Some(table.clone()),
+        .Delete { table, .. } => .Some(table.clone()),
+        _ => .None
+    }
+}
+
+priv fn trigger_expr_refs(e: bd.parser.Expr) -> bool {
+    match e {
+        .Column { table, name } => match table {
+            .Some(t) => {
+                let low = lower_ascii(t.clone())
+                if low == "new" || low == "old" { return true }
+                if lower_ascii(name.clone()) == "new" || lower_ascii(name.clone()) == "old" { return false }
+                false
+            },
+            .None => lower_ascii(name.clone()) == "new" || lower_ascii(name.clone()) == "old"
+        },
+        .Unary { arg, .. } => trigger_expr_refs(arg.view().to_owned()),
+        .Binary { left, right, .. } => trigger_expr_refs(left.view().to_owned()) || trigger_expr_refs(right.view().to_owned()),
+        .Func { args, filter, .. } => {
+            for a in args.clone() { if trigger_expr_refs(a.clone()) { return true } }
+            match filter { .Some(f) => trigger_expr_refs(f.view().to_owned()), .None => false }
+        },
+        .Cast { arg, .. } => trigger_expr_refs(arg.view().to_owned()),
+        .IsNull { arg, .. } => trigger_expr_refs(arg.view().to_owned()),
+        .Between { arg, low, high, .. } => trigger_expr_refs(arg.view().to_owned()) || trigger_expr_refs(low.view().to_owned()) || trigger_expr_refs(high.view().to_owned()),
+        .InList { arg, list, .. } => {
+            if trigger_expr_refs(arg.view().to_owned()) { return true }
+            for x in list.clone() { if trigger_expr_refs(x.clone()) { return true } }
+            false
+        },
+        .Case { operand, whens, else_, .. } => {
+            let mut_hit = false
+            match operand { .Some(o) => { if trigger_expr_refs(o.view().to_owned()) { mut_hit = true } }, .None => {} }
+            for w in whens.clone() { if trigger_expr_refs(w.0.clone()) || trigger_expr_refs(w.1.clone()) { mut_hit = true } }
+            match else_ { .Some(x) => { if trigger_expr_refs(x.view().to_owned()) { mut_hit = true } }, .None => {} }
+            mut_hit
+        },
+        .Tuple(xs) | .List(xs) => {
+            for x in xs.clone() { if trigger_expr_refs(x.clone()) { return true } }
+            false
+        },
+        .NamedArg { value, .. } => trigger_expr_refs(value.view().to_owned()),
+        .Index { base, index } => trigger_expr_refs(base.view().to_owned()) || trigger_expr_refs(index.view().to_owned()),
+        _ => false
+    }
+}
+
+priv fn trigger_stmt_refs_new_old(s: bd.parser.Stmt) -> bool {
+    match s {
+        .Insert { rows, .. } => {
+            for r in rows.clone() {
+                for e in r.clone() { if trigger_expr_refs(e.clone()) { return true } }
+            }
+            false
+        },
+        .InsertSelect { query, .. } => {
+            match query.body {
+                .Select(sel) => {
+                    for it in sel.projection.clone() {
+                        match it {
+                            .Expr { expr, .. } => { if trigger_expr_refs(expr.clone()) { return true } },
+                            .Star(_) => {}
+                        }
+                    }
+                    match sel.where_ { .Some(w) => trigger_expr_refs(w.clone()), .None => false }
+                },
+                _ => false
+            }
+        },
+        .Update { assignments, where_, .. } => {
+            for a in assignments.clone() { if trigger_expr_refs(a.1.clone()) { return true } }
+            match where_ { .Some(w) => trigger_expr_refs(w.clone()), .None => false }
+        },
+        .Delete { where_, .. } => match where_ { .Some(w) => trigger_expr_refs(w.clone()), .None => false },
+        _ => false
+    }
+}
+
+priv fn trigger_validate_ref(t: str, name: str, sch: bd.types.Schema, allow_new: bool, allow_old: bool) fails { bd.types.DbError } {
+    let low = lower_ascii(t.clone())
+    if low != "new" && low != "old" { return }
+    if (low == "new" && !allow_new) || (low == "old" && !allow_old) {
+        let up = upper_ascii(low.clone())
+        let cand = if allow_new { "\"new\"" } else if allow_old { "\"old\"" } else { "\"\"" }
+        fail bd.types.DbError.new(.Binder, "Referenced table \"${up}\" not found!\nCandidate tables: ${cand}")
+    }
+    if find_column(sch.clone(), name.clone()) is .None {
+        fail bd.types.DbError.new(.Binder, "Values list \"${low}\" does not have a column named \"${name}\"")
+    }
+}
+
+priv fn trigger_validate_expr(e: bd.parser.Expr, sch: bd.types.Schema, allow_new: bool, allow_old: bool) fails { bd.types.DbError } {
+    match e {
+        .Column { table, name } => match table {
+            .Some(t) => trigger_validate_ref(t.clone(), name.clone(), sch.clone(), allow_new, allow_old)?,
+            .None => {}
+        },
+        .Unary { arg, .. } => trigger_validate_expr(arg.view().to_owned(), sch.clone(), allow_new, allow_old)?,
+        .Binary { left, right, .. } => {
+            trigger_validate_expr(left.view().to_owned(), sch.clone(), allow_new, allow_old)?
+            trigger_validate_expr(right.view().to_owned(), sch.clone(), allow_new, allow_old)?
+        },
+        .Func { args, filter, order_by, within_group, .. } => {
+            for a in args.clone() { trigger_validate_expr(a.clone(), sch.clone(), allow_new, allow_old)? }
+            match filter {
+                .Some(f) => trigger_validate_expr(f.view().to_owned(), sch.clone(), allow_new, allow_old)?,
+                .None => {}
+            }
+            for oi in order_by.clone() { trigger_validate_expr(oi.expr.clone(), sch.clone(), allow_new, allow_old)? }
+            for oi in within_group.clone() { trigger_validate_expr(oi.expr.clone(), sch.clone(), allow_new, allow_old)? }
+        },
+        .Cast { arg, .. } => trigger_validate_expr(arg.view().to_owned(), sch.clone(), allow_new, allow_old)?,
+        .IsNull { arg, .. } => trigger_validate_expr(arg.view().to_owned(), sch.clone(), allow_new, allow_old)?,
+        .Between { arg, low, high, .. } => {
+            trigger_validate_expr(arg.view().to_owned(), sch.clone(), allow_new, allow_old)?
+            trigger_validate_expr(low.view().to_owned(), sch.clone(), allow_new, allow_old)?
+            trigger_validate_expr(high.view().to_owned(), sch.clone(), allow_new, allow_old)?
+        },
+        .InList { arg, list, .. } => {
+            trigger_validate_expr(arg.view().to_owned(), sch.clone(), allow_new, allow_old)?
+            for x in list.clone() { trigger_validate_expr(x.clone(), sch.clone(), allow_new, allow_old)? }
+        },
+        .Case { operand, whens, else_, .. } => {
+            match operand {
+                .Some(o) => trigger_validate_expr(o.view().to_owned(), sch.clone(), allow_new, allow_old)?,
+                .None => {}
+            }
+            for w in whens.clone() {
+                trigger_validate_expr(w.0.clone(), sch.clone(), allow_new, allow_old)?
+                trigger_validate_expr(w.1.clone(), sch.clone(), allow_new, allow_old)?
+            }
+            match else_ {
+                .Some(x) => trigger_validate_expr(x.view().to_owned(), sch.clone(), allow_new, allow_old)?,
+                .None => {}
+            }
+        },
+        .Tuple(xs) | .List(xs) => {
+            for x in xs.clone() { trigger_validate_expr(x.clone(), sch.clone(), allow_new, allow_old)? }
+        },
+        .NamedArg { value, .. } => trigger_validate_expr(value.view().to_owned(), sch.clone(), allow_new, allow_old)?,
+        .Index { base, index } => {
+            trigger_validate_expr(base.view().to_owned(), sch.clone(), allow_new, allow_old)?
+            trigger_validate_expr(index.view().to_owned(), sch.clone(), allow_new, allow_old)?
+        },
+        _ => {}
+    }
+}
+
+priv fn trigger_validate_query(q: bd.parser.SetExpr, sch: bd.types.Schema, allow_new: bool, allow_old: bool) fails { bd.types.DbError } {
+    match q {
+        .Select(sel) => {
+            for it in sel.projection.clone() {
+                match it {
+                    .Expr { expr, .. } => trigger_validate_expr(expr.clone(), sch.clone(), allow_new, allow_old)?,
+                    .Star(_) => {}
+                }
+            }
+            match sel.where_ {
+                .Some(w) => trigger_validate_expr(w.clone(), sch.clone(), allow_new, allow_old)?,
+                .None => {}
+            }
+            for g in sel.group_by.clone() { trigger_validate_expr(g.clone(), sch.clone(), allow_new, allow_old)? }
+            match sel.having {
+                .Some(h) => trigger_validate_expr(h.clone(), sch.clone(), allow_new, allow_old)?,
+                .None => {}
+            }
+        },
+        .SetOp { left, right, .. } => {
+            trigger_validate_query(left.view().to_owned(), sch.clone(), allow_new, allow_old)?
+            trigger_validate_query(right.view().to_owned(), sch.clone(), allow_new, allow_old)?
+        },
+        .Values(rows) => {
+            for r in rows.clone() { for e in r.clone() { trigger_validate_expr(e, sch.clone(), allow_new, allow_old)? } }
+        },
+        _ => {}
+    }
+}
+
+priv fn trigger_validate_body(s: bd.parser.Stmt, sch: bd.types.Schema, allow_new: bool, allow_old: bool) fails { bd.types.DbError } {
+    match s {
+        .Insert { rows, .. } => {
+            for r in rows.clone() { for e in r.clone() { trigger_validate_expr(e, sch.clone(), allow_new, allow_old)? } }
+        },
+        .InsertSelect { query, .. } => trigger_validate_query(query.body, sch, allow_new, allow_old)?,
+        .Update { assignments, tuple_sets, where_, .. } => {
+            for a in assignments.clone() { trigger_validate_expr(a.1.clone(), sch.clone(), allow_new, allow_old)? }
+            for a in tuple_sets.clone() { trigger_validate_expr(a.1.clone(), sch.clone(), allow_new, allow_old)? }
+            match where_ {
+                .Some(w) => trigger_validate_expr(w.clone(), sch.clone(), allow_new, allow_old)?,
+                .None => {}
+            }
+        },
+        .Delete { where_, .. } => match where_ {
+            .Some(w) => trigger_validate_expr(w, sch, allow_new, allow_old)?,
+            .None => {}
+        },
+        _ => {}
+    }
+}
+
+priv fn trigger_fix_refs(s: str) -> str {
+    let out = s.replace("new.", "\"NEW\".")
+    out = out.replace("NEW.", "\"NEW\".")
+    out = out.replace("old.", "\"OLD\".")
+    out = out.replace("OLD.", "\"OLD\".")
+    out
+}
+
+priv fn trigger_table_disp(name: str) -> str {
+    let parts: Vec<str> = Vec.new()
+    for p in name.split(".") { parts.push(p.clone()) }
+    if parts.len() >= 2 { return meta_ident(parts[parts.len() - 1].clone()) }
+    meta_ident(name)
+}
+
+priv fn trigger_body_sql(s: bd.parser.Stmt) -> str fails { bd.types.DbError } {
+    match s {
+        .Insert { table, columns, rows, .. } => {
+            let cols = ""
+            if columns.len() > 0 {
+                cols.push(" (")
+                for i in 0..columns.len() {
+                    if i > 0 { cols.push(", ") }
+                    cols.push(meta_ident(columns[i].clone()))
+                }
+                cols.push(")")
+            }
+            let rs = ""
+            for ri in 0..rows.len() {
+                if ri > 0 { rs.push(", ") }
+                rs.push("(")
+                let row = rows[ri].clone()
+                for ci in 0..row.len() {
+                    if ci > 0 { rs.push(", ") }
+                    rs.push(trigger_fix_refs(ast_render(row[ci].clone())))
+                }
+                rs.push(")")
+            }
+            "INSERT INTO ${trigger_table_disp(table)}${cols} (VALUES ${rs})"
+        },
+        .InsertSelect { table, columns, query, .. } => {
+            let cols = ""
+            if columns.len() > 0 {
+                cols.push(" (")
+                for i in 0..columns.len() {
+                    if i > 0 { cols.push(", ") }
+                    cols.push(meta_ident(columns[i].clone()))
+                }
+                cols.push(")")
+            }
+            "INSERT INTO ${trigger_table_disp(table)}${cols} ${trigger_fix_refs(render_query(query))}"
+        },
+        .Update { table, alias, assignments, tuple_sets, where_, .. } => {
+            let out = "UPDATE ${trigger_table_disp(table)}"
+            match alias { .Some(a) => out.push(" AS ${meta_ident(a)}"), .None => {} }
+            out.push(" SET ")
+            for i in 0..assignments.len() {
+                if i > 0 { out.push(", ") }
+                out.push(meta_ident(assignments[i].0.clone()))
+                out.push(" = ")
+                out.push(trigger_fix_refs(ast_render(assignments[i].1.clone())))
+            }
+            for i in 0..tuple_sets.len() {
+                if assignments.len() > 0 || i > 0 { out.push(", ") }
+                out.push("(")
+                let cs = tuple_sets[i].0.clone()
+                for k in 0..cs.len() {
+                    if k > 0 { out.push(", ") }
+                    out.push(meta_ident(cs[k].clone()))
+                }
+                out.push(") = ")
+                out.push(trigger_fix_refs(ast_render(tuple_sets[i].1.clone())))
+            }
+            match where_ {
+                .Some(w) => { out.push(" WHERE "); out.push(trigger_fix_refs(ast_render(w))) },
+                .None => {}
+            }
+            out
+        },
+        .Delete { table, alias, where_, .. } => {
+            let out = "DELETE FROM ${trigger_table_disp(table)}"
+            match alias { .Some(a) => out.push(" AS ${meta_ident(a)}"), .None => {} }
+            match where_ {
+                .Some(w) => { out.push(" WHERE "); out.push(trigger_fix_refs(ast_render(w))) },
+                .None => {}
+            }
+            out
+        },
+        _ => trigger_fix_refs(render_stmt(s)?)
+    }
+}
+
+priv fn upper_ascii(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'a' && c <= 'z' {
+            let b: Vec<u8> = []
+            b.push(c - 'a' + 'A')
+            out.push(std.text.from_utf8(b) ?? "")
+        } else {
+            out.push(s[i..i + 1])
+        }
+    }
+    out
+}
+
+priv fn join_parts(parts: [str]) -> str {
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push(".") }
+        out.push(parts[i].clone())
+    }
+    out
+}
+
+priv fn parse_i64_digits(s: str, optname: str) -> i64 fails { bd.types.DbError } {
+    let i: u64 = 0
+    if s.len() > 0 && s.byte(0) == '-' { i = 1 }
+    if i >= s.len() { fail bd.types.DbError.new(.InvalidInput, "Could not cast value to ${optname}") }
+    let j: u64 = i
+    while j < s.len() {
+        let c = s.byte(j)
+        if c < '0' || c > '9' {
+            fail bd.types.DbError.new(.InvalidInput, "Could not cast value to ${optname}")
+        }
+        j += 1
+    }
+    match bd.types.I128.parse(s) {
+        .Some(x) => match bd.types.I128.to_i64(x) {
+            .Some(v) => v,
+            .None => fail bd.types.DbError.new(.InvalidInput, "Type INT128 with value ${s} can't be cast because the value is out of range for the destination type INT64")
+        },
+        .None => fail bd.types.DbError.new(.InvalidInput, "Type INT128 with value ${s} can't be cast because the value is out of range for the destination type INT64")
+    }
+}
+
+priv fn bind_opt_i64(e: bd.parser.Expr, optname: str) -> i64 fails { bd.types.DbError } {
+    match e {
+        .Literal(.Int(n)) => n,
+        .Literal(.BigInt(s)) => parse_i64_digits(s, optname.clone())?,
+        .Unary { op, arg } => {
+            if op is .Neg {
+                match arg.view() {
+                    .Literal(.Int(n)) => -n,
+                    .Literal(.BigInt(s)) => {
+                        let t = "".clone()
+                        if s.len() > 0 && s.byte(0) == '-' {
+                            t.push(s.clone())
+                        } else {
+                            t.push("-")
+                            t.push(s.clone())
+                        }
+                        parse_i64_digits(t, optname.clone())?
+                    },
+                    _ => fail bd.types.DbError.new(.InvalidInput, "Could not cast value to ${optname}")
+                }
+            } else {
+                fail bd.types.DbError.new(.InvalidInput, "Could not cast value to ${optname}")
+            }
+        },
+        _ => fail bd.types.DbError.new(.InvalidInput, "Could not cast value to ${optname}")
+    }
+}
+
+priv fn on_has(options: Vec<(str, bd.parser.Expr)>, key: str) -> bool {
+    for i in 0..options.len() {
+        if lower_ascii(options[i].0.clone()) == key { return true }
+    }
+    false
+}
+
+priv fn seq_sql_text(name: str, inc: i64, minv: i64, maxv: i64, start_v: i64, cycle: bool, start_disp: i64) -> str {
+    let _ = start_v
+    let out = "CREATE SEQUENCE ${name} INCREMENT BY ${inc} MINVALUE ${minv} MAXVALUE ${maxv} START ${start_disp} "
+    if cycle { out.push("CYCLE;") } else { out.push("NO CYCLE;") }
+    out
+}
+
+priv fn secret_expr_text(v: Option<bd.parser.Expr>) -> str {
+    match v {
+        .Some(e) => match e {
+            .Literal(.Text(s)) => s.clone(),
+            .Literal(.Bool(b)) => if b { "true".clone() } else { "false".clone() },
+            .Literal(.Int(n)) => "${n}",
+            .Literal(.BigInt(s)) => s.clone(),
+            .Column { name, .. } => name.clone(),
+            _ => render_expr(e)
+        },
+        .None => ""
+    }
+}
+
+priv fn secret_redacted(nm: str) -> bool {
+    let n = lower_ascii(nm)
+    n == "secret" || n == "bearer_token" || n == "session_token" || n == "extra_http_headers"
+        || n == "http_proxy_username" || n == "http_proxy_password" || n == "password"
+}
+
+priv fn secret_param_ok(typ: str, nm: str) -> bool {
+    if typ == "http" {
+        return nm == "bearer_token" || nm == "extra_http_headers" || nm == "http_proxy_username"
+            || nm == "http_proxy_password" || nm == "http_proxy" || nm == "verify_ssl"
+    }
+    if typ == "s3" {
+        return nm == "key_id" || nm == "secret" || nm == "region" || nm == "endpoint"
+            || nm == "session_token" || nm == "url_style" || nm == "use_ssl"
+            || nm == "url_compatibility_mode" || nm == "http_timeout" || nm == "retries"
+    }
+    false
+}
+
+priv fn bind_secret_entry(name: Option<str>, temporary: bool, storage: Option<str>, options: Vec<(str, Option<bd.parser.Expr>)>) -> bd.types.SecretEntry fails { bd.types.DbError } {
+    let _ = temporary
+    let typ = ""
+    let provider = "config".clone()
+    let params: Vec<(str, str)> = Vec.new()
+    let scope_opt: Vec<str> = Vec.new()
+    let have_scope_opt = false
+    for i in 0..options.len() {
+        let on = lower_ascii(options[i].0.clone())
+        let raw = secret_expr_text(options[i].1.clone())
+        if on == "type" { typ = lower_ascii(raw) }
+        else if on == "provider" { provider = lower_ascii(raw) }
+        else if on == "scope" {
+            have_scope_opt = true
+            for part in raw.split(",") {
+                let t = part.trim().clone()
+                if !t.is_empty() { scope_opt.push(t) }
+            }
+        }
+        else { params.push((on, raw)) }
+    }
+    if typ.is_empty() {
+        fail bd.types.DbError.new(.Binder, "Missing type parameter for secret")
+    }
+    if !(typ == "http" || typ == "s3") {
+        fail bd.types.DbError.new(.InvalidInput, "Secret type \"${typ}\" not found")
+    }
+    for i in 0..params.len() {
+        if !secret_param_ok(typ.clone(), params[i].0.clone()) {
+            fail bd.types.DbError.new(.Binder, "Unknown parameter \"${params[i].0}\" for secret type \"${typ}\" with default provider \"${provider}\"")
+        }
+    }
+    // sort params by name (DuckDB secret_string alphabetical option order)
+    let i: u64 = 1
+    while i < params.len() {
+        let cur = params[i].clone()
+        let j: i64 = i.to_i64() - 1
+        while j >= 0 && params[j.to_u64()].0 > cur.0 {
+            params[j.to_u64() + 1] = params[j.to_u64()].clone()
+            j -= 1
+        }
+        params[(j + 1).to_u64()] = cur
+        i += 1
+    }
+    let sname = match name { .Some(n) => n.clone(), .None => "__default_${typ}".clone() }
+    let scope: Vec<str> = if have_scope_opt {
+        scope_opt
+    } else if typ == "s3" {
+        ["s3://".clone(), "s3n://".clone(), "s3a://".clone()]
+    } else { Vec.new() }
+    let ss = "name=${sname};type=${typ};provider=${provider};serializable=true;scope"
+    if scope.len() > 0 {
+        ss.push("=")
+        ss.push(std.text.join(scope.clone(), ","))
+    }
+    for i in 0..params.len() {
+        let pn = params[i].0.clone()
+        let pv: str = if secret_redacted(pn.clone()) { "redacted".clone() } else { params[i].1.clone() }
+        ss.push(";")
+        ss.push("${pn}=${pv}")
+    }
+    let st = bd.types.SecretEntry.new(sname.clone(), typ.clone())
+    st.provider = .Some(provider.clone())
+    st.persistent = false
+    st.storage = match storage { .Some(s) => s.clone(), .None => "memory".clone() }
+    st.scope = scope.clone()
+    st.secret_string = ss
+    st
+}
+
+priv fn drop_resolve_seq(catalog: bd.types.Catalog, name: str) -> str {
+    let parts: Vec<str> = Vec.new()
+    for p in name.split(".") { parts.push(p.clone()) }
+    for i in 0..catalog.sequences.len() {
+        let s = catalog.sequences[i].clone()
+        if !res_name_matches(parts.clone(), s.database.clone(), s.schema.clone(), s.name.clone()) { continue }
+        return bd.types.catalog_canonical(s.database.clone(), s.schema.clone(), s.name.clone())
+    }
+    name.clone()
+}
+
+priv fn drop_resolve_index(catalog: bd.types.Catalog, name: str) -> str {
+    let parts: Vec<str> = Vec.new()
+    for p in name.split(".") { parts.push(p.clone()) }
+    for i in 0..catalog.indexes.len() {
+        let x = catalog.indexes[i].clone()
+        if !res_name_matches(parts.clone(), x.database.clone(), x.schema.clone(), x.name.clone()) { continue }
+        return bd.types.catalog_canonical(x.database.clone(), x.schema.clone(), x.name.clone())
+    }
+    name.clone()
+}
+
+priv fn drop_resolve_macro(catalog: bd.types.Catalog, name: str) -> str {
+    let parts: Vec<str> = Vec.new()
+    for p in name.split(".") { parts.push(p.clone()) }
+    for i in 0..catalog.macros.len() {
+        let m = catalog.macros[i].clone()
+        if !res_name_matches(parts.clone(), m.database.clone(), m.schema.clone(), m.name.clone()) { continue }
+        return bd.types.catalog_canonical(m.database.clone(), m.schema.clone(), m.name.clone())
+    }
+    name.clone()
+}
+
+priv fn drop_resolve_type(catalog: bd.types.Catalog, name: str) -> str {
+    let parts: Vec<str> = Vec.new()
+    for p in name.split(".") { parts.push(p.clone()) }
+    for i in 0..catalog.user_types.len() {
+        let u = catalog.user_types[i].clone()
+        if !res_name_matches(parts.clone(), u.database.clone(), u.schema.clone(), u.name.clone()) { continue }
+        return bd.types.catalog_canonical(u.database.clone(), u.schema.clone(), u.name.clone())
+    }
+    name.clone()
+}
+
+priv fn res_name_matches(parts: Vec<str>, db: str, schema: str, name: str) -> bool {
+    if parts.len() >= 3 {
+        return bd.types.cat_ident_eq(parts[0].clone(), db) && bd.types.cat_ident_eq(parts[1].clone(), schema) && bd.types.cat_ident_eq(parts[2].clone(), name)
+    }
+    if parts.len() == 2 {
+        if !bd.types.cat_ident_eq(parts[1].clone(), name) { return false }
+        return bd.types.cat_ident_eq(parts[0].clone(), schema) || bd.types.cat_ident_eq(parts[0].clone(), db)
+    }
+    if parts.len() == 1 { return bd.types.cat_ident_eq(parts[0].clone(), name) }
+    false
+}
+
+priv fn empty_values_rel() -> Rel {
+    let rows: Vec<Vec<bd.plan.Expr>> = []
+    Rel { schema: bd.types.Schema.empty(), node: Node.Values { rows: rows } }
+}
+
+priv fn rel_col_nullable(rel: Rel, idx: u64) -> bool {
+    match rel.node {
+        .Project { input, exprs } => {
+            if idx < exprs.len() {
+                match exprs[idx].kind {
+                    .Column(si) => return rel_col_nullable(input.view().to_owned(), si),
+                    _ => return true
+                }
+            }
+            true
+        },
+        .Order { input, .. } => rel_col_nullable(input.view().to_owned(), idx),
+        .Distinct { input, .. } => rel_col_nullable(input.view().to_owned(), idx),
+        .Filter { input, .. } => rel_col_nullable(input.view().to_owned(), idx),
+        _ => if idx < rel.schema.fields.len() { rel.schema.fields[idx].nullable } else { true }
+    }
+}
+
+priv fn describe_schema_rel(rel: Rel) -> Rel {
+    let s = rel.schema.clone()
+    let rows: Vec<Vec<bd.plan.Expr>> = Vec.new()
+    for i in 0..s.fields.len() {
+        let f = s.fields[i].clone()
+        let tn = if f.ty is .Null { "\"NULL\"".clone() } else { f.ty.name() }
+        let nlb = rel_col_nullable(rel.clone(), i)
+        let nullv = if nlb { "YES".clone() } else { "NO".clone() }
+        rows.push([
+            bd.plan.Expr { kind: .Literal(.Text(f.name.clone())), ty: .Varchar },
+            bd.plan.Expr { kind: .Literal(.Text(tn)), ty: .Varchar },
+            bd.plan.Expr { kind: .Literal(.Text(nullv)), ty: .Varchar },
+            bd.plan.Expr { kind: .Literal(.Null), ty: .Varchar },
+            bd.plan.Expr { kind: .Literal(.Null), ty: .Varchar },
+            bd.plan.Expr { kind: .Literal(.Null), ty: .Varchar }
+        ])
+    }
+    let out_sch = bd.types.Schema { fields: [
+        bd.types.Field.new("column_name", .Varchar),
+        bd.types.Field.new("column_type", .Varchar),
+        bd.types.Field.new("null", .Varchar),
+        bd.types.Field.new("key", .Varchar),
+        bd.types.Field.new("default", .Varchar),
+        bd.types.Field.new("extra", .Varchar)
+    ] }
+    Rel { schema: out_sch, node: Node.Values { rows: rows } }
 }
 
 priv fn p5_bind_attach(path: str, alias: Option<str>, or_replace: bool, if_not_exists: bool, options: Vec<(str, Option<bd.parser.Expr>)>) -> Statement fails { bd.types.DbError } {
@@ -2152,6 +3197,14 @@ priv fn table_constraints_of(catalog: bd.types.Catalog, name: str) -> Vec<bd.typ
     }
 }
 
+pub fn bind_index_expr(sql: str, canon_t: str, sch: bd.types.Schema, catalog: bd.types.Catalog) -> bd.plan.Expr needs { std.sys.Fs } fails { bd.types.DbError } {
+    let ast = bd.parser.parse_expr_sql(sql)?
+    let eg: Vec<Group> = []
+    let sink: Vec<bd.plan.AggCall> = []
+    let sc = single_scope(canon_t, sch)
+    bind_expr_in(ast, sc, catalog, Ctx.top(), "INDEX", false, eg, mut sink, .None)?
+}
+
 priv fn bind_stored_expr(sql: str, scope: Scope, catalog: bd.types.Catalog, ctx: Ctx, clause: str, ty: bd.types.LogicalType) -> bd.plan.Expr needs { std.sys.Fs } fails { bd.types.DbError } {
     let ast = bd.parser.parse_expr_sql(sql)?
     let eg: Vec<Group> = []
@@ -2431,6 +3484,12 @@ priv fn table_keys(catalog: bd.types.Catalog, table: str) -> Vec<bd.plan.TableKe
             }
         }
     }
+    for i in 0..catalog.indexes.len() {
+        let ix = catalog.indexes[i].clone()
+        if ix.unique && ix.column_indexes.len() > 0 && bd.types.cat_ident_eq(ix.table.clone(), table.clone()) {
+            out.push(bd.plan.TableKey { columns: ix.column_indexes.clone(), primary: false })
+        }
+    }
     if out.len() > 0 { return out }
     // Fallback: legacy sentinel labels (tables built by hand in tests).
     for i in 0..catalog.enums.len() {
@@ -2445,6 +3504,34 @@ priv fn table_keys(catalog: bd.types.Catalog, table: str) -> Vec<bd.plan.TableKe
                     .None => {}
                 }
             }
+        }
+    }
+    out
+}
+
+/// Table keys plus unique expression indexes mapped to the columns they read;
+/// ON CONFLICT probes compare those base columns (matching DuckDB), while the
+/// expression keys themselves are validated by check_unique_index_rows.
+priv fn conflict_table_keys(catalog: bd.types.Catalog, table: str) -> Vec<bd.plan.TableKey> needs { std.sys.Fs } fails { bd.types.DbError } {
+    let out = table_keys(catalog.clone(), table.clone())
+    for i in 0..catalog.indexes.len() {
+        let ix = catalog.indexes[i].clone()
+        if !ix.unique || ix.primary { continue }
+        if ix.expressions.len() == 0 || ix.column_indexes.len() > 0 { continue }
+        if !bd.types.cat_ident_eq(ix.table.clone(), table.clone()) { continue }
+        for ti in 0..catalog.tables.len() {
+            if !bd.types.cat_ident_eq(catalog.tables[ti].name.clone(), ix.table.clone()) { continue }
+            let sc = catalog.tables[ti].schema.clone()
+            let tn = catalog.tables[ti].name.clone()
+            let cols: Vec<u64> = Vec.new()
+            for si in 0..ix.expressions.len() {
+                let be = bind_index_expr(ix.expressions[si].clone(), tn.clone(), sc.clone(), catalog.clone())?
+                let cs = expr_used_cols(be)
+                for c in cs {
+                    if !cols.contains(c) { cols.push(c) }
+                }
+            }
+            if cols.len() > 0 { out.push(bd.plan.TableKey { columns: cols, primary: false }) }
         }
     }
     out
@@ -2668,7 +3755,7 @@ priv fn bind_conflict(oc_opt: Option<bd.parser.OnConflict>, or_action: Option<st
         },
         .None => {}
     }
-    let keys = table_keys(catalog, table.clone())
+    let keys = conflict_table_keys(catalog.clone(), table.clone())?
     let sugg = column_suggestions(sch.clone())
     let target_is_excluded = lower_ascii(table.clone()) == "excluded"
     match oc_opt {
@@ -3262,10 +4349,14 @@ priv fn relation_candidates(catalog: bd.types.Catalog, name: str) -> Vec<(str, s
             out.push((catalog.current_db.clone(), a, b))
         }
     } else if parts.len() == 1 {
+        // DuckDB searches temp.main before the current database/schema.
+        if !bd.types.cat_ident_eq(catalog.current_db.clone(), "temp".clone()) {
+            out.push(("temp".clone(), "main".clone(), parts[0].clone()))
+        }
         let db = catalog.current_db.clone()
         let cur = catalog.current_schema.clone()
         out.push((db.clone(), cur.clone(), parts[0].clone()))
-        if !bd.types.cat_ident_eq(cur, "main") {
+        if !bd.types.cat_ident_eq(cur, "main".clone()) {
             out.push((db, "main".clone(), parts[0].clone()))
         }
     }
@@ -7809,6 +8900,38 @@ priv fn bind_table_ref(r: bd.parser.TableRef, catalog: bd.types.Catalog, ctx: Ct
         .TableFunction { name, args, alias, columns, lateral, ordinality, sample, pivot } => {
             if sample is .Some(_) { fail bd.types.DbError.new(.NotImplemented, "TABLESAMPLE / USING SAMPLE is not implemented yet") }
             if pivot is .Some(_) { fail bd.types.DbError.new(.NotImplemented, "PIVOT/UNPIVOT table refs are not implemented yet") }
+            let mnm = lower_ascii(name.clone())
+            let mmx = macro_find(catalog.clone(), mnm.clone())
+            if mmx is .Some(mxm) {
+                let mm = catalog.macros[mxm].clone()
+                if mm.table {
+                    let mn = macro_min_args(mm.params.clone())
+                    if args.len() < mn || args.len() > mm.params.len() {
+                        let cand = macro_candidate_text(mm.name.clone(), mm.params.clone())
+                        fail bd.types.DbError.new(.Binder, "Macro ${meta_ident(mm.name.clone())}() does not support the supplied arguments. You might need to add explicit type casts.\nCandidate macros:\n\t${cand}")
+                    }
+                    let qsql = macro_expand_sql(mm.body_sql.clone(), mm.params.clone(), args.clone())
+                    let stmts = bd.parser.parse_sql(qsql)?
+                    let st0 = match stmts.get_view(0) { .Some(x) => x, .None => fail bd.types.DbError.new(.Internal, "table macro body is empty") }
+                    let q0 = match st0 {
+                        .Query(q) => q.clone(),
+                        _ => fail bd.types.DbError.new(.Internal, "table macro body must be a query")
+                    }
+                    let rel0 = bind_query(q0, catalog.clone(), ctx.clone())?
+                    let rel1 = if columns.len() > 0 {
+                        let fields: Vec<bd.types.Field> = Vec.new()
+                        for i in 0..rel0.schema.fields.len() {
+                            let nmf = if i < columns.len() { columns[i].clone() } else { rel0.schema.fields[i].name.clone() }
+                            fields.push(bd.types.Field.new(nmf, rel0.schema.fields[i].ty))
+                        }
+                        Rel { schema: bd.types.Schema { fields: fields }, node: rel0.node }
+                    } else { rel0 }
+                    let rel2 = if ordinality { apply_ordinality(rel1, "ordinality".clone()) } else { rel1 }
+                    let al: str = match alias { .Some(a) => a.clone(), .None => mnm.clone() }
+                    let sc = single_scope(al, rel2.schema.clone())
+                    return FromRes { rel: rel2, scope: sc }
+                }
+            }
             let bctx = ctx.clone()
             let nm = lower_ascii(name)
             let is_csv = nm == "read_csv"

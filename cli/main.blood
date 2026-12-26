@@ -1,4 +1,4 @@
-/// `bloodduck` command line: `-c SQL`, `--csv`, box tables, and a stdin REPL.
+/// `bloodduck` command line: `-c SQL`, ORACLE flags, box tables, and a stdin REPL.
 namespace bd.cli
 
 /// Run one SQL source: parse all statements, then plan and execute them in order against
@@ -6,12 +6,12 @@ namespace bd.cli
 /// statements). Returns false when any statement failed (already reported to stderr).
 priv fn exec_sql(sql: str, stop_on_error: bool, mut catalog: bd.types.Catalog, mut st: CliState) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
     let stmts = try { bd.parser.parse_sql(sql)? } catch {
-        e => { report_error(e); return false }
+        e => { report_error(st.agent, e); return false }
     }
     let texts = bd.functions.split_sql_statements(sql)
     let settings = match try bd.exec.settings_with_threads_env(st.settings.clone(), bd.exec.env_threads()) {
         .Ok(s) => s,
-        .Err(e) => { report_error(e); return false }
+        .Err(e) => { report_error(st.agent, e); return false }
     }
     let printed = false
     let failed = false
@@ -21,6 +21,19 @@ priv fn exec_sql(sql: str, stop_on_error: bool, mut catalog: bd.types.Catalog, m
         bd.exec.profile_pending_clear()
         let raw = texts.get_cloned(si) ?? sql.clone()
         si += 1
+        let suppress = stmt_suppresses_result(st0.clone()) && !st.legacy_csv
+        let wk = stmt_write_kind(st0.clone())
+        if st.readonly && !wk.is_empty() {
+            let dbn = db_name_from_path(st.opened.clone())
+            let msg = "Cannot execute statement of type \"${wk}\" on database \"${dbn}\" which is attached in read-only mode!"
+            report_error(st.agent, bd.types.DbError.new(.InvalidInput, msg))
+            failed = true
+            if stop_on_error {
+                st.settings = settings.clone()
+                return false
+            }
+            continue
+        }
         // CREATE VIEW keeps current_query() unresolved so each outer query re-scopes it.
         let stmt: bd.parser.Stmt = if st0 is .CreateView { .. } {
             st0
@@ -46,7 +59,7 @@ priv fn exec_sql(sql: str, stop_on_error: bool, mut catalog: bd.types.Catalog, m
         } catch {
             e => {
                 bd.storage.txn_fail(mut catalog)
-                report_error(e)
+                report_error(st.agent, e)
                 .None
             }
         }
@@ -56,10 +69,17 @@ priv fn exec_sql(sql: str, stop_on_error: bool, mut catalog: bd.types.Catalog, m
             match o {
                 .Done => (),
                 .Rows(rs) => {
-                    if printed { std.sys.Stdio.write_out("\n")? }
-                    let text = render_result(rs.schema, rs.batch, st)
-                    std.sys.Stdio.write_out(text)?
-                    printed = true
+                    if suppress {
+                        let cnt = rs_count(rs)
+                        st.last_changes = cnt
+                        st.total_changes += cnt
+                    } else {
+                        if printed && (st.legacy_csv || st.legacy_box) { write_state(mut st, "\n")? }
+                        let text = render_result(rs.schema, rs.batch, st)
+                        write_state(mut st, text)?
+                        printed = true
+                        st.last = .Some(rs.clone())
+                    }
                 }
             }
             let ptext = bd.exec.profile_take()
@@ -67,19 +87,76 @@ priv fn exec_sql(sql: str, stop_on_error: bool, mut catalog: bd.types.Catalog, m
         } else {
             failed = true
             if stop_on_error {
-                if st.timer { std.sys.Stdio.write_out("${format_timer_digits(elapsed, st.timer_digits)}\n")? }
+                if st.changes { write_state(mut st, format_changes(st.last_changes, st.total_changes))? }
+                if st.timer { write_state(mut st, "${format_timer_digits(elapsed, st.timer_digits)}\n")? }
                 st.settings = settings.clone()
                 return false
             }
         }
-        if st.timer { std.sys.Stdio.write_out("${format_timer_digits(elapsed, st.timer_digits)}\n")? }
+        if st.changes { write_state(mut st, format_changes(st.last_changes, st.total_changes))? }
+        if st.timer { write_state(mut st, "${format_timer_digits(elapsed, st.timer_digits)}\n")? }
     }
     st.settings = settings.clone()
     !failed
 }
 
-priv fn report_error(e: bd.types.DbError) needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("Error: ${e.format()}")
+priv fn rs_count(rs: bd.types.ResultSet) -> u64 {
+    if rs.schema.fields.len() == 0 || rs.batch.len() == 0 { return 0u64 }
+    let v = rs.batch.columns[0].get(0)
+    if v.is_null() { return 0u64 }
+    parse_u64_prefix(v.format(rs.schema.fields[0].ty))
+}
+
+priv fn index_of(hay: str, needle: str) -> i64 {
+    if needle.len() == 0u64 || hay.len() < needle.len() { return -1i64 }
+    let lim = hay.len() - needle.len() + 1u64
+    for i in 0..lim {
+        let ok = true
+        for k in 0..needle.len() {
+            if hay.byte(i + k) != needle.byte(k) {
+                ok = false
+                break
+            }
+        }
+        if ok { return i.to_i64() }
+    }
+    -1i64
+}
+
+/// Print a database error: plain `Binder Error: ...` text, or a JSON object on stderr
+/// in agent mode. shortcut: agent JSON omits engine-supplied fields (name, position,
+/// location, error_subtype) that DbError does not carry.
+priv fn report_error(agent: bool, e: bd.types.DbError) needs { std.sys.Stdio } {
+    let fmt = e.format()
+    if !agent {
+        std.sys.Stdio.eprintln(fmt)
+    } else {
+        let typ = "Invalid Input".clone()
+        let msg = fmt.clone()
+        let pos = index_of(fmt.clone(), " Error: ".clone())
+        if pos >= 0i64 {
+            let pi = pos.to_u64()
+            typ = fmt[..pi].clone()
+            msg = fmt[pi + 8u64..].clone()
+        }
+        std.sys.Stdio.eprintln("{\"exception_type\":${json_escape(typ)},\"exception_message\":${json_escape(msg)}}")
+    }
+}
+
+priv fn flush_main(agent: bool, mut cat: bd.types.Catalog) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let ok = true
+    let r: Result<(), bd.types.DbError> = try {
+        bd.storage.duckdb_v2_checkpoint_all(cat)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match r {
+        .Ok(_) => {}
+        .Err(e) => {
+            report_error(agent, e)
+            ok = false
+        }
+    }
+    ok
 }
 
 priv fn parse_one(text: str) -> Option<bd.parser.Stmt> fails { bd.types.DbError } {
@@ -87,7 +164,67 @@ priv fn parse_one(text: str) -> Option<bd.parser.Stmt> fails { bd.types.DbError 
     v.get_cloned(0)
 }
 
-priv const USAGE: str = "Usage: bloodduck [--csv] [-c SQL | SQL]\nRun SQL over an in-memory DuckDB-compatible engine.\n\nOptions:\n  -c, --command SQL  execute SQL statements and exit\n      --csv          print each result as CSV\n      --help         print this help\n      --version      print version\n"
+priv const USAGE: str = "Usage: bloodduck [OPTIONS] [FILENAME] [SQL]\nRun SQL over an in-memory DuckDB-compatible engine.\n\nOptions:\n  -c, --command SQL  execute SQL statements and exit\n  -cmd COMMAND       run COMMAND before reading stdin\n  -f FILENAME        read/process named file and exit\n  -init FILENAME     read/process named file\n  --csv              print each result as CSV (legacy RFC4180)\n  -csv/-json/-line/-markdown/-box/-table/-column/-list/-html/-ascii/-quote\n                     set output mode\n  -header/-noheader  toggle headers\n  -bail              stop after hitting an error\n  -readonly          open database read-only\n  -agent/-no-agent   force/disable agent mode\n      --help         print this help\n      --version      print version\n"
+
+pub fn cli_apply_mode(mut st: CliState, m: str) {
+    st.legacy_box = false
+    st.legacy_csv = false
+    if m == "csv" {
+        // Command-line -csv keeps the default LF row separator and sets the separator to ','.
+        st.mode = "csv".clone()
+        st.colsep = ",".clone()
+    } else if m == "ascii" {
+        st.mode = "ascii".clone()
+        let cs = ""
+        cs.push_byte(31u8)
+        let rs = ""
+        rs.push_byte(30u8)
+        st.colsep = cs
+        st.rowsep = rs
+    } else {
+        st.mode = m.clone()
+    }
+}
+
+/// Apply command-line output settings in the order the flags appeared (so
+/// `-separator : -csv` lets -csv reset the separator, like DuckDB's second pass).
+pub fn apply_output_ops(mut st: CliState, ops: Vec<CmdAction>) {
+    for op in ops {
+        if op.kind == "mode" {
+            cli_apply_mode(mut st, op.arg.clone())
+        } else if op.kind == "sep" {
+            st.colsep = op.arg.clone()
+        } else if op.kind == "rowsep" {
+            st.rowsep = op.arg.clone()
+        }
+    }
+}
+
+priv fn load_text_file(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        .Some(std.sys.Fs.read_text(path.clone())?)
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("Error: cannot open \"${path}\"")
+            .None
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("Error: file '${path}' is not valid UTF-8")
+            .None
+        }
+    }
+}
+
+priv fn env_has_agent() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("AI_AGENT") {
+        .Some(_) => true,
+        .None => false
+    }
+}
+
+priv fn env_value(name: str) -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var(name)
+}
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
     provide { std.tasks.PoolTasks } {
@@ -103,21 +240,133 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Cloc
                 return 0
             }
             if opts.error is .Some(msg) {
-                std.sys.Stdio.eprintln("Error: $msg")
+                let em = "Error: $msg"
+                std.sys.Stdio.eprintln(em)
+                if msg.starts_with("unknown argument (") { return 0 }
                 return 1
             }
-            if opts.sql is .Some(q) {
-                if q.trim().starts_with(".") {
-                    std.sys.Stdio.eprintln("Error: dot commands are only supported in the REPL")
+            let has_mode = opts.mode is .Some(_)
+            let exit_after = opts.no_stdin || opts.sql_arg is .Some(_)
+            for act in opts.actions.clone() {
+                if act.kind != "cmd" { exit_after = true }
+            }
+            let st = CliState.new()
+            if opts.csv {
+                let c = CliState.new_csv()
+                st = c
+            }
+            apply_output_ops(mut st, opts.out_ops.clone())
+            let has_mode = opts.mode is .Some(_)
+            let agent_on = match opts.agent {
+                .Some(v) => v,
+                .None => if has_mode || opts.csv {
+                    false
+                } else {
+                    match env_value("DUCKDB_AGENT_MODE") {
+                        .Some(v) => v == "1",
+                        .None => env_has_agent() && !std.sys.Stdio.is_tty(1)
+                    }
+                }
+            }
+            if agent_on {
+                st.agent = true
+                st.legacy_box = false
+                st.legacy_csv = false
+                st.mode = "markdown".clone()
+                st.maxrows = 1000u64
+                st.maxbytes = 10000u64
+                st.maxcellwidth = 500u64
+                st.agent_label = match env_value("AI_AGENT") { .Some(v) => v, .None => "on".clone() }
+                let notice = ""
+                match opts.agent {
+                    .Some(true) => notice.push("duckdb agent mode on (-agent); .help agent explains the output"),
+                    .Some(false) => (),
+                    .None => if env_value("DUCKDB_AGENT_MODE") is .Some(_) {
+                        notice.push("duckdb agent mode on (DUCKDB_AGENT_MODE is set); .help agent explains the output")
+                    } else {
+                        notice.push("duckdb agent mode on: AI_AGENT is set and stdout is not a terminal; -no-agent turns it off, .help agent explains the output")
+                    }
+                }
+                if !notice.is_empty() { std.sys.Stdio.eprintln(notice) }
+            }
+            match opts.headers {
+                .Some(h) => st.headers = h,
+                .None => ()
+            }
+            match opts.nullvalue {
+                .Some(v) => st.nullvalue = v.clone(),
+                .None => ()
+            }
+            st.bail = opts.bail
+            st.echo = opts.echo
+            let cat = bd.types.Catalog.new()
+            let dbpath = match opts.db_file.clone() {
+                .Some(p) => p.clone(),
+                .None => ":memory:".clone()
+            }
+            if opts.db_file is .Some(_) || opts.readonly {
+                if !open_db_path(mut cat, mut st, dbpath.clone(), opts.readonly) {
                     return 1
                 }
-                let cat = bd.types.Catalog.new()
-                let st = if opts.csv { CliState.new_csv() } else { CliState.new_legacy() }
-                let ok = exec_sql(q, true, mut cat, mut st)?
-                return if ok { 0 } else { 1 }
             }
-            let st = if opts.csv { CliState.new_csv() } else { CliState.new() }
-            repl(move st)?
+            if !opts.no_init {
+                match opts.init.clone() {
+                    .Some(path) => {
+                        std.sys.Stdio.write_err_bytes(std.bytes.of_str("\x1b[90m-- Loading resources from ${path}\n\x1b[00m"))?
+                        match load_text_file(path.clone()) {
+                            .Some(text) => {
+                                let _ = run_script(text, mut cat, mut st)?
+                            }
+                            .None => st.errors += 1
+                        }
+                    }
+                    .None => ()
+                }
+            }
+            for act in opts.actions.clone() {
+                if act.kind == "file" {
+                    match load_text_file(act.arg.clone()) {
+                        .Some(text) => {
+                            let code = run_script(text, mut cat, mut st)?
+                            match code {
+                                .Some(c) => {
+                                    let _ = flush_main(st.agent, mut cat)
+                                    return c
+                                }
+                                .None => ()
+                            }
+                        }
+                        .None => st.errors += 1
+                    }
+                } else {
+                    let code = run_script(act.arg.clone(), mut cat, mut st)?
+                    match code {
+                        .Some(c) => {
+                            let _ = flush_main(st.agent, mut cat)
+                            return c
+                        }
+                        .None => ()
+                    }
+                }
+            }
+            match opts.sql_arg.clone() {
+                .Some(q) => {
+                    let code = run_script(q.clone(), mut cat, mut st)?
+                    match code {
+                        .Some(c) => {
+                            let _ = flush_main(st.agent, mut cat)
+                            return c
+                        }
+                        .None => ()
+                    }
+                }
+                .None => ()
+            }
+            if exit_after {
+                let flushed = flush_main(st.agent, mut cat)
+                return if st.errors > 0u64 || !flushed { 1u8 } else { 0u8 }
+            }
+            repl(move st, mut cat)?
         } catch {
             std.sys.IoError { .. } => 1,
         }

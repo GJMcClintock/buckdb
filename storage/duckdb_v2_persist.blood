@@ -1,0 +1,337 @@
+/// Disk persistence wiring for SQL/CLI: full-state WAL commits plus checkpoints.
+/// A commit writes `PATH.wal` containing DROP_TABLE(base)/CREATE_TABLE/INSERT
+/// entries for the file's current tables, against the checkpointed base file;
+/// CHECKPOINT and clean CLI close fold it into `PATH` via duckdb_v2_checkpoint.
+/// Writes are refused (before any WAL is written) when either the base file or
+/// the live catalog carries objects the v2 writer/checkpoint cannot represent:
+/// non-main schemas, views, sequences/types/enums/macros/indexes, table
+/// constraints/NOT NULL/DEFAULT/GENERATED metadata, unsupported column types,
+/// or a table over the single-row-group limit.
+/// shortcut: single schema `main`, writer-supported column types, plain tables
+/// only; upgrade when the v2 writer grows constraints/catalog objects/multi-RG.
+namespace bd.storage
+
+priv fn dckp_exists(path: str) -> bool needs { std.sys.Fs } {
+    let er: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(path)
+    match er {
+        .Ok(b) => b
+        .Err(_) => false
+    }
+}
+
+priv fn dckp_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { bd.types.DbError } {
+    let r: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    match r {
+        .Ok(v) => v,
+        .Err(_) => fail bd.types.DbError.new(.Io, "duckdb_v2_persist: cannot read '$path'")
+    }
+}
+
+priv fn dckp_write_durable(path: str, data: [u8]) needs { std.sys.Fs } fails { bd.types.DbError } {
+    let r: Result<(), std.sys.IoError> = try std.sys.Fs.write_durable(path, data, .Stable)
+    match r {
+        .Ok(_) => {}
+        .Err(_) => fail bd.types.DbError.new(.Io, "duckdb_v2_persist: cannot write '$path'")
+    }
+}
+
+priv fn dckp_unimpl(msg: str) -> bd.types.DbError {
+    bd.types.DbError.new(.NotImplemented, "duckdb_v2_persist: $msg")
+}
+
+/// Create a valid header-only DuckDB v2 file at `path` when missing or 0 bytes.
+pub fn duckdb_v2_ensure_file(path: str) needs { std.sys.Fs } fails { bd.types.DbError } {
+    let need = true
+    if dckp_exists(path.clone()) {
+        let sz: u64 = try {
+            let st = std.sys.Fs.stat(path.clone())?
+            st.len
+        } catch { _ => 0 }
+        if sz > 0 { need = false }
+    }
+    if !need { return }
+    let img: Vec<u8> = duckdb_v2_build_empty_image(0, 262144)?
+    let iv: [u8] = img.view_of()
+    dckp_write_durable(path.clone(), iv)?
+}
+
+/// Table names present in the checkpointed base catalog (ignores any .wal).
+pub fn duckdb_v2_base_table_names(path: str) -> Vec<str> needs { std.sys.Fs } fails { bd.types.DbError } {
+    let base: Vec<u8> = dckp_read(path.clone())?
+    let data: [u8] = base.view_of()
+    let f: Dck2File = dck2_open(data)?
+    let out: Vec<str> = Vec.new()
+    if f.db.meta_block == std.u64.MAX || f.db.block_count == 0 {
+        return out
+    }
+    let cat: Dck2Catalog = dck2_parse_catalog(data, f)?
+    for i in 0..cat.entries.len() {
+        let e: Dck2Entry = cat.entries[i].clone()
+        if e.catalog_type == 1 {
+            match e.info {
+                .Table(ti) => out.push(ti.name.clone()),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// True when `db_name` resolves to a writable file-backed database.
+pub fn duckdb_v2_db_writable(c: bd.types.Catalog, db_name: str) -> bool {
+    dckp_db_path(c, db_name) is .Some(_)
+}
+
+priv fn dckp_db_path(c: bd.types.Catalog, db_name: str) -> Option<str> {
+    if bd.types.cat_ident_eq(db_name.clone(), "memory") {
+        return c.main_path.clone()
+    }
+    for i in 0..c.dbs.len() {
+        if bd.types.cat_ident_eq(c.dbs[i].name.clone(), db_name.clone()) {
+            if c.dbs[i].readonly || !c.dbs[i].file_backed { return .None }
+            return c.dbs[i].path.clone()
+        }
+    }
+    .None
+}
+
+priv fn dckp_qpath_is_main(path: Vec<str>) -> bool {
+    if path.len() < 2 {
+        return false
+    }
+    bd.types.cat_ident_eq(path[path.len() - 2].clone(), "main")
+}
+
+/// Refuse to overwrite/patch a base catalog holding objects we cannot represent.
+priv fn dckp_check_base_catalog(data: [u8], f: Dck2File) fails { bd.types.DbError } {
+    if f.db.meta_block == std.u64.MAX || f.db.block_count == 0 {
+        return
+    }
+    let cat: Dck2Catalog = dck2_parse_catalog(data, f)?
+    for i in 0..cat.entries.len() {
+        let e: Dck2Entry = cat.entries[i].clone()
+        if e.catalog_type == 2 {
+            // Schema entries use qname [schema_name, ""]; only main is writable.
+            let nm = if e.qname.path.len() > 0 { e.qname.path[0].clone() } else { "".clone() }
+            if !bd.types.cat_ident_eq(nm, "main") {
+                fail dckp_unimpl("writing to a database with non-main schemas is not supported")
+            }
+        } else if e.catalog_type == 1 {
+            if !dckp_qpath_is_main(e.qname.path.clone()) {
+                fail dckp_unimpl("writing to a database with non-main schemas is not supported")
+            }
+            if e.has_comment || e.tags.len() > 0 {
+                fail dckp_unimpl("persistence of table/column comments is not supported")
+            }
+            match e.info.clone() {
+                .Table(ti) => {
+                    for j in 0..ti.columns.len() {
+                        let col = ti.columns[j].clone()
+                        if col.has_comment || col.tags.len() > 0 {
+                            fail dckp_unimpl("persistence of table/column comments is not supported")
+                        }
+                    }
+                },
+                _ => {}
+            }
+        } else {
+            fail dckp_unimpl("writing to a database with views/sequences/types/macros/indexes is not supported")
+        }
+    }
+}
+
+/// Refuse to replace a pending WAL that carries catalog objects we cannot rewrite.
+priv fn dckp_check_existing_wal(path: str) needs { std.sys.Fs } fails { bd.types.DbError } {
+    let wp: str = "${path}.wal"
+    if !dckp_exists(wp.clone()) { return }
+    let sz: u64 = try {
+        let st = std.sys.Fs.stat(wp.clone())?
+        st.len
+    } catch { _ => 0 }
+    if sz == 0 { return }
+    let raw: Vec<u8> = dckp_read(wp.clone())?
+    let wal: Dck2Wal = dck2_wal_parse(raw.view_of())?
+    for i in 0..wal.entries.len() {
+        match wal.entries[i].clone().info {
+            .CreateSchema(_) => fail dckp_unimpl("pending WAL contains schemas; refusing to rewrite it"),
+            .DropSchema(_) => fail dckp_unimpl("pending WAL contains schemas; refusing to rewrite it"),
+            .CreateView(_) => fail dckp_unimpl("pending WAL contains views; refusing to rewrite it"),
+            .DropView(_) => fail dckp_unimpl("pending WAL contains views; refusing to rewrite it"),
+            .CreateSequence(_) => fail dckp_unimpl("pending WAL contains sequences; refusing to rewrite it"),
+            .SequenceValue(_) => fail dckp_unimpl("pending WAL contains sequences; refusing to rewrite it"),
+            .DropSequence(_) => fail dckp_unimpl("pending WAL contains sequences; refusing to rewrite it"),
+            .CreateMacro(_) => fail dckp_unimpl("pending WAL contains macros; refusing to rewrite it"),
+            .DropMacro(_) => fail dckp_unimpl("pending WAL contains macros; refusing to rewrite it"),
+            .CreateType(_) => fail dckp_unimpl("pending WAL contains types; refusing to rewrite it"),
+            .DropType(_) => fail dckp_unimpl("pending WAL contains types; refusing to rewrite it"),
+            .CreateIndex(_) => fail dckp_unimpl("pending WAL contains indexes; refusing to rewrite it"),
+            .DropIndex(_) => fail dckp_unimpl("pending WAL contains indexes; refusing to rewrite it"),
+            .CreateTable(e) => {
+                if !dckp_qpath_is_main(e.qname.path.clone()) {
+                    fail dckp_unimpl("pending WAL contains non-main schemas; refusing to rewrite it")
+                }
+            },
+            .DropTable(qp) => {
+                if !dckp_qpath_is_main(qp.clone()) {
+                    fail dckp_unimpl("pending WAL contains non-main schemas; refusing to rewrite it")
+                }
+            },
+            _ => {}
+        }
+    }
+}
+
+/// Refuse tables carrying metadata the v2 writer cannot persist (constraints,
+/// NOT NULL, DEFAULT, GENERATED) and tables over the single-row-group limit.
+priv fn dckp_check_table(t: bd.types.Table) fails { bd.types.DbError } {
+    if t.constraints.len() > 0 {
+        fail dckp_unimpl("persistence of table constraints is not supported")
+    }
+    for i in 0..t.schema.fields.len() {
+        let fld = t.schema.fields[i].clone()
+        if !fld.nullable {
+            fail dckp_unimpl("persistence of NOT NULL columns is not supported")
+        }
+        if fld.default_sql is .Some(_) {
+            fail dckp_unimpl("persistence of column DEFAULT values is not supported")
+        }
+        if fld.generated_sql is .Some(_) || fld.is_generated {
+            fail dckp_unimpl("persistence of GENERATED columns is not supported")
+        }
+        if i < t.col_meta.len() {
+            let cm = t.col_meta[i].clone()
+            if cm.not_null {
+                fail dckp_unimpl("persistence of NOT NULL columns is not supported")
+            }
+            if cm.default_sql is .Some(_) {
+                fail dckp_unimpl("persistence of column DEFAULT values is not supported")
+            }
+            if cm.generated_sql is .Some(_) || cm.is_generated {
+                fail dckp_unimpl("persistence of GENERATED columns is not supported")
+            }
+            if cm.comment is .Some(_) || cm.tags.len() > 0 {
+                fail dckp_unimpl("persistence of column comments/tags is not supported")
+            }
+        }
+    }
+    let nrows: u64 = t.row_count()
+    if nrows > 122880 {
+        fail bd.types.DbError.new(.InvalidInput, "duckdb_v2_persist: row count $nrows exceeds the single row group limit 122880")
+    }
+}
+
+/// Tables belonging to `db_name` (schema main only), with local names.
+priv fn dckp_collect_tables(c: bd.types.Catalog, db_name: str) -> Vec<bd.types.Table> fails { bd.types.DbError } {
+    for i in 0..c.enums.len() {
+        // Internal planner constraint labels live in a pseudo-enum named
+        // "\0bd:constraints" and are not persisted user types.
+        if c.enums[i].name.starts_with("\u{0}") { continue }
+        fail dckp_unimpl("persistence of ENUM types is not supported")
+    }
+    for i in 0..c.views.len() {
+        let loc = bd.types.catalog_split_stored(c.views[i].name.clone())
+        if bd.types.cat_ident_eq(loc.0, db_name.clone()) {
+            fail dckp_unimpl("persistence of views is not supported")
+        }
+    }
+    for i in 0..c.schemas.len() {
+        if bd.types.cat_ident_eq(c.schemas[i].db.clone(), db_name.clone()) {
+            fail dckp_unimpl("persistence of non-main schemas is not supported")
+        }
+    }
+    let out: Vec<bd.types.Table> = Vec.new()
+    for i in 0..c.tables.len() {
+        let loc = bd.types.catalog_split_stored(c.tables[i].name.clone())
+        if bd.types.cat_ident_eq(loc.0, db_name.clone()) {
+            if !bd.types.cat_ident_eq(loc.1, "main") {
+                fail dckp_unimpl("persistence of non-main schemas is not supported")
+            }
+            dckp_check_table(c.tables[i].clone())?
+            let t: bd.types.Table = c.tables[i].clone()
+            t.name = loc.2.clone()
+            out.push(move t)
+        }
+    }
+    out
+}
+
+/// Write the committed state of one file-backed database as `PATH.wal`.
+pub fn duckdb_v2_persist_db(c: bd.types.Catalog, db_name: str) needs { std.sys.Fs } fails { bd.types.DbError } {
+    let path: str = match dckp_db_path(c.clone(), db_name.clone()) {
+        .Some(p) => p,
+        .None => return
+    }
+    duckdb_v2_ensure_file(path.clone())?
+    let tables: Vec<bd.types.Table> = dckp_collect_tables(c.clone(), db_name.clone())?
+    let base: Vec<u8> = dckp_read(path.clone())?
+    let dbv: [u8] = base.view_of()
+    let f: Dck2File = dck2_open(dbv)?
+    dckp_check_base_catalog(dbv, f.clone())?
+    dckp_check_existing_wal(path.clone())?
+    let base_names: Vec<str> = duckdb_v2_base_table_names(path.clone())?
+    let entries: Vec<Dck2WalWriteEntry> = Vec.new()
+    entries.push(Dck2WalWriteEntry.Begin)
+    for nm in base_names {
+        entries.push(Dck2WalWriteEntry.DropTable { name: nm.clone() })
+    }
+    entries.push(Dck2WalWriteEntry.Commit)
+    for ti in 0..tables.len() {
+        let t: bd.types.Table = tables[ti].clone()
+        let specs: Vec<Dck2WalColumnSpec> = Vec.with_capacity(t.schema.fields.len())
+        let types: Vec<bd.types.LogicalType> = Vec.with_capacity(t.schema.fields.len())
+        for cj in 0..t.schema.fields.len() {
+            specs.push(Dck2WalColumnSpec { name: t.schema.fields[cj].name.clone(), ty: t.schema.fields[cj].ty.clone() })
+            types.push(t.schema.fields[cj].ty.clone())
+        }
+        entries.push(Dck2WalWriteEntry.CreateTable { name: t.name.clone(), columns: specs })
+        entries.push(Dck2WalWriteEntry.Commit)
+        let nrows: u64 = t.row_count()
+        if nrows > 0 {
+            entries.push(Dck2WalWriteEntry.UseTable(["main".clone(), t.name.clone()]))
+            let start: u64 = 0
+            while start < nrows {
+                let rem: u64 = nrows - start
+                let take: u64 = if rem > 2048 { 2048 } else { rem }
+                let rows: Vec<Vec<bd.types.Value>> = Vec.with_capacity(take)
+                for r in 0..take {
+                    let row: Vec<bd.types.Value> = Vec.with_capacity(types.len())
+                    for cj in 0..types.len() {
+                        row.push(t.value(start + r, cj))
+                    }
+                    rows.push(move row)
+                }
+                entries.push(Dck2WalWriteEntry.InsertTuple { types: types.clone(), rows: rows })
+                start += take
+            }
+            entries.push(Dck2WalWriteEntry.Commit)
+        }
+    }
+    let wal: Vec<u8> = duckdb_v2_wal_build(dbv, entries, f.db.iteration)?
+    let wp: str = "${path}.wal"
+    let wv: [u8] = wal.view_of()
+    dckp_write_durable(wp.clone(), wv)?
+}
+
+/// CHECKPOINT one named database (memory -> main file; attached alias -> file).
+pub fn duckdb_v2_checkpoint_db(c: bd.types.Catalog, db_name: str) needs { std.sys.Fs } fails { bd.types.DbError } {
+    let path: str = match dckp_db_path(c.clone(), db_name.clone()) {
+        .Some(p) => p,
+        .None => return
+    }
+    duckdb_v2_checkpoint(path)?
+}
+
+/// CHECKPOINT every writable file-backed database in the catalog.
+pub fn duckdb_v2_checkpoint_all(c: bd.types.Catalog) needs { std.sys.Fs } fails { bd.types.DbError } {
+    match c.main_path.clone() {
+        .Some(p) => duckdb_v2_checkpoint(p)?,
+        .None => {}
+    }
+    for i in 0..c.dbs.len() {
+        if c.dbs[i].readonly || !c.dbs[i].file_backed { continue }
+        match c.dbs[i].path.clone() {
+            .Some(p) => duckdb_v2_checkpoint(p)?,
+            .None => {}
+        }
+    }
+}

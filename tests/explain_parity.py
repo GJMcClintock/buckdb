@@ -435,7 +435,7 @@ def check_query(fx, strict_estimates, errors):
     if not fx["setup"] and fx["query"] == "SELECT 1":
         err_fx = load_fixtures().get("format_error")
     if err_fx:
-        p = subprocess.run([BLOODDUCK_BIN, "-c", err_fx["query"]],
+        p = subprocess.run([BLOODDUCK_BIN, "-no-agent", "-c", err_fx["query"]],
                            capture_output=True, text=True, timeout=60, cwd=REPO)
         if p.returncode == 0:
             errors.append("format_error: expected nonzero exit for bogus FORMAT")

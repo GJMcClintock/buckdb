@@ -1203,37 +1203,256 @@ priv fn dck_find_table(tables: Vec<DckTable>, name: str) -> u64 fails { bd.types
     fail bd.types.DbError.new(.Catalog, "Table with name $name does not exist")
 }
 
-/// Table names in catalog order (the order DuckDB wrote them during checkpoint).
-pub fn duckdb_list_tables(path: str) -> Vec<str> needs { std.sys.Fs } fails { bd.types.DbError } {
-    let raw: Vec<u8> = dck_read_file(path)?
+priv fn dck_qname_schema(path: Vec<str>) -> str {
+    if path.len() >= 2 { return path[path.len() - 2].clone() }
+    "main".clone()
+}
+
+priv fn dck_is_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+priv fn dck_skip_ws(s: str, p: u64) -> u64 {
+    let q: u64 = p
+    while q < s.len() && dck_is_ws(s.byte(q)) { q += 1 }
+    q
+}
+
+priv fn dck_ascii_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+// Case-insensitive SQL keyword at byte `p`, with a word boundary after it.
+priv fn dck_word_eq(s: str, p: u64, kw: str) -> bool {
+    let n: u64 = kw.len()
+    if p + n > s.len() { return false }
+    for i in 0..n {
+        if dck_ascii_lower(s.byte(p + i)) != dck_ascii_lower(kw.byte(i)) { return false }
+    }
+    if p + n < s.len() {
+        let nx: u8 = s.byte(p + n)
+        let ident = (nx >= 48 && nx <= 57) || (nx >= 65 && nx <= 90) || (nx >= 97 && nx <= 122) || nx == 95 || nx == 36 || nx == 34
+        if ident { return false }
+    }
+    true
+}
+
+priv fn dck_skip_quoted(s: str, p: u64, q: u8) -> u64 {
+    let i: u64 = p + 1
+    while i < s.len() {
+        if s.byte(i) == q {
+            if i + 1 < s.len() && s.byte(i + 1) == q { i += 2; continue }
+            return i + 1
+        }
+        i += 1
+    }
+    s.len()
+}
+
+priv fn dck_skip_ident(s: str, p: u64) -> u64 {
+    if p >= s.len() { return p }
+    let b: u8 = s.byte(p)
+    if b == 34 || b == 96 { return dck_skip_quoted(s, p, b) }
+    let i: u64 = p
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if dck_is_ws(c) || c == 46 || c == 40 || c == 41 || c == 59 || c == 44 { break }
+        i += 1
+    }
+    i
+}
+
+priv fn dck_skip_qname(s: str, p: u64) -> Option<u64> {
+    let first: u64 = dck_skip_ident(s, p)
+    if first == p { return .None }
+    let cur: u64 = first
+    loop {
+        if cur < s.len() && s.byte(cur) == 46 {
+            let nxt: u64 = dck_skip_ident(s, cur + 1)
+            if nxt == cur + 1 { return .None }
+            cur = nxt
+        } else {
+            break
+        }
+    }
+    .Some(cur)
+}
+
+/// Reopened catalogs store the full `CREATE VIEW ... AS ...;` text in `sql`;
+/// View.sql is the query body, so peel the prefix and terminator. A column
+/// alias list is emulated with a derived-table alias (SELECT * carries names).
+priv fn dck_strip_view_sql(sql: str, aliases: Vec<str>) -> str {
+    let s: str = sql.trim()
+    let n: u64 = s.len()
+    let p: u64 = 0
+    if !dck_word_eq(s, p, "create") { return sql.clone() }
+    p = dck_skip_ws(s, p + 6)
+    if dck_word_eq(s, p, "or") {
+        p = dck_skip_ws(s, p + 2)
+        if !dck_word_eq(s, p, "replace") { return sql.clone() }
+        p = dck_skip_ws(s, p + 7)
+    }
+    if dck_word_eq(s, p, "temporary") {
+        p = dck_skip_ws(s, p + 9)
+    } else if dck_word_eq(s, p, "temp") {
+        p = dck_skip_ws(s, p + 4)
+    }
+    if !dck_word_eq(s, p, "view") { return sql.clone() }
+    p = dck_skip_ws(s, p + 4)
+    if dck_word_eq(s, p, "if") {
+        p = dck_skip_ws(s, p + 2)
+        if !dck_word_eq(s, p, "not") { return sql.clone() }
+        p = dck_skip_ws(s, p + 3)
+        if !dck_word_eq(s, p, "exists") { return sql.clone() }
+        p = dck_skip_ws(s, p + 6)
+    }
+    let qname: Option<u64> = dck_skip_qname(s, p)
+    match qname {
+        .Some(qp) => { p = qp }
+        .None => { return sql.clone() }
+    }
+    p = dck_skip_ws(s, p)
+    if p < n && s.byte(p) == 40 {
+        let depth: u64 = 1
+        p += 1
+        while p < n && depth > 0 {
+            let b: u8 = s.byte(p)
+            if b == 34 || b == 96 {
+                p = dck_skip_quoted(s, p, b)
+                continue
+            }
+            if b == 39 {
+                p = dck_skip_quoted(s, p, 39)
+                continue
+            }
+            if b == 40 { depth += 1 } else if b == 41 { depth -= 1 }
+            p += 1
+        }
+        p = dck_skip_ws(s, p)
+    }
+    if !dck_word_eq(s, p, "as") { return sql.clone() }
+    p = dck_skip_ws(s, p + 2)
+    if p >= n { return sql.clone() }
+    let body: str = s[p..n].trim()
+    while body.ends_with(";") {
+        let bl: u64 = body.len()
+        body = body[0..bl - 1].trim()
+    }
+    if aliases.len() > 0 {
+        let qa: Vec<str> = Vec.new()
+        for a in aliases {
+            qa.push("\"${a.replace("\"", "\"\"")}\"")
+        }
+        return "SELECT * FROM ($body) AS _bdv(${std.text.join(qa, ", ")})".clone()
+    }
+    body
+}
+
+priv fn dck_view_column_count(vi: Dck2ViewInfo) -> u64 {
+    if vi.types.len() > 0 { vi.types.len() } else { vi.names.len() }
+}
+
+/// Table (schema, name) pairs in catalog order.
+pub fn duckdb_list_tables_schema(path: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { bd.types.DbError } {
+    let raw: Vec<u8> = dck_read_file(path)? 
     let data: [u8] = raw.view_of()
+    let out: Vec<(str, str)> = Vec.new()
     if dck_is_v2(data) {
         let f = dck2_open(data)?
         let ov: Option<Dck2WalState> = dck_wal_overlay(path, data, f.clone(), false, "")?
         match ov {
             .Some(st) => {
-                let names: Vec<str> = Vec.new()
                 for i in 0..st.tables.len() {
                     if !st.tables[i].dropped {
-                        names.push(st.tables[i].name.clone())
+                        out.push((dck_qname_schema(st.tables[i].qname.clone()), st.tables[i].name.clone()))
                     }
                 }
-                return names
+                return out
             }
             .None => {}
         }
         if f.db.meta_block == DCK2_NO_META_BLOCK || f.db.block_count == 0 {
-            return Vec.new()
+            return out
         }
-        return dck2_list_tables(data, f)?
+        let cat: Dck2Catalog = dck2_parse_catalog(data, f)?
+        for i in 0..cat.entries.len() {
+            let e: Dck2Entry = cat.entries[i].clone()
+            if e.catalog_type == 1 {
+                match e.info {
+                    .Table(ti) => out.push((dck_qname_schema(e.qname.path.clone()), ti.name.clone())),
+                    _ => {}
+                }
+            }
+        }
+        return out
     }
     let db: DckDb = dck_open(data)?
     let tables: Vec<DckTable> = dck_parse_catalog(data, db)?
-    let names: Vec<str> = Vec.new()
     for i in 0..tables.len() {
-        names.push(tables[i].name.clone())
+        out.push(("main".clone(), tables[i].name.clone()))
     }
-    names
+    out
+}
+
+/// Table names in catalog order (the order DuckDB wrote them during checkpoint).
+pub fn duckdb_list_tables(path: str) -> Vec<str> needs { std.sys.Fs } fails { bd.types.DbError } {
+    let out: Vec<str> = Vec.new()
+    for p in duckdb_list_tables_schema(path)? {
+        out.push(p.1.clone())
+    }
+    out
+}
+
+/// View (name, query body, column count) pairs from base catalog and WAL overlay.
+pub fn duckdb_list_views(path: str) -> Vec<(str, str, u64)> needs { std.sys.Fs } fails { bd.types.DbError } {
+    let raw: Vec<u8> = dck_read_file(path)?
+    let data: [u8] = raw.view_of()
+    let out: Vec<(str, str, u64)> = Vec.new()
+    if dck_is_v2(data) {
+        let f = dck2_open(data)?
+        let ov: Option<Dck2WalState> = dck_wal_overlay(path, data, f.clone(), false, "")?
+        match ov {
+            .Some(st) => {
+                for i in 0..st.views.len() {
+                    if st.views[i].dropped { continue }
+                    let vi: Dck2ViewInfo = st.views[i].info.clone()
+                    let nm = if vi.name.len() > 0 {
+                        vi.name.clone()
+                    } else if st.views[i].qname.len() > 0 {
+                        st.views[i].qname[st.views[i].qname.len() - 1].clone()
+                    } else {
+                        "".clone()
+                    }
+                    if nm.len() > 0 {
+                        let body: str = dck_strip_view_sql(st.views[i].sql.clone(), vi.aliases.clone())
+                        out.push((nm, body, dck_view_column_count(vi)))
+                    }
+                }
+                return out
+            }
+            .None => {}
+        }
+        if f.db.meta_block == DCK2_NO_META_BLOCK || f.db.block_count == 0 {
+            return out
+        }
+        let cat: Dck2Catalog = dck2_parse_catalog(data, f)?
+        for i in 0..cat.entries.len() {
+            let e: Dck2Entry = cat.entries[i].clone()
+            if e.catalog_type == 3 {
+                match e.info {
+                    .View(vi) => {
+                        let nm = if vi.name.len() > 0 { vi.name.clone() } else if e.qname.path.len() > 0 { e.qname.path[e.qname.path.len() - 1].clone() } else { "".clone() }
+                        if nm.len() > 0 {
+                            let body: str = dck_strip_view_sql(e.sql.clone(), vi.aliases.clone())
+                            out.push((nm, body, dck_view_column_count(vi)))
+                        }
+                    },
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
 }
 
 pub fn duckdb_table_schema(path: str, table: str) -> bd.types.Schema needs { std.sys.Fs } fails { bd.types.DbError } {

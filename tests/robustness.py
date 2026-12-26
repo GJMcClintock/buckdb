@@ -208,6 +208,12 @@ def trap_reason(p):
     return None
 
 
+def clean_error(p):
+    """exit 1 with a reported error: legacy 'Error: ...' or DuckDB '<Type> Error: ...'."""
+    return p.returncode == 1 and (
+        p.stderr.startswith("Error:") or re.match(r"^[A-Za-z][A-Za-z ]*Error:", p.stderr) is not None)
+
+
 def check_clean(p, forbid=()):
     why = trap_reason(p)
     if why is not None:
@@ -218,7 +224,7 @@ def check_clean(p, forbid=()):
             return f"output contains forbidden {bad!r}"
     if p.returncode == 0:
         return None
-    if p.returncode == 1 and p.stderr.startswith("Error:"):
+    if clean_error(p):
         return None
     return f"unexpected exit {p.returncode}: {p.stderr.strip()[:100]}"
 
@@ -635,9 +641,8 @@ def main():
                     why = check_clean(p, c.get("forbid", ()))
                 elif c["kind"] == "error":
                     why = trap_reason(p)
-                    if why is None and (p.returncode != 1
-                                        or not p.stderr.startswith("Error:")):
-                        why = (f"expected exit 1 with 'Error:', got exit "
+                    if why is None and not clean_error(p):
+                        why = (f"expected exit 1 with an error, got exit "
                                f"{p.returncode}: {p.stderr.strip()[:80]!r}")
                 elif c["kind"] == "value":
                     why = trap_reason(p) or check_value(
