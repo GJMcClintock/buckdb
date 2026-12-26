@@ -89,6 +89,13 @@ except ModuleNotFoundError as _exc:
 else:
     CASES_V02.extend(getattr(_mod9c, "CASES", []))
 try:
+    _modp6exp = importlib.import_module("cases_p6_export")
+except ModuleNotFoundError as _exc:
+    if _exc.name != "cases_p6_export":
+        raise
+else:
+    CASES_V02.extend(getattr(_modp6exp, "CASES", []))
+try:
     _modw7f = importlib.import_module("cases_w7_files")
 except ModuleNotFoundError as _exc:
     if _exc.name != "cases_w7_files":
@@ -107,7 +114,8 @@ for _fn in sorted(os.listdir(HERE)):
         _mod = importlib.import_module(_fn[:-3])
         CASES_V02.extend(getattr(_mod, "CASES", []))
 for _fn in sorted(os.listdir(HERE)):
-    if _fn.startswith("cases_p6_") and _fn.endswith(".py"):
+    # cases_p6_export is loaded explicitly above; skip it in the wildcard.
+    if _fn.startswith("cases_p6_") and _fn != "cases_p6_export.py" and _fn.endswith(".py"):
         _mod = importlib.import_module(_fn[:-3])
         CASES_V02.extend(getattr(_mod, "CASES", []))
 try:

@@ -667,6 +667,45 @@ priv fn plan_stmt_raw(stmt: bd.parser.Stmt, catalog: bd.types.Catalog, settings:
             }
             Statement.Copy { query: rel, path: path, format: fmt, header: hdr, write_opts: wopts }
         }
+        .ExportDatabase { path, options } => {
+            let fmt = export_format(options)?
+            Statement.ExportDatabase { path: path.clone(), format: fmt }
+        }
+        .ImportDatabase { path } => Statement.ImportDatabase { path: path.clone() }
+        .CopyFrom { table, target, format, options } => {
+            let (canon, sch) = match catalog_lookup(catalog.clone(), table.clone()) {
+                .Some(pair) => pair,
+                .None => fail bd.types.DbError.new(.Catalog, "Table with name ${table} does not exist!")
+            }
+            let fmt = match format {
+                .Some(f) => lower_ascii(f.clone()),
+                .None => "csv".clone()
+            }
+            if fmt == "csv" {
+                let ropts = bd.storage.CsvReadOptions { header: .Some(true) }
+                let tcols: Vec<(str, bd.types.LogicalType)> = []
+                for i in 0..sch.fields.len() {
+                    tcols.push((sch.fields[i].name.clone(), sch.fields[i].ty.clone()))
+                }
+                ropts.columns = tcols
+                for i in 0..options.len() {
+                    let oname = options[i].0.clone()
+                    let oval = options[i].1.clone()
+                    match oval {
+                        .Some(v) => apply_read_opt(mut ropts, oname.clone(), v.clone(), catalog.clone(), true)?,
+                        .None => fail bd.types.DbError.new(.Binder, "Option \"${oname}\" requires a value")
+                    }
+                }
+                Statement.CopyFrom { table: canon, path: target.clone(), format: fmt, read_opts: ropts }
+            } else if fmt == "parquet" || fmt == "json" {
+                if options.len() > 0 {
+                    fail bd.types.DbError.new(.NotImplemented, "COPY ... FROM options for ${fmt} are not implemented yet")
+                }
+                Statement.CopyFrom { table: canon, path: target.clone(), format: fmt, read_opts: bd.storage.CsvReadOptions {} }
+            } else {
+                fail bd.types.DbError.new(.InvalidInput, "unsupported COPY format '${fmt}'")
+            }
+        }
         .Show { target } => {
             match target {
                 .Tables => Statement.Query(show_tables_rel(catalog)),
@@ -3438,6 +3477,43 @@ priv fn opt_force_quote(v: bd.parser.Expr, schema: bd.types.Schema) -> Vec<bool>
     out
 }
 
+/// EXPORT DATABASE format option. DuckDB 2.0.1 probes: default is CSV; only
+/// csv/parquet map to writers available at this snapshot (json writer absent).
+priv fn export_format(options: Vec<(str, Option<bd.parser.Expr>)>) -> str fails { bd.types.DbError } {
+    let fmt = "csv".clone()
+    for i in 0..options.len() {
+        let oname = options[i].0.clone()
+        let oval = options[i].1.clone()
+        let nm = lower_ascii(oname.clone())
+        if nm == "format" {
+            let v = match oval {
+                .Some(x) => x,
+                .None => fail bd.types.DbError.new(.InvalidInput, "FORMAT requires a parameter, e.g. FORMAT 'csv' or FORMAT 'parquet'")
+            }
+            let raw: str = match v {
+                .Literal(.Text(s)) => s.clone(),
+                .Column { name, .. } => name.clone(),
+                _ => fail bd.types.DbError.new(.InvalidInput, "Unsupported parameter type for FORMAT: expected e.g. FORMAT 'csv', 'parquet'")
+            }
+            let f = lower_ascii(raw)
+            if f == "json" {
+                fail bd.types.DbError.new(.NotImplemented, "EXPORT DATABASE FORMAT json is not implemented yet")
+            }
+            if f != "csv" && f != "parquet" {
+                fail bd.types.DbError.new(.Catalog, "Copy Function with name ${f} does not exist!")
+            }
+            fmt = f
+        } else if nm == "overwrite" {
+            // 2.0.1 export overwrites in place; no separate overwrite behavior.
+        } else if nm == "compression" {
+            fail bd.types.DbError.new(.NotImplemented, "EXPORT DATABASE COMPRESSION is not implemented yet")
+        } else {
+            fail bd.types.DbError.new(.NotImplemented, "EXPORT DATABASE option \"${oname}\" is not implemented yet")
+        }
+    }
+    fmt
+}
+
 priv fn write_val(val: Option<bd.parser.Expr>, name: str) -> bd.parser.Expr fails { bd.types.DbError } {
     match val {
         .Some(v) => v.clone(),
@@ -3968,10 +4044,17 @@ priv fn bind_w7_query(nm: str, disp: str, pragma_form: bool, args: Vec<bd.parser
 // shortcut: file table functions read all rows at bind time; upgrade to streaming
 // exec scans when large-file performance matters.
 
-priv fn w7f_plain_parquet(args: Vec<bd.parser.Expr>) -> bool {
+priv fn w7f_plain_parquet(args: Vec<bd.parser.Expr>) -> bool needs { std.sys.Fs } {
     if args.len() != 1 { return false }
     match args[0] {
-        .Literal(.Text(s)) => !s.contains("*") && !s.contains("?"),
+        .Literal(.Text(s)) => {
+            if s.contains("*") || s.contains("?") || w7f_has_hive_segment(s.clone()) { return false }
+            let isdir = try {
+                let st = std.sys.Fs.stat(s.clone())?
+                st.kind is .Dir
+            } catch { _ => false }
+            !isdir
+        },
         _ => false
     }
 }
@@ -4084,15 +4167,160 @@ priv fn w7f_opt_sample(v: bd.parser.Expr, name: str) -> i64 fails { bd.types.DbE
 
 priv fn w7f_opt_filename(v: bd.parser.Expr) -> Option<str> fails { bd.types.DbError } {
     match v {
-        .Literal(.Text(s)) => .Some(s.clone()),
+        .Literal(.Text(s)) => .Some(if s.is_empty() { "C1".clone() } else { s.clone() }),
         .Literal(.Bool(b)) => if b { .Some("filename".clone()) } else { .None },
         .Literal(.Int(n)) => {
             if n == 1 { .Some("filename".clone()) }
             else if n == 0 { .None }
             else { fail bd.types.DbError.new(.InvalidInput, "Could not cast value ${n} to named parameter \"filename\" of type BOOLEAN") }
         },
+        .Literal(.Null) => fail bd.types.DbError.new(.InvalidInput, "Cannot use NULL as argument for \"filename\""),
         _ => fail bd.types.DbError.new(.InvalidInput, "Could not cast value to named parameter \"filename\" of type BOOLEAN")
     }
+}
+
+priv fn w7f_expr_type_name(e: bd.parser.Expr) -> str {
+    match e {
+        .Literal(l) => match l {
+            .Null => "\"NULL\"".clone(),
+            .Bool(_) => "BOOLEAN".clone(),
+            .Int(_) => "INTEGER".clone(),
+            .BigInt(_) => "BIGINT".clone(),
+            .Float(_) => "DOUBLE".clone(),
+            .Decimal(t) => {
+                let w: u64 = 0
+                let s: u64 = 0
+                let dot = false
+                for i in 0..t.len() {
+                    let c = t.byte(i)
+                    if c == '.' {
+                        dot = true
+                    } else if c >= '0' && c <= '9' {
+                        w += 1
+                        if dot { s += 1 }
+                    }
+                }
+                "DECIMAL(${w},${s})".clone()
+            },
+            .Text(_) => "VARCHAR".clone()
+        },
+        .Unary { op, arg } => {
+            let _ = op
+            w7f_expr_type_name(arg.view().to_owned())
+        },
+        .List(items) => {
+            if items.len() == 0 { return "\"NULL\"[]".clone() }
+            let inner = "VARCHAR".clone()
+            for i in 0..items.len() {
+                let iv = items.get_view(i)
+                if iv is .Some(ie) {
+                    let t = w7f_expr_type_name(ie.to_owned())
+                    if t != "\"NULL\"" {
+                        inner = t
+                        break
+                    }
+                }
+            }
+            "${inner}[]".clone()
+        },
+        _ => "VARCHAR".clone()
+    }
+}
+
+priv fn w7f_bool_opt(v: bd.parser.Expr, optname: str) -> bool fails { bd.types.DbError } {
+    match v {
+        .Literal(.Null) => fail bd.types.DbError.new(.InvalidInput, "Cannot use NULL as argument for \"${optname}\""),
+        _ => opt_bool(v, optname)?
+    }
+}
+
+priv fn w7f_opt_hive_types(v: bd.parser.Expr, catalog: bd.types.Catalog) -> Vec<(str, bd.types.LogicalType)> fails { bd.types.DbError } {
+    let vty = w7f_expr_type_name(v.clone())
+    match v {
+        .Literal(.Null) => fail bd.types.DbError.new(.InvalidInput, "Cannot use NULL as argument for \"hive_types\""),
+        .Func { name, args, .. } => {
+            if name != "struct_pack" {
+                fail bd.types.DbError.new(.InvalidInput, "'hive_types' only accepts a STRUCT('name':VARCHAR, ...), but '${vty}' was provided")
+            }
+            let out: Vec<(str, bd.types.LogicalType)> = Vec.new()
+            for i in 0..args.len() {
+                let av = args.get_view(i)
+                if av is .Some(ae) {
+                    match ae {
+                        .NamedArg { name: fname, value } => {
+                            let ve: bd.parser.Expr = value.view().to_owned()
+                            let vet = w7f_expr_type_name(ve.clone())
+                            let tn = match ve {
+                                .Literal(.Text(s)) => s.clone(),
+                                _ => fail bd.types.DbError.new(.InvalidInput, "hive_types: \"${fname}\" must be a VARCHAR, instead: '${vet}' was provided")
+                            }
+                            out.push((fname.clone(), resolve_type_catalog(tn, catalog.clone())?))
+                        },
+                        _ => fail bd.types.DbError.new(.InvalidInput, "'hive_types' only accepts a STRUCT('name':VARCHAR, ...), but '${vty}' was provided")
+                    }
+                }
+            }
+            if out.len() == 0 {
+                fail bd.types.DbError.new(.InvalidInput, "'hive_types' must specify the type of at least one column")
+            }
+            out
+        },
+        _ => fail bd.types.DbError.new(.InvalidInput, "'hive_types' only accepts a STRUCT('name':VARCHAR, ...), but '${vty}' was provided")
+    }
+}
+
+priv fn w7f_hive_options(named: Vec<(str, bd.parser.Expr)>, catalog: bd.types.Catalog) -> bd.storage.HiveOptions fails { bd.types.DbError } {
+    let opts = bd.storage.HiveOptions {}
+    match w7f_named(named.clone(), "hive_partitioning".clone()) {
+        .Some(v) => match v {
+            .Literal(.Null) => fail bd.types.DbError.new(.InvalidInput, "Cannot use NULL as argument for \"hive_partitioning\""),
+            _ => opts.partitioning = .Some(opt_bool(v, "hive_partitioning".clone())?)
+        },
+        .None => {}
+    }
+    match w7f_named(named.clone(), "hive_types".clone()) {
+        .Some(v) => opts.types = w7f_opt_hive_types(v, catalog)?,
+        .None => {}
+    }
+    match w7f_named(named, "hive_types_autocast".clone()) {
+        .Some(v) => opts.autocast = w7f_bool_opt(v, "hive_types_autocast".clone())?,
+        .None => {}
+    }
+    opts
+}
+
+priv fn w7f_check_fn_hive(fncol: Option<str>, plan: bd.storage.HivePlan) fails { bd.types.DbError } {
+    match fncol {
+        .Some(nc) => {
+            for j in 0..plan.keys.len() {
+                if plan.keys[j] == nc {
+                    fail bd.types.DbError.new(.Binder, "Option filename adds column \"${nc}\", but a hive partition column with this name also exists. Try setting a different name: filename='<filename column name>'")
+                }
+            }
+        },
+        .None => {}
+    }
+}
+
+priv fn w7f_read_csv_multi(paths: Vec<str>, ropts: bd.storage.CsvReadOptions, fncol: Option<str>,
+    plan: bd.storage.HivePlan, union_by_name: bool)
+    -> bd.types.Table needs { std.sys.Fs } fails { bd.types.DbError } {
+    let tabs: Vec<bd.types.Table> = Vec.with_capacity(paths.len())
+    for i in 0..paths.len() {
+        let ti = bd.storage.read_csv_options(paths[i].clone(), ropts.clone())?
+        let t1 = match fncol.clone() {
+            .Some(nm) => w7f_add_filename_col(ti, paths[i].clone(), nm)?,
+            .None => ti
+        }
+        let t2 = bd.storage.hive_apply(move t1, plan.clone(), i)?
+        tabs.push(t2)
+    }
+    if union_by_name { return w7f_union_by_name(tabs)? }
+    let acc = tabs[0].clone()
+    for i in 1..tabs.len() {
+        acc = w7f_concat_tables(acc, tabs[i].clone())?
+    }
+    acc
 }
 
 priv fn w7f_table_rel(t: bd.types.Table) -> Rel {
@@ -4155,8 +4383,8 @@ priv fn w7f_add_filename_col(t: bd.types.Table, path: str, colname: str) -> bd.t
     out
 }
 
-priv fn w7f_resolve(patterns: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { bd.types.DbError } {
-    let out = bd.functions.w7_files_expand(patterns.clone())
+priv fn w7f_resolve(patterns: Vec<str>, ext: str) -> Vec<str> needs { std.sys.Fs } fails { bd.types.DbError } {
+    let out = bd.functions.w7_files_expand(patterns.clone(), ext)
     if out.len() == 0 {
         let pat = if patterns.len() > 0 { patterns[0].clone() } else { "".clone() }
         fail bd.types.DbError.new(.Io, "No files found that match the pattern \"${pat}\"")
@@ -4172,6 +4400,10 @@ priv fn w7f_has_hive_segment(p: str) -> bool {
     false
 }
 
+priv fn w7f_is_dir(p: str) -> bool needs { std.sys.Fs } {
+    try { let st = std.sys.Fs.stat(p.clone())?; st.kind is .Dir } catch { _ => false }
+}
+
 priv fn w7f_read_text_rel(mode: str, args: Vec<bd.parser.Expr>) -> Rel needs { std.sys.Fs } fails { bd.types.DbError } {
     let (pos, named) = w7f_split_args(args)
     w7f_named_only(named.clone(), ["allow_empty".clone()], mode.clone())?
@@ -4181,7 +4413,7 @@ priv fn w7f_read_text_rel(mode: str, args: Vec<bd.parser.Expr>) -> Rel needs { s
         .None => {}
     }
     let patterns = w7f_path_arg(pos, mode.clone())?
-    let found = bd.functions.w7_files_expand(patterns.clone())
+    let found = bd.functions.w7_files_expand(patterns.clone(), "".clone())
     if allow_empty && found.len() == 0 {
         let sch = bd.types.Schema { fields: [bd.types.Field.new("empty", .Boolean)] }
         let rows: Vec<Vec<bd.plan.Expr>> = Vec.new()
@@ -4280,7 +4512,7 @@ priv fn w7f_sniff_rel(args: Vec<bd.parser.Expr>) -> Rel needs { std.sys.Fs } fai
 /// maximum_object_size, compression. read_ndjson* default to newline_delimited;
 /// read_ndjson_objects_auto does not exist in DuckDB 2.0.1. `columns` dicts are
 /// not supported yet.
-priv fn w7f_read_json_rel(nm: str, args: Vec<bd.parser.Expr>) -> Rel needs { std.sys.Fs } fails { bd.types.DbError } {
+priv fn w7f_read_json_rel(nm: str, args: Vec<bd.parser.Expr>, catalog: bd.types.Catalog) -> Rel needs { std.sys.Fs } fails { bd.types.DbError } {
     let objects = nm == "read_json_objects" || nm == "read_json_objects_auto"
         || nm == "read_ndjson_objects"
     let (pos, named_all) = w7f_split_args(args)
@@ -4294,10 +4526,14 @@ priv fn w7f_read_json_rel(nm: str, args: Vec<bd.parser.Expr>) -> Rel needs { std
         }
     }
     let allowed: Vec<str> = if objects {
-        ["format".clone(), "maximum_object_size".clone(), "compression".clone()]
+        ["format".clone(), "maximum_object_size".clone(), "compression".clone(),
+            "hive_partitioning".clone(), "hive_types".clone(), "hive_types_autocast".clone(),
+            "filename".clone(), "union_by_name".clone()]
     } else {
         ["format".clone(), "records".clone(), "maximum_object_size".clone(),
-            "compression".clone(), "array".clone()]
+            "compression".clone(), "array".clone(),
+            "hive_partitioning".clone(), "hive_types".clone(), "hive_types_autocast".clone(),
+            "filename".clone(), "union_by_name".clone()]
     }
     match copy_from {
         .Some(_) => {
@@ -4355,23 +4591,50 @@ priv fn w7f_read_json_rel(nm: str, args: Vec<bd.parser.Expr>) -> Rel needs { std
         .Some(v) => opts.maximum_object_size = w7f_opt_sample(v, "maximum_object_size".clone())?.to_u64(),
         .None => {}
     }
-    match w7f_named(named, "compression".clone()) {
+    match w7f_named(named.clone(), "compression".clone()) {
         .Some(v) => opts.compression = opt_str(v, "compression".clone())?,
         .None => {}
     }
+    let filename_col: Option<str> = match w7f_named(named.clone(), "filename".clone()) {
+        .Some(v) => w7f_opt_filename(v)?,
+        .None => .None
+    }
+    let union_by_name = match w7f_named(named.clone(), "union_by_name".clone()) {
+        .Some(v) => w7f_bool_opt(v, "union_by_name".clone())?,
+        .None => false
+    }
+    let hopts = w7f_hive_options(named, catalog)?
     let patterns = w7f_path_arg(pos, nm.clone())?
     if patterns.len() != 1 {
         fail bd.types.DbError.new(.Binder, "Table function ${nm} requires exactly one constant string path argument")
     }
-    let paths = w7f_resolve(patterns)?
-    // Bind-time schema resolution: validate the file and infer columns now.
-    let t = if objects {
-        bd.storage.read_json_objects_options(paths[0].clone(), opts.clone())?
-    } else {
-        bd.storage.read_json_options(paths[0].clone(), opts.clone())?
+    let paths = w7f_resolve(patterns, ".json".clone())?
+    let plan = bd.storage.hive_resolve(paths.clone(), hopts)?
+    w7f_check_fn_hive(filename_col.clone(), plan.clone())?
+    let tabs: Vec<bd.types.Table> = Vec.with_capacity(paths.len())
+    for i in 0..paths.len() {
+        let ti = if objects {
+            bd.storage.read_json_objects_options(paths[i].clone(), opts.clone())?
+        } else {
+            bd.storage.read_json_options(paths[i].clone(), opts.clone())?
+        }
+        let t1 = match filename_col.clone() {
+            .Some(fnm) => w7f_add_filename_col(ti, paths[i].clone(), fnm)?,
+            .None => ti
+        }
+        let t2 = bd.storage.hive_apply(move t1, plan.clone(), i)?
+        tabs.push(t2)
     }
-    let sch = t.schema.clone()
-    Rel { schema: sch, node: Node.ScanFile { path: paths[0].clone(), format: .Json, cols: .None, json_opts: opts } }
+    let out = if union_by_name {
+        w7f_union_by_name(tabs)?
+    } else {
+        let acc = tabs[0].clone()
+        for i in 1..tabs.len() {
+            acc = w7f_concat_tables(acc, tabs[i].clone())?
+        }
+        acc
+    }
+    w7f_table_rel(out)
 }
 
 priv fn w7f_read_csv_auto_rel(args: Vec<bd.parser.Expr>, catalog: bd.types.Catalog) -> Rel needs { std.sys.Fs } fails { bd.types.DbError } {
@@ -4389,6 +4652,10 @@ priv fn w7f_read_csv_auto_rel(args: Vec<bd.parser.Expr>, catalog: bd.types.Catal
     let header_ov: Option<bool> = .None
     let sample_size: i64 = 0
     let delim_alias_count: u64 = 0
+    let partitioning: Option<bool> = .None
+    let htypes: Vec<(str, bd.types.LogicalType)> = []
+    let autocast = true
+    let union_by_name = false
     for i in 0..args.len() {
         let a = args[i].clone()
         match a {
@@ -4402,6 +4669,17 @@ priv fn w7f_read_csv_auto_rel(args: Vec<bd.parser.Expr>, catalog: bd.types.Catal
                     filename_col = w7f_opt_filename(ve)?
                 } else if on == "sample_size" {
                     sample_size = w7f_opt_sample(ve, "sample_size".clone())?
+                } else if on == "hive_partitioning" {
+                    match ve {
+                        .Literal(.Null) => fail bd.types.DbError.new(.InvalidInput, "Cannot use NULL as argument for \"hive_partitioning\""),
+                        _ => partitioning = .Some(opt_bool(ve, "hive_partitioning".clone())?)
+                    }
+                } else if on == "hive_types" {
+                    htypes = w7f_opt_hive_types(ve, catalog.clone())?
+                } else if on == "hive_types_autocast" {
+                    autocast = w7f_bool_opt(ve, "hive_types_autocast".clone())?
+                } else if on == "union_by_name" {
+                    union_by_name = w7f_bool_opt(ve, "union_by_name".clone())?
                 } else {
                     if on == "delim" || on == "delimiter" || on == "sep" {
                         delim_alias_count += 1
@@ -4433,7 +4711,7 @@ priv fn w7f_read_csv_auto_rel(args: Vec<bd.parser.Expr>, catalog: bd.types.Catal
     if pos_n != 1 {
         fail bd.types.DbError.new(.Binder, "No function matches the given name and argument types 'read_csv_auto(/)'. You might need to add explicit type casts.")
     }
-    let paths = w7f_resolve(patterns)?
+    let paths = w7f_resolve(patterns, ".csv".clone())?
     let info = bd.functions.w7_sniff_csv_info(paths[0].clone(),
         match delim_given { true => delim_ov, false => .None },
         quote_ov, escape_ov, header_ov, sample_size)?
@@ -4455,6 +4733,9 @@ priv fn w7f_read_csv_auto_rel(args: Vec<bd.parser.Expr>, catalog: bd.types.Catal
     }
     ropts.delim = info.delim_byte
     if !header_given { ropts.header = .Some(info.has_header) }
+    let hopts = bd.storage.HiveOptions { partitioning: partitioning, types: htypes, autocast: autocast }
+    let plan = bd.storage.hive_resolve(paths.clone(), hopts)?
+    w7f_check_fn_hive(filename_col.clone(), plan.clone())?
     let empty = try { std.sys.Fs.stat(paths[0].clone())?.len == 0 } catch { _ => false }
     if empty {
         let flds: Vec<bd.types.Field> = [bd.types.Field.new("column0".clone(), .Varchar)]
@@ -4463,21 +4744,10 @@ priv fn w7f_read_csv_auto_rel(args: Vec<bd.parser.Expr>, catalog: bd.types.Catal
             .Some(nm) => w7f_add_filename_col(z, paths[0].clone(), nm)?,
             .None => z
         }
-        return w7f_table_rel(out0)
+        let out1 = bd.storage.hive_apply(move out0, plan.clone(), 0)?
+        return w7f_table_rel(out1)
     }
-    let acc = bd.storage.read_csv_options(paths[0].clone(), ropts.clone())?
-    let out = match filename_col.clone() {
-        .Some(nm) => w7f_add_filename_col(acc, paths[0].clone(), nm)?,
-        .None => acc
-    }
-    for i in 1..paths.len() {
-        let ti = bd.storage.read_csv_options(paths[i].clone(), ropts.clone())?
-        let t2 = match filename_col.clone() {
-            .Some(nm) => w7f_add_filename_col(ti, paths[i].clone(), nm)?,
-            .None => ti
-        }
-        out = w7f_concat_tables(out, t2)?
-    }
+    let out = w7f_read_csv_multi(paths, ropts, filename_col, plan, union_by_name)?
     w7f_table_rel(out)
 }
 
@@ -4519,7 +4789,7 @@ priv fn w7f_union_by_name(tables: Vec<bd.types.Table>) -> bd.types.Table fails {
     out
 }
 
-priv fn w7f_read_parquet_rel(nm: str, args: Vec<bd.parser.Expr>) -> Rel needs { std.sys.Fs } fails { bd.types.DbError } {
+priv fn w7f_read_parquet_rel(nm: str, args: Vec<bd.parser.Expr>, catalog: bd.types.Catalog) -> Rel needs { std.sys.Fs } fails { bd.types.DbError } {
     let (pos, named_all) = w7f_split_args(args)
     let copy_mode = false
     let named: Vec<(str, bd.parser.Expr)> = Vec.new()
@@ -4531,11 +4801,14 @@ priv fn w7f_read_parquet_rel(nm: str, args: Vec<bd.parser.Expr>) -> Rel needs { 
         }
     }
     let allowed: Vec<str> = ["filename".clone(), "hive_partitioning".clone(),
-        "union_by_name".clone()]
+        "hive_types".clone(), "hive_types_autocast".clone(), "union_by_name".clone()]
     if copy_mode {
         for i in 0..named.len() {
             let low = lower_ascii(named[i].0.clone())
-            let ok = low == "filename" || low == "hive_partitioning" || low == "union_by_name"
+            let ok = false
+            for j in 0..allowed.len() {
+                if low == allowed[j] { ok = true }
+            }
             if !ok {
                 fail bd.types.DbError.new(.NotImplemented, "Unrecognized option \"${named[i].0}\" for parquet")
             }
@@ -4548,34 +4821,28 @@ priv fn w7f_read_parquet_rel(nm: str, args: Vec<bd.parser.Expr>) -> Rel needs { 
         .None => .None
     }
     let union_by_name = match w7f_named(named.clone(), "union_by_name".clone()) {
-        .Some(v) => opt_bool(v, "union_by_name".clone())?,
+        .Some(v) => w7f_bool_opt(v, "union_by_name".clone())?,
         .None => false
     }
-    match w7f_named(named, "hive_partitioning".clone()) {
-        .Some(v) => { let _ = opt_bool(v, "hive_partitioning".clone())? },
-        .None => {}
-    }
+    let hopts = w7f_hive_options(named, catalog)?
     let patterns = w7f_path_arg(pos, nm.clone())?
-    let paths = w7f_resolve(patterns)?
-    for i in 0..paths.len() {
-        if w7f_has_hive_segment(paths[i].clone()) {
-            fail bd.types.DbError.new(.NotImplemented, "hive partitioning is not implemented yet")
-        }
-    }
+    let paths = w7f_resolve(patterns, ".parquet".clone())?
+    let plan = bd.storage.hive_resolve(paths.clone(), hopts)?
+    w7f_check_fn_hive(filename_col.clone(), plan.clone())?
     let tabs: Vec<bd.types.Table> = Vec.with_capacity(paths.len())
     for i in 0..paths.len() {
         let ti = bd.storage.read_parquet(paths[i].clone())?
-        let t2 = match filename_col.clone() {
-            .Some(nm) => w7f_add_filename_col(ti, paths[i].clone(), nm)?,
+        let t1 = match filename_col.clone() {
+            .Some(nm2) => w7f_add_filename_col(ti, paths[i].clone(), nm2)?,
             .None => ti
         }
+        let t2 = bd.storage.hive_apply(move t1, plan.clone(), i)?
         tabs.push(t2)
     }
     let out = if union_by_name {
         w7f_union_by_name(tabs)?
     } else {
-        let t0 = tabs[0].clone()
-        let acc = t0
+        let acc = tabs[0].clone()
         for i in 1..tabs.len() {
             acc = w7f_concat_tables(acc, tabs[i].clone())?
         }
@@ -4588,7 +4855,7 @@ priv fn w7f_pq_meta_rel(nm: str, args: Vec<bd.parser.Expr>) -> Rel needs { std.s
     let (pos, named) = w7f_split_args(args)
     w7f_named_only(named, Vec.new(), nm.clone())?
     let patterns = w7f_path_arg(pos, nm.clone())?
-    let paths = w7f_resolve(patterns)?
+    let paths = w7f_resolve(patterns, ".parquet".clone())?
     let t = if nm == "parquet_file_metadata" {
         bd.functions.w7_parquet_file_metadata_table(paths)?
     } else {
@@ -4614,7 +4881,7 @@ priv fn w7f_read_duckdb_rel(args: Vec<bd.parser.Expr>) -> Rel needs { std.sys.Fs
         .None => {}
     }
     let patterns = w7f_path_arg(pos, "read_duckdb".clone())?
-    let paths = w7f_resolve(patterns)?
+    let paths = w7f_resolve(patterns, "".clone())?
     let out = bd.types.Table.new("w7_files", bd.types.Schema.empty())
     let first = true
     for i in 0..paths.len() {
@@ -4730,7 +4997,7 @@ priv fn bind_w7_files_rel(nm: str, disp: str, args: Vec<bd.parser.Expr>, catalog
     if nm == "read_text" || nm == "read_blob" { return w7f_read_text_rel(nm.clone(), args)? }
     if nm == "sniff_csv" { return w7f_sniff_rel(args)? }
     if nm == "read_csv_auto" { return w7f_read_csv_auto_rel(args, catalog)? }
-    if nm == "read_parquet" || nm == "parquet_scan" { return w7f_read_parquet_rel(nm.clone(), args)? }
+    if nm == "read_parquet" || nm == "parquet_scan" { return w7f_read_parquet_rel(nm.clone(), args, catalog)? }
     if nm == "parquet_file_metadata" || nm == "parquet_kv_metadata" { return w7f_pq_meta_rel(nm.clone(), args)? }
     if nm == "read_duckdb" { return w7f_read_duckdb_rel(args)? }
     if nm == "query" { return w7f_query_rel(args, catalog)? }
@@ -4738,9 +5005,42 @@ priv fn bind_w7_files_rel(nm: str, disp: str, args: Vec<bd.parser.Expr>, catalog
     fail bd.types.DbError.new(.NotImplemented, "table function ${nm} is not implemented yet")
 }
 
+priv fn w7f_from_file_rel(name: str, catalog: bd.types.Catalog) -> Option<Rel> needs { std.sys.Fs } fails { bd.types.DbError } {
+    let low = lower_ascii(name.clone())
+    let is_pq = low.ends_with(".parquet")
+    let is_csvf = low.ends_with(".csv")
+    let is_nd = low.ends_with(".ndjson")
+    let is_js = low.ends_with(".json") || is_nd
+    if !is_pq && !is_csvf && !is_js { return .None }
+    let wild = name.contains("*") || name.contains("?") || name.contains("[")
+    let exists: bool = try { let st = std.sys.Fs.stat(name.clone())?; st.kind is .File } catch { _ => false }
+    if !wild && !exists { return .None }
+    let args: Vec<bd.parser.Expr> = [bd.parser.Expr.Literal(.Text(name.clone()))]
+    let rel = if is_pq {
+        w7f_read_parquet_rel("read_parquet".clone(), args, catalog)?
+    } else if is_csvf {
+        w7f_read_csv_auto_rel(args, catalog)?
+    } else if is_nd {
+        w7f_read_json_rel("read_ndjson_auto".clone(), args, catalog)?
+    } else {
+        w7f_read_json_rel("read_json_auto".clone(), args, catalog)?
+    }
+    .Some(rel)
+}
+
+priv fn w7f_apply_col_aliases(rel: Rel, columns: Vec<str>) -> Rel {
+    if columns.len() == 0 { return rel.clone() }
+    let fields: Vec<bd.types.Field> = Vec.new()
+    for i in 0..rel.schema.fields.len() {
+        let nm = if i < columns.len() { columns[i].clone() } else { rel.schema.fields[i].name.clone() }
+        fields.push(bd.types.Field.new(nm, rel.schema.fields[i].ty.clone()))
+    }
+    Rel { schema: bd.types.Schema { fields: fields }, node: rel.node.clone() }
+}
+
 priv fn bind_table_ref(r: bd.parser.TableRef, catalog: bd.types.Catalog, ctx: Ctx) -> FromRes needs { std.sys.Fs } fails { bd.types.DbError } {
     match r {
-        .Table { name, alias, sample, pivot } => {
+        .Table { name, alias, columns, sample, pivot } => {
             if sample is .Some(_) { fail bd.types.DbError.new(.NotImplemented, "TABLESAMPLE / USING SAMPLE is not implemented yet") }
             if pivot is .Some(_) { fail bd.types.DbError.new(.NotImplemented, "PIVOT/UNPIVOT table refs are not implemented yet") }
             // CTE lookup, innermost/latest first (a recursive placeholder wins
@@ -4748,7 +5048,8 @@ priv fn bind_table_ref(r: bd.parser.TableRef, catalog: bd.types.Catalog, ctx: Ct
             for i in 0..ctx.env.len() {
                 let idx = ctx.env.len() - 1 - i
                 if ctx.env[idx].name == name {
-                    let cr = ctx.env[idx].rel.clone()
+                    let cr0 = ctx.env[idx].rel.clone()
+                    let cr = w7f_apply_col_aliases(cr0, columns.clone())
                     let al: str = match alias { .Some(a) => a.clone(), .None => name.clone() }
                     let sc = single_scope(al, cr.schema.clone())
                     return FromRes { rel: cr, scope: sc }
@@ -4771,9 +5072,10 @@ priv fn bind_table_ref(r: bd.parser.TableRef, catalog: bd.types.Catalog, ctx: Ct
                 .Some(pair) => {
                     let cname = pair.0.clone()
                     let s = pair.1.clone()
-                    let rel = Rel { schema: s.clone(), node: Node.Scan { table: cname.clone() } }
+                    let rel0 = Rel { schema: s.clone(), node: Node.Scan { table: cname.clone() } }
+                    let rel = w7f_apply_col_aliases(rel0, columns.clone())
                     let al: str = match alias { .Some(a) => a.clone(), .None => cname.clone() }
-                    let sc = single_scope(al, s)
+                    let sc = single_scope(al, rel.schema.clone())
                     FromRes { rel: rel, scope: sc }
                 }
                 .None => {
@@ -4804,7 +5106,8 @@ priv fn bind_table_ref(r: bd.parser.TableRef, catalog: bd.types.Catalog, ctx: Ct
                             match q {
                                 .Some(qq) => {
                                     let vctx = Ctx { env: ctx.env.clone(), active: act, outer: .None, corr_blocked: false, flag_cols: 0, settings: ctx.settings.clone() }
-                                    let rel = bind_query(qq, catalog, vctx)?
+                                    let rel0 = bind_query(qq, catalog, vctx)?
+                                    let rel = w7f_apply_col_aliases(rel0, columns.clone())
                                     let al: str = match alias { .Some(a) => a.clone(), .None => vname.clone() }
                                     let sc = single_scope(al, rel.schema.clone())
                                     return FromRes { rel: rel, scope: sc }
@@ -4812,7 +5115,19 @@ priv fn bind_table_ref(r: bd.parser.TableRef, catalog: bd.types.Catalog, ctx: Ct
                                 .None => fail bd.types.DbError.new(.Binder, "infinite recursion detected in view ${vname}")
                             }
                         }
-                        .None => fail bd.types.DbError.new(.Catalog, "Table with name ${name} does not exist")
+                        .None => {
+                            let fr = w7f_from_file_rel(name.clone(), catalog.clone())?
+                            match fr {
+                                .Some(frel0) => {
+                                    let frel = w7f_apply_col_aliases(frel0, columns.clone())
+                                    let al: str = match alias { .Some(a) => a.clone(), .None => name.clone() }
+                                    let sc = single_scope(al, frel.schema.clone())
+                                    return FromRes { rel: frel, scope: sc }
+                                },
+                                .None => {}
+                            }
+                            fail bd.types.DbError.new(.Catalog, "Table with name ${name} does not exist")
+                        }
                     }
                 }
             }
@@ -4892,7 +5207,7 @@ priv fn bind_table_ref(r: bd.parser.TableRef, catalog: bd.types.Catalog, ctx: Ct
                 || nm == "read_ndjson_objects"
             if (bd.functions.w7_files_exists(nm.clone()) || is_json_tf) && !w7f_plain_pq {
                 let rel0 = if is_json_tf {
-                    w7f_read_json_rel(nm.clone(), args)?
+                    w7f_read_json_rel(nm.clone(), args, catalog)?
                 } else {
                     if !bd.functions.w7_files_supported(nm.clone()) {
                         fail bd.types.DbError.new(.NotImplemented, "table function ${nm} is not implemented yet")
@@ -4982,6 +5297,11 @@ priv fn bind_table_ref(r: bd.parser.TableRef, catalog: bd.types.Catalog, ctx: Ct
             let path_opt: Option<str> = .None
             let pos_count: u64 = 0
             let ropts = bd.storage.CsvReadOptions {}
+            let partitioning: Option<bool> = .None
+            let htypes: Vec<(str, bd.types.LogicalType)> = []
+            let autocast = true
+            let filename_col: Option<str> = .None
+            let union_by_name = false
             for i in 0..args.len() {
                 let a0 = args.get_view(i)
                 if a0 is .Some(ae) {
@@ -4990,7 +5310,24 @@ priv fn bind_table_ref(r: bd.parser.TableRef, catalog: bd.types.Catalog, ctx: Ct
                             if !is_csv {
                                 fail bd.types.DbError.new(.Binder, "Table function ${nm} does not support named arguments")
                             }
-                            apply_read_opt(mut ropts, oname.clone(), value.view().to_owned(), catalog.clone(), false)?
+                            let ve: bd.parser.Expr = value.view().to_owned()
+                            let low_n = lower_ascii(oname.clone())
+                            if low_n == "hive_partitioning" {
+                                match ve {
+                                    .Literal(.Null) => fail bd.types.DbError.new(.InvalidInput, "Cannot use NULL as argument for \"hive_partitioning\""),
+                                    _ => partitioning = .Some(opt_bool(ve, "hive_partitioning".clone())?)
+                                }
+                            } else if low_n == "hive_types" {
+                                htypes = w7f_opt_hive_types(ve, catalog.clone())?
+                            } else if low_n == "hive_types_autocast" {
+                                autocast = w7f_bool_opt(ve, "hive_types_autocast".clone())?
+                            } else if low_n == "filename" {
+                                filename_col = w7f_opt_filename(ve)?
+                            } else if low_n == "union_by_name" {
+                                union_by_name = w7f_bool_opt(ve, "union_by_name".clone())?
+                            } else {
+                                apply_read_opt(mut ropts, oname.clone(), ve, catalog.clone(), false)?
+                            }
                         },
                         .Literal(.Text(s)) => {
                             pos_count += 1
@@ -5009,13 +5346,33 @@ priv fn bind_table_ref(r: bd.parser.TableRef, catalog: bd.types.Catalog, ctx: Ct
             }
             let sch = bd.types.Schema.empty()
             let fmt = FileFormat.Csv
+            let prebuilt: Option<Rel> = .None
             if is_csv {
                 if !ropts.auto_detect && ropts.columns.is_empty() {
                     fail bd.types.DbError.new(.Binder, "read_csv requires columns to be specified through the 'columns' option. Use read_csv_auto or set read_csv(..., AUTO_DETECT=TRUE) to automatically guess columns.")
                 }
-                let t = bd.storage.read_csv_options(path.clone(), ropts.clone())?
-                sch = t.schema.clone()
-                fmt = .Csv
+                let part_true = false
+                match partitioning.clone() {
+                    .Some(v) => if v { part_true = true },
+                    .None => {}
+                }
+                let multi = filename_col is .Some(_) || part_true || htypes.len() > 0 || union_by_name
+                    || path.contains("*") || path.contains("?") || path.contains("[")
+                    || w7f_has_hive_segment(path.clone()) || w7f_is_dir(path.clone())
+                if multi {
+                    let paths = w7f_resolve([path.clone()], ".csv".clone())?
+                    let hopts = bd.storage.HiveOptions { partitioning: partitioning, types: htypes, autocast: autocast }
+                    let plan = bd.storage.hive_resolve(paths.clone(), hopts)?
+                    w7f_check_fn_hive(filename_col.clone(), plan.clone())?
+                    let out = w7f_read_csv_multi(paths, ropts.clone(), filename_col.clone(), plan, union_by_name)?
+                    sch = out.schema.clone()
+                    prebuilt = .Some(w7f_table_rel(out))
+                    fmt = .Csv
+                } else {
+                    let t = bd.storage.read_csv_options(path.clone(), ropts.clone())?
+                    sch = t.schema.clone()
+                    fmt = .Csv
+                }
             } else {
                 sch = bd.storage.parquet_schema(path.clone())?
                 fmt = .Parquet
@@ -5028,7 +5385,10 @@ priv fn bind_table_ref(r: bd.parser.TableRef, catalog: bd.types.Catalog, ctx: Ct
                 }
                 sch = bd.types.Schema { fields: rfields }
             }
-            let base = Rel { schema: sch.clone(), node: Node.ScanFile { path: path.clone(), format: fmt, cols: .None, read_opts: ropts.clone() } }
+            let base = match prebuilt {
+                .Some(r) => Rel { schema: sch.clone(), node: r.node },
+                .None => Rel { schema: sch.clone(), node: Node.ScanFile { path: path.clone(), format: fmt, cols: .None, read_opts: ropts.clone() } }
+            }
             let rel = if ordinality {
                 let oname = if columns.len() > sch.fields.len() { columns[sch.fields.len()].clone() } else { "ordinality".clone() }
                 apply_ordinality(base, oname)

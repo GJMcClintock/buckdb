@@ -1,0 +1,383 @@
+/// Hive-partitioned dataset reads (DuckDB 2.0.1 semantics): `key=value`
+/// directory segments become trailing partition columns, values URL-decoded,
+/// partition columns sorted by name, auto-typed BIGINT/DATE/TIMESTAMP/VARCHAR
+/// (or declared via hive_types).
+namespace bd.storage
+
+pub struct HiveOptions {
+    /// None = auto (detect hive dirs), Some(true/false) = explicit.
+    pub partitioning: Option<bool> = .None
+    /// hive_types struct entries `(name, type)`; names are case-sensitive keys.
+    pub types: Vec<(str, bd.types.LogicalType)> = []
+    pub autocast: bool = true
+}
+
+pub struct HivePlan {
+    pub keys: Vec<str> = []
+    pub types: Vec<bd.types.LogicalType> = []
+    /// Per resolved path, values aligned to keys; None = __HIVE_DEFAULT_PARTITION__.
+    pub values: Vec<Vec<Option<str>>> = []
+}
+
+pub fn HivePlan.is_empty(p: HivePlan) -> bool {
+    p.keys.len() == 0
+}
+
+priv fn hive_hex_val(c: u8) -> i64 {
+    if c >= '0' && c <= '9' { return (c - '0').to_i64() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_i64() + 10 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_i64() + 10 }
+    -1
+}
+
+/// URL-percent decode (DuckDB decodes %XX in hive values only; bad escapes stay literal).
+priv fn hive_url_decode(s: str) -> str {
+    if !s.contains("%") { return s.clone() }
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '%' && i + 2 < s.len() {
+            let hi = hive_hex_val(s.byte(i + 1))
+            let lo = hive_hex_val(s.byte(i + 2))
+            if hi >= 0 && lo >= 0 {
+                buf.push_byte((hi * 16 + lo).to_u8())
+                i += 3
+                continue
+            }
+        }
+        buf.push_byte(s.byte(i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn hive_upper(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'a' && c <= 'z' { buf.push_byte(c - 32u8) } else { buf.push_byte(c) }
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+/// Parse hive segments from a resolved file path (all directory components).
+/// Deduplicates keys keeping the first value; a segment needs exactly one '='.
+pub fn hive_segments(path: str) -> Vec<(str, Option<str>)> {
+    let out: Vec<(str, Option<str>)> = Vec.new()
+    let segs = path.split("/")
+    let last: u64 = if segs.len() > 0 { segs.len() - 1 } else { 0 }
+    for i in 0..segs.len() {
+        if i == last { continue }
+        let seg = segs[i].clone()
+        let eqs: u64 = 0
+        let eqp: u64 = 0
+        for k in 0..seg.len() {
+            if seg.byte(k) == '=' {
+                eqs += 1
+                eqp = k
+            }
+        }
+        if eqs != 1 || eqp == 0 { continue }
+        let key = seg[0..eqp].clone()
+        let raw = seg[eqp + 1..seg.len()].clone()
+        let dup = false
+        for j in 0..out.len() {
+            if out[j].0 == key { dup = true; break }
+        }
+        if dup { continue }
+        let val: Option<str> = if raw == "__HIVE_DEFAULT_PARTITION__" {
+            .None
+        } else {
+            .Some(hive_url_decode(raw))
+        }
+        out.push((key, val))
+    }
+    out
+}
+
+/// Canonical BIGINT text: optional '-', no leading zeros (except 0), fits i64.
+priv fn hive_int_text(s: str) -> Option<i64> {
+    if s.is_empty() { return .None }
+    let i: u64 = if s.byte(0) == '-' { 1 } else { 0 }
+    if i >= s.len() { return .None }
+    for k in i..s.len() {
+        let c = s.byte(k)
+        if c < '0' || c > '9' { return .None }
+    }
+    if s.len() - i > 1 && s.byte(i) == '0' { return .None }
+    try { .Some(std.num.parse_i64(s.clone())?) } catch { _ => .None }
+}
+
+/// Date text YYYY-M-D with a real calendar day.
+priv fn hive_date_text(s: str) -> Option<i64> {
+    let parts = s.split("-")
+    if parts.len() != 3 { return .None }
+    let ys = parts[0].clone()
+    if ys.len() != 4 { return .None }
+    for k in 0..ys.len() {
+        if ys.byte(k) < '0' || ys.byte(k) > '9' { return .None }
+    }
+    let ms = parts[1].clone()
+    let ds = parts[2].clone()
+    if ms.len() == 0 || ms.len() > 2 || ds.len() == 0 || ds.len() > 2 { return .None }
+    for k in 0..ms.len() {
+        if ms.byte(k) < '0' || ms.byte(k) > '9' { return .None }
+    }
+    for k in 0..ds.len() {
+        if ds.byte(k) < '0' || ds.byte(k) > '9' { return .None }
+    }
+    let yo: Option<i64> = try { .Some(std.num.parse_i64(ys.clone())?) } catch { _ => .None }
+    let y = match yo { .Some(x) => x, .None => return .None }
+    let mo: Option<i64> = try { .Some(std.num.parse_i64(ms.clone())?) } catch { _ => .None }
+    let m = match mo { .Some(x) => x, .None => return .None }
+    let do_: Option<i64> = try { .Some(std.num.parse_i64(ds.clone())?) } catch { _ => .None }
+    let d = match do_ { .Some(x) => x, .None => return .None }
+    if m < 1 || m > 12 || d < 1 { return .None }
+    let mdays: i64 = if m == 2 {
+        let leap = (y % 4 == 0) && ((y % 100 != 0) || (y % 400 == 0))
+        if leap { 29 } else { 28 }
+    } else if m == 4 || m == 6 || m == 9 || m == 11 { 30 } else { 31 }
+    if d > mdays { return .None }
+    .Some(bd.types.days_from_civil(y, m.to_u64(), d.to_u64()))
+}
+
+/// Auto type for one hive value (DuckDB infers BIGINT, DATE, TIMESTAMP, else VARCHAR).
+pub fn hive_auto_type(v: Option<str>) -> bd.types.LogicalType {
+    match v {
+        .None => .Varchar,
+        .Some(s) => {
+            match hive_int_text(s.clone()) {
+                .Some(_) => .BigInt,
+                .None => match hive_date_text(s.clone()) {
+                    .Some(_) => .Date,
+                    .None => {
+                        match bd.types.parse_new_temporal(s, .Timestamp, "UTC".clone()) {
+                            .Some(_) => .Timestamp,
+                            .None => .Varchar
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn hive_declared(types: Vec<(str, bd.types.LogicalType)>, key: str) -> Option<bd.types.LogicalType> {
+    for i in 0..types.len() {
+        if types[i].0 == key { return .Some(types[i].1.clone()) }
+    }
+    .None
+}
+
+pub fn hive_cast_value(v: Option<str>, ty: bd.types.LogicalType, key: str) -> bd.types.Value fails { bd.types.DbError } {
+    match v {
+        .None => .Null,
+        .Some(s) => {
+            if ty is .Varchar { return .Text(s.clone()) }
+            if ty is .Date {
+                let dpart = s.clone()
+                for i in 0..s.len() {
+                    let c = s.byte(i)
+                    if c == 'T' || c == ' ' || c == '\t' {
+                        dpart = s[0..i].clone()
+                        break
+                    }
+                }
+                match hive_date_text(dpart) {
+                    .Some(d) => return .Int(d),
+                    .None => {}
+                }
+                fail bd.types.DbError.new(.InvalidInput, "Unable to cast '${s}' (from hive partition column '${hive_upper(key)}') to: '${ty.name()}'")
+            }
+            if ty is .Time || ty is .Timestamp || ty is .TimeNs || ty is .TimeTz || ty is .TimestampS
+                || ty is .TimestampMs || ty is .TimestampNs || ty is .TimestampTz || ty is .TimestampTzNs {
+                match bd.types.parse_new_temporal(s.clone(), ty.clone(), "UTC".clone()) {
+                    .Some(x) => return .Int(x),
+                    .None => {}
+                }
+                fail bd.types.DbError.new(.InvalidInput, "Unable to cast '${s}' (from hive partition column '${hive_upper(key)}') to: '${ty.name()}'")
+            }
+            let cv: Option<bd.types.Value> = try { .Some(bd.types.Value.Text(s.clone()).into_column_value(ty.clone())?) } catch { _ => .None }
+            match cv {
+                .Some(x) => x,
+                .None => {
+                    fail bd.types.DbError.new(.InvalidInput, "Unable to cast '${s}' (from hive partition column '${hive_upper(key)}') to: '${ty.name()}'")
+                }
+            }
+        }
+    }
+}
+
+/// Resolve hive partition keys/types/values across resolved file paths.
+pub fn hive_resolve(paths: Vec<str>, opts: HiveOptions) -> HivePlan fails { bd.types.DbError } {
+    let off = opts.partitioning is .Some(false)
+    if opts.types.len() > 0 && off {
+        fail bd.types.DbError.new(.InvalidInput, "cannot disable hive_partitioning when hive_types is enabled")
+    }
+    if off { return HivePlan {} }
+    if paths.len() == 0 { return HivePlan {} }
+    let all: Vec<Vec<(str, Option<str>)>> = Vec.with_capacity(paths.len())
+    for i in 0..paths.len() {
+        all.push(hive_segments(paths[i].clone()))
+    }
+    let explicit = (opts.partitioning is .Some(true)) || opts.types.len() > 0
+    if all[0].len() == 0 {
+        if explicit {
+            for i in 1..paths.len() {
+                if all[i].len() > 0 {
+                    fail bd.types.DbError.new(.Binder, "Hive partition mismatch between file \"${paths[0]}\" and \"${paths[i]}\"")
+                }
+            }
+        }
+        if opts.types.len() == 0 { return HivePlan {} }
+    }
+    let keys: Vec<str> = Vec.with_capacity(all[0].len())
+    for j in 0..all[0].len() { keys.push(all[0][j].0.clone()) }
+    keys.sort()
+    // Every file must carry the same partition keys.
+    for i in 1..paths.len() {
+        for j in 0..keys.len() {
+            let found = false
+            for k in 0..all[i].len() {
+                if all[i][k].0 == keys[j] { found = true; break }
+            }
+            if !found {
+                if explicit {
+                    fail bd.types.DbError.new(.Binder, "Hive partition mismatch between file \"${paths[0]}\" and \"${paths[i]}\": key \"${keys[j]}\" not found")
+                }
+                return HivePlan {}
+            }
+        }
+        for k in 0..all[i].len() {
+            let found = false
+            for j in 0..keys.len() {
+                if keys[j] == all[i][k].0 { found = true; break }
+            }
+            if !found {
+                if explicit {
+                    fail bd.types.DbError.new(.Binder, "Hive partition mismatch between file \"${paths[0]}\" and \"${paths[i]}\": key \"${all[i][k].0}\" not found")
+                }
+                return HivePlan {}
+            }
+        }
+    }
+    // Validate explicit hive_types names against detected partitions.
+    for i in 0..opts.types.len() {
+        let nm = opts.types[i].0.clone()
+        let found = false
+        for j in 0..keys.len() {
+            if keys[j] == nm { found = true; break }
+        }
+        if !found {
+            fail bd.types.DbError.new(.InvalidInput, "Unknown hive_type: \"${nm}\" does not appear to be a partition")
+        }
+    }
+    // Column types: declared type, else auto-unified (autocast) or VARCHAR.
+    let types: Vec<bd.types.LogicalType> = Vec.with_capacity(keys.len())
+    for j in 0..keys.len() {
+        let decl = hive_declared(opts.types.clone(), keys[j].clone())
+        let ty: bd.types.LogicalType = match decl {
+            .Some(t) => t,
+            .None => {
+                if !opts.autocast {
+                    .Varchar
+                } else {
+                    let acc: Option<bd.types.LogicalType> = .None
+                    for i in 0..all.len() {
+                        let v: Option<str> = .None
+                        for k in 0..all[i].len() {
+                            if all[i][k].0 == keys[j] { v = all[i][k].1.clone() }
+                        }
+                        if v is .Some(_) {
+                            let vt = hive_auto_type(v)
+                            match acc.clone() {
+                                .Some(prev) => {
+                                    if prev is .Varchar || vt is .Varchar { acc = .Some(.Varchar) }
+                                    else if prev is .BigInt && vt is .BigInt { acc = .Some(.BigInt) }
+                                    else if prev is .Date && vt is .Date { acc = .Some(.Date) }
+                                    else if prev is .Timestamp && vt is .Timestamp { acc = .Some(.Timestamp) }
+                                    else { acc = .Some(.Varchar) }
+                                },
+                                .None => acc = .Some(vt)
+                            }
+                        }
+                    }
+                    match acc {
+                        .Some(t) => t,
+                        .None => .Varchar
+                    }
+                }
+            }
+        }
+        types.push(ty)
+    }
+    let values: Vec<Vec<Option<str>>> = Vec.with_capacity(paths.len())
+    for i in 0..paths.len() {
+        let rowv: Vec<Option<str>> = Vec.with_capacity(keys.len())
+        for j in 0..keys.len() {
+            let v: Option<str> = .None
+            for k in 0..all[i].len() {
+                if all[i][k].0 == keys[j] { v = all[i][k].1.clone() }
+            }
+            rowv.push(v)
+        }
+        values.push(rowv)
+    }
+    HivePlan { keys: keys, types: types, values: values }
+}
+
+/// Return table `t` with this file's partition columns appended (or replacing
+/// file columns whose name matches a partition key, DuckDB-style).
+pub fn hive_apply(move t: bd.types.Table, plan: HivePlan, fi: u64) -> bd.types.Table fails { bd.types.DbError } {
+    if plan.keys.len() == 0 { return t }
+    let nk = plan.keys.len()
+    let vals: Vec<bd.types.Value> = Vec.with_capacity(nk)
+    for j in 0..nk {
+        let raw = plan.values[fi][j].clone()
+        vals.push(hive_cast_value(raw, plan.types[j].clone(), plan.keys[j].clone())?)
+    }
+    let flds: Vec<bd.types.Field> = Vec.new()
+    let map: Vec<i64> = Vec.with_capacity(t.schema.fields.len()) // existing col -> hive key idx or -1
+    for c in 0..t.schema.fields.len() {
+        let f = t.schema.fields[c].clone()
+        let midx: i64 = -1
+        for j in 0..nk {
+            if plan.keys[j] == f.name { midx = j.to_i64() }
+        }
+        map.push(midx)
+        if midx >= 0 {
+            flds.push(bd.types.Field.new(f.name.clone(), plan.types[midx.to_u64()].clone()))
+        } else {
+            flds.push(f)
+        }
+    }
+    for j in 0..nk {
+        let dup = false
+        for c in 0..map.len() {
+            if map[c] == j.to_i64() { dup = true; break }
+        }
+        if !dup {
+            flds.push(bd.types.Field.new(plan.keys[j].clone(), plan.types[j].clone()))
+            map.push(j.to_i64())
+        }
+    }
+    let out = bd.types.Table.new("hive", bd.types.Schema { fields: flds.clone() })
+    let nc = flds.len()
+    let nc_old = t.schema.fields.len()
+    let nr = t.row_count()
+    for r in 0..nr {
+        let row: Vec<bd.types.Value> = Vec.with_capacity(nc)
+        for c in 0..nc_old {
+            if map[c] >= 0 {
+                row.push(vals[map[c].to_u64()].clone())
+            } else {
+                row.push(t.value(r, c))
+            }
+        }
+        for c in nc_old..nc {
+            row.push(vals[map[c].to_u64()].clone())
+        }
+        out.push_row(row)?
+    }
+    out
+}
