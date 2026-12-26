@@ -1,0 +1,411 @@
+/// P8 logging store core: DuckDB 2.0.1 session-scoped logging model.
+/// Oracle: ~/.venvs/duckdb-2.0/bin/python, duckdb.__version__ == 2.0.1.
+/// Probed facts encoded here (probe scripts under scratch logprobe/):
+/// - duckdb_logs() = (context_id UBIGINT, timestamp TIMESTAMP WITH TIME ZONE,
+///   "type" VARCHAR, log_level VARCHAR, message VARCHAR), 0 rows while
+///   enable_logging is unset. duckdb_logs(denormalized_table := true) prepends
+///   scope, connection_id, transaction_id, query_id, thread_id (the first arg
+///   positional BOOLEAN is a Binder Error: only named/ANY "options" accepted).
+/// - duckdb_log_contexts() = (context_id, scope, connection_id, transaction_id,
+///   query_id, thread_id); scopes observed: CONNECTION, DATABASE. There is no
+///   log_context column, no duckdb_log_types()/duckdb_log_levels() table
+///   function, no CREATE LOG TYPE in 2.0.1 (parser: syntax error at "LOG"),
+///   and no disabled_loggers/enabled_loggers settings
+///   (Catalog Error: unrecognized configuration parameter "disabled_loggers").
+/// - enable_logging is BOOLEAN default 0: '1'/'true'/'yes' ok, unquoted
+///   SET enable_logging=42 -> 1; quoted '42'/'2'/'-1'/'on'/' 1 ' fail to cast
+///   (Could not convert string '<v>' to BOOL);
+///   'LEVEL_ONLY'/'DISABLE_SELECTED'/'ENABLE_SELECTED' are rejected:
+///   Invalid Input Error: Failed to cast value: Could not convert string
+///   'LEVEL_ONLY' to BOOL; NULL -> "enable_logging setting cannot be NULL".
+/// - logging_level default INFO; LogLevel = TRACE, DEBUG, INFO, WARNING, ERROR,
+///   FATAL. Values are case-insensitive, not trimmed, canonical upper. Invalid:
+///   Not implemented Error: Enum value: unrecognized value "<v>" for enum
+///   "LogLevel" (+ a hash-selected "Candidates:" list in the oracle, omitted
+///   here as in types/settings.blood).
+/// - logging_mode default LEVEL_ONLY; LogMode = LEVEL_ONLY, DISABLE_SELECTED,
+///   ENABLE_SELECTED; invalid -> same wording with enum "LogMode".
+/// - enabled_log_types/disabled_log_types accept any string at SET time (no
+///   validation, even bogus names). Lists are comma-split, exact and
+///   case-sensitive, no trimming (' QueryLog ' never matches). SET '' is the
+///   one-element list [""] (matches only the empty log type of TRACE checkpoint
+///   logs); the untouched default is an empty list; ',' yields no entries;
+///   'QueryLog,' yields ["QueryLog"].
+/// - Mode filter: LEVEL_ONLY = level threshold only (type lists ignored;
+///   disabled_log_types='QueryLog' logs QueryLog); ENABLE_SELECTED = type must
+///   be in enabled_log_types (empty -> nothing); DISABLE_SELECTED = type must
+///   not be in disabled_log_types. Observed built-in types/levels: QueryLog
+///   INFO (one row per statement, including failed binder errors, SET and CALL),
+///   Transaction DEBUG (Commit rows for write commits across system/memory/temp),
+///   Checkpoint DEBUG (checkpoint segments), "" TRACE (column checkpoint
+///   analyzer lines). At logging_level='ERROR' QueryLog INFO rows are dropped;
+///   Transaction DEBUG rows appear at DEBUG/TRACE.
+/// - CALL enable_logging() resets logging_level to INFO; SET enable_logging=true
+///   does not. Disabling keeps existing rows; re-enabling appends.
+///   truncate_duckdb_logs() clears rows and contexts, ids keep increasing.
+/// - Loggers: no oracle settings exist, so the store accepts an optional logger
+///   tag per entry with store-side gates (enabled allowlist when non-empty,
+///   then disabled denylist; exact, case-sensitive, independent of mode).
+/// shortcut: memory sink only; logging_sink validation (memory/stdout/file)
+/// lives in types/settings.blood, stdout/file output is an exec/CLI concern.
+/// shortcut: context_id is allocated per accepted log entry starting at 1; the
+/// oracle counter is engine-global (first query context_id 7, gaps between
+/// statements). Shape/types match, concrete id values do not.
+/// shortcut: configure() applies atomically to subsequent log() calls; the
+/// oracle evaluates a statement under the config live when the statement
+/// started (so the SET statement that changes a filter is logged under the old
+/// one).
+/// shortcut: contexts exist only for accepted entries (oracle also records
+/// contexts for statements whose logs were filtered out).
+/// shortcut: log_query_path setting exists in types/settings.blood (default '')
+/// but the store core never writes query text to it; upgrade when file query
+/// logging is wired.
+/// shortcut: no-clock: row timestamps are caller-supplied i64 (default 0) and
+/// the store never reads a clock; upgrade when real timestamps are needed.
+namespace bd.types
+
+@derive(Copy, Eq)
+pub enum LogLevel {
+    Trace
+    Debug
+    Info
+    Warning
+    Error
+    Fatal
+}
+
+pub fn LogLevel.rank(l: LogLevel) -> i64 {
+    match l {
+        .Trace => 0,
+        .Debug => 1,
+        .Info => 2,
+        .Warning => 3,
+        .Error => 4,
+        .Fatal => 5
+    }
+}
+
+pub fn LogLevel.label(l: LogLevel) -> str {
+    match l {
+        .Trace => "TRACE".clone(),
+        .Debug => "DEBUG".clone(),
+        .Info => "INFO".clone(),
+        .Warning => "WARNING".clone(),
+        .Error => "ERROR".clone(),
+        .Fatal => "FATAL".clone()
+    }
+}
+
+/// Case-insensitive enum parse, no trimming (oracle enum cast).
+pub fn LogLevel.parse(text: str) -> Option<LogLevel> {
+    let up = log_upper(text.clone())
+    if up == "TRACE" { return .Some(.Trace) }
+    if up == "DEBUG" { return .Some(.Debug) }
+    if up == "INFO" { return .Some(.Info) }
+    if up == "WARNING" { return .Some(.Warning) }
+    if up == "ERROR" { return .Some(.Error) }
+    if up == "FATAL" { return .Some(.Fatal) }
+    .None
+}
+
+@derive(Copy, Eq)
+pub enum LogMode {
+    LevelOnly
+    DisableSelected
+    EnableSelected
+}
+
+pub fn LogMode.label(m: LogMode) -> str {
+    match m {
+        .LevelOnly => "LEVEL_ONLY".clone(),
+        .DisableSelected => "DISABLE_SELECTED".clone(),
+        .EnableSelected => "ENABLE_SELECTED".clone()
+    }
+}
+
+pub fn LogMode.parse(text: str) -> Option<LogMode> {
+    let up = log_upper(text.clone())
+    if up == "LEVEL_ONLY" { return .Some(.LevelOnly) }
+    if up == "DISABLE_SELECTED" { return .Some(.DisableSelected) }
+    if up == "ENABLE_SELECTED" { return .Some(.EnableSelected) }
+    .None
+}
+
+/// duckdb_logs() row (the 5 oracle columns; denormalized adds the context
+/// columns from LogContext in front of timestamp).
+pub struct LogRow {
+    pub context_id: u64
+    pub timestamp: i64
+    pub log_type: str
+    pub log_level: str
+    pub message: str
+}
+
+/// duckdb_log_contexts() row.
+pub struct LogContext {
+    pub context_id: u64
+    pub scope: str
+    pub connection_id: Option<u64>
+    pub transaction_id: Option<u64>
+    pub query_id: Option<u64>
+    pub thread_id: Option<u64>
+}
+
+/// One log emission: the log type (e.g. "QueryLog"), level, message, plus the
+/// optional logger tag and context fields that populate duckdb_log_contexts().
+pub struct LogEntry {
+    pub log_type: str
+    pub level: LogLevel
+    pub message: str
+    pub logger: str = ""
+    pub timestamp: i64 = 0
+    pub scope: str = "CONNECTION"
+    pub connection_id: Option<u64> = .None
+    pub transaction_id: Option<u64> = .None
+    pub query_id: Option<u64> = .None
+    pub thread_id: Option<u64> = .None
+}
+
+pub fn LogEntry.new(move log_type: str, level: LogLevel, move message: str) -> LogEntry {
+    LogEntry { log_type: log_type, level: level, message: message }
+}
+
+/// duckdb_logs() schema (column name, column type) in oracle order.
+pub fn log_row_columns() -> Vec<(str, str)> {
+    [("context_id".clone(), "UBIGINT".clone()),
+     ("timestamp".clone(), "TIMESTAMP WITH TIME ZONE".clone()),
+     ("type".clone(), "VARCHAR".clone()),
+     ("log_level".clone(), "VARCHAR".clone()),
+     ("message".clone(), "VARCHAR".clone())]
+}
+
+/// duckdb_log_contexts() schema (column name, column type) in oracle order.
+pub fn log_context_columns() -> Vec<(str, str)> {
+    [("context_id".clone(), "UBIGINT".clone()),
+     ("scope".clone(), "VARCHAR".clone()),
+     ("connection_id".clone(), "UBIGINT".clone()),
+     ("transaction_id".clone(), "UBIGINT".clone()),
+     ("query_id".clone(), "UBIGINT".clone()),
+     ("thread_id".clone(), "UBIGINT".clone())]
+}
+
+pub struct Logging {
+    enabled: bool = false
+    level: LogLevel = .Info
+    mode: LogMode = .LevelOnly
+    enabled_types: Vec<str> = []
+    disabled_types: Vec<str> = []
+    enabled_loggers: Vec<str> = []
+    disabled_loggers: Vec<str> = []
+    entries: Vec<LogRow> = []
+    contexts: Vec<LogContext> = []
+    next_context_id: u64 = 1
+}
+
+pub fn Logging.new() -> Logging {
+    Logging { }
+}
+
+pub fn Logging.is_enabled(s: Logging) -> bool {
+    s.enabled
+}
+
+pub fn Logging.set_enabled(mut s: Logging, on: bool) {
+    s.enabled = on
+}
+
+pub fn Logging.level(s: Logging) -> LogLevel {
+    s.level
+}
+
+pub fn Logging.mode(s: Logging) -> LogMode {
+    s.mode
+}
+
+pub fn Logging.enabled_types(s: Logging) -> Vec<str> {
+    s.enabled_types.clone()
+}
+
+pub fn Logging.disabled_types(s: Logging) -> Vec<str> {
+    s.disabled_types.clone()
+}
+
+pub fn Logging.enabled_loggers(s: Logging) -> Vec<str> {
+    s.enabled_loggers.clone()
+}
+
+pub fn Logging.disabled_loggers(s: Logging) -> Vec<str> {
+    s.disabled_loggers.clone()
+}
+
+/// Apply the logging settings as SET does: level/mode are LogLevel/LogMode
+/// enum strings (oracle errors on invalid), type/logger lists are
+/// comma-separated VARCHAR settings with no validation. Validation happens
+/// before any field changes, so a failed call leaves the store untouched.
+pub fn Logging.configure(mut s: Logging, level: str, mode: str, enabled_types: str,
+    disabled_types: str, enabled_loggers: str, disabled_loggers: str) fails { DbError } {
+    let lvl = match LogLevel.parse(level.clone()) {
+        .Some(x) => x,
+        .None => fail DbError.new(.NotImplemented, "Enum value: unrecognized value \"${level}\" for enum \"LogLevel\"")
+    }
+    let md = match LogMode.parse(mode.clone()) {
+        .Some(x) => x,
+        .None => fail DbError.new(.NotImplemented, "Enum value: unrecognized value \"${mode}\" for enum \"LogMode\"")
+    }
+    s.level = lvl
+    s.mode = md
+    s.enabled_types = log_split_types(enabled_types.clone())
+    s.disabled_types = log_split_types(disabled_types.clone())
+    s.enabled_loggers = log_split_plain(enabled_loggers.clone())
+    s.disabled_loggers = log_split_plain(disabled_loggers.clone())
+}
+
+/// Emit one entry. Returns true when it passed the enabled gate, level
+/// threshold, mode type filter and logger gates and was stored.
+pub fn Logging.log(mut s: Logging, entry: LogEntry) -> bool {
+    if !s.enabled { return false }
+    if entry.level.rank() < s.level.rank() { return false }
+    match s.mode {
+        .LevelOnly => {}
+        .EnableSelected => {
+            if !log_list_has(s.enabled_types.clone(), entry.log_type.clone()) { return false }
+        }
+        .DisableSelected => {
+            if log_list_has(s.disabled_types.clone(), entry.log_type.clone()) { return false }
+        }
+    }
+    if s.enabled_loggers.len() > 0 && !log_list_has(s.enabled_loggers.clone(), entry.logger.clone()) {
+        return false
+    }
+    if s.disabled_loggers.len() > 0 && log_list_has(s.disabled_loggers.clone(), entry.logger.clone()) {
+        return false
+    }
+    let cid = s.next_context_id
+    s.next_context_id = s.next_context_id + 1
+    s.contexts.push(LogContext {
+        context_id: cid,
+        scope: entry.scope.clone(),
+        connection_id: entry.connection_id,
+        transaction_id: entry.transaction_id,
+        query_id: entry.query_id,
+        thread_id: entry.thread_id
+    })
+    s.entries.push(LogRow {
+        context_id: cid,
+        timestamp: entry.timestamp,
+        log_type: entry.log_type.clone(),
+        log_level: entry.level.label(),
+        message: entry.message.clone()
+    })
+    true
+}
+
+pub fn Logging.rows(s: Logging) -> Vec<LogRow> {
+    let out: Vec<LogRow> = []
+    for i in 0..s.entries.len() { out.push(s.entries[i].clone()) }
+    out
+}
+
+/// Filter stored rows: optional exact log type, optional minimum level
+/// (level >= min_level), optional context_id. Stored rows were already gated
+/// by log() under the config active at emission time.
+pub fn Logging.query(s: Logging, log_type: Option<str>, min_level: Option<LogLevel>,
+    context_id: Option<u64>) -> Vec<LogRow> {
+    let out: Vec<LogRow> = []
+    for i in 0..s.entries.len() {
+        let r = s.entries[i].clone()
+        let ok = log_row_matches(r.clone(), log_type.clone(), min_level, context_id)
+        if ok { out.push(r) }
+    }
+    out
+}
+
+/// Distinct stored log types, ASCII-sorted.
+pub fn Logging.log_types(s: Logging) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..s.entries.len() {
+        let t = s.entries[i].log_type.clone()
+        if !log_list_has(out.clone(), t.clone()) { out.push(t) }
+    }
+    out.sort()
+    out
+}
+
+/// Contexts in creation order (context_id ascending).
+pub fn Logging.log_contexts(s: Logging) -> Vec<LogContext> {
+    let out: Vec<LogContext> = []
+    for i in 0..s.contexts.len() { out.push(s.contexts[i].clone()) }
+    out
+}
+
+/// truncate_duckdb_logs(): clears rows and contexts; context ids do not reset.
+pub fn Logging.clear(mut s: Logging) {
+    s.entries = []
+    s.contexts = []
+}
+
+priv fn log_row_matches(r: LogRow, log_type: Option<str>, min_level: Option<LogLevel>,
+    context_id: Option<u64>) -> bool {
+    match log_type {
+        .Some(t) => { if r.log_type != t { return false } }
+        .None => {}
+    }
+    match context_id {
+        .Some(c) => { if r.context_id != c { return false } }
+        .None => {}
+    }
+    match min_level {
+        .Some(m) => {
+            match LogLevel.parse(r.log_level.clone()) {
+                .Some(rl) => { if rl.rank() < m.rank() { return false } }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    true
+}
+
+priv fn log_list_has(list: Vec<str>, needle: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == needle { return true }
+    }
+    false
+}
+
+/// Oracle SET '' on a log-type list is the one-element list [""] (matches the
+/// empty log type); a comma list drops empty tokens; no trimming.
+priv fn log_split_types(raw: str) -> Vec<str> {
+    if raw.is_empty() {
+        let out: Vec<str> = []
+        out.push("".clone())
+        return out
+    }
+    log_split_plain(raw.clone())
+}
+
+priv fn log_split_plain(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.is_empty() { return out }
+    let parts = raw.split(",")
+    for i in 0..parts.len() {
+        let p = parts[i].clone()
+        if !p.is_empty() { out.push(p) }
+    }
+    out
+}
+
+priv fn log_upper(s: str) -> str {
+    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let out = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'a' && c <= 'z' {
+            let idx = (c - 'a').to_u64()
+            out.push(alpha[idx..idx + 1])
+        } else {
+            out.push(std.text.from_utf8([c]) ?? "")
+        }
+    }
+    out
+}
