@@ -20,7 +20,7 @@ returns **108 signature rows / 44 unique names** in 2.0.1. Split:
 | W5 scalar (35): array_to_json, from_json, from_json_strict, json_array, json_array_length, json_contains, json_deep_merge, json_deserialize_sql, json_exists, json_extract, json_extract_path, json_extract_path_text, json_extract_string, json_insert, json_keys, json_merge_patch, json_merge_patch_diff, json_normalize, json_object, json_pretty, json_quote, json_remove, json_replace, json_serialize_plan, json_serialize_sql, json_set, json_strip_nulls, json_structure, json_transform, json_transform_strict, json_type, json_valid, json_value, row_to_json, to_json | 35 | W5 |
 | W5 macros (6): json (= `json_extract(x,'$')`), json_group_array, json_group_object, json_group_structure, json_copy_strftime_if_date, json_copy_strftime_if_timestamp | 6 | W5 |
 | Table/pragma JSON: json_each, json_tree (table); json_execute_serialized_sql (pragma + table) | 3 | json_each/tree → **W7** (audit §2.14); json_execute_serialized_sql → **W7** metadata/pragma |
-| Readers: read_json, read_json_auto, read_json_objects, read_json_objects_auto, read_ndjson, read_ndjson_auto, read_ndjson_objects, read_ndjson_objects_auto, read_single_json_file | 9 | **P6 only** |
+| Readers: read_json, read_json_auto, read_json_objects, read_json_objects_auto, read_ndjson, read_ndjson_auto, read_ndjson_objects, read_single_json_file | 8 | **P6 only** |
 | `json_get` | — | **does not exist** in 2.0.1 (catalog probe empty); use `->`/`json_extract` |
 
 `name_count` for W5 = **41** (35 scalar + 6 macro), matching the audit.

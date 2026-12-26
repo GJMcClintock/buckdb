@@ -491,5 +491,150 @@ pub fn AggState.finish(s: AggState) -> bd.types.Value fails { bd.types.DbError }
     }
 }
 
+/// P3-K spill state snapshot (built-in combinable aggregate fields only).
+pub struct AggSpillParts {
+    pub count: u64
+    pub has: bool
+    pub bool_val: bool
+    pub dsum: f64
+    pub best: bd.types.Value
+    pub hsum: bd.types.Value
+    pub dsum128: bd.types.I128
+    pub bsum: bd.types.Bignum
+}
+
+pub fn agg_state_spill_parts(s: AggState) -> AggSpillParts {
+    AggSpillParts {
+        count: s.count,
+        has: s.has,
+        bool_val: s.bool_val,
+        dsum: s.dsum,
+        best: s.best.clone(),
+        hsum: s.hsum.clone(),
+        dsum128: s.dsum128,
+        bsum: s.bsum.clone()
+    }
+}
+
+pub fn agg_state_from_spill_parts(move p: AggSpillParts, kind: AggKind, arg_ty: bd.types.LogicalType) -> AggState {
+    let s = AggState.new(kind, arg_ty)
+    s.count = p.count
+    s.has = p.has
+    s.bool_val = p.bool_val
+    s.dsum = p.dsum
+    s.best = p.best
+    s.hsum = p.hsum
+    s.dsum128 = p.dsum128
+    s.bsum = p.bsum
+    s
+}
+
+/// Built-in aggregate kinds whose partial states P3-I workers can merge.
+/// shortcut: order-sensitive kinds (First, ArgMin/ArgMax ties, List, StringAgg)
+/// and sorted-buffer quantile-cont/disc, plus ordered/DISTINCT/extension
+/// aggregates, stay on the serial path; upgrade if their order-insensitive
+/// partial states are needed in parallel.
+pub fn agg_combinable(kind: AggKind) -> bool {
+    match kind {
+        .Count | .CountStar | .Sum | .Avg | .Min | .Max | .CountIf | .BoolAnd | .BoolOr => true,
+        .StddevSamp | .StddevPop | .VarianceSamp | .VariancePop | .Median => true,
+        _ => false
+    }
+}
+
+/// Merge partial aggregate state `b` into `a` (P3-I parallel merge).
+pub fn AggState.combine(mut a: AggState, b: AggState) fails { bd.types.DbError } {
+    if !agg_combinable(a.kind) {
+        fail bd.types.DbError.new(.Internal, "aggregate combine not supported")
+    }
+    match a.kind {
+        .Count | .CountStar => { a.count += b.count }
+        .CountIf => {
+            a.count += b.count
+            if b.has { a.has = true }
+        }
+        .Sum => {
+            a.count += b.count
+            if a.arg_ty.is_decimal() {
+                let sumv = try { bd.types.I128.add(a.dsum128, b.dsum128)? } catch {
+                    bd.types.DbError { .. } => fail sum_overflow(a.arg_ty)
+                }
+                a.dsum128 = sumv
+            } else if a.arg_ty is .UHugeInt || a.arg_ty is .Bignum || a.arg_ty.is_float() {
+                a.dsum += b.dsum
+                if a.arg_ty is .Bignum {
+                    a.bsum = bd.types.Bignum.add(a.bsum.clone(), b.bsum.clone())
+                }
+            } else {
+                a.hsum = bd.types.hugeint_add_checked(a.hsum.clone(), b.hsum.clone())?
+            }
+        }
+        .Avg => {
+            a.count += b.count
+            a.dsum += b.dsum
+        }
+        .Min | .Max => {
+            if b.has {
+                if !a.has {
+                    a.best = b.best.clone()
+                    a.has = true
+                } else {
+                    match a.best.compare(b.best.clone()) {
+                        .Some(o) => {
+                            let take = if a.kind is .Min { o is .Greater } else { o is .Less }
+                            if take { a.best = b.best.clone() }
+                        },
+                        .None => {}
+                    }
+                }
+            }
+        }
+        .BoolAnd => {
+            if b.has {
+                if !a.has {
+                    a.bool_val = b.bool_val
+                    a.has = true
+                } else {
+                    a.bool_val = a.bool_val && b.bool_val
+                }
+            }
+        }
+        .BoolOr => {
+            if b.has {
+                if !a.has {
+                    a.bool_val = b.bool_val
+                    a.has = true
+                } else {
+                    a.bool_val = a.bool_val || b.bool_val
+                }
+            }
+        }
+        // Chan/Welford merge of mean+m2; last-ulp float differences vs serial
+        // are expected (oracle tolerance), ints are unaffected.
+        .StddevSamp | .StddevPop | .VarianceSamp | .VariancePop => {
+            if b.count > 0 {
+                if a.count == 0 {
+                    a.mean = b.mean
+                    a.m2 = b.m2
+                    a.count = b.count
+                } else {
+                    let n1 = a.count.to_f64()
+                    let n2 = b.count.to_f64()
+                    let n = n1 + n2
+                    let delta = b.mean - a.mean
+                    a.mean += delta * n2 / n
+                    a.m2 += b.m2 + delta * delta * n1 * n2 / n
+                    a.count += b.count
+                }
+            }
+        }
+        .Median => {
+            for i in 0..b.vals.len() { a.vals.push(b.vals[i].clone()) }
+            a.count += b.count
+        }
+        _ => {}
+    }
+}
+
 // W6 extension hooks (w6_agg_* / w6_window_*) live in w6_agg_registry.blood,
 // which dispatches to the per-lane files w6_agg_a..e.blood.

@@ -1,0 +1,444 @@
+/// P5 transactions/MVCC core tests: live Catalog lifecycle, rollback/commit,
+/// row stamps, snapshot isolation, write-write conflicts, hostile zero inputs.
+namespace bd.storage
+
+priv fn tx_cat_with(name: str, vals: Vec<i64>) -> bd.types.Catalog {
+    let c = bd.types.Catalog.new()
+    let fields: Vec<bd.types.Field> = [bd.types.Field.new("a".clone(), .Integer)]
+    let t = bd.types.Table.new(name.clone(), bd.types.Schema { fields: fields })
+    for v in vals {
+        let row: Vec<bd.types.Value> = [bd.types.Value.Int(v)]
+        t.push_row(row) ?? ()
+    }
+    c.add_table(move t)
+    c
+}
+
+priv fn tx_add_table(mut c: bd.types.Catalog, name: str, vals: Vec<i64>) {
+    let fields: Vec<bd.types.Field> = [bd.types.Field.new("a".clone(), .Integer)]
+    let t = bd.types.Table.new(name.clone(), bd.types.Schema { fields: fields })
+    for v in vals {
+        let row: Vec<bd.types.Value> = [bd.types.Value.Int(v)]
+        t.push_row(row) ?? ()
+    }
+    c.add_table(move t)
+}
+
+priv fn tx_count(c: bd.types.Catalog, name: str) -> u64 {
+    match c.find(name) {
+        .Some(i) => c.tables[i].batch.len(),
+        .None => 0
+    }
+}
+
+priv fn tx_i64s(rows: Vec<Vec<bd.types.Value>>) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for r in rows {
+        if r.len() == 1 {
+            match r[0] {
+                .Int(x) => out.push(x),
+                _ => out.push(-999999)
+            }
+        } else {
+            out.push(-888888)
+        }
+    }
+    out
+}
+
+test "txn live catalog lifecycle rollback commit nested and abort" {
+    let c = tx_cat_with("t", [1, 2])
+    assert !txn_active(c)
+    assert try { txn_check_read(c)?; true } catch { _ => false }
+    assert try { txn_check_write(c)?; true } catch { _ => false }
+    txn_fail(mut c)
+    assert !txn_active(c)
+
+    // BEGIN snapshots; nested BEGIN errors and aborts the open transaction.
+    txn_begin(mut c, false)?
+    assert txn_active(c)
+    tx_add_table(mut c, "u", [9])
+    assert tx_count(c, "u") == 1
+    let tx_em1 = try {
+        txn_begin(mut c, false)?
+        "".clone()
+    } catch { e => e.format() }
+    let nested = tx_em1
+    assert nested == "TransactionContext Error: cannot start a transaction within a transaction"
+    assert txn_aborted(c)
+    let tx_em2 = try {
+        txn_check_read(c)?
+        "".clone()
+    } catch { e => e.format() }
+    let aborted = tx_em2
+    assert aborted == "TransactionContext Error: Current transaction is aborted (please ROLLBACK)"
+    // COMMIT on an aborted txn succeeds and rolls the snapshot back.
+    txn_commit(mut c)?
+    assert !txn_active(c)
+    assert tx_count(c, "t") == 2
+    assert tx_count(c, "u") == 0
+    assert c.find("u") is .None
+
+    // ROLLBACK restores tables, views, enums and timezone.
+    c.add_view(bd.types.View.new("v".clone(), "SELECT a FROM t".clone()))
+    c.add_enum(bd.types.EnumType.new("m".clone(), ["x".clone()]))
+    txn_begin(mut c, false)?
+    let _ = c.remove_view("v")
+    c.add_enum(bd.types.EnumType.new("n".clone(), ["y".clone()]))
+    let _ = c.remove_table("t")
+    c.timezone = "America/New_York".clone()
+    assert tx_count(c, "t") == 0
+    txn_rollback(mut c)?
+    assert !txn_active(c)
+    assert tx_count(c, "t") == 2
+    assert c.contains_view("v")
+    assert c.find_enum("n") is .None
+    assert c.find_enum("m") is .Some(_)
+    assert c.timezone == "Etc/UTC"
+
+    // COMMIT keeps DDL changes; later BEGIN gets a fresh txn id.
+    txn_begin(mut c, false)?
+    let id1 = txn_id(c)
+    tx_add_table(mut c, "u", [9])
+    txn_commit(mut c)?
+    assert tx_count(c, "u") == 1
+    txn_begin(mut c, false)?
+    assert txn_id(c) == id1 + 1
+    txn_rollback(mut c)?
+
+    // Explicit abort via txn_fail + commit rolls back; no-txn errors match oracle.
+    txn_begin(mut c, false)?
+    tx_add_table(mut c, "w", [7])
+    txn_fail(mut c)
+    assert try { txn_check_write(c)?; false } catch { _ => true }
+    txn_commit(mut c)?
+    assert c.find("w") is .None
+    let tx_em4 = try {
+        txn_commit(mut c)?
+        "".clone()
+    } catch { e => e.format() }
+    assert tx_em4 == "TransactionContext Error: cannot commit - no transaction is active"
+    let tx_em5 = try {
+        txn_rollback(mut c)?
+        "".clone()
+    } catch { e => e.format() }
+    assert tx_em5 == "TransactionContext Error: cannot rollback - no transaction is active"
+}
+
+test "txn live catalog read-only mode and row stamps" {
+    let c = tx_cat_with("t", [1, 2])
+    assert c.tables[0].row_versions.len() == 2
+    assert c.tables[0].row_versions[0].insert_txn == 0
+
+    txn_begin(mut c, true)?
+    assert txn_read_only(c)
+    assert try { txn_check_read(c)?; true } catch { _ => false }
+    let tx_em3 = try {
+        txn_check_write(c)?
+        "".clone()
+    } catch { e => e.format() }
+    let ro = tx_em3
+    assert ro == "TransactionContext Error: Cannot write to database \"memory\" - transaction is launched in read-only mode"
+    // Read-only write error aborts the transaction; COMMIT then rolls back.
+    txn_fail(mut c)
+    txn_commit(mut c)?
+    assert !txn_active(c)
+    assert tx_count(c, "t") == 2
+
+    // INSERT stamping on the live table, and reset/alignment via set_batch.
+    txn_begin(mut c, false)?
+    let tid = txn_id(c)
+    let row: Vec<bd.types.Value> = [bd.types.Value.Int(3)]
+    c.tables[0].push_row(row) ?? ()
+    txn_stamp_inserted(mut c, 0, 2)
+    assert c.tables[0].row_versions.len() == 3
+    assert c.tables[0].row_versions[2].insert_txn == tid
+    // Hostile: out-of-range table/first-row inputs are no-ops, never traps.
+    txn_stamp_inserted(mut c, 999, 0)
+    txn_stamp_inserted(mut c, 0, 999)
+    c.tables[0].set_batch(bd.types.Batch.new())
+    assert c.tables[0].row_versions.len() == 0
+    txn_rollback(mut c)?
+    assert tx_count(c, "t") == 2
+    assert c.tables[0].row_versions.len() == 2
+    // Hostile: zero-row table and empty row values.
+    let e = bd.types.Catalog.new()
+    tx_add_table(mut e, "e", [])
+    assert tx_count(e, "e") == 0
+}
+
+test "mvcc snapshot isolation and insert update delete visibility" {
+    let s = mvcc_new()
+    mvcc_create_table(mut s, "t")?
+    let tx_em6 = try {
+        mvcc_create_table(mut s, "t")?
+        "".clone()
+    } catch { e => e.format() }
+    assert tx_em6 == "Catalog Error: Table with name t already exists!"
+
+    let t1 = mvcc_begin(mut s, false)
+    let _ = mvcc_insert(mut s, t1, "t", [.Int(1)])?
+    assert tx_i64s(mvcc_select(s, t1, "t")?) == [1]
+    // Uncommitted row is invisible to another snapshot.
+    let t0 = mvcc_begin(mut s, false)
+    assert tx_i64s(mvcc_select(s, t0, "t")?) == []
+    mvcc_commit(mut s, t1)?
+    assert tx_i64s(mvcc_select(s, t0, "t")?) == []
+
+    // t2 starts after t1 commits and sees its row; t3 commits later, t2 stays isolated.
+    let t2 = mvcc_begin(mut s, false)
+    assert tx_i64s(mvcc_select(s, t2, "t")?) == [1]
+    let t3 = mvcc_begin(mut s, false)
+    let _ = mvcc_insert(mut s, t3, "t", [.Int(2)])?
+    assert tx_i64s(mvcc_select(s, t3, "t")?) == [1, 2]
+    assert tx_i64s(mvcc_select(s, t2, "t")?) == [1]
+    mvcc_commit(mut s, t3)?
+    assert tx_i64s(mvcc_select(s, t2, "t")?) == [1]
+    mvcc_commit(mut s, t2)?
+    let t4 = mvcc_begin(mut s, false)
+    assert tx_i64s(mvcc_select(s, t4, "t")?) == [1, 2]
+    mvcc_commit(mut s, t4)?
+
+    // UPDATE visibility: own txn sees new value; rollback restores; commit persists.
+    let t5 = mvcc_begin(mut s, false)
+    mvcc_update(mut s, t5, "t", 1, [.Int(10)])?
+    assert tx_i64s(mvcc_select(s, t5, "t")?) == [10, 2]
+    let t6 = mvcc_begin(mut s, false)
+    assert tx_i64s(mvcc_select(s, t6, "t")?) == [1, 2]
+    mvcc_rollback(mut s, t5)?
+    assert tx_i64s(mvcc_select(s, t6, "t")?) == [1, 2]
+    mvcc_rollback(mut s, t6)?
+    let t7 = mvcc_begin(mut s, false)
+    mvcc_update(mut s, t7, "t", 1, [.Int(11)])?
+    mvcc_commit(mut s, t7)?
+    let t8 = mvcc_begin(mut s, false)
+    assert tx_i64s(mvcc_select(s, t8, "t")?) == [11, 2]
+    mvcc_commit(mut s, t8)?
+
+    // DELETE visibility, rollback and commit; stamps are recorded on rows.
+    let t9 = mvcc_begin(mut s, false)
+    mvcc_delete(mut s, t9, "t", 2)?
+    assert tx_i64s(mvcc_select(s, t9, "t")?) == [11]
+    let t10 = mvcc_begin(mut s, false)
+    assert tx_i64s(mvcc_select(s, t10, "t")?) == [11, 2]
+    assert tx_i64s(mvcc_select(s, t9, "t")?) == [11]
+    mvcc_rollback(mut s, t9)?
+    assert tx_i64s(mvcc_select(s, t10, "t")?) == [11, 2]
+    mvcc_commit(mut s, t10)?
+    let t11 = mvcc_begin(mut s, false)
+    mvcc_delete(mut s, t11, "t", 2)?
+    mvcc_commit(mut s, t11)?
+    let t12 = mvcc_begin(mut s, false)
+    assert tx_i64s(mvcc_select(s, t12, "t")?) == [11]
+    mvcc_commit(mut s, t12)?
+    // At least one version carries an insert, update and delete stamp.
+    let has_insert = false
+    let has_update = false
+    let has_delete = false
+    for v in s.tables[0].rows {
+        if v.stamp.insert_txn != 0 { has_insert = true }
+        if v.stamp.update_txn != 0 { has_update = true }
+        if v.stamp.delete_txn != 0 { has_delete = true }
+    }
+    assert has_insert && has_update && has_delete
+    assert s.tables[0].tombstones.len() == 1
+}
+
+test "mvcc write-write conflicts match oracle" {
+    let s = mvcc_new()
+    mvcc_create_table(mut s, "t")?
+    let init = mvcc_begin(mut s, false)
+    let _ = mvcc_insert(mut s, init, "t", [.Int(1)])?
+    let _ = mvcc_insert(mut s, init, "t", [.Int(2)])?
+    mvcc_commit(mut s, init)?
+
+    // update/update -> Conflict on update! (uncommitted writer blocks).
+    let u1 = mvcc_begin(mut s, false)
+    mvcc_update(mut s, u1, "t", 1, [.Int(10)])?
+    let u2 = mvcc_begin(mut s, false)
+    let tx_em7 = try {
+        mvcc_update(mut s, u2, "t", 1, [.Int(20)])?
+        "".clone()
+    } catch { e => e.format() }
+    assert tx_em7 == "TransactionContext Error: Conflict on update!"
+    // The failed statement aborted u2; its COMMIT rolls back and succeeds.
+    let tx_em8 = try {
+        mvcc_select(s, u2, "t")?
+        "".clone()
+    } catch { e => e.format() }
+    assert tx_em8 == "TransactionContext Error: Current transaction is aborted (please ROLLBACK)"
+    mvcc_commit(mut s, u2)?
+    mvcc_commit(mut s, u1)?
+    let chk = mvcc_begin(mut s, false)
+    assert tx_i64s(mvcc_select(s, chk, "t")?) == [10, 2]
+    mvcc_commit(mut s, chk)?
+
+    // update/update committed-after-snapshot conflict.
+    let r1 = mvcc_begin(mut s, false)
+    let r2 = mvcc_begin(mut s, false)
+    mvcc_update(mut s, r1, "t", 1, [.Int(30)])?
+    mvcc_commit(mut s, r1)?
+    let tx_em9 = try {
+        mvcc_update(mut s, r2, "t", 1, [.Int(40)])?
+        "".clone()
+    } catch { e => e.format() }
+    assert tx_em9 == "TransactionContext Error: Conflict on update!"
+    mvcc_rollback(mut s, r2)?
+
+    // delete/delete -> Conflict on tuple deletion!.
+    let d1 = mvcc_begin(mut s, false)
+    mvcc_delete(mut s, d1, "t", 1)?
+    let d2 = mvcc_begin(mut s, false)
+    let tx_em10 = try {
+        mvcc_delete(mut s, d2, "t", 1)?
+        "".clone()
+    } catch { e => e.format() }
+    assert tx_em10 == "TransactionContext Error: Conflict on tuple deletion!"
+    mvcc_rollback(mut s, d2)?
+    mvcc_rollback(mut s, d1)?
+
+    // update vs delete are allowed and the delete wins in either commit order.
+    let m1 = mvcc_begin(mut s, false)
+    mvcc_delete(mut s, m1, "t", 1)?
+    let m2 = mvcc_begin(mut s, false)
+    mvcc_update(mut s, m2, "t", 1, [.Int(50)])?
+    mvcc_commit(mut s, m1)?
+    mvcc_commit(mut s, m2)?
+    let c1 = mvcc_begin(mut s, false)
+    assert tx_i64s(mvcc_select(s, c1, "t")?) == [2]
+    mvcc_commit(mut s, c1)?
+
+    // Different rows do not conflict.
+    let p1 = mvcc_begin(mut s, false)
+    let p2 = mvcc_begin(mut s, false)
+    let _ = mvcc_insert(mut s, p1, "t", [.Int(3)])?
+    let _ = mvcc_insert(mut s, p2, "t", [.Int(4)])?
+    mvcc_commit(mut s, p1)?
+    mvcc_commit(mut s, p2)?
+    let c2 = mvcc_begin(mut s, false)
+    assert tx_i64s(mvcc_select(s, c2, "t")?) == [2, 3, 4]
+    mvcc_commit(mut s, c2)?
+}
+
+test "mvcc aborted read-only and hostile zero traps" {
+    let s = mvcc_new()
+    mvcc_create_table(mut s, "t")?
+    let t1 = mvcc_begin(mut s, false)
+    let _ = mvcc_insert(mut s, t1, "t", [.Int(1)])?
+    mvcc_abort(mut s, t1)?
+    let tx_em11 = try {
+        mvcc_insert(mut s, t1, "t", [.Int(2)])?
+        "".clone()
+    } catch { e => e.format() }
+    assert tx_em11 == "TransactionContext Error: Current transaction is aborted (please ROLLBACK)"
+    let tx_em12 = try {
+        mvcc_select(s, t1, "t")?
+        "".clone()
+    } catch { e => e.format() }
+    assert tx_em12 == "TransactionContext Error: Current transaction is aborted (please ROLLBACK)"
+    mvcc_commit(mut s, t1)?
+    let t2 = mvcc_begin(mut s, false)
+    assert tx_i64s(mvcc_select(s, t2, "t")?) == []
+    mvcc_commit(mut s, t2)?
+
+    let ro = mvcc_begin(mut s, true)
+    let tx_em13 = try {
+        let _ = mvcc_insert(mut s, ro, "t", [.Int(1)])?
+        "".clone()
+    } catch { e => e.format() }
+    assert tx_em13 == "TransactionContext Error: Cannot write to database \"memory\" - transaction is launched in read-only mode"
+    let tx_em14 = try {
+        mvcc_select(s, ro, "t")?
+        "".clone()
+    } catch { e => e.format() }
+    assert tx_em14 == "TransactionContext Error: Current transaction is aborted (please ROLLBACK)"
+    mvcc_rollback(mut s, ro)?
+    let tx_em15 = try {
+        mvcc_commit(mut s, ro)?
+        "".clone()
+    } catch { e => e.format() }
+    assert tx_em15 == "TransactionContext Error: cannot commit - no transaction is active"
+    let tx_em16 = try {
+        mvcc_rollback(mut s, ro)?
+        "".clone()
+    } catch { e => e.format() }
+    assert tx_em16 == "TransactionContext Error: cannot rollback - no transaction is active"
+
+    // Zero/unknown transaction, row and table ids are clean errors, never traps.
+    let tx_em17 = try {
+        mvcc_commit(mut s, 0)?
+        "".clone()
+    } catch { e => e.format() }
+    assert tx_em17 == "TransactionContext Error: transaction 0 does not exist"
+    let tx_em18 = try {
+        mvcc_rollback(mut s, 999)?
+        "".clone()
+    } catch { e => e.format() }
+    assert tx_em18 == "TransactionContext Error: transaction 999 does not exist"
+    let tx_em19 = try {
+        mvcc_abort(mut s, 0)?
+        "".clone()
+    } catch { e => e.format() }
+    assert tx_em19 == "TransactionContext Error: transaction 0 does not exist"
+    let tx_em20 = try {
+        mvcc_select(s, 0, "t")?
+        "".clone()
+    } catch { e => e.format() }
+    assert tx_em20 == "TransactionContext Error: transaction 0 does not exist"
+    let z = mvcc_begin(mut s, false)
+    let tx_em21 = try {
+        mvcc_update(mut s, z, "t", 0, [.Int(1)])?
+        "".clone()
+    } catch { e => e.format() }
+    assert tx_em21 == "Invalid Input Error: row 0 does not exist"
+    let tx_em22 = try {
+        mvcc_delete(mut s, z, "t", 0)?
+        "".clone()
+    } catch { e => e.format() }
+    assert tx_em22 == "Invalid Input Error: row 0 does not exist"
+    let tx_em23 = try {
+        mvcc_update(mut s, z, "t", 999, [.Int(1)])?
+        "".clone()
+    } catch { e => e.format() }
+    assert tx_em23 == "Invalid Input Error: row 999 does not exist"
+    let tx_em24 = try {
+        mvcc_delete(mut s, z, "t", 999)?
+        "".clone()
+    } catch { e => e.format() }
+    assert tx_em24 == "Invalid Input Error: row 999 does not exist"
+    let tx_em25 = try {
+        mvcc_select(s, z, "nope")?
+        "".clone()
+    } catch { e => e.format() }
+    assert tx_em25 == "Catalog Error: Table with name nope does not exist!"
+    let tx_em26 = try {
+        let _ = mvcc_insert(mut s, z, "nope", [.Int(1)])?
+        "".clone()
+    } catch { e => e.format() }
+    assert tx_em26 == "Catalog Error: Table with name nope does not exist!"
+    // A zero-value row and empty table are valid; deleting twice is clean.
+    let _ = mvcc_insert(mut s, z, "t", [])?
+    let _ = mvcc_insert(mut s, z, "t", [.Int(7)])?
+    mvcc_delete(mut s, z, "t", 3)?
+    let tx_em27 = try {
+        mvcc_delete(mut s, z, "t", 3)?
+        "".clone()
+    } catch { e => e.format() }
+    assert tx_em27 == "Invalid Input Error: row 3 does not exist"
+    assert tx_i64s(mvcc_select(s, z, "t")?) == [-888888]
+    // Double commit and reuse after commit both fail cleanly.
+    mvcc_commit(mut s, z)?
+    let tx_em28 = try {
+        mvcc_commit(mut s, z)?
+        "".clone()
+    } catch { e => e.format() }
+    assert tx_em28 == "TransactionContext Error: cannot commit - no transaction is active"
+    let tx_em29 = try {
+        mvcc_select(s, z, "t")?
+        "".clone()
+    } catch { e => e.format() }
+    assert tx_em29 == "TransactionContext Error: transaction $z is not active"
+    let empty = mvcc_begin(mut s, false)
+    assert mvcc_select(s, empty, "t")?.len() == 1
+    mvcc_commit(mut s, empty)?
+}

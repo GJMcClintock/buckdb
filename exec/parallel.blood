@@ -1,0 +1,396 @@
+/// P3-I parallel morsel scheduler: Parquet row-group morsels, per-morsel
+/// partial aggregate states and deterministic merge via AggState.combine.
+///
+/// Workers are real OS threads via `std.tasks.par_map` over worker slots that
+/// pull row groups from one shared atomic counter (largest row groups first),
+/// so `schedule_morsels`' fixed 3/2/2/... split does not pin a slow worker's
+/// row groups. Workers read the caller's ParquetSource and immutable plan
+/// state directly, construct their own AggRuntime/Profile per slot, and return
+/// (morsel, partials) + counters. `ParallelOpts.threads` caps how many workers
+/// exist, so concurrency is min(threads, runtime pool width, row groups); the
+/// shared PoolTasks pool itself is sized by the runtime (`BLOOD_THREADS` / CPU
+/// count). Merge order is morsel order for preserve_insertion_order=true and
+/// the static worker-major order otherwise, so int results equal the serial
+/// path for any thread count.
+/// shortcut: work-stealing granularity is one row group; split row groups when
+/// Parquet decode supports row ranges.
+namespace bd.exec
+
+pub struct ParallelOpts {
+    pub threads: u64
+    pub preserve_order: bool
+}
+
+/// Morsel = one Parquet row group, tagged with its file order id.
+pub struct Morsel {
+    pub id: u64
+    pub rg: u64
+}
+
+/// Bounded work queue assignment: morsel id -> worker slot (round-robin).
+pub struct MorselSchedule {
+    pub threads: u64
+    pub tasks: Vec<Morsel>
+    pub per_worker: Vec<Vec<u64>>
+}
+
+pub fn parallel_opts_serial() -> ParallelOpts {
+    ParallelOpts { threads: 1u64, preserve_order: true }
+}
+
+/// Session settings -> scheduler options (`threads` default 8, min 1, capped
+/// at the runtime's max worker slots; `preserve_insertion_order` default true).
+pub fn parallel_opts(settings: bd.types.Settings) -> ParallelOpts {
+    let t = match settings.get_i64("threads") {
+        .Some(x) => if x < 1 { 1u64 } else if x > 4096 { 4096u64 } else { x.to_u64() },
+        .None => 8u64
+    }
+    let pio = settings.get_bool("preserve_insertion_order") ?? true
+    ParallelOpts { threads: t, preserve_order: pio }
+}
+
+/// Interim `BLOODDUCK_THREADS` CLI knob: validate through Settings.set so the
+/// wording matches `SET threads` (`threads=0` / non-integer errors).
+pub fn settings_with_threads_env(settings: bd.types.Settings, env_threads: Option<str>) -> bd.types.Settings fails { bd.types.DbError } {
+    let s = settings.clone()
+    match env_threads {
+        .Some(t) => s.set("threads", t)?,
+        .None => {}
+    }
+    s
+}
+
+pub fn parallel_opts_with_env(settings: bd.types.Settings, env_threads: Option<str>) -> ParallelOpts fails { bd.types.DbError } {
+    let s = settings_with_threads_env(settings, env_threads)?
+    parallel_opts(s)
+}
+
+/// Read BLOODDUCK_THREADS from /proc/self/environ (keeps the CLI seam in
+/// cli/main.blood without adding an Env capability to exec_sql).
+// shortcut: Linux-only /proc/self/environ, remove when P8 SET threads lands.
+pub fn env_threads() -> Option<str> needs { std.sys.Fs } {
+    let r: Result<Vec<u8>, str> = try {
+        .Ok(std.sys.Fs.read("/proc/self/environ")?)
+    } catch { e => .Err(std.text.show(e)) }
+    match r {
+        .Ok(b) => {
+            let s = std.text.from_utf8_lossy(b.view_of())
+            let needle = "BLOODDUCK_THREADS="
+            let nl = needle.len()
+            let n = s.len()
+            let i = 0
+            while i + nl <= n {
+                if std.text.matches_at(s, i, needle) {
+                    let before = i == 0 || std.text.byte(s, i - 1) == 0
+                    if before {
+                        let start = i + nl
+                        let end = start
+                        while end < n && std.text.byte(s, end) != 0 { end += 1 }
+                        return .Some(s[start..end].clone())
+                    }
+                }
+                i += 1
+            }
+            .None
+        },
+        .Err(_) => .None
+    }
+}
+
+/// Assign morsels to worker slots round-robin; ids preserve file order.
+pub fn schedule_morsels(nrg: u64, threads: u64) -> MorselSchedule {
+    let t = if threads == 0 { 1u64 } else { threads }
+    let tasks: Vec<Morsel> = Vec.with_capacity(nrg)
+    let per_worker: Vec<Vec<u64>> = Vec.with_capacity(t)
+    for _ in 0..t { per_worker.push(Vec.new()) }
+    for rg in 0..nrg {
+        tasks.push(Morsel { id: rg, rg: rg })
+        let w = rg % t
+        per_worker[w].push(rg)
+    }
+    MorselSchedule { threads: t, tasks: tasks, per_worker: per_worker }
+}
+
+/// Deterministic merge order: morsel order for preserve_insertion_order=true,
+/// worker-major completion order otherwise.
+pub fn merge_order(sched: MorselSchedule, preserve_order: bool) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(sched.tasks.len())
+    if preserve_order {
+        for i in 0..sched.tasks.len() { out.push(sched.tasks[i].id) }
+    } else {
+        for w in 0..sched.per_worker.len() {
+            for j in 0..sched.per_worker[w].len() { out.push(sched.per_worker[w][j]) }
+        }
+    }
+    out
+}
+
+/// Merge partial states into one AggRuntime. `order` gives the index in
+/// `parts` of each morsel in merge order (morsel order for pio=true).
+pub fn merge_partials(schema: bd.types.Schema, groups: Vec<bd.plan.Expr>, aggs: Vec<bd.plan.AggCall>, parts: Vec<AggPartials>, order: Vec<u64>) -> AggRuntime fails { bd.types.DbError } {
+    let rt = AggRuntime.new(schema, groups, aggs.clone())
+    let gcount = rt.gcount
+    if gcount == 0 {
+        for oi in 0..order.len() {
+            let pi = order[oi]
+            let p = parts[pi]
+            if p.states.len() == 0 || p.states[0].len() < rt.aggs.len() { continue }
+            for ai in 0..rt.aggs.len() {
+                rt.states[0][ai].combine(p.states[0][ai])?
+            }
+        }
+        return rt
+    }
+    let gmap: Map<str, u64> = Map.new()
+    for oi in 0..order.len() {
+        let pi = order[oi]
+        let p = parts[pi]
+        for gi in 0..p.keys.len() {
+            let gvals = p.keys[gi]
+            let key = ""
+            for k in 0..gvals.len() { append_key(mut key, gvals[k].clone()) }
+            let g: u64 = match gmap.lookup(key.clone()) {
+                .Some(x) => x,
+                .None => {
+                    let gid = rt.group_vals.len()
+                    let rowvals: Vec<bd.types.Value> = Vec.with_capacity(gvals.len())
+                    for k in 0..gvals.len() { rowvals.push(gvals[k].clone()) }
+                    rt.group_vals.push(move rowvals)
+                    let (rs, rv) = new_agg_states(rt.aggs.clone())
+                    rt.states.push(move rs)
+                    rt.seen.push(move rv)
+                    gmap.insert(move key, gid)
+                    gid
+                }
+            }
+            for ai in 0..rt.aggs.len() {
+                rt.states[g][ai].combine(p.states[gi][ai])?
+            }
+        }
+    }
+    rt
+}
+
+priv fn aggs_parallel_ok(aggs: Vec<bd.plan.AggCall>) -> bool {
+    for a in 0..aggs.len() {
+        let ac = aggs[a]
+        if ac.order_by.len() > 0 { return false }
+        if ac.distinct { return false }
+        if ac.arg2 is .Some(_) { return false }
+        if !bd.functions.agg_combinable(ac.kind) { return false }
+    }
+    true
+}
+
+priv fn run_morsel(cat: bd.types.Catalog, outer: [bd.types.Value], input: bd.plan.Rel, schema: bd.types.Schema, groups: Vec<bd.plan.Expr>, aggs: Vec<bd.plan.AggCall>, src: bd.storage.ParquetSource, rg: u64, want: [bool], fast: bool, pe: bd.plan.Expr, pred_want: [bool], post_want: [bool], fschema: bd.types.Schema, mut prof: Profile) -> AggPartials needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { bd.types.DbError } {
+    let rt = AggRuntime.new(schema.clone(), groups.clone(), aggs.clone())
+    let prof_on = prof.is_enabled()
+    if fast {
+        let t0 = if prof_on { std.sys.Clock.now() } else { 0u64 }
+        let (pcols, pn) = src.read_group(rg, pred_want)?
+        let t1 = if prof_on { std.sys.Clock.now() } else { 0u64 }
+        if prof_on { prof.note_pred_decode(t1 - t0) }
+        let pcols_ref: [bd.types.Column] = pcols.view_of()
+        validate_scan_cols(pcols_ref)?
+        let mask = pred_mask(cat, outer, pe.clone(), pcols_ref, pn)?
+        let t2 = if prof_on { std.sys.Clock.now() } else { 0u64 }
+        if prof_on { prof.note_filter(t2 - t1) }
+        let mask_ref: [u8] = mask.view_of()
+        let selvec = mask_to_sel(mask_ref, [])
+        let selvec_ref: [u32] = selvec.view_of()
+        let sel = selvec.len()
+        let ncols = fschema.fields.len()
+        let out: Vec<bd.types.Column> = Vec.with_capacity(ncols)
+        for k in 0..ncols {
+            if !want[k] || !post_want[k] {
+                out.push(bd.types.Column.new(fschema.fields[k].ty.clone()))
+            } else if pred_want[k] {
+                let t3 = if prof_on { std.sys.Clock.now() } else { 0u64 }
+                out.push(gather(pcols[k], selvec_ref, 0))
+                let t4 = if prof_on { std.sys.Clock.now() } else { 0u64 }
+                if prof_on { prof.note_copy(t4 - t3) }
+            } else {
+                let t3 = if prof_on { std.sys.Clock.now() } else { 0u64 }
+                let c = src.read_col_masked(rg, k, mask_ref, sel)?
+                let t4 = if prof_on { std.sys.Clock.now() } else { 0u64 }
+                if prof_on { prof.note_other_decode(t4 - t3) }
+                c.validate_temporal()?
+                out.push(move c)
+            }
+        }
+        let t5 = if prof_on { std.sys.Clock.now() } else { 0u64 }
+        if sel > 0 {
+            let out_ref: [bd.types.Column] = out.view_of()
+            agg_feed_typed(cat, outer, out_ref, sel, mut rt, mut prof)?
+        }
+        let t6 = if prof_on { std.sys.Clock.now() } else { 0u64 }
+        if prof_on { prof.note_agg(t6 - t5) }
+        if prof_on {
+            prof.counters.rgs += 1
+            prof.counters.rows += pn
+            prof.counters.sel += sel
+            prof.counters.scan_chunks += 1
+        }
+        return rt.partials()
+    }
+    let morsel_chain_rows: Vec<u64> = Vec.new()
+    let (icols, inrows) = run_chain_rg(cat, outer, input, src, rg, want, 0, mut morsel_chain_rows, mut prof)?
+    if inrows > 0 {
+        let icols_ref: [bd.types.Column] = icols.view_of()
+        let t0 = if prof_on { std.sys.Clock.now() } else { 0u64 }
+        agg_feed_typed(cat, outer, icols_ref, inrows, mut rt, mut prof)?
+        if prof_on { prof.note_agg(std.sys.Clock.now() - t0) }
+    }
+    if prof_on {
+        prof.counters.rgs += 1
+        prof.counters.rows += inrows
+        prof.counters.sel += inrows
+        prof.counters.scan_chunks += 1
+    }
+    rt.partials()
+}
+
+/// Parallel Parquet scan -> Filter/Project -> partial aggregate -> merge.
+/// Returns .None when serial fallback applies (threads=1, single row group,
+/// ordered/DISTINCT/extension aggregate, or non-Parquet chain).
+pub fn try_parallel_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, input: bd.plan.Rel, groups: Vec<bd.plan.Expr>, aggs: Vec<bd.plan.AggCall>, outer: [bd.types.Value], smask: [bool], opts: ParallelOpts, mut prof: Profile) -> Option<(Vec<bd.types.Column>, u64)> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { bd.types.DbError } {
+    if opts.threads <= 1 { return .None }
+    if !aggs_parallel_ok(aggs.clone()) { return .None }
+    let (path, cols, ncols) = match chain_scan(input.clone()) {
+        .Some(x) => x,
+        .None => return .None
+    }
+    let src = bd.storage.ParquetSource.open(path.clone())?
+    let nrg = src.num_row_groups()
+    if nrg <= 1 { return .None }
+    let want = scan_want(ncols, cols, smask)
+    let outer_v: Vec<bd.types.Value> = Vec.with_capacity(outer.len())
+    for i in 0..outer.len() { outer_v.push(outer[i].clone()) }
+    // Per-row-group fast path mirroring run_aggregate's Filter->ScanFile route.
+    let fschema = input.schema.clone()
+    let pe: Option<bd.plan.Expr> = match input.node {
+        .Filter { input: fin, predicate } => match fin.view().node {
+            .ScanFile { format, .. } => if format is .Parquet { .Some(predicate.clone()) } else { .None },
+            _ => .None
+        },
+        _ => .None
+    }
+    let fast = false
+    let pred_want = no_cols(ncols)
+    let post_want = no_cols(ncols)
+    let dummy_expr = bd.plan.Expr { kind: .Literal(.Null), ty: .BigInt }
+    let pe_expr = dummy_expr.clone()
+    if pe is .Some(p) {
+        let pe2 = match pe { .Some(x) => x, .None => dummy_expr.clone() }
+        pe_expr = pe2.clone()
+        let ok = mark_expr(pe2.clone(), mut pred_want)
+        let post_ok = true
+        for g in 0..groups.len() {
+            if !mark_expr(groups[g].clone(), mut post_want) { post_ok = false }
+        }
+        for a in 0..aggs.len() {
+            let ac = aggs[a]
+            match ac.arg {
+                .Some(ae) => if !mark_expr(ae, mut post_want) { post_ok = false },
+                .None => {}
+            }
+            match ac.arg2 {
+                .Some(ae) => if !mark_expr(ae, mut post_want) { post_ok = false },
+                .None => {}
+            }
+            match ac.filter {
+                .Some(ae) => if !mark_expr(ae, mut post_want) { post_ok = false },
+                .None => {}
+            }
+        }
+        let usable = ok && post_ok && input.schema.len() == ncols && want.len() == ncols
+        if usable {
+            for k in 0..ncols {
+                if pred_want[k] && !want[k] { usable = false }
+                if want[k] && !pred_want[k] && is_scan_validated_temporal(fschema.fields[k].ty) { usable = false }
+            }
+        }
+        fast = usable
+    }
+    let sched = schedule_morsels(nrg, opts.threads)
+    let prof_on = prof.is_enabled()
+    // Largest row groups first so the work-stealing tail is the small morsels.
+    let morder: Vec<u64> = Vec.with_capacity(nrg)
+    for rg in 0..nrg { morder.push(rg) }
+    morder.sort_by { a, b =>
+        let ra = src.num_rows_in(a)
+        let rb = src.num_rows_in(b)
+        if ra > rb { .Less } else if ra < rb { .Greater } else { .Equal }
+    }
+    let nworkers = if sched.threads > nrg { nrg } else { sched.threads }
+    let slots: Vec<u64> = Vec.with_capacity(nworkers)
+    for s in 0..nworkers { slots.push(s) }
+    // Workers pull morsels from one shared counter instead of fixed per-worker
+    // lists, so 17 row groups are not pinned 3/2/2/... and a slow worker does
+    // not stall the row groups it was assigned. Workers read the caller's
+    // ParquetSource and immutable plan state directly; errors cross back as
+    // Result instead of failing inside the worker.
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let results = std.tasks.par_map(slots.view_of(), |_slot| {
+        let wp = if prof_on { Profile.attached() } else { Profile.disabled() }
+        let r: Result<Vec<(u64, AggPartials)>, bd.types.DbError> = try {
+            let out: Vec<(u64, AggPartials)> = Vec.with_capacity(nrg)
+            loop {
+                let i = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                if i >= nrg { break }
+                let rg = morder[i]
+                let part = run_morsel(cat, outer_v.view_of(), input, schema, groups, aggs, src, rg, want.view_of(), fast, pe_expr, pred_want.view_of(), post_want.view_of(), fschema, mut wp)?
+                out.push((rg, move part))
+            }
+            .Ok(out)
+        } catch { e => .Err(e) }
+        (r, wp.counters)
+    })
+    let parts: Vec<AggPartials> = Vec.with_capacity(nrg)
+    let positions: Vec<u64> = Vec.with_capacity(nrg)
+    for _ in 0..nrg { positions.push(0u64) }
+    let idx: u64 = 0
+    for (r, c) in move results {
+        if prof_on {
+            prof.counters.pred_decode_ns += c.pred_decode_ns
+            prof.counters.filter_ns += c.filter_ns
+            prof.counters.other_decode_ns += c.other_decode_ns
+            prof.counters.copy_ns += c.copy_ns
+            prof.counters.agg_ns += c.agg_ns
+            prof.counters.rgs += c.rgs
+            prof.counters.rows += c.rows
+            prof.counters.sel += c.sel
+            prof.counters.scan_chunks += c.scan_chunks
+            prof.counters.group_lookups += c.group_lookups
+        }
+        match r {
+            .Ok(ps) => {
+                for pair in move ps {
+                    let rg = pair.0
+                    positions[rg] = idx
+                    idx += 1
+                    parts.push(move pair.1)
+                }
+            },
+            .Err(e) => fail e
+        }
+    }
+    if idx != nrg {
+        fail bd.types.DbError.new(.Internal, "parallel workers returned ${idx} partials for ${nrg} row groups")
+    }
+    // merge_order names morsels in deterministic order (morsel order for pio,
+    // static worker-major otherwise); positions maps them to their part index.
+    let mo = merge_order(sched, opts.preserve_order)
+    let order: Vec<u64> = Vec.with_capacity(mo.len())
+    for i in 0..mo.len() { order.push(positions[mo[i]]) }
+    let rt = merge_partials(schema, groups, aggs, parts, order)?
+    let ngroups = rt.group_count()
+    let (cols, n) = rt.finalize()?
+    if prof_on {
+        prof.set_groups(ngroups)
+        let c = prof.counters
+        prof.record_fast_phases(c.pred_decode_ns, c.filter_ns, c.other_decode_ns, c.copy_ns, c.agg_ns, c.rgs, c.rows, c.sel)
+        prof.emit_fast_phase()
+    }
+    .Some((cols, n))
+}

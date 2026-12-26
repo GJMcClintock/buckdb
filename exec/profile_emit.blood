@@ -1,0 +1,1241 @@
+/// P3-H profiling settings, PRAGMA/SET validation and profile output emission.
+///
+/// DuckDB 2.0.1 probes (docs/p3-engine-design.md §2.7):
+/// - `PRAGMA enable_profiling='json'` is accepted; bare `PRAGMA enable_profiling`
+///   only fills an unset `enable_profiling` with `query_tree`.
+/// - `enable_profiling` accepts the 11 format names; invalid values use the
+///   FORMAT-argument error text.
+/// - legacy `profiling_mode` accepts standard|detailed|all and maps an unset
+///   `enable_profiling` to `query_tree` (it does not overwrite an explicit format).
+/// - `PRAGMA profiling_mode` (bare) is a Catalog error (no pragma function).
+/// - `custom_profiling_settings` is not a 2.0.1 setting (Catalog error).
+/// - `profiling_output`/`profile_output` is a file path; empty means stdout.
+///   File extensions are checked against the active format (`.txt` always ok).
+/// - `profiling_coverage` is SELECT|ALL; `profiling_renderer_settings` is a MAP
+///   accepted/stored canonical `{k=v}` and ignored by the renderers here.
+namespace bd.exec
+
+pub const PROFILE_SET_REL: str = "__p3h_profile_set__"
+pub const PROFILE_RESET_REL: str = "__p3h_profile_reset__"
+// shortcut: stdout profile text is staged in a fixed /tmp file because exec has no
+// session/global state; single-process CLI assumption. Upgrade when Settings or a
+// session object can carry the pending text.
+pub const PROFILE_PENDING_PATH: str = "/tmp/bloodduck-profile-pending"
+
+pub fn profile_format_names() -> Vec<str> {
+    [
+        "default", "text", "query_tree", "query_tree_optimizer", "no_output",
+        "json", "html", "graphviz", "yaml", "mermaid", "compact"
+    ]
+}
+
+pub fn profile_format_valid(v: str) -> bool {
+    let low = lower_ascii(v)
+    let names = profile_format_names()
+    for i in 0..names.len() {
+        if names[i] == low { return true }
+    }
+    false
+}
+
+pub fn profile_format_error(v: str) -> bd.types.DbError {
+    bd.types.DbError.new(.InvalidInput, "\"${v}\" is not a valid FORMAT argument, valid options are: default, text, query_tree, query_tree_optimizer, no_output, json, html, graphviz, yaml, mermaid, compact")
+}
+
+pub fn profile_mode_valid(v: str) -> bool {
+    let low = lower_ascii(v)
+    low == "standard" || low == "detailed" || low == "all"
+}
+
+pub fn profile_mode_error(v: str) -> bd.types.DbError {
+    bd.types.DbError.new(.Parser, "Unrecognized profiling mode \"${v}\", supported formats: [standard, detailed, all]")
+}
+
+/// True for the settings SET/PRAGMA routes through the P3-H profile/settings seam.
+pub fn profile_is_setting_name(name: str) -> bool {
+    let low = lower_ascii(name)
+    if low == "enable_profiling" || low == "profiling_mode" || low == "profile_mode"
+        || low == "profiling_output" || low == "profile_output" || low == "profiling_coverage"
+        || low == "profiling_renderer_settings" || low == "custom_profiling_settings"
+        || low == "enable_progress_bar" || low == "enable_progress_bar_print"
+        || low == "progress_bar_time" || low == "disable_timings" {
+        return true
+    }
+    false
+}
+
+/// Canonicalize a DuckDB MAP(VARCHAR,VARCHAR) text literal: `{k=v, ...}` or `{}`.
+/// Colon/JSON forms are rejected (oracle cast error).
+pub fn profile_renderer_map_canonical(v: str) -> Option<str> {
+    let t = v.trim().clone()
+    if t.len() < 2 { return .None }
+    if t.byte(0) != '{' || t.byte(t.len() - 1) != '}' { return .None }
+    if t.len() == 2 { return .Some("{}".clone()) }
+    let inner = t[1..t.len() - 1].clone()
+    let parts = inner.split(",")
+    let out = "{"
+    for i in 0..parts.len() {
+        let p = parts[i].trim().clone()
+        if p.is_empty() { return .None }
+        if p.contains(":") { return .None }
+        let eq: i64 = -1
+        for j in 0..p.len() {
+            if p.byte(j) == '=' {
+                eq = j.to_i64()
+                break
+            }
+        }
+        if eq < 0 { return .None }
+        let e = eq.to_u64()
+        let k = profile_unquote(p[..e].trim().clone())
+        let val = profile_unquote(p[e + 1..p.len()].trim().clone())
+        if val.len() == 0 { return .None }
+        if i > 0 { out.push(", ") }
+        out.push(k)
+        out.push("=")
+        out.push(val)
+    }
+    out.push("}")
+    .Some(out)
+}
+
+/// Accept a canonical DuckDB MAP literal (`{}` or `{k=v, ...}`).
+pub fn profile_renderer_map_valid(v: str) -> bool {
+    profile_renderer_map_canonical(v).is_some()
+}
+
+/// Look up one renderer setting from the stored MAP literal (empty default).
+pub fn profile_renderer_setting(s: bd.types.Settings, key: str, fallback: str) -> str {
+    let raw = s.get_str("profiling_renderer_settings") ?? "{}".clone()
+    let t = raw.trim().clone()
+    if t.len() < 2 || t.byte(0) != '{' || t.byte(t.len() - 1) != '}' { return fallback.clone() }
+    if t.len() == 2 { return fallback.clone() }
+    let inner = t[1..t.len() - 1].clone()
+    let parts = inner.split(",")
+    for i in 0..parts.len() {
+        let p = parts[i].trim().clone()
+        let sep: i64 = -1
+        for j in 0..p.len() {
+            if p.byte(j) == '=' || p.byte(j) == ':' {
+                sep = j.to_i64()
+                break
+            }
+        }
+        if sep <= 0 { continue }
+        let sp = sep.to_u64()
+        let k = profile_unquote(p[..sp].trim().clone())
+        let v = profile_unquote(p[sp + 1..p.len()].trim().clone())
+        if k == key { return v }
+    }
+    fallback.clone()
+}
+
+priv fn profile_unquote(s: str) -> str {
+    let t = s.trim().clone()
+    if t.len() >= 2 {
+        let a = t.byte(0)
+        let b = t.byte(t.len() - 1)
+        if (a == '\'' && b == '\'') || (a == '"' && b == '"') {
+            return t[1..t.len() - 1].clone()
+        }
+    }
+    t
+}
+
+priv fn profile_file_ext(path: str) -> str {
+    let last_dot: i64 = -1
+    let last_slash: i64 = -1
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c == '/' { last_slash = i.to_i64() }
+        if c == '.' { last_dot = i.to_i64() }
+    }
+    if last_dot < 0 || last_dot < last_slash { return "".clone() }
+    let di = last_dot.to_u64()
+    if di + 1 >= path.len() { return "".clone() }
+    lower_ascii(path[di + 1..path.len()].clone())
+}
+
+/// Extension expected for a profiler format ("txt" when unknown/any).
+priv fn profile_fmt_ext(fmt: str) -> str {
+    if fmt == "json" { return "json".clone() }
+    if fmt == "html" { return "html".clone() }
+    if fmt == "yaml" { return "yaml".clone() }
+    if fmt == "compact" { return "compact".clone() }
+    if fmt == "graphviz" { return "graphviz".clone() }
+    if fmt == "mermaid" { return "mermaid".clone() }
+    "txt".clone()
+}
+
+/// Format suggested by a recognized extension ("" when unknown).
+priv fn profile_fmt_for_ext(ext: str) -> str {
+    if ext == "json" { return "json".clone() }
+    if ext == "html" { return "html".clone() }
+    if ext == "yaml" { return "yaml".clone() }
+    if ext == "compact" { return "compact".clone() }
+    if ext == "graphviz" { return "graphviz".clone() }
+    if ext == "mermaid" { return "mermaid".clone() }
+    if ext == "txt" { return "text".clone() }
+    "".clone()
+}
+
+/// Active profiler format ("" when profiling is not enabled).
+pub fn profile_format_value(s: bd.types.Settings) -> str {
+    match s.get_str("enable_profiling") {
+        .Some(v) => {
+            if v.is_empty() { "query_tree".clone() } else { lower_ascii(v) }
+        },
+        .None => "".clone()
+    }
+}
+
+/// Output format for renderers when profiling is enabled; query_tree fallback.
+pub fn profile_output_format(s: bd.types.Settings) -> str {
+    let f = profile_format_value(s)
+    if f.is_empty() { "query_tree".clone() } else { f }
+}
+
+pub fn profile_capture_enabled(s: bd.types.Settings) -> bool {
+    let f = profile_format_value(s)
+    f.len() > 0 && f != "no_output"
+}
+
+pub fn profile_output_enabled(s: bd.types.Settings) -> bool {
+    let f = profile_format_value(s)
+    f.len() > 0 && f != "no_output"
+}
+
+pub fn profile_coverage_all(s: bd.types.Settings) -> bool {
+    match s.get_str("profiling_coverage") {
+        .Some(v) => lower_ascii(v) == "all",
+        .None => false
+    }
+}
+
+priv fn profile_check_output(path: str, fmt: str, on_format: bool) fails { bd.types.DbError } {
+    if path.is_empty() { return }
+    if fmt == "no_output" { return }
+    let ext = profile_file_ext(path.clone())
+    if ext.is_empty() {
+        fail bd.types.DbError.new(.Parser, "Invalid output file type: ")
+    }
+    if ext == "txt" { return }
+    let suggest = profile_fmt_for_ext(ext)
+    if suggest.is_empty() {
+        fail bd.types.DbError.new(.Parser, "Invalid output file type: ${ext}")
+    }
+    let want = profile_fmt_ext(fmt)
+    if ext == want { return }
+    if on_format {
+        fail bd.types.DbError.new(.Parser, "Profiler file type (${path}) must either have the same file extension as the profiling output type (${fmt}), or be a '.txt' file. Set 'profiling_output' to a '${fmt}' file or run \"RESET profiling_output\" first.")
+    }
+    fail bd.types.DbError.new(.Parser, "Profiler file type (${path}) must either have the same file extension as the profiling output type (${fmt}), or be a '.txt' file. Set \"enable_profiling = '${suggest}'\" first.")
+}
+
+/// Validate + apply one profiling/settings name to the session store.
+pub fn profile_apply_setting(mut s: bd.types.Settings, name: str, value: str) fails { bd.types.DbError } {
+    let low = lower_ascii(name)
+    if low == "profiling_mode" {
+        if !profile_mode_valid(value.clone()) { fail profile_mode_error(value) }
+        // 2.0.1: legacy mode only fills enable_profiling when it is unset.
+        if s.get_str("enable_profiling") is .None {
+            s.set("enable_profiling".clone(), "query_tree".clone())?
+        }
+        return
+    }
+    if low == "profiling_renderer_settings" {
+        if profile_renderer_map_canonical(value.clone()) is .None {
+            fail bd.types.DbError.new(.InvalidInput, "Failed to cast value: Type VARCHAR with value '${value}' can't be cast to the destination type MAP(VARCHAR, VARCHAR)")
+        }
+    }
+    if low == "enable_profiling" {
+        if !profile_format_valid(value.clone()) { fail profile_format_error(value) }
+        let fmt = lower_ascii(value.clone())
+        let outp = s.get_str("profiling_output") ?? "".clone()
+        profile_check_output(outp, fmt, true)?
+        s.set(name.clone(), value.clone())?
+        return
+    }
+    if low == "profiling_output" || low == "profile_output" {
+        if value.len() > 0 {
+            let fmt = profile_output_format(s)
+            profile_check_output(value.clone(), fmt, false)?
+        }
+        s.set(name.clone(), value.clone())?
+        return
+    }
+    s.set(name.clone(), value.clone())?
+}
+
+pub fn profile_reset_setting(mut s: bd.types.Settings, name: str) fails { bd.types.DbError } {
+    let low = lower_ascii(name)
+    if low == "profiling_mode" {
+        s.reset("enable_profiling".clone())?
+        return
+    }
+    s.reset(name)?
+}
+
+/// Computed SET/PRAGMA-assign values (bound const exprs, e.g. threads=1+1):
+/// eval and reduce to canonical text so the literal settings path below applies
+/// scope checks and validates via Settings.set. Literal rels pass through.
+pub fn profile_setting_rel_canonical(cat: bd.types.Catalog, move rel: bd.plan.Rel) -> bd.plan.Rel needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    match rel.node {
+        .TableFunction { name, args, inclusive } => {
+            if name != PROFILE_SET_REL || args.len() < 2 { return rel }
+            let is_lit = match args[1].kind { .Literal(_) => true, _ => false }
+            if is_lit { return rel }
+            let empty: Vec<bd.types.Column> = Vec.new()
+            let v = eval(cat, [], args[1].clone(), empty.view_of(), 0)?
+            let txt = bd.types.setting_value_text(v)
+            let args2: Vec<bd.plan.Expr> = Vec.new()
+            for i in 0..args.len() { args2.push(args[i].clone()) }
+            while args2.len() < 4 { args2.push(bd.plan.Expr { kind: .Literal(.Text("".clone())), ty: .Varchar }) }
+            args2[1] = bd.plan.Expr { kind: .Literal(.Text(txt)), ty: .Varchar }
+            bd.plan.Rel { schema: bd.types.Schema { fields: Vec.new() }, node: .TableFunction { name: PROFILE_SET_REL.clone(), args: args2, inclusive: inclusive } }
+        },
+        _ => rel
+    }
+}
+
+/// True when this Rel is a binder-emitted settings carrier (SET/RESET).
+pub fn profile_handle_setting_rel(rel: bd.plan.Rel, mut s: bd.types.Settings) -> bool fails { bd.types.DbError } {
+    match rel.node {
+        .TableFunction { name, args, .. } => {
+            if name == PROFILE_SET_REL {
+                if args.len() < 2 { return false }
+                let nm = profile_rel_arg(args[0].clone())
+                let val = profile_rel_arg(args[1].clone())
+                let bare = args.len() >= 3 && profile_rel_arg(args[2].clone()) == "1"
+                let scope = if args.len() >= 4 { profile_rel_arg(args[3].clone()) } else { "".clone() }
+                let low = lower_ascii(nm.clone())
+                if bare && low == "enable_profiling" {
+                    // bare PRAGMA/CALL enable_profiling only fills an unset format.
+                    if s.get_str("enable_profiling") is .None {
+                        s.set("enable_profiling".clone(), "query_tree".clone())?
+                    }
+                    return true
+                }
+                if scope == "local" { fail bd.types.DbError.new(.NotImplemented, "SET LOCAL is not implemented.") }
+                if bd.types.setting_def(nm.clone()) is .Some(d) {
+                    if scope == "session" && d.scope == "GLOBAL" {
+                        fail bd.types.DbError.new(.Catalog, "option \"${nm}\" cannot be set locally")
+                    }
+                    if scope == "global" && d.scope == "LOCAL" {
+                        fail bd.types.DbError.new(.Catalog, "option \"${nm}\" cannot be set globally")
+                    }
+                }
+                if bd.exec.profile_is_setting_name(low.clone()) || low == "profiling_mode" || low == "profile_mode" {
+                    profile_apply_setting(mut s, nm, val)?
+                } else {
+                    s.set(nm, val)?
+                }
+                return true
+            }
+            if name == PROFILE_RESET_REL {
+                if args.len() < 1 { return false }
+                let nm = profile_rel_arg(args[0].clone())
+                let scope = if args.len() >= 2 { profile_rel_arg(args[1].clone()) } else { "".clone() }
+                let low = lower_ascii(nm.clone())
+                if scope == "local" { fail bd.types.DbError.new(.NotImplemented, "RESET LOCAL is not implemented.") }
+                if bd.types.setting_def(nm.clone()) is .Some(d) {
+                    if scope == "session" && d.scope == "GLOBAL" {
+                        fail bd.types.DbError.new(.Catalog, "option \"${nm}\" cannot be reset locally")
+                    }
+                    if scope == "global" && d.scope == "LOCAL" {
+                        fail bd.types.DbError.new(.Catalog, "option \"${nm}\" cannot be reset globally")
+                    }
+                }
+                if low == "profiling_mode" || bd.exec.profile_is_setting_name(low.clone()) {
+                    profile_reset_setting(mut s, nm)?
+                } else {
+                    s.reset(nm)?
+                }
+                return true
+            }
+            false
+        },
+        _ => false
+    }
+}
+
+priv fn profile_rel_arg(e: bd.plan.Expr) -> str {
+    match e.kind {
+        .Literal(v) => match v {
+            .Text(x) => x.clone(),
+            .Bool(b) => if b { "true".clone() } else { "false".clone() },
+            .Int(x) => "${x}",
+            .Null => "null".clone(),
+            _ => "".clone()
+        },
+        _ => "".clone()
+    }
+}
+
+/// Profiler sink for a query: env log sink wins, else attached when settings ask.
+pub fn profile_query_sink(s: bd.types.Settings) -> Profile needs { std.sys.Fs } {
+    let p = Profile.for_query()
+    if p.is_enabled() { return p }
+    if profile_capture_enabled(s) { return Profile.attached() }
+    p
+}
+
+// ---------------------------------------------------------------------------
+// Profile display tree (profile-shaped: no EXPLAIN_ANALYZE wrapper)
+
+pub struct ProfNode {
+    pub name: str
+    pub ty: str
+    pub extra: Vec<(str, str)>
+    pub children: Vec<ProfNode>
+    pub rows: u64
+    pub timing_ns: u64
+    pub has_estimate: bool
+    pub estimate: u64
+    pub scan_kind: u8
+    pub rows_scanned: u64
+    pub row_groups_scanned: u64
+    pub total_row_groups_to_scan: u64
+}
+
+priv fn prof_leaf(name: str, ty: str, rows: u64) -> ProfNode {
+    ProfNode {
+        name: name.clone(), ty: ty.clone(),
+        extra: Vec.new<(str, str)>(),
+        children: Vec.new<ProfNode>(),
+        rows: rows, timing_ns: 0,
+        has_estimate: false, estimate: 0,
+        scan_kind: 0, rows_scanned: 0, row_groups_scanned: 0, total_row_groups_to_scan: 0
+    }
+}
+
+priv fn prof_build_rel0(rel: bd.plan.Rel, estimates: Option<Vec<u64>>, prof: Profile) -> ProfNode needs { std.sys.Fs } {
+    let cursor = 0
+    prof_build_rel(rel, estimates, prof, mut cursor)
+}
+
+priv fn prof_wrap_root(children: Vec<ProfNode>) -> ProfNode {
+    let root = prof_leaf("RESULT_COLLECTOR".clone(), "RESULT_COLLECTOR".clone(), 0)
+    root.children = children.clone()
+    root
+}
+
+priv fn prof_expr_bin(op: bd.parser.BinaryOp) -> str {
+    match op {
+        .Add => "+", .Sub => "-", .Mul => "*", .Div => "/", .IntDiv => "//",
+        .Mod => "%", .Eq => "=", .NotEq => "<>", .Less => "<", .LessEq => "<=",
+        .Greater => ">", .GreaterEq => ">=", .And => "AND", .Or => "OR", .Concat => "||"
+    }
+}
+
+priv fn prof_lit(v: bd.types.Value) -> str {
+    match v {
+        .Null => "NULL".clone(),
+        .Bool(b) => if b { "true".clone() } else { "false".clone() },
+        .Text(s) => "'${s.replace("'", "''")}'",
+        .Int(x) => "${x}",
+        .UInt(x) => "${x}",
+        .Double(x) => std.text.show(x),
+        _ => v.format(.Varchar)
+    }
+}
+
+priv fn prof_col_name(schema: bd.types.Schema, i: u64) -> str {
+    if i < schema.fields.len() { return schema.fields[i].name.clone() }
+    "#${i}"
+}
+
+priv fn prof_expr(e: bd.plan.Expr, schema: bd.types.Schema, names: bool) -> str {
+    match e.kind {
+        .Column(i) => if names { prof_col_name(schema, i) } else { "#${i}" },
+        .Literal(v) => prof_lit(v),
+        .Unary { op, arg } => {
+            let inner = prof_expr(arg.view().to_owned(), schema, names)
+            match op {
+                .Neg => "-${inner}",
+                .Not => "NOT ${inner}"
+            }
+        },
+        .Binary { op, left, right } => {
+            let l = prof_expr(left.view().to_owned(), schema.clone(), names)
+            let r = prof_expr(right.view().to_owned(), schema, names)
+            "(${l} ${prof_expr_bin(op)} ${r})"
+        },
+        .Func { name, args } => {
+            let out = "${name}("
+            for i in 0..args.len() {
+                if i > 0 { out.push(", ") }
+                out.push(prof_expr(args[i].clone(), schema.clone(), names))
+            }
+            out.push(")")
+            out
+        },
+        .IsNull { arg, negated } => {
+            let inner = prof_expr(arg.view().to_owned(), schema, names)
+            if negated { "${inner} IS NOT NULL" } else { "${inner} IS NULL" }
+        },
+        .Cast { arg, ty, try_ } => {
+            let inner = prof_expr(arg.view().to_owned(), schema, names)
+            if try_ { "TRY_CAST(${inner} AS ${ty.name()})" } else { "CAST(${inner} AS ${ty.name()})" }
+        },
+        .InList { arg, list, negated } => {
+            let out = prof_expr(arg.view().to_owned(), schema.clone(), names)
+            if negated { out.push(" NOT IN (") } else { out.push(" IN (") }
+            for i in 0..list.len() {
+                if i > 0 { out.push(", ") }
+                out.push(prof_expr(list[i].clone(), schema.clone(), names))
+            }
+            out.push(")")
+            out
+        },
+        .Like { arg, pattern, negated, ilike } => {
+            let l = prof_expr(arg.view().to_owned(), schema.clone(), names)
+            let r = prof_expr(pattern.view().to_owned(), schema, names)
+            let kw = if ilike { "ILIKE" } else { "LIKE" }
+            if negated { "(${l} NOT ${kw} ${r})" } else { "(${l} ${kw} ${r})" }
+        },
+        _ => "(EXPR)".clone()
+    }
+}
+
+priv fn prof_identity_project(rel: bd.plan.Rel) -> bool {
+    match rel.node {
+        .Project { input, exprs } => {
+            let iw = input.view().schema.len()
+            if exprs.len() != iw || rel.schema.len() != iw { return false }
+            for i in 0..exprs.len() {
+                match exprs[i].kind {
+                    .Column(c) => if c != i { return false },
+                    _ => return false
+                }
+            }
+            true
+        },
+        _ => false
+    }
+}
+
+priv fn prof_rel_has_scan(rel: bd.plan.Rel) -> bool {
+    match rel.node.clone() {
+        .Scan { .. } => true,
+        .ScanFile { .. } => true,
+        .TableFunction { .. } => true,
+        .Filter { input, .. } => prof_rel_has_scan(input.view().to_owned()),
+        .Project { input, .. } => prof_rel_has_scan(input.view().to_owned()),
+        .Unnest { input, .. } => prof_rel_has_scan(input.view().to_owned()),
+        .Aggregate { input, .. } => prof_rel_has_scan(input.view().to_owned()),
+        .Order { input, .. } => prof_rel_has_scan(input.view().to_owned()),
+        .Limit { input, .. } => prof_rel_has_scan(input.view().to_owned()),
+        .Distinct { input, .. } => prof_rel_has_scan(input.view().to_owned()),
+        .Window { input, .. } => prof_rel_has_scan(input.view().to_owned()),
+        .Join { left, right, .. } => prof_rel_has_scan(left.view().to_owned()) || prof_rel_has_scan(right.view().to_owned()),
+        .SetOp { left, right, .. } => prof_rel_has_scan(left.view().to_owned()) || prof_rel_has_scan(right.view().to_owned()),
+        .RecursiveCte { anchor, recursive, .. } => prof_rel_has_scan(anchor.view().to_owned()) || prof_rel_has_scan(recursive.view().to_owned()),
+        _ => false
+    }
+}
+
+pub fn profile_tree_has_scan(n: ProfNode) -> bool {
+    if n.scan_kind != 0 { return true }
+    for i in 0..n.children.len() {
+        if profile_tree_has_scan(n.children[i].clone()) { return true }
+    }
+    false
+}
+
+priv fn prof_build_rel(rel_in: bd.plan.Rel, estimates: Option<Vec<u64>>, prof: Profile, mut cursor: u64) -> ProfNode needs { std.sys.Fs } {
+    let rel = rel_in.clone()
+    let my_idx = cursor
+    cursor += 1
+    if prof_identity_project(rel.clone()) {
+        match rel.node.clone() {
+            .Project { input, .. } => {
+                return prof_build_rel(input.view().to_owned(), estimates, prof, mut cursor)
+            },
+            _ => {}
+        }
+    }
+    let has_ev = my_idx < prof.event_count()
+    let ev = prof.event(my_idx)
+    let timing_ns = if has_ev && ev.end_ns >= ev.start_ns { ev.end_ns - ev.start_ns } else { 0 }
+    let est_val: u64 = match estimates.clone() {
+        .Some(vals) => if my_idx < vals.len() { vals[my_idx] } else { 0 },
+        .None => 0
+    }
+    let schema = rel.schema.clone()
+    let n = prof_leaf("".clone(), "".clone(), if has_ev { ev.rows } else { 0 })
+    n.timing_ns = timing_ns
+    n.estimate = est_val
+    n.has_estimate = true
+    match rel.node.clone() {
+        .Scan { table } => {
+            n.name = "SEQ_SCAN".clone()
+            n.ty = "TABLE_SCAN".clone()
+            n.scan_kind = 1
+            n.row_groups_scanned = 1
+            n.total_row_groups_to_scan = 1
+            n.rows_scanned = if has_ev { ev.rows } else { 0 }
+            n.extra.push(("Table".clone(), "memory.main.${table}".clone()))
+            n.extra.push(("Type".clone(), "Sequential Scan".clone()))
+            n.extra.push(("Projections".clone(), "".clone()))
+        },
+        .ScanFile { path, format, cols, .. } => {
+            let is_pq = format is .Parquet
+            n.name = if is_pq { "READ_PARQUET".clone() } else { "READ_CSV".clone() }
+            n.ty = "TABLE_SCAN".clone()
+            n.scan_kind = if is_pq { 2 } else { 3 }
+            n.extra.push(("Function".clone(), n.name.clone()))
+            let proj = ""
+            match cols {
+                .Some(cs) => {
+                    for ci in 0..cs.len() {
+                        if ci > 0 { proj.push(", ") }
+                        proj.push(prof_col_name(schema.clone(), cs[ci]))
+                    }
+                },
+                .None => {
+                    for ci in 0..schema.fields.len() {
+                        if ci > 0 { proj.push(", ") }
+                        proj.push(schema.fields[ci].name.clone())
+                    }
+                }
+            }
+            n.extra.push(("Projections".clone(), proj))
+            let _ = path
+        },
+        .TableFunction { name: fn_name, .. } => {
+            let low = lower_ascii(fn_name.clone())
+            let up = if low == "range" { "RANGE".clone() }
+                else if low == "generate_series" { "GENERATE_SERIES".clone() }
+                else { fn_name.clone() }
+            n.name = up.clone()
+            n.ty = "TABLE_SCAN".clone()
+            n.scan_kind = 4
+            n.rows_scanned = 0
+            n.extra.push(("Function".clone(), up))
+        },
+        .Values { rows } => {
+            if schema.len() == 0 {
+                n.name = "DUMMY_SCAN".clone()
+                n.ty = "DUMMY_SCAN".clone()
+                n.has_estimate = false
+            } else {
+                n.name = "COLUMN_DATA_SCAN".clone()
+                n.ty = "COLUMN_DATA_SCAN".clone()
+                if !has_ev { n.rows = rows.len() }
+            }
+        },
+        .Filter { input, predicate } => {
+            n.name = "FILTER".clone()
+            n.ty = "FILTER".clone()
+            n.extra.push(("Expression".clone(), prof_expr(predicate, input.view().schema.clone(), true)))
+            n.children.push(prof_build_rel(input.view().to_owned(), estimates.clone(), prof, mut cursor))
+        },
+        .Project { input, exprs } => {
+            n.name = "PROJECTION".clone()
+            n.ty = "PROJECTION".clone()
+            let proj = ""
+            for i in 0..exprs.len() {
+                if i > 0 { proj.push(", ") }
+                proj.push(prof_expr(exprs[i].clone(), input.view().schema.clone(), true))
+            }
+            n.extra.push(("Projections".clone(), proj))
+            n.children.push(prof_build_rel(input.view().to_owned(), estimates.clone(), prof, mut cursor))
+        },
+        .Aggregate { input, groups, aggs } => {
+            if groups.len() > 0 {
+                n.name = "HASH_GROUP_BY".clone()
+                n.ty = "HASH_GROUP_BY".clone()
+            } else {
+                n.name = "UNGROUPED_AGGREGATE".clone()
+                n.ty = "UNGROUPED_AGGREGATE".clone()
+            }
+            let _ = aggs
+            n.extra.push(("Groups".clone(), "${groups.len()}".clone()))
+            n.children.push(prof_build_rel(input.view().to_owned(), estimates.clone(), prof, mut cursor))
+        },
+        .Join { left, right, kind, .. } => {
+            if kind is .Cross {
+                n.name = "CROSS_PRODUCT".clone()
+                n.ty = "CROSS_PRODUCT".clone()
+            } else {
+                n.name = "HASH_JOIN".clone()
+                n.ty = "HASH_JOIN".clone()
+            }
+            let jt = match kind {
+                .Inner => "INNER".clone(), .Left => "LEFT".clone(),
+                .Right => "RIGHT".clone(), .Full => "FULL".clone(),
+                .Cross => "CROSS".clone(), .Semi => "SEMI".clone(),
+                .Anti => "ANTI".clone()
+            }
+            n.extra.push(("Join Type".clone(), jt))
+            n.children.push(prof_build_rel(left.view().to_owned(), estimates.clone(), prof, mut cursor))
+            n.children.push(prof_build_rel(right.view().to_owned(), estimates.clone(), prof, mut cursor))
+        },
+        .Order { input, .. } => {
+            n.name = "ORDER_BY".clone()
+            n.ty = "ORDER_BY".clone()
+            n.children.push(prof_build_rel(input.view().to_owned(), estimates.clone(), prof, mut cursor))
+        },
+        .Limit { input, percent, .. } => {
+            if percent {
+                n.name = "LIMIT_PERCENT".clone()
+                n.ty = "LIMIT_PERCENT".clone()
+            } else {
+                n.name = "STREAMING_LIMIT".clone()
+                n.ty = "STREAMING_LIMIT".clone()
+            }
+            n.children.push(prof_build_rel(input.view().to_owned(), estimates.clone(), prof, mut cursor))
+        },
+        .Distinct { input, .. } => {
+            n.name = "DISTINCT".clone()
+            n.ty = "DISTINCT".clone()
+            n.children.push(prof_build_rel(input.view().to_owned(), estimates.clone(), prof, mut cursor))
+        },
+        .Unnest { input, .. } => {
+            n.name = "UNNEST".clone()
+            n.ty = "UNNEST".clone()
+            n.children.push(prof_build_rel(input.view().to_owned(), estimates.clone(), prof, mut cursor))
+        },
+        .SetOp { left, right, .. } => {
+            n.name = "SET_OPERATION".clone()
+            n.ty = "SET_OPERATION".clone()
+            n.children.push(prof_build_rel(left.view().to_owned(), estimates.clone(), prof, mut cursor))
+            n.children.push(prof_build_rel(right.view().to_owned(), estimates.clone(), prof, mut cursor))
+        },
+        .Window { input, .. } => {
+            n.name = "WINDOW".clone()
+            n.ty = "WINDOW".clone()
+            n.children.push(prof_build_rel(input.view().to_owned(), estimates.clone(), prof, mut cursor))
+        },
+        .RecursiveCte { anchor, recursive, .. } => {
+            n.name = "RECURSIVE_CTE".clone()
+            n.ty = "RECURSIVE_CTE".clone()
+            n.children.push(prof_build_rel(anchor.view().to_owned(), estimates.clone(), prof, mut cursor))
+            n.children.push(prof_build_rel(recursive.view().to_owned(), estimates.clone(), prof, mut cursor))
+        },
+        .WorkTable { .. } => {
+            n.name = "WORK_TABLE".clone()
+            n.ty = "WORK_TABLE".clone()
+        },
+        .Empty => {
+            n.name = "DUMMY_SCAN".clone()
+            n.ty = "DUMMY_SCAN".clone()
+            n.has_estimate = false
+        }
+    }
+    if n.has_estimate {
+        n.extra.push(("Estimated Cardinality".clone(), "${est_val}".clone()))
+    }
+    n
+}
+
+priv fn prof_query_tree(rel: bd.plan.Rel, estimates: Option<Vec<u64>>, prof: Profile) -> ProfNode needs { std.sys.Fs } {
+    let inner = prof_build_rel0(rel, estimates, prof)
+    let kids: Vec<ProfNode> = [inner]
+    prof_wrap_root(kids)
+}
+
+// ---------------------------------------------------------------------------
+// Profile JSON (profile-shaped; no EXPLAIN_ANALYZE wrapper)
+
+priv fn prof_json_quote(s: str) -> str {
+    let t = s.replace("\\", "\\\\")
+    t = t.replace("\"", "\\\"")
+    t = t.replace("\n", "\\n")
+    t = t.replace("\r", "\\r")
+    t = t.replace("\t", "\\t")
+    "\"${t}\""
+}
+
+priv fn prof_node_json(n: ProfNode) -> str {
+    let out = "{\"name\":${prof_json_quote(n.name.clone())},\"type\":${prof_json_quote(n.ty.clone())}"
+    let sec: f64 = n.timing_ns.to_f64() / 1000000000.0
+    out.push(",\"timing\":${std.text.show(sec)}")
+    out.push(",\"intermediate_rows\":${n.rows}")
+    out.push(",\"intermediate_size_bytes\":0")
+    out.push(",\"extra_info\":{")
+    for i in 0..n.extra.len() {
+        if i > 0 { out.push(",") }
+        out.push("${prof_json_quote(n.extra[i].0.clone())}:${prof_json_quote(n.extra[i].1.clone())}")
+    }
+    out.push("}")
+    if n.scan_kind != 0 {
+        out.push(",\"rows_scanned\":${n.rows_scanned}")
+        out.push(",\"row_groups_scanned\":${n.row_groups_scanned}")
+        out.push(",\"total_row_groups_to_scan\":${n.total_row_groups_to_scan}")
+    }
+    out.push(",\"children\":[")
+    for i in 0..n.children.len() {
+        if i > 0 { out.push(",") }
+        out.push(prof_node_json(n.children[i].clone()))
+    }
+    out.push("]}")
+    out
+}
+
+priv fn prof_tree_rows(n: ProfNode) -> u64 {
+    let total = n.rows
+    for i in 0..n.children.len() { total += prof_tree_rows(n.children[i].clone()) }
+    total
+}
+
+priv fn profile_json_doc(root: ProfNode, total_ns: u64, has_scan: bool) -> str {
+    let total_sec: f64 = total_ns.to_f64() / 1000000000.0
+    let inter = prof_tree_rows(root.clone())
+    let out = "{\"io\":{\"total_bytes_read\":0,\"total_bytes_written\":0,\"total_read_operations\":0,\"total_read_time\":0.0,\"total_write_operations\":0,\"total_write_time\":0.0}"
+    out.push(",\"operator\":[")
+    out.push(prof_node_json(root))
+    out.push("]")
+    out.push(",\"optimizer\":{")
+    let passes = ["aggregate_function_rewriter","aggregate_reuse","build_side_probe_side","column_lifetime","common_aggregate","common_subexpressions","common_subplan","cte_filter_pusher","cte_inlining","deliminator","duplicate_groups","empty_result_pullup","expression_rewriter","filter_pullup","filter_pushdown","grouping_sets","in_clause","join_elimination","join_filter_pushdown","join_order","late_materialization","limit_pushdown","outer_join_simplification","partial_aggregate_pushdown","partitioned_execution","projection_placement","projection_pullup","redundant_order_keys","regex_range","reorder_filter","row_group_pruner","row_number_rewriter","sampling_pushdown","scalar_fn_pushdown","self_join_aggregate","statistics_propagation","top_n","top_n_window_elimination","type_pushdown","unnest_rewriter","unused_columns","window_self_join"]
+    for i in 0..passes.len() {
+        if i > 0 { out.push(",") }
+        out.push("${prof_json_quote(passes[i].clone())}:0.0")
+    }
+    out.push(",\"total_time\":0.0}")
+    out.push(",\"parser\":{\"total_time\":0.0}")
+    out.push(",\"physical_planner\":{\"column_binding\":0.0,\"create_plan\":0.0,\"resolve_types\":0.0,\"total_time\":0.0}")
+    out.push(",\"planner\":{\"binding_time\":0.0,\"total_time\":0.0}")
+    out.push(",\"query\":{\"cpu_time\":0.0,\"sql\":\"\"")
+    if !has_scan { out.push(",\"total_bytes_scanned\":0") }
+    out.push(",\"total_intermediate_rows\":${inter},\"total_intermediate_size_bytes\":0,\"total_row_groups_scanned\":0,\"total_row_groups_to_scan\":0,\"total_rows_scanned\":0,\"total_time\":${std.text.show(total_sec)}}")
+    out.push(",\"system\":{\"blocked_thread_time\":0.0,\"peak_buffer_memory\":0,\"peak_streaming_buffer_size\":0,\"peak_temp_dir_size\":0,\"total_bytes_spilled\":0,\"total_memory_allocated\":0}}")
+    out
+}
+
+priv fn prof_find(s: str, needle: str) -> i64 {
+    try { s.find(needle)?.to_i64() } catch { _ => -1 }
+}
+
+priv fn prof_find_from(s: str, needle: str, from: u64) -> i64 {
+    try { s.find_from(needle, from)?.to_i64() } catch { _ => -1 }
+}
+
+/// Profile shim over the P3-G EXPLAIN JSON: strip the EXPLAIN_ANALYZE wrapper,
+/// add parser timing, and mirror DuckDB's conditional total_bytes_scanned.
+priv fn profile_query_json(rel: bd.plan.Rel, estimates: Option<Vec<u64>>, catalog: bd.types.Catalog, opt_on: bool, mut prof: Profile) -> str needs { std.sys.Fs } {
+    let raw = render_explain_json(rel.clone(), true, estimates, catalog, opt_on, mut prof)
+    let mut_out = raw
+    let marker = "\"children\":[{\"name\":\"EXPLAIN_ANALYZE\""
+    let oi = prof_find(mut_out.clone(), marker.clone())
+    let opti = prof_find(mut_out.clone(), ",\"optimizer\":".clone())
+    if oi >= 0 && opti > 0 {
+        let outer = oi.to_u64()
+        let prefix_end = outer + "\"children\":[".len()
+        let inner_marker_idx = prof_find_from(mut_out.clone(), "\"children\":[".clone(), outer + marker.len())
+        let opt_u = opti.to_u64()
+        if inner_marker_idx >= 0 && opt_u >= 5 {
+            let inner_start = inner_marker_idx.to_u64() + "\"children\":[".len()
+            let inner_end = opt_u - 5
+            let next = "${mut_out[..prefix_end]}${mut_out[inner_start..inner_end]}]}]${mut_out[opt_u..]}"
+            mut_out = next
+        }
+    }
+    // parser block before physical_planner
+    let pi = prof_find(mut_out.clone(), "\"physical_planner\":".clone())
+    if pi >= 0 {
+        let pu = pi.to_u64()
+        let next = "${mut_out[..pu]}\"parser\":{\"total_time\":0.0},${mut_out[pu..]}"
+        mut_out = next
+    }
+    if prof_rel_has_scan(rel) {
+        mut_out = mut_out.replace("\"total_bytes_scanned\":0,", "")
+    }
+    mut_out
+}
+
+// ---------------------------------------------------------------------------
+// Renderers for html / yaml / compact / graphviz / mermaid
+
+priv fn prof_spaces(n: u64) -> str {
+    let s = ""
+    for _ in 0..n { s.push(" ") }
+    s
+}
+
+priv fn prof_time2(ns: u64) -> str {
+    let cs = ns / 10_000_000
+    let whole = cs / 100
+    let frac = cs % 100
+    if frac < 10 { "${whole}.0${frac}s" } else { "${whole}.${frac}s" }
+}
+
+priv fn prof_time4(ns: u64) -> str {
+    let whole = ns / 1_000_000_000
+    let frac = (ns % 1_000_000_000) / 100_000
+    let fs = if frac < 10 { "000${frac}" } else if frac < 100 { "00${frac}" } else if frac < 1000 { "0${frac}" } else { "${frac}" }
+    "${whole}.${fs}s"
+}
+
+priv fn prof_escape_yaml(s: str) -> str {
+    s.replace("\"", "\\\"")
+}
+
+priv fn prof_render_yaml(n: ProfNode, depth: u64, mut out: str) {
+    let pad = prof_spaces(depth * 4)
+    let apad = prof_spaces(depth * 4 + 2)
+    out.push("${pad}- name: \"${prof_escape_yaml(n.name.clone())}\"\n")
+    for i in 0..n.extra.len() {
+        out.push("${apad}\"${prof_escape_yaml(n.extra[i].0.clone())}\": \"${prof_escape_yaml(n.extra[i].1.clone())}\"\n")
+    }
+    out.push("${apad}\"Cardinality\": \"${n.rows}\"\n")
+    out.push("${apad}\"Timing\": \"${prof_time2(n.timing_ns)}\"\n")
+    if n.children.len() > 0 {
+        out.push("${apad}children: \n")
+        for i in 0..n.children.len() {
+            prof_render_yaml(n.children[i].clone(), depth + 1, mut out)
+        }
+    }
+}
+
+priv fn prof_compact_node(n: ProfNode, depth: u64, mut out: str) {
+    out.push(prof_spaces(depth * 2))
+    out.push(n.name.clone())
+    out.push(" (")
+    if n.has_estimate { out.push("est=${n.estimate}, ") }
+    out.push("rows=${n.rows}, time=${prof_time2(n.timing_ns)})")
+    for i in 0..n.extra.len() {
+        if n.extra[i].0 == "Estimated Cardinality" { continue }
+        out.push(" ${n.extra[i].0}: ${n.extra[i].1}")
+    }
+    out.push("\n")
+    for i in 0..n.children.len() {
+        prof_compact_node(n.children[i].clone(), depth + 1, mut out)
+    }
+}
+
+priv fn prof_render_compact(root: ProfNode, total_ns: u64) -> str {
+    let out = "QUERY (time=${prof_time4(total_ns)})\n"
+    prof_compact_node(root, 0, mut out)
+    out
+}
+
+priv fn prof_label_segment(mut label: str, key: str, val: str) {
+    label.push("\\n───\\n")
+    label.push(key)
+    label.push(":\\n")
+    label.push(val)
+}
+
+priv fn prof_node_label(n: ProfNode) -> str {
+    let label = n.name.clone()
+    for i in 0..n.extra.len() {
+        prof_label_segment(mut label, n.extra[i].0.clone(), n.extra[i].1.clone())
+    }
+    prof_label_segment(mut label, "Cardinality".clone(), "${n.rows}".clone())
+    prof_label_segment(mut label, "Timing".clone(), prof_time2(n.timing_ns))
+    label
+}
+
+priv fn prof_graph_nodes(n: ProfNode, mut next: u64, mut out: str, mut edges: Vec<(u64, u64)>) -> u64 {
+    let id = next
+    next += 1
+    let label = prof_node_label(n.clone()).replace("\"", "\\\"")
+    out.push("    node_0_${id} [label=\"${label}\"];\n")
+    for i in 0..n.children.len() {
+        let cid = next
+        edges.push((id, cid))
+        let _ = prof_graph_nodes(n.children[i].clone(), mut next, mut out, mut edges)
+    }
+    id
+}
+
+priv fn prof_render_graphviz(root: ProfNode) -> str {
+    let out = "\ndigraph G {\n    node [shape=box, style=rounded, fontname=\"Courier New\", fontsize=10];\n"
+    let edges: Vec<(u64, u64)> = Vec.new()
+    let next0 = 0
+    let _ = prof_graph_nodes(root, mut next0, mut out, mut edges)
+    for i in 0..edges.len() {
+        out.push("    node_0_${edges[i].0} -> node_0_${edges[i].1};\n")
+    }
+    out.push("}\n")
+    out
+}
+
+priv fn prof_mer_node(n: ProfNode, mut next: u64, mut out: str, mut edges: Vec<(u64, u64)>) -> u64 {
+    let id = next
+    next += 1
+    out.push("    node_0_${id}[\"`**${n.name.clone()}**")
+    for i in 0..n.extra.len() {
+        out.push("\n\t${n.extra[i].0}: ${n.extra[i].1}")
+    }
+    out.push("\n\tCardinality: ${n.rows}")
+    out.push("\n\tTiming: ${prof_time2(n.timing_ns)}`\"]\n\n")
+    for i in 0..n.children.len() {
+        let cid = next
+        edges.push((id, cid))
+        let _ = prof_mer_node(n.children[i].clone(), mut next, mut out, mut edges)
+    }
+    id
+}
+
+priv fn prof_render_mermaid(root: ProfNode) -> str {
+    let out = "flowchart TD\n"
+    let edges: Vec<(u64, u64)> = Vec.new()
+    let next0 = 0
+    let _ = prof_mer_node(root, mut next0, mut out, mut edges)
+    for i in 0..edges.len() {
+        out.push("    node_0_${edges[i].0} --> node_0_${edges[i].1}\n")
+    }
+    out
+}
+
+priv fn prof_html_node(n: ProfNode, depth: u64, mut out: str) {
+    let pad = prof_spaces(depth * 2)
+    out.push("${pad}<div class=\"op\" data-op=\"${n.name}\"><span class=\"op-name\">${n.name}</span>")
+    for i in 0..n.extra.len() {
+        out.push("<span class=\"info\">${n.extra[i].0}: ${n.extra[i].1}</span>")
+    }
+    out.push("<span class=\"info\">Cardinality: ${n.rows}</span><span class=\"info\">Timing: ${prof_time2(n.timing_ns)}</span>")
+    if n.children.len() > 0 {
+        out.push("\n")
+        for i in 0..n.children.len() {
+            prof_html_node(n.children[i].clone(), depth + 1, mut out)
+        }
+        out.push("${pad}")
+    }
+    out.push("</div>\n")
+}
+
+priv fn prof_render_html(root: ProfNode) -> str {
+    let out = "<!DOCTYPE html>\n<html lang=\"en\" data-theme=\"light\">\n<head>\n<meta charset=\"UTF-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n<title>DuckDB Query Plan</title>\n<style>\nbody { font-family: -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, Helvetica, Arial, sans-serif; background: #fafafa; color: #0d0d0d; margin: 0; padding: 24px; }\n.wrap { max-width: 1200px; margin: 0 auto; }\n.op { border: 1px solid #e8e8e8; border-radius: 8px; background: #fff; padding: 8px 12px; margin: 6px 0; }\n.op-name { font-weight: 600; margin-right: 12px; }\n.info { color: #5f5f5f; font-size: 12px; margin-right: 12px; }\n</style>\n</head>\n<body>\n<main class=\"wrap\">\n"
+    prof_html_node(root, 0, mut out)
+    out.push("</main>\n</body>\n</html>\n")
+    out
+}
+
+priv fn prof_text_node(n: ProfNode, analyze: bool, mut out: str) {
+    out.push("╭─ ${n.name} ─╮\n")
+    for i in 0..n.extra.len() {
+        if n.extra[i].0 == "Estimated Cardinality" { continue }
+        out.push("│ ${n.extra[i].0}: ${n.extra[i].1} │\n")
+    }
+    if analyze {
+        out.push("│ ${n.rows} rows  ${prof_time2(n.timing_ns)} │\n")
+    } else {
+        if n.has_estimate { out.push("│ ~${n.estimate} │\n") }
+    }
+    out.push("╰────────────────╯\n")
+    for i in 0..n.children.len() {
+        prof_text_node(n.children[i].clone(), analyze, mut out)
+    }
+}
+
+priv fn prof_render_text(root: ProfNode, total_ns: u64) -> str {
+    let out = "╭─ Summary ─╮\n│ Total Time: ${prof_time2(total_ns)} │\n╰───────────╯\n"
+    prof_text_node(root, true, mut out)
+    out
+}
+
+/// Render one profile using the P3-G explain renderers for query plans and the
+/// profile-specific renderers for the oracle formats.
+pub fn profile_render(rel: bd.plan.Rel, estimates: Option<Vec<u64>>, fmt: str, catalog: bd.types.Catalog, opt_on: bool, mut prof: Profile) -> str needs { std.sys.Fs } {
+    if fmt == "no_output" { return "".clone() }
+    if fmt == "json" {
+        return profile_query_json(rel, estimates, catalog, opt_on, mut prof)
+    }
+    if fmt == "text" || fmt == "default" || fmt == "query_tree" || fmt == "query_tree_optimizer" {
+        return render_explain_text(rel, true, estimates, catalog, opt_on, mut prof)
+    }
+    let root = prof_query_tree(rel, estimates, prof)
+    profile_render_node_text(root, fmt, prof.wall_ns())
+}
+
+/// Render a ProfNode tree in the selected profiler format.
+pub fn profile_render_node_text(root: ProfNode, fmt: str, total_ns: u64) -> str {
+    if fmt == "json" {
+        return profile_json_doc(root.clone(), total_ns, profile_tree_has_scan(root))
+    }
+    if fmt == "html" { return prof_render_html(root) }
+    if fmt == "yaml" {
+        let out = "".clone()
+        prof_render_yaml(root, 0, mut out)
+        return out
+    }
+    if fmt == "compact" { return prof_render_compact(root, total_ns) }
+    if fmt == "graphviz" { return prof_render_graphviz(root) }
+    if fmt == "mermaid" { return prof_render_mermaid(root) }
+    prof_render_text(root, total_ns)
+}
+
+/// Render a statement-level profile tree (profiling_coverage='ALL').
+pub fn profile_render_stmt_tree(tree: ProfNode, fmt: str, total_ns: u64) -> str {
+    if fmt == "no_output" { return "".clone() }
+    profile_render_node_text(tree, fmt, total_ns)
+}
+
+// ---------------------------------------------------------------------------
+// Statement operator trees for profiling_coverage='ALL'
+
+priv fn prof_stmt_table_rows(cat: bd.types.Catalog, table: str) -> u64 {
+    match cat.find(table) {
+        .Some(idx) => cat.tables[idx].batch.len(),
+        .None => 0
+    }
+}
+
+pub fn profile_stmt_is_query(stmt: bd.plan.Statement) -> bool {
+    match stmt {
+        .Query(_) => true,
+        // EXPLAIN manages its own emit path; never build a separate stmt tree for it.
+        .Explain { .. } => true,
+        // Transaction control never emits a profile doc (reviewer merge note).
+        .Transaction { .. } => true,
+        _ => false
+    }
+}
+
+/// Build the oracle-shaped operator tree for a non-query statement.
+pub fn profile_stmt_tree(stmt: bd.plan.Statement, cat: bd.types.Catalog) -> ProfNode needs { std.sys.Fs } {
+    let op = match stmt {
+        .Query(rel) => {
+            match rel.node.clone() {
+                .TableFunction { name, .. } => {
+                    if name == PROFILE_SET_REL || name == PROFILE_RESET_REL {
+                        prof_leaf("SET".clone(), "SET".clone(), 0)
+                    } else {
+                        let dprof = Profile.disabled()
+                        prof_build_rel0(rel, .None, dprof)
+                    }
+                },
+                _ => {
+                    let dprof = Profile.disabled()
+                    prof_build_rel0(rel, .None, dprof)
+                }
+            }
+        },
+        .CreateTable { .. } => prof_leaf("CREATE_TABLE".clone(), "CREATE_TABLE".clone(), 0),
+        .CreateTableAs { query, .. } => {
+            let node = prof_leaf("CREATE_TABLE_AS".clone(), "CREATE_TABLE_AS".clone(), 1)
+            let dprof = Profile.disabled()
+            node.children.push(prof_build_rel0(query, .None, dprof))
+            node
+        },
+        .DropTable { .. } => prof_leaf("DROP".clone(), "DROP".clone(), 0),
+        .DropView { .. } => prof_leaf("DROP".clone(), "DROP".clone(), 0),
+        .Insert { source, .. } => {
+            let node = prof_leaf("BATCH_INSERT".clone(), "BATCH_INSERT".clone(), 1)
+            let dprof = Profile.disabled()
+            node.children.push(prof_build_rel0(source, .None, dprof))
+            node
+        },
+        .Update { table, .. } => {
+            let t = prof_stmt_table_rows(cat.clone(), table.clone())
+            let node = prof_leaf("UPDATE".clone(), "UPDATE".clone(), 1)
+            let proj = prof_leaf("PROJECTION".clone(), "PROJECTION".clone(), t)
+            let scan = prof_leaf("SEQ_SCAN".clone(), "TABLE_SCAN".clone(), t)
+            scan.scan_kind = 1
+            scan.row_groups_scanned = 1
+            scan.total_row_groups_to_scan = 1
+            proj.children.push(scan)
+            node.children.push(proj)
+            node
+        },
+        .Delete { table, .. } => {
+            let t = prof_stmt_table_rows(cat.clone(), table.clone())
+            let node = prof_leaf("DELETE".clone(), "DELETE_OPERATOR".clone(), 1)
+            let scan = prof_leaf("SEQ_SCAN".clone(), "TABLE_SCAN".clone(), t)
+            scan.scan_kind = 1
+            scan.row_groups_scanned = 1
+            scan.total_row_groups_to_scan = 1
+            node.children.push(scan)
+            node
+        },
+        .Truncate { table } => {
+            let _ = table
+            let node = prof_leaf("DELETE".clone(), "DELETE_OPERATOR".clone(), 1)
+            let scan = prof_leaf("SEQ_SCAN".clone(), "TABLE_SCAN".clone(), 0)
+            scan.scan_kind = 1
+            scan.row_groups_scanned = 1
+            scan.total_row_groups_to_scan = 1
+            node.children.push(scan)
+            node
+        },
+        .CreateView { .. } => prof_leaf("CREATE_VIEW".clone(), "CREATE_VIEW".clone(), 0),
+        .CreateType { .. } => prof_leaf("CREATE_TYPE".clone(), "CREATE_TYPE".clone(), 0),
+        .AlterTable { .. } => prof_leaf("ALTER".clone(), "ALTER".clone(), 0),
+        .Copy { query, format, .. } => {
+            let node = prof_leaf("COPY_TO_FILE".clone(), "COPY_TO_FILE".clone(), 1)
+            let fmt = match format {
+                .Csv => "CSV".clone(),
+                .Parquet => "PARQUET".clone(),
+                .Json | .JsonArray => "JSON".clone()
+            }
+            node.extra.push(("FORMAT".clone(), fmt))
+            let dprof = Profile.disabled()
+            node.children.push(prof_build_rel0(query, .None, dprof))
+            node
+        },
+        .Merge { .. } => prof_leaf("MERGE".clone(), "MERGE".clone(), 0),
+        .Analyze { .. } => prof_leaf("ANALYZE".clone(), "ANALYZE".clone(), 0),
+        .Prepare { .. } => prof_leaf("PREPARE".clone(), "PREPARE".clone(), 0),
+        .Deallocate { .. } => prof_leaf("DEALLOCATE".clone(), "DEALLOCATE".clone(), 0),
+        // Transaction control is gated out of stmt-tree profiling by profile_stmt_is_query;
+        // arm kept for match exhaustiveness only.
+        .Transaction { .. } => prof_leaf("TRANSACTION".clone(), "TRANSACTION".clone(), 0),
+        .Explain { .. } => prof_leaf("EXPLAIN".clone(), "EXPLAIN".clone(), 0)
+    }
+    let kids: Vec<ProfNode> = [op]
+    prof_wrap_root(kids)
+}
+
+// ---------------------------------------------------------------------------
+// Emission
+
+priv fn profile_emit_text(text: str, s: bd.types.Settings) -> () needs { std.sys.Fs } fails { bd.types.DbError } {
+    let outp = s.get_str("profiling_output") ?? "".clone()
+    if outp.len() > 0 {
+        profile_pending_clear()
+        let wr: Result<(), std.sys.IoError> = try std.sys.write_text(outp.clone(), text)
+        match wr {
+            .Ok(_) => {},
+            .Err(_) => fail bd.types.DbError.new(.Io, "Cannot open file \"${outp}\"")
+        }
+    } else if text.len() > 0 {
+        profile_stage_pending(text)
+    }
+}
+
+/// Emit the profile document after a completed query statement.
+pub fn profile_emit_query(cat: bd.types.Catalog, rel: bd.plan.Rel, s: bd.types.Settings, mut prof: Profile) -> () needs { std.sys.Fs } fails { bd.types.DbError } {
+    if !profile_capture_enabled(s) { return }
+    let fmt = profile_output_format(s)
+    let estimates = collect_estimates(rel.clone(), cat.clone(), s.clone())
+    let opt_on = s.get_bool("enable_optimizer") ?? true
+    let text = profile_render(rel, estimates, fmt, cat, opt_on, mut prof)
+    profile_emit_text(text, s)?
+}
+
+/// Emit a statement operator profile (profiling_coverage='ALL').
+pub fn profile_emit_stmt(tree: ProfNode, s: bd.types.Settings, mut prof: Profile) -> () needs { std.sys.Fs } fails { bd.types.DbError } {
+    if !profile_capture_enabled(s) { return }
+    let fmt = profile_output_format(s)
+    let text = profile_render_stmt_tree(tree, fmt, prof.wall_ns())
+    profile_emit_text(text, s)?
+}
+
+pub fn profile_stage_pending(text: str) needs { std.sys.Fs } {
+    let wr: Result<(), std.sys.IoError> = try std.sys.write_text(PROFILE_PENDING_PATH.clone(), text)
+    match wr {
+        .Ok(_) => {},
+        .Err(_) => {}
+    }
+}
+
+pub fn profile_pending_clear() needs { std.sys.Fs } {
+    let wr: Result<(), std.sys.IoError> = try std.sys.write_text(PROFILE_PENDING_PATH.clone(), "")
+    match wr {
+        .Ok(_) => {},
+        .Err(_) => {}
+    }
+}
+
+/// CLI seam: take staged stdout profile text (clears the pending slot).
+pub fn profile_take() -> str needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text(PROFILE_PENDING_PATH.clone())?
+    } catch { _ => "" }
+    profile_pending_clear()
+    text
+}

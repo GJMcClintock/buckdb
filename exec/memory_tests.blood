@@ -1,0 +1,280 @@
+/// P3-J memory manager tests: oracle-probed memory_limit parsing/OOM wording,
+/// deterministic accounting, spill-facing reservation API and buffer reuse.
+namespace bd.exec
+
+priv fn mm_err_kind(r: Result<u64, bd.types.DbError>) -> bd.types.ErrorKind {
+    match r {
+        .Ok(_) => bd.types.ErrorKind.Internal,
+        .Err(e) => e.kind
+    }
+}
+
+priv fn mm_err_msg(r: Result<u64, bd.types.DbError>) -> str {
+    match r {
+        .Ok(_) => "".clone(),
+        .Err(e) => e.format()
+    }
+}
+
+test "memory_limit parses oracle units and rounds display" {
+    // Probe (2.0.1): 100MB -> 95.3 MiB, 150MB -> 143.0 MiB, 2GB -> 1.8 GiB,
+    // 100kB -> 97.6 KiB, 1KiB -> 1.0 KiB, 1.5GB -> 1.3 GiB.
+    assert parse_memory_limit("100MB")? == 100_000_000
+    assert bd.types.format_memory_bytes(parse_memory_limit("100MB")?) == "95.3 MiB"
+    assert bd.types.format_memory_bytes(parse_memory_limit("150MB")?) == "143.0 MiB"
+    assert bd.types.format_memory_bytes(parse_memory_limit("2GB")?) == "1.8 GiB"
+    assert bd.types.format_memory_bytes(parse_memory_limit("100kB")?) == "97.6 KiB"
+    assert parse_memory_limit("1KiB")? == 1024
+    assert parse_memory_limit("1000 bytes")? == 1000
+    assert bd.types.format_memory_bytes(parse_memory_limit("1.5GB")?) == "1.3 GiB"
+    assert parse_memory_limit("0B")? == 0
+    assert bd.types.format_memory_bytes(parse_memory_limit("-1MB")?) == "16383.9 PiB"
+}
+
+test "memory_limit negative limits and unit tokenization match oracle" {
+    // Any raw leading '-' is near-max in DuckDB 2.0.1, even '-0B' / '-abc'.
+    for s in ["-0B", "-0", "-0MB", "-abc", "- 1MB", "--1MB", "-1e309B", "-1Z"] {
+        assert bd.types.format_memory_bytes(parse_memory_limit(s.clone())?) == "16383.9 PiB"
+    }
+    assert parse_memory_limit("1GB extra")? == 1_000_000_000
+    assert parse_memory_limit("1GB extra junk")? == 1_000_000_000
+    assert parse_memory_limit("1.5 GB")? == 1_500_000_000
+    assert parse_memory_limit(" 1GB ")? == 1_000_000_000
+    assert parse_memory_limit("1MB extra")? == 1_000_000
+    assert parse_memory_limit(".5MB")? == 500_000
+    assert parse_memory_limit("1.GB")? == 1_000_000_000
+    assert parse_memory_limit("1.e2B")? == 100
+    assert parse_memory_limit("1 byte")? == 1
+    let e1 = mm_err_msg(try parse_memory_limit("1MBé"))
+    assert e1 == "Parser Error: Unknown unit for memory: 'mbé' (expected: KB, MB, GB, TB for 1000^i units or KiB, MiB, GiB, TiB for 1024^i units)"
+    let e2 = mm_err_msg(try parse_memory_limit("1Mß"))
+    assert e2.contains("Unknown unit for memory: 'mß'")
+    let e3 = mm_err_msg(try parse_memory_limit("1GBx"))
+    assert e3.contains("Unknown unit for memory: 'gbx'")
+    // Overflow exponent and precedence: unit is checked before range.
+    let e4 = mm_err_msg(try parse_memory_limit("1e309B"))
+    assert e4 == "Parser Error: Memory value out of range: value is too large"
+    let e5 = mm_err_msg(try parse_memory_limit("1e999B"))
+    assert e5 == "Parser Error: Memory value out of range: value is too large"
+    let e6 = mm_err_msg(try parse_memory_limit("1e309"))
+    assert e6.contains("Unknown unit for memory: ''")
+    assert bd.types.format_memory_bytes(parse_memory_limit("-1e309B")?) == "16383.9 PiB"
+    // Leading whitespace changes raw-first-char handling, matching oracle.
+    assert parse_memory_limit(" -0B")? == 0
+    let e7 = mm_err_msg(try parse_memory_limit(" -abc"))
+    assert e7 == "Parser Error: Invalid memory limit: '-'"
+}
+
+test "settings memory_limit negatives unicode and exponent match oracle" {
+    let s = bd.types.Settings.new()
+    s.set("memory_limit", "-0B")?
+    match s.current_setting("memory_limit")? {
+        .Text(t) => assert t == "16383.9 PiB",
+        _ => assert false
+    }
+    s.set("memory_limit", "1GB extra")?
+    match s.current_setting("memory_limit")? {
+        .Text(t) => assert t == "953.6 MiB",
+        _ => assert false
+    }
+    let bad1 = match try s.set("memory_limit", "1MBé") {
+        .Ok(_) => "".clone(),
+        .Err(e) => e.format()
+    }
+    assert bad1.contains("Unknown unit for memory: 'mbé'")
+    let bad2 = match try s.set("memory_limit", "1e309B") {
+        .Ok(_) => "".clone(),
+        .Err(e) => e.format()
+    }
+    assert bad2 == "Parser Error: Memory value out of range: value is too large"
+}
+
+test "memory_limit invalid inputs match oracle wording" {
+    let m1 = mm_err_msg(try parse_memory_limit("abc"))
+    assert m1 == "Parser Error: Memory must have a number (e.g. 1GB)"
+    let m2 = mm_err_msg(try parse_memory_limit(""))
+    assert m2 == "Parser Error: Memory must have a number (e.g. 1GB)"
+    let m3 = mm_err_msg(try parse_memory_limit("100XB"))
+    assert m3 == "Parser Error: Unknown unit for memory: 'xb' (expected: KB, MB, GB, TB for 1000^i units or KiB, MiB, GiB, TiB for 1024^i units)"
+    let m4 = mm_err_msg(try parse_memory_limit("100"))
+    assert m4 == "Parser Error: Unknown unit for memory: '' (expected: KB, MB, GB, TB for 1000^i units or KiB, MiB, GiB, TiB for 1024^i units)"
+    assert mm_err_kind(try parse_memory_limit("abc")) is .Parser
+}
+
+test "settings memory_limit integration and memory aliases" {
+    let s = bd.types.Settings.new()
+    assert s.get_str("memory_limit") == .Some("15.1 GiB".clone())
+    s.set("memory_limit", "100MB")?
+    match s.current_setting("memory_limit")? {
+        .Text(t) => assert t == "95.3 MiB",
+        _ => assert false
+    }
+    let m = MemoryManager.from_settings(s)?
+    assert m.is_limited()
+    // Settings stores the rounded display string; the budget is approximate.
+    assert m.limit() <= 100_000_000 && m.limit() > 99_000_000
+    // Alias max_memory writes the same group.
+    let s3 = bd.types.Settings.new()
+    s3.set("max_memory", "2GB")?
+    match s3.current_setting("memory_limit")? {
+        .Text(t) => assert t == "1.8 GiB",
+        _ => assert false
+    }
+}
+
+test "memory manager accounting free peak and reset" {
+    let m = MemoryManager.new()
+    assert m.is_unlimited() && m.limit() == 0
+    assert m.usage() == 0 && m.peak() == 0 && m.total_allocated() == 0
+    m.reserve("a", 100)?
+    m.reserve("b", 250)?
+    assert m.usage() == 350 && m.peak() == 350 && m.total_allocated() == 350
+    // Replacing a named buffer adjusts usage rather than double-counting.
+    m.reserve("a", 200)?
+    assert m.usage() == 450 && m.peak() == 450 && m.total_allocated() == 550
+    assert m.free("a") == 200
+    assert m.usage() == 250 && m.peak() == 450
+    assert m.free("missing") == 0
+    m.reserve("b", 50)?
+    assert m.usage() == 50 && m.peak() == 450
+    m.reset()
+    assert m.usage() == 0 && m.peak() == 0 && m.total_allocated() == 0
+    assert m.free("b") == 0
+}
+
+test "memory manager enforces budget with oracle OOM error" {
+    let m = MemoryManager.with_limit(1000)
+    m.reserve("a", 600)?
+    assert !m.would_exceed(400)
+    assert m.would_exceed(401)
+    assert !m.try_reserve("b", 500)
+    assert m.usage() == 600 && m.peak() == 600
+    let k = match try m.reserve("b", 500) {
+        .Ok(_) => bd.types.ErrorKind.Internal,
+        .Err(e) => e.kind
+    }
+    assert k is .OutOfMemory
+    let msg = match try m.reserve("b", 500) {
+        .Ok(_) => "".clone(),
+        .Err(e) => e.format()
+    }
+    assert msg.contains("Out of Memory Error: failed to allocate data of size 500 bytes (600 bytes/1000 bytes used)")
+    assert msg.contains("Possible solutions:")
+    assert msg.contains("Reducing the number of threads (SET threads=X)")
+    assert msg.contains("Disabling insertion-order preservation (SET preserve_insertion_order=false)")
+    assert msg.contains("Increasing the memory limit (SET memory_limit='...GB')")
+    assert m.usage() == 600 && m.peak() == 600
+    assert m.try_reserve("b", 400)
+    assert m.usage() == 1000 && m.peak() == 1000
+    assert !m.try_reserve("c", 1)
+    assert m.remaining() == 0
+    assert m.free("a") == 600
+    assert m.remaining() == 600
+}
+
+test "zero limit and hostile sizes do not trap" {
+    let z = MemoryManager.with_limit(0)
+    assert z.would_exceed(1)
+    let msg = match try z.reserve("x", 1) {
+        .Ok(_) => "".clone(),
+        .Err(e) => e.format()
+    }
+    assert msg.contains("failed to allocate data of size 1 byte (0 bytes/0 bytes used)")
+    assert bd.types.format_memory_bytes(0) == "0 bytes"
+    assert bd.types.format_memory_bytes(1) == "1 byte"
+    assert bd.types.format_memory_bytes(2) == "2 bytes"
+    let u = MemoryManager.new()
+    u.reserve("huge", std.u64.MAX)?
+    assert u.usage() == std.u64.MAX
+    assert u.free("huge") == std.u64.MAX
+    assert u.usage() == 0
+    let b = MemoryManager.with_limit(std.u64.MAX)
+    b.reserve("x", std.u64.MAX)?
+    assert !b.try_reserve("y", 1)
+    assert b.usage() == std.u64.MAX
+    let msg2 = mm_err_msg(try parse_memory_limit("999999999999999999999999999999GB"))
+    assert msg2.contains("Memory value out of range: value is too large")
+}
+
+test "buffer pool reuses cleared buffers across chunks" {
+    let p = BufferPool.with_max(1)
+    let b1 = p.acquire(128)
+    assert p.misses == 1 && p.hits == 0
+    b1.push(7u8)
+    b1.push(8u8)
+    assert b1.len() == 2 && b1.cap() >= 128
+    p.release(move b1)
+    assert p.free_count() == 1 && p.pooled_bytes >= 128
+    let b2 = p.acquire(64)
+    assert p.hits == 1 && p.misses == 1
+    assert b2.len() == 0 && b2.cap() >= 128
+    // max_buffers=1 drops the second release.
+    let b3 = p.acquire(200)
+    assert p.misses == 2
+    p.release(move b2)
+    p.release(move b3)
+    assert p.free_count() == 1
+    let b4 = p.acquire(0)
+    assert p.hits == 2
+    assert b4.cap() >= 128 && b4.cap() < 200
+}
+
+test "execute_with threads memory_limit into aggregate accounting" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let cat = bd.types.Catalog.new()
+    let ok_stmts = bd.plan.plan_sql("SELECT i % 10 AS k, count(*) FROM range(10000) t(i) GROUP BY 1", cat)?
+    let ok = execute_with(mut cat, mut bd.types.Settings.new(), ok_stmts[0].clone())?
+    match ok {
+        .Rows(rs) => assert rs.batch.len() == 10,
+        .Done => assert false
+    }
+    let cat2 = bd.types.Catalog.new()
+    let stmts = bd.plan.plan_sql("SELECT i % 10 AS k, count(*) FROM range(10000) t(i) GROUP BY 1", cat2)?
+    let small = bd.types.Settings.new()
+    small.set("memory_limit", "1KB")?
+    match try execute_with(mut cat2, mut small, stmts[0].clone()) {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e.kind is .OutOfMemory
+            assert e.format().contains("Out of Memory Error: failed to allocate data of size ")
+        }
+    }
+    // Ordered aggregates go through the untyped fallback path and still reserve.
+    let cat3 = bd.types.Catalog.new()
+    let ord = bd.plan.plan_sql("SELECT i % 10 AS k, sum(i ORDER BY i) FROM range(10000) t(i) GROUP BY 1", cat3)?
+    let small3 = bd.types.Settings.new()
+    small3.set("memory_limit", "1KB")?
+    match try execute_with(mut cat3, mut small3, ord[0].clone()) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.kind is .OutOfMemory
+    }
+    // Ordered Parquet aggregates reserve the accumulated row buffer too.
+    let cat4 = bd.types.Catalog.new()
+    let pord = bd.plan.plan_sql("SELECT string_agg(s, ',' ORDER BY k DESC) AS a FROM read_parquet('tests/fixtures/multigroup.parquet')", cat4)?
+    let small4 = bd.types.Settings.new()
+    small4.set("memory_limit", "100B")?
+    match try execute_with(mut cat4, mut small4, pord[0].clone()) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.kind is .OutOfMemory
+    }
+    // CTAS and INSERT ... SELECT thread the query budget into their relation.
+    let cat5 = bd.types.Catalog.new()
+    let ctas = bd.plan.plan_sql("CREATE TABLE cm AS SELECT i % 10 AS k, count(*) FROM range(10000) t(i) GROUP BY 1", cat5)?
+    let small5 = bd.types.Settings.new()
+    small5.set("memory_limit", "1KB")?
+    match try execute_with(mut cat5, mut small5, ctas[0].clone()) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.kind is .OutOfMemory
+    }
+    let cat6 = bd.types.Catalog.new()
+    let mk = bd.plan.plan_sql("CREATE TABLE dst(k BIGINT, c BIGINT)", cat6)?
+    let _ = execute_with(mut cat6, mut bd.types.Settings.new(), mk[0].clone())?
+    let ins = bd.plan.plan_sql("INSERT INTO dst SELECT i % 10, count(*) FROM range(10000) t(i) GROUP BY 1", cat6)?
+    let small6 = bd.types.Settings.new()
+    small6.set("memory_limit", "1KB")?
+    match try execute_with(mut cat6, mut small6, ins[0].clone()) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.kind is .OutOfMemory
+    }
+    }
+}

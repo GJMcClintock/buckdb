@@ -478,7 +478,7 @@ Status: **landed** (2026-12-25) in `planner/plan.blood`, `planner/bind.blood`
 | Multi-row incoming, duplicate key | First incoming row per conflict key wins for DO UPDATE/DO NOTHING/OR REPLACE; Count counts affected rows (e.g. update + insert = `2`) |
 | Multi-row DO UPDATE key change | Probes/validates against the pre-statement snapshot, not earlier mutated rows: existing `(1,10)`, incoming `(1,20),(11,30) ON CONFLICT (a) DO UPDATE SET a=11` → `Constraint Error: PRIMARY KEY or UNIQUE constraint violation: duplicate key "11"` (composite `"9, 9"`); collision with an untouched existing row stays detailed `Duplicate key "a: 2" violates primary key constraint.`; assigning any key column marks the row for the bulk message, while a non-key update leaves the old index entry detailed |
 | OR REPLACE subset column list | Existing `(1,10,100)`, `INSERT OR REPLACE INTO t(a,b) VALUES (1,20)` → `(1,20,100)` (omitted columns copied from the replaced row); new rows get NULL for omitted columns; duplicate incoming keys keep the first row |
-| Table named `excluded` | `excluded.col` in DO UPDATE SET/WHERE → `Binder Error: Ambiguous reference to table "excluded" (use: excluded or main.excluded)`; unqualified SET and `DO NOTHING` still work |
+| Table named `excluded` | Any column ref in DO UPDATE SET/WHERE (qualified `excluded.col` or unqualified `col`) → `Binder Error: Ambiguous reference to table "excluded" (use: excluded or main.excluded)`; literal-only SET (no column refs) and `DO NOTHING` still work |
 | RETURNING failure atomicity | A failing RETURNING expression (e.g. `RETURNING CAST('x' AS INT)`) leaves constrained INSERT / ON CONFLICT / OR REPLACE unchanged, matching non-key INSERT |
 | DO UPDATE subquery | Scalar/IN/EXISTS subqueries in DO UPDATE SET or WHERE → `Binder Error: DO UPDATE SET clause cannot contain a subquery` |
 | Sentinel type name | Quoted `CREATE TYPE "\x1fbd:constraints" AS ENUM ('x')` is a normal user type before/after `CREATE TABLE ... PRIMARY KEY` and cannot corrupt key labels; duplicate keys still report `Constraint Error` |
@@ -510,7 +510,7 @@ Status: **landed** (2026-12-25) in `planner/plan.blood`, `planner/bind.blood`
   resolve to the target row while `excluded.x` resolves to the incoming row. Supports
   single and tuple assignments and WHERE expressions, casts to target column types.
   DO UPDATE SET/WHERE reject subqueries (`DO UPDATE SET clause cannot contain a subquery`);
-  a table named `excluded` rejects `excluded.<col>` as ambiguous; unknown target/SET
+  a table named `excluded` rejects any column reference (qualified or unqualified) as ambiguous; unknown target/SET
   columns append `Did you mean:` suggestions; `Statement.Insert.omitted` carries target
   indices left out by an explicit column list for OR REPLACE.
 - Exec (`run_insert_with_keys`): row-major working copy, commits atomically at end;

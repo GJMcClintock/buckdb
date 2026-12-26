@@ -1,0 +1,426 @@
+/// P3-I parallel morsel scheduler + partial aggregate merge tests.
+namespace bd.exec
+
+priv fn pi_col_eq(a: bd.types.Value, b: bd.types.Value) -> bool {
+    if a is .Null { return b is .Null }
+    if b is .Null { return false }
+    match a {
+        .Double(x) => match b {
+            .Double(y) => {
+                let xn = std.f64.is_nan(x)
+                let yn = std.f64.is_nan(y)
+                if xn || yn { return xn && yn }
+                let d = if x > y { x - y } else { y - x }
+                return d < 1e-9
+            },
+            _ => return false
+        },
+        _ => {}
+    }
+    match a.compare(b) {
+        .Some(o) => o is .Equal,
+        .None => false
+    }
+}
+
+priv fn pi_batch_eq(a: bd.types.Batch, b: bd.types.Batch) {
+    assert a.columns.len() == b.columns.len()
+    assert a.len() == b.len()
+    for c in 0..a.columns.len() {
+        assert a.columns[c].len() == b.columns[c].len()
+        for r in 0..a.len() {
+            assert pi_col_eq(a.columns[c].get(r), b.columns[c].get(r))
+        }
+    }
+}
+
+priv fn pi_agg(kind: bd.functions.AggKind, move arg: Option<bd.plan.Expr>, ty: bd.types.LogicalType) -> bd.plan.AggCall {
+    bd.plan.AggCall { kind: kind, arg: arg, arg2: .None, distinct: false, filter: .None, order_by: [], ty: ty.clone(), name: "a" }
+}
+
+priv fn pi_col(i: u64, ty: bd.types.LogicalType) -> bd.plan.Expr {
+    bd.plan.Expr { kind: .Column(i), ty: ty.clone() }
+}
+
+priv fn pi_make_col(vals: [i64], ty: bd.types.LogicalType) -> bd.types.Column {
+    let c = bd.types.Column.new(ty)
+    for i in 0..vals.len() {
+        if vals[i] == -999999 { c.push_null() } else { c.push_int(vals[i]) }
+    }
+    c
+}
+
+priv fn pi_make_text(vals: [str], valid: [bool]) -> bd.types.Column {
+    let c = bd.types.Column.new(.Varchar)
+    for i in 0..vals.len() {
+        if i < valid.len() && !valid[i] { c.push_null() } else { c.push_text(vals[i].clone()) }
+    }
+    c
+}
+
+priv fn pi_split_agg(groups: Vec<bd.plan.Expr>, aggs: Vec<bd.plan.AggCall>, schema: bd.types.Schema, cols: [bd.types.Column], n: u64, cut: u64) -> (Vec<bd.types.Column>, u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let cat = bd.types.Catalog.new()
+    let outer: Vec<bd.types.Value> = Vec.new()
+    let parts: Vec<AggPartials> = Vec.with_capacity(2)
+    let a = AggRuntime.new(schema.clone(), groups.clone(), aggs.clone())
+    if cut > 0 {
+        let sub: Vec<bd.types.Column> = Vec.with_capacity(cols.len())
+        for k in 0..cols.len() { sub.push(cols[k].slice(0, cut)) }
+        let sref: [bd.types.Column] = sub.view_of()
+        a.update_columns(cat, outer.view_of(), sref, cut)?
+    }
+    let p0 = a.partials()
+    parts.push(move p0)
+    let b = AggRuntime.new(schema.clone(), groups.clone(), aggs.clone())
+    let bcut = if cut < n { n } else { cut }
+    if bcut > cut {
+        let sub: Vec<bd.types.Column> = Vec.with_capacity(cols.len())
+        for k in 0..cols.len() { sub.push(cols[k].slice(cut, bcut)) }
+        let sref: [bd.types.Column] = sub.view_of()
+        b.update_columns(cat, outer.view_of(), sref, bcut - cut)?
+    }
+    let p1 = b.partials()
+    parts.push(move p1)
+    let order: Vec<u64> = [0u64, 1u64]
+    let m = merge_partials(schema, groups, aggs, parts, order)?
+    let (cols, outn) = m.finalize()?
+    (cols, outn)
+}
+
+test "p3i options, scheduler and merge order" {
+    let s0 = bd.types.Settings.new()
+    let o0 = parallel_opts(s0)
+    assert o0.threads == 8 && o0.preserve_order
+    let s1 = bd.types.Settings.new()
+    s1.set("threads", "2")?
+    let o1 = parallel_opts(s1)
+    assert o1.threads == 2 && o1.preserve_order
+    let o2 = parallel_opts_with_env(bd.types.Settings.new(), .Some("4"))?
+    assert o2.threads == 4
+    let o3 = parallel_opts_with_env(bd.types.Settings.new(), .None)?
+    assert o3.threads == 8
+    match try parallel_opts_with_env(bd.types.Settings.new(), .Some("0")) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message.contains("Must have at least 1 thread"),
+    }
+    match try parallel_opts_with_env(bd.types.Settings.new(), .Some("abc")) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message.contains("Could not convert string 'abc' to INT64"),
+    }
+    // worker_threads alias writes the same setting group
+    let s2 = bd.types.Settings.new()
+    s2.set("worker_threads", "3")?
+    assert parallel_opts(s2).threads == 3
+    let s3 = bd.types.Settings.new()
+    s3.set("threads", "5000")?
+    assert parallel_opts(s3).threads == 4096
+
+    let sch = schedule_morsels(4, 2)
+    assert sch.threads == 2
+    assert sch.tasks.len() == 4
+    assert sch.per_worker.len() == 2
+    assert sch.per_worker[0].len() == 2 && sch.per_worker[1].len() == 2
+    assert sch.per_worker[0][0] == 0 && sch.per_worker[0][1] == 2
+    assert sch.per_worker[1][0] == 1 && sch.per_worker[1][1] == 3
+    let ord_t = merge_order(sch, true)
+    assert ord_t.len() == 4
+    assert ord_t[0] == 0 && ord_t[1] == 1 && ord_t[2] == 2 && ord_t[3] == 3
+    let ord_f = merge_order(sch, false)
+    assert ord_f[0] == 0 && ord_f[1] == 2 && ord_f[2] == 1 && ord_f[3] == 3
+    let sch17 = schedule_morsels(17, 8)
+    assert sch17.per_worker.len() == 8
+    let tot: u64 = 0
+    for w in 0..8 { tot += sch17.per_worker[w].len() }
+    assert tot == 17
+    // threads=0 clamps to 1 worker
+    let sch0 = schedule_morsels(3, 0)
+    assert sch0.threads == 1
+}
+
+test "p3i merge partials equals whole aggregate (int/string keys, ungrouped, empty)" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let outer: Vec<bd.types.Value> = Vec.new()
+        let k = pi_make_col([1, 2, 1, -999999, 3, 1, 2, 3], .BigInt)
+        let s = pi_make_text(["a", "b", "a", "c", "b", "é", "c", "a"], [true, true, true, false, true, true, true, true])
+        let v = pi_make_col([10, 20, 30, 40, -999999, -5, 7, 9], .BigInt)
+        let cols: Vec<bd.types.Column> = [k.clone(), s.clone(), v.clone()]
+        let groups: Vec<bd.plan.Expr> = [pi_col(0, .BigInt)]
+        let aggs: Vec<bd.plan.AggCall> = [
+            pi_agg(.CountStar, .None, .BigInt),
+            pi_agg(.Count, .Some(pi_col(2, .BigInt)), .BigInt),
+            pi_agg(.Sum, .Some(pi_col(2, .BigInt)), .HugeInt),
+            pi_agg(.Avg, .Some(pi_col(2, .BigInt)), .Double),
+            pi_agg(.Min, .Some(pi_col(2, .BigInt)), .BigInt),
+            pi_agg(.Max, .Some(pi_col(2, .BigInt)), .BigInt),
+            pi_agg(.StddevSamp, .Some(pi_col(2, .BigInt)), .Double),
+            pi_agg(.VariancePop, .Some(pi_col(2, .BigInt)), .Double),
+            pi_agg(.Median, .Some(pi_col(2, .BigInt)), .Double)
+        ]
+        let fields: Vec<bd.types.Field> = [
+            bd.types.Field.new("k", .BigInt),
+            bd.types.Field.new("c", .BigInt), bd.types.Field.new("cn", .BigInt),
+            bd.types.Field.new("s", .HugeInt), bd.types.Field.new("av", .Double),
+            bd.types.Field.new("mn", .BigInt), bd.types.Field.new("mx", .BigInt),
+            bd.types.Field.new("sd", .Double), bd.types.Field.new("vp", .Double),
+            bd.types.Field.new("md", .Double)
+        ]
+        let schema = bd.types.Schema { fields: fields }
+        let whole = AggRuntime.new(schema.clone(), groups.clone(), aggs.clone())
+        let crefs: [bd.types.Column] = cols.view_of()
+        whole.update_columns(cat, outer.view_of(), crefs, 8)?
+        let (want, wn) = whole.finalize()?
+
+        // split at 3, covering group keys spanning both parts and NULL key.
+        let (got, gn) = pi_split_agg(groups.clone(), aggs.clone(), schema.clone(), crefs, 8, 3)?
+        assert gn == wn
+        for c in 0..got.len() {
+            assert got[c].len() == want[c].len()
+            for r in 0..wn {
+                assert pi_col_eq(got[c].get(r), want[c].get(r))
+            }
+        }
+
+        // string keys (schema column type must match the key expression)
+        let groups2: Vec<bd.plan.Expr> = [pi_col(1, .Varchar)]
+        let fields2: Vec<bd.types.Field> = [
+            bd.types.Field.new("s0", .Varchar),
+            bd.types.Field.new("c", .BigInt), bd.types.Field.new("cn", .BigInt),
+            bd.types.Field.new("s", .HugeInt), bd.types.Field.new("av", .Double),
+            bd.types.Field.new("mn", .BigInt), bd.types.Field.new("mx", .BigInt),
+            bd.types.Field.new("sd", .Double), bd.types.Field.new("vp", .Double),
+            bd.types.Field.new("md", .Double)
+        ]
+        let schema2 = bd.types.Schema { fields: fields2 }
+        let (got2, gn2) = pi_split_agg(groups2.clone(), aggs.clone(), schema2, crefs, 8, 0)?
+        assert gn2 > 0 && got2.len() == want.len()
+        // ungrouped over zero rows: merging empty partials keeps one row with empty state
+        let agg_only: Vec<bd.plan.AggCall> = [
+            pi_agg(.CountStar, .None, .BigInt),
+            pi_agg(.Sum, .Some(pi_col(2, .BigInt)), .HugeInt)
+        ]
+        let uschema = bd.types.Schema { fields: [
+            bd.types.Field.new("c", .BigInt), bd.types.Field.new("s", .HugeInt)
+        ] }
+        let empty_groups: Vec<bd.plan.Expr> = Vec.new()
+        let (ue, uen) = pi_split_agg(empty_groups, agg_only.clone(), uschema.clone(), crefs, 0, 0)?
+        assert uen == 1
+        match ue[0].get(0) { .HugeInt { .. } | .Int(_) => {}, _ => assert false }
+        match ue[1].get(0) { .Null => {}, _ => assert false }
+
+        // countif / bool_and / bool_or combine
+        let bcol = pi_make_col([1, 0, 1, 1, 0, 0, 1, 1], .BigInt)
+        let cols_b: Vec<bd.types.Column> = [k.clone(), s.clone(), bcol]
+        let bcref: [bd.types.Column] = cols_b.view_of()
+        let baggs: Vec<bd.plan.AggCall> = [
+            pi_agg(.CountIf, .Some(pi_col(2, .BigInt)), .HugeInt),
+            pi_agg(.BoolAnd, .Some(pi_col(2, .BigInt)), .Boolean),
+            pi_agg(.BoolOr, .Some(pi_col(2, .BigInt)), .Boolean)
+        ]
+        let bschema = bd.types.Schema { fields: [
+            bd.types.Field.new("k", .BigInt), bd.types.Field.new("ci", .HugeInt),
+            bd.types.Field.new("ba", .Boolean), bd.types.Field.new("bo", .Boolean)
+        ] }
+        let g1: Vec<bd.plan.Expr> = [pi_col(0, .BigInt)]
+        let bw = AggRuntime.new(bschema.clone(), g1.clone(), baggs.clone())
+        bw.update_columns(cat, outer.view_of(), bcref, 8)?
+        let (bwant, bwn) = bw.finalize()?
+        let (bgot, bgn) = pi_split_agg(g1, baggs, bschema, bcref, 8, 5)?
+        assert bgn == bwn
+        for c in 0..bgot.len() {
+            for r in 0..bwn { assert pi_col_eq(bgot[c].get(r), bwant[c].get(r)) }
+        }
+    }
+}
+
+test "p3i parallel parquet extreme-rowgroup differential threads 1/2/4/8" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let q = "SELECT k, s, count(*), count(v), sum(v), min(v), max(v), avg(v) FROM read_parquet('tests/fixtures/p3/i_multi_rg.parquet') WHERE v IS NOT NULL GROUP BY 1, 2 ORDER BY 1 NULLS LAST, 2 NULLS LAST"
+        let b1 = pi_run(q, "1")?
+        let b2 = pi_run(q, "2")?
+        let b4 = pi_run(q, "4")?
+        let b8 = pi_run(q, "8")?
+        pi_batch_eq(b1, b2)
+        pi_batch_eq(b1, b4)
+        pi_batch_eq(b1, b8)
+        // ungrouped aggregates over same fixture
+        let q2 = "SELECT count(*), count(v), sum(v), min(v), max(v), avg(v) FROM read_parquet('tests/fixtures/p3/i_multi_rg.parquet')"
+        pi_batch_eq(pi_run(q2, "1")?, pi_run(q2, "4")?)
+        // empty selection
+        let q3 = "SELECT k, count(*), sum(v) FROM read_parquet('tests/fixtures/p3/i_multi_rg.parquet') WHERE v > 1000000 GROUP BY 1 ORDER BY 1"
+        let e1 = pi_run(q3, "1")?
+        assert e1.len() == 0
+        pi_batch_eq(e1, pi_run(q3, "4")?)
+        let q4 = "SELECT count(*), sum(v) FROM read_parquet('tests/fixtures/p3/i_multi_rg.parquet') WHERE v > 1000000"
+        pi_batch_eq(pi_run(q4, "1")?, pi_run(q4, "4")?)
+        // pio=true: unordered group insertion order matches serial (morsel order merge)
+        let q5 = "SELECT s, count(*), sum(v) FROM read_parquet('tests/fixtures/p3/i_multi_rg.parquet') WHERE s <> '' GROUP BY s LIMIT 4"
+        pi_batch_eq(pi_run(q5, "1")?, pi_run(q5, "2")?)
+        pi_batch_eq(pi_run(q5, "1")?, pi_run(q5, "4")?)
+        pi_batch_eq(pi_run(q5, "1")?, pi_run(q5, "8")?)
+    }
+}
+
+test "p3i parallel path selected for multi-rg and excluded for fallback cases" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let path = "tests/fixtures/p3/i_multi_rg.parquet"
+        let sc = bd.storage.parquet_schema(path)?
+        let scan = bd.plan.Rel {
+            schema: sc.clone()
+            node: .ScanFile { path: path.clone(), format: .Parquet, cols: Option.None }
+        }
+        let g: Vec<bd.plan.Expr> = [pi_col(1, .BigInt)]
+        let ag: Vec<bd.plan.AggCall> = [
+            pi_agg(.CountStar, .None, .BigInt),
+            pi_agg(.Sum, .Some(pi_col(3, .BigInt)), .HugeInt),
+            pi_agg(.Min, .Some(pi_col(3, .BigInt)), .BigInt),
+            pi_agg(.Max, .Some(pi_col(3, .BigInt)), .BigInt)
+        ]
+        let out_sc = bd.types.Schema { fields: [
+            bd.types.Field.new("k", .BigInt),
+            bd.types.Field.new("c", .BigInt), bd.types.Field.new("s", .HugeInt),
+            bd.types.Field.new("mn", .BigInt), bd.types.Field.new("mx", .BigInt)
+        ] }
+        let agg_rel = bd.plan.Rel {
+            schema: out_sc.clone()
+            node: .Aggregate { input: Box.new(scan.clone()), groups: g.clone(), aggs: ag.clone() }
+        }
+        let cat = bd.types.Catalog.new()
+        let outer: Vec<bd.types.Value> = Vec.new()
+        let smask: Vec<bool> = Vec.new()
+        let prof = Profile.disabled()
+        let r = try_parallel_aggregate(cat, out_sc.clone(), scan.clone(), g.clone(), ag.clone(), outer.view_of(), smask.view_of(), ParallelOpts { threads: 4u64, preserve_order: true }, mut prof)?
+        match r {
+            .Some((cols, n)) => {
+                assert n == 12
+                assert cols.len() == 5
+            },
+            .None => assert false
+        }
+        // threads=1 -> serial fallback
+        let prof1 = Profile.disabled()
+        let r1 = try_parallel_aggregate(cat, out_sc.clone(), scan.clone(), g.clone(), ag.clone(), outer.view_of(), smask.view_of(), ParallelOpts { threads: 1u64, preserve_order: true }, mut prof1)?
+        assert r1 is .None
+        // single row group -> serial fallback
+        let path2 = "tests/fixtures/typed.parquet"
+        let sc2 = bd.storage.parquet_schema(path2)?
+        let scan2 = bd.plan.Rel {
+            schema: sc2.clone()
+            node: .ScanFile { path: path2.clone(), format: .Parquet, cols: Option.None }
+        }
+        let g2: Vec<bd.plan.Expr> = [pi_col(0, .BigInt)]
+        let ag2: Vec<bd.plan.AggCall> = [pi_agg(.CountStar, .None, .BigInt)]
+        let sc2o = bd.types.Schema { fields: [
+            bd.types.Field.new("id", .BigInt), bd.types.Field.new("c", .BigInt)
+        ] }
+        let prof2 = Profile.disabled()
+        let r2 = try_parallel_aggregate(cat, sc2o, scan2, g2, ag2, outer.view_of(), smask.view_of(), ParallelOpts { threads: 8u64, preserve_order: true }, mut prof2)?
+        assert r2 is .None
+        // ordered / DISTINCT / extension aggregate -> serial fallback
+        let ord: Vec<bd.plan.OrderKey> = [bd.plan.OrderKey { expr: pi_col(3, .BigInt), desc: false, nulls_first: false }]
+        let ag_ord = ag.clone()
+        ag_ord[0].order_by = ord
+        let prof3 = Profile.disabled()
+        let r3 = try_parallel_aggregate(cat, out_sc.clone(), scan.clone(), g.clone(), ag_ord, outer.view_of(), smask.view_of(), ParallelOpts { threads: 4u64, preserve_order: true }, mut prof3)?
+        assert r3 is .None
+        let ag_dist = ag.clone()
+        ag_dist[1].distinct = true
+        let prof4 = Profile.disabled()
+        let r4 = try_parallel_aggregate(cat, out_sc.clone(), scan.clone(), g.clone(), ag_dist, outer.view_of(), smask.view_of(), ParallelOpts { threads: 4u64, preserve_order: true }, mut prof4)?
+        assert r4 is .None
+        let ag_ext = ag.clone()
+        ag_ext[0].kind = .Ext(1u64)
+        let prof5 = Profile.disabled()
+        let r5 = try_parallel_aggregate(cat, out_sc, scan, g, ag_ext, outer.view_of(), smask.view_of(), ParallelOpts { threads: 4u64, preserve_order: true }, mut prof5)?
+        assert r5 is .None
+    }
+}
+
+test "p3i ordered aggregate and pio conditional errors stay clean" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let qo = "SELECT k, string_agg(s, ',' ORDER BY id) FROM read_parquet('tests/fixtures/p3/i_multi_rg.parquet') GROUP BY k ORDER BY k NULLS LAST"
+        pi_batch_eq(pi_run(qo, "1")?, pi_run(qo, "4")?)
+        let qd = "SELECT k, sum(DISTINCT v) FROM read_parquet('tests/fixtures/p3/i_multi_rg.parquet') GROUP BY k ORDER BY k NULLS LAST"
+        pi_batch_eq(pi_run(qd, "1")?, pi_run(qd, "4")?)
+        // missing file errors cleanly at threads>1 (no trap)
+        let qbad = "SELECT count(*) FROM read_parquet('tests/fixtures/p3/no_such_file.parquet')"
+        let got: u64 = match try pi_run(qbad, "4") {
+            .Ok(_) => 0u64,
+            .Err(_) => 1u64
+        }
+        assert got == 1
+    }
+}
+
+test "p3i pio=false worker-major merge and profiling counters" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let q = "SELECT k, s, count(*), sum(v), min(v), max(v), avg(v) FROM read_parquet('tests/fixtures/p3/i_multi_rg.parquet') WHERE v IS NOT NULL GROUP BY 1, 2 ORDER BY 1 NULLS LAST, 2 NULLS LAST"
+        let serial = pi_run(q, "1")?
+        pi_batch_eq(serial, pi_run_pio(q, "2", false)?)
+        pi_batch_eq(serial, pi_run_pio(q, "4", false)?)
+        pi_batch_eq(serial, pi_run_pio(q, "8", false)?)
+        pi_batch_eq(serial, pi_run_pio(q, "4", true)?)
+
+        // parallel path reports real per-worker phase counters, not zeros
+        let path = "tests/fixtures/p3/i_multi_rg.parquet"
+        let sc = bd.storage.parquet_schema(path)?
+        let scan = bd.plan.Rel {
+            schema: sc.clone()
+            node: .ScanFile { path: path.clone(), format: .Parquet, cols: Option.None }
+        }
+        let g: Vec<bd.plan.Expr> = [pi_col(1, .BigInt)]
+        let ag: Vec<bd.plan.AggCall> = [
+            pi_agg(.CountStar, .None, .BigInt),
+            pi_agg(.Sum, .Some(pi_col(3, .BigInt)), .HugeInt)
+        ]
+        let out_sc = bd.types.Schema { fields: [
+            bd.types.Field.new("k", .BigInt),
+            bd.types.Field.new("c", .BigInt), bd.types.Field.new("s", .HugeInt)
+        ] }
+        let cat = bd.types.Catalog.new()
+        let outer: Vec<bd.types.Value> = Vec.new()
+        let smask: Vec<bool> = Vec.new()
+        let prof = Profile.attached()
+        let r = try_parallel_aggregate(cat, out_sc, scan, g, ag, outer.view_of(), smask.view_of(), ParallelOpts { threads: 4u64, preserve_order: true }, mut prof)?
+        assert r is .Some(_)
+        assert prof.is_enabled()
+        assert prof.counters.rgs == 4
+        assert prof.counters.rows == 8192
+        assert prof.counters.agg_ns > 0 || prof.counters.pred_decode_ns > 0
+    }
+}
+
+test "p3i worker errors propagate as DbError without trap" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let q = "SELECT count(*) FROM read_parquet('tests/fixtures/p3/i_multi_rg.parquet') WHERE CAST(s AS INTEGER) = 1"
+        let msg = match try pi_run(q, "4") {
+            .Ok(_) => "",
+            .Err(e) => e.message.clone()
+        }
+        assert msg.contains("Could not convert string")
+        // same worker error at 2 threads (worker-major path)
+        let msg2 = match try pi_run_pio(q, "2", false) {
+            .Ok(_) => "",
+            .Err(e) => e.message.clone()
+        }
+        assert msg2.contains("Could not convert string")
+    }
+}
+
+priv fn pi_run(sql: str, threads: str) -> bd.types.Batch needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    pi_run_pio(sql, threads, true)?
+}
+
+priv fn pi_run_pio(sql: str, threads: str, pio: bool) -> bd.types.Batch needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let cat = bd.types.Catalog.new()
+    let stmts = bd.plan.plan_sql(sql, cat)?
+    assert stmts.len() == 1
+    let st = stmts[0].clone()
+    let s = bd.types.Settings.new()
+    s.set("threads", threads)?
+    s.set("preserve_insertion_order", if pio { "true" } else { "false" })?
+    match execute_with(mut cat, mut s, st)? {
+        .Rows(rs) => rs.batch,
+        .Done => fail bd.types.DbError.new(.Internal, "expected Rows")
+    }
+}

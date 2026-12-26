@@ -66,13 +66,45 @@ pub fn plan_stmt(stmt: bd.parser.Stmt, catalog: bd.types.Catalog) -> Statement n
 }
 
 pub fn plan_stmt_with(stmt: bd.parser.Stmt, catalog: bd.types.Catalog, settings: bd.types.Settings) -> Statement needs { std.sys.Fs } fails { bd.types.DbError } {
-    let raw = plan_stmt_raw(stmt, catalog.clone())?
-    let pruned = prune_stmt(move raw)
-    bd.plan.optimize_stmt(pruned, catalog, settings)?
+    if catalog.txn.active && catalog.txn.aborted && !bind_is_txn_control(stmt.clone()) {
+        fail bd.types.DbError.new(.TransactionContext, "Current transaction is aborted (please ROLLBACK)")
+    }
+    match stmt {
+        .Explain { analyze, format, stmt: inner } => {
+            match format {
+                .Some(f) => {
+                    let low = lower_ascii(f.clone())
+                    if !(low == "default" || low == "text" || low == "query_tree" || low == "query_tree_optimizer" || low == "no_output" || low == "json" || low == "html" || low == "graphviz" || low == "yaml" || low == "mermaid" || low == "compact") {
+                        fail bd.types.DbError.new(.InvalidInput, "\"${f}\" is not a valid FORMAT argument, valid options are: default, text, query_tree, query_tree_optimizer, no_output, json, html, graphviz, yaml, mermaid, compact")
+                    }
+                },
+                .None => {}
+            }
+            let inner_stmt = plan_stmt_with(inner.view().to_owned(), catalog, settings.clone())?
+            Statement.Explain { analyze: analyze, format: format.clone(), inner: Box.new(inner_stmt) }
+        },
+        _ => {
+            let raw = plan_stmt_raw(stmt, catalog.clone(), settings.clone())?
+            let pruned = prune_stmt(move raw)
+            bd.plan.optimize_stmt(pruned, catalog, settings)?
+        }
+    }
 }
 
-priv fn plan_stmt_raw(stmt: bd.parser.Stmt, catalog: bd.types.Catalog) -> Statement needs { std.sys.Fs } fails { bd.types.DbError } {
+priv fn bind_is_txn_control(stmt: bd.parser.Stmt) -> bool {
+    match stmt {
+        .Transaction { kind } => match kind {
+            .Commit => true
+            .Rollback => true
+            _ => false
+        },
+        _ => false
+    }
+}
+
+priv fn plan_stmt_raw(stmt: bd.parser.Stmt, catalog: bd.types.Catalog, settings: bd.types.Settings) -> Statement needs { std.sys.Fs } fails { bd.types.DbError } {
     let ctx = Ctx.top()
+    ctx.settings = settings.clone()
     match stmt {
         .Query(q) => {
             let rel = bind_query(q, catalog, ctx)?
@@ -506,13 +538,121 @@ priv fn plan_stmt_raw(stmt: bd.parser.Stmt, catalog: bd.types.Catalog) -> Statem
             if columns.len() > 0 { fail bd.types.DbError.new(.NotImplemented, "COPY column lists are not implemented yet") }
             let rel = bind_query(query, catalog, ctx)?
             let path = target.clone()
+            let lp = lower_ascii(path.clone())
             let fmt: FileFormat = match format {
-                .Some(f) => if f == "parquet" { FileFormat.Parquet } else { FileFormat.Csv },
-                .None => if lower_ascii(path.clone()).ends_with(".parquet") { FileFormat.Parquet } else { FileFormat.Csv }
+                .Some(f) => if f == "parquet" { FileFormat.Parquet }
+                    else if f == "json" || f == "ndjson" || f == "jsonl" { FileFormat.Json }
+                    else { FileFormat.Csv },
+                .None => if lp.ends_with(".parquet") { FileFormat.Parquet }
+                    else if lp.ends_with(".json") || lp.ends_with(".ndjson") || lp.ends_with(".jsonl") { FileFormat.Json }
+                    else { FileFormat.Csv }
             }
             let hdr: bool = match header {
                 .Some(h) => h,
                 .None => true
+            }
+            if fmt is .Json {
+                // 2.0.1 JSON COPY options: ARRAY, COMPRESSION, DATEFORMAT,
+                // TIMESTAMPFORMAT, PARTITION_BY, OVERWRITE/APPEND/OVERWRITE_OR_IGNORE,
+                // WRITE_PARTITION_COLUMNS, PER_THREAD_OUTPUT, FILE_EXTENSION.
+                if header is .Some(_) {
+                    fail bd.types.DbError.new(.Binder, "Unknown option for COPY ... TO ... (FORMAT JSON): \"header\".")
+                }
+                let ja = false
+                let jcomp = ""
+                let jdf = ""
+                let jtsf = ""
+                let part_names: Vec<str> = Vec.new()
+                let overwrite = false
+                let append = false
+                let ooi = false
+                let wpc = false
+                let fext = ""
+                let mutex: u64 = 0
+                for i in 0..options.len() {
+                    let oname = lower_ascii(options[i].0.clone())
+                    let oval = options[i].1.clone()
+                    if oname == "array" {
+                        ja = match oval {
+                            .Some(e) => opt_bool(e, "array".clone())?,
+                            .None => true
+                        }
+                    } else if oname == "compression" {
+                        let raw = match oval {
+                            .Some(e) => opt_str_ident(e, "compression".clone())?,
+                            .None => fail bd.types.DbError.new(.Binder, "Option \"compression\" requires a value")
+                        }
+                        let c = lower_ascii(raw)
+                        if c != "gzip" && c != "zstd" && c != "none" && c != "auto" {
+                            fail bd.types.DbError.new(.NotImplemented, "Attempting to open a compressed file, but the compression type is not supported (compression type \"${c}\")")
+                        }
+                        jcomp = if c == "gzip" || c == "zstd" { c } else { "".clone() }
+                    } else if oname == "dateformat" {
+                        jdf = match oval {
+                            .Some(e) => opt_str(e, "dateformat".clone())?,
+                            .None => fail bd.types.DbError.new(.Binder, "Option \"dateformat\" requires a value")
+                        }
+                    } else if oname == "timestampformat" {
+                        jtsf = match oval {
+                            .Some(e) => opt_str(e, "timestampformat".clone())?,
+                            .None => fail bd.types.DbError.new(.Binder, "Option \"timestampformat\" requires a value")
+                        }
+                    } else if oname == "partition_by" {
+                        match oval {
+                            .Some(e) => {
+                                let names = opt_partition_names(e)?
+                                for k in 0..names.len() { part_names.push(names[k].clone()) }
+                            },
+                            .None => fail bd.types.DbError.new(.Binder, "Option \"partition_by\" requires a value")
+                        }
+                    } else if oname == "overwrite" {
+                        overwrite = match oval { .Some(e) => opt_bool(e, "overwrite".clone())?, .None => true }
+                        mutex += 1
+                    } else if oname == "append" {
+                        append = match oval { .Some(e) => opt_bool(e, "append".clone())?, .None => true }
+                        mutex += 1
+                    } else if oname == "overwrite_or_ignore" {
+                        ooi = match oval { .Some(e) => opt_bool(e, "overwrite_or_ignore".clone())?, .None => true }
+                        mutex += 1
+                    } else if oname == "write_partition_columns" {
+                        wpc = match oval { .Some(e) => opt_bool(e, "write_partition_columns".clone())?, .None => true }
+                    } else if oname == "file_extension" {
+                        fext = match oval {
+                            .Some(e) => opt_str_ident(e, "file_extension".clone())?,
+                            .None => fail bd.types.DbError.new(.Binder, "Option \"file_extension\" requires a value")
+                        }
+                    } else if oname == "per_thread_output" {
+                        let _ = match oval { .Some(e) => opt_bool(e, "per_thread_output".clone())?, .None => true }
+                    } else {
+                        let shown = if json_opt_quoted(oname.clone()) { "\"${oname}\"" } else { oname.clone() }
+                        fail bd.types.DbError.new(.Binder, "Unknown option for COPY ... TO ... (FORMAT JSON): ${shown}.")
+                    }
+                }
+                if mutex > 1 {
+                    fail bd.types.DbError.new(.Binder, "Can only set one of OVERWRITE_OR_IGNORE, OVERWRITE or APPEND")
+                }
+                let pidx: Vec<u64> = Vec.new()
+                for i in 0..part_names.len() {
+                    match find_column(rel.schema.clone(), part_names[i].clone()) {
+                        .Some(ci) => pidx.push(ci),
+                        .None => fail bd.types.DbError.new(.Binder, "Table does not have a column with name \"${part_names[i]}\""),
+                    }
+                }
+                if pidx.len() > 0 && pidx.len() == rel.schema.fields.len() && !wpc {
+                    fail bd.types.DbError.new(.NotImplemented, "No column to write as all columns are specified as partition columns. WRITE_PARTITION_COLUMNS option can be used to write partition columns.")
+                }
+                let jwopts = bd.storage.CsvWriteOptions {
+                    header: hdr,
+                    dateformat: jdf,
+                    timestampformat: jtsf,
+                    compression: jcomp,
+                    partition_by: pidx,
+                    write_partition_columns: wpc,
+                    overwrite: overwrite || ooi,
+                    append: append,
+                    file_extension: fext
+                }
+                return Statement.Copy { query: rel, path: path, format: if ja { FileFormat.JsonArray } else { FileFormat.Json }, header: hdr, write_opts: jwopts }
             }
             let wopts = bd.storage.CsvWriteOptions { header: hdr }
             if options.len() > 0 {
@@ -532,12 +672,21 @@ priv fn plan_stmt_raw(stmt: bd.parser.Stmt, catalog: bd.types.Catalog) -> Statem
                 .Tables => Statement.Query(show_tables_rel(catalog)),
                 .Databases => Statement.Query(show_databases_rel(catalog)),
                 .Schemas => Statement.Query(show_schemas_rel(catalog)),
+                .All => Statement.Query(show_all_rel(catalog, ctx)),
+                .AllTables => Statement.Query(show_all_rel(catalog, ctx)),
+                .Variables => Statement.Query(p8_show_variables_rel()),
+                .Setting(sname) => {
+                    if bd.types.setting_def(sname.clone()) is .Some(_) {
+                        Statement.Query(p8_show_setting_rel(sname))
+                    } else {
+                        fail bd.types.DbError.new(.Catalog, "Table with name ${sname} does not exist!")
+                    }
+                },
                 _ => fail bd.types.DbError.new(.NotImplemented, "this SHOW statement is not implemented yet")
             }
         }
         .Pragma { name, args, assign } => {
-            if assign { fail bd.types.DbError.new(.NotImplemented, "PRAGMA assignment is not implemented yet") }
-            let pn = lower_ascii(name)
+            let pn = lower_ascii(name.clone())
             // `show` is a keyword: DuckDB 2.0.1 rejects `PRAGMA show(...)` in the parser.
             // shortcut: quoted `PRAGMA "show"(...)` is indistinguishable in the AST and
             // also rejected; fix needs parser quote metadata.
@@ -546,6 +695,38 @@ priv fn plan_stmt_raw(stmt: bd.parser.Stmt, catalog: bd.types.Catalog) -> Statem
             if pn == "pragma_version" || pn == "pragma_platform" || pn == "pragma_user_agent"
                 || pn == "pragma_database_size" || pn == "pragma_table_info" || pn == "pragma_show" {
                 fail bd.types.DbError.new(.Catalog, "Pragma Function with name \"${name}\" does not exist, but a table function with the same name exists, try `CALL \"${name}\"(...)`")
+            }
+            if assign {
+                let rel = if args.len() == 0 {
+                    p3h_set_rel(pn, "".clone(), false, "".clone())
+                } else {
+                    p8_setting_set_rel(pn, args[0].clone(), catalog, ctx, "".clone())?
+                }
+                return Statement.Query(rel)
+            }
+            if pn == "enable_profiling" || pn == "enable_profile" {
+                if args.len() == 0 {
+                    return Statement.Query(p3h_profile_bare_rel("enable_profiling".clone()))
+                }
+                return Statement.Query(p3h_set_rel("enable_profiling".clone(), p3h_pragma_value(args)?, false, "".clone()))
+            }
+            if pn == "disable_profiling" || pn == "disable_profile" {
+                return Statement.Query(p3h_profile_reset_rel("enable_profiling".clone(), "".clone()))
+            }
+            if pn == "profiling_mode" {
+                if args.len() > 0 {
+                    return Statement.Query(p3h_set_rel("profiling_mode".clone(), p3h_pragma_value(args)?, false, "".clone()))
+                }
+                fail bd.types.DbError.new(.Catalog, "Pragma Function with name ${name} does not exist!")
+            }
+            if pn == "enable_optimizer" { return Statement.Query(p3h_set_rel("enable_optimizer".clone(), "true".clone(), false, "".clone())) }
+            if pn == "disable_optimizer" { return Statement.Query(p3h_set_rel("enable_optimizer".clone(), "false".clone(), false, "".clone())) }
+            if pn == "enable_progress_bar" { return Statement.Query(p3h_set_rel("enable_progress_bar".clone(), "true".clone(), false, "".clone())) }
+            if pn == "disable_progress_bar" { return Statement.Query(p3h_set_rel("enable_progress_bar".clone(), "false".clone(), false, "".clone())) }
+            if pn == "enable_print_progress_bar" { return Statement.Query(p3h_set_rel("enable_progress_bar_print".clone(), "true".clone(), false, "".clone())) }
+            if pn == "disable_print_progress_bar" { return Statement.Query(p3h_set_rel("enable_progress_bar_print".clone(), "false".clone(), false, "".clone())) }
+            if p3h_is_routed_setting(pn.clone()) {
+                fail bd.types.DbError.new(.Catalog, "Pragma Function with name ${name} does not exist!")
             }
             let tfn: Option<str> = if pn == "show_tables" { .Some("__show_tables__".clone()) }
                 else if pn == "show_databases" { .Some("__show_databases__".clone()) }
@@ -561,11 +742,6 @@ priv fn plan_stmt_raw(stmt: bd.parser.Stmt, catalog: bd.types.Catalog) -> Statem
                 else if pn == "verify_parallelism" || pn == "force_checkpoint"
                     || pn == "enable_checkpoint_on_shutdown" || pn == "disable_checkpoint_on_shutdown"
                     || pn == "enable_object_cache" || pn == "disable_object_cache"
-                    || pn == "enable_optimizer" || pn == "disable_optimizer"
-                    || pn == "enable_print_progress_bar" || pn == "disable_print_progress_bar"
-                    || pn == "enable_profile" || pn == "disable_profile"
-                    || pn == "enable_profiling" || pn == "disable_profiling"
-                    || pn == "enable_progress_bar" || pn == "disable_progress_bar"
                     || pn == "enable_verification" || pn == "disable_verification"
                     || pn == "disable_verify_parallelism" { .Some("__w7_pragma_success__".clone()) }
                 else { .None }
@@ -579,12 +755,13 @@ priv fn plan_stmt_raw(stmt: bd.parser.Stmt, catalog: bd.types.Catalog) -> Statem
                         Statement.Query(show_databases_rel(catalog))
                     } else { Statement.Query(bind_w7_query(f, name.clone(), true, args, catalog, ctx)?) }
                 }
-                .None => fail bd.types.DbError.new(.NotImplemented, "this pragma is not implemented yet")
+                .None => fail bd.types.DbError.new(.Catalog, "Pragma Function with name ${name} does not exist!")
             }
         }
         .Merge { target, alias, using, on, clauses, returning } => {
             bind_merge(target, alias, using, on, clauses, returning, catalog, ctx)?
         }
+        .Transaction { kind } => Statement.Transaction { kind: kind },
         .Pivot { .. } => fail bd.types.DbError.new(.NotImplemented, "PIVOT/UNPIVOT statements are not implemented yet"),
         .Analyze { target } => {
             match target {
@@ -602,8 +779,336 @@ priv fn plan_stmt_raw(stmt: bd.parser.Stmt, catalog: bd.types.Catalog) -> Statem
                 }
             }
         },
+        .Set { scope, target, values } => {
+            let sc = match scope { .Some(x) => x.clone(), .None => "".clone() }
+            match target {
+                .Setting(sname) => {
+                    if values.len() == 0 { fail bd.types.DbError.new(.Parser, "expected '=' or TO") }
+                    return Statement.Query(p8_setting_set_rel(sname, values[0].clone(), catalog, ctx, sc)?)
+                },
+                .Variable(vname) => {
+                    if values.len() == 0 { fail bd.types.DbError.new(.Parser, "expected '=' or TO") }
+                    let bound = p8_bind_const_expr(values[0].clone(), catalog, ctx, "SET VARIABLE".clone())?
+                    return Statement.Query(p8_set_variable_rel(vname, bound))
+                },
+                .Schema(nm) => {
+                    return Statement.Query(p3h_set_rel("schema".clone(), nm, false, sc))
+                },
+                .TimeZone(e) => {
+                    return Statement.Query(p8_setting_set_rel("timezone".clone(), e, catalog, ctx, sc)?)
+                }
+            }
+        },
+        .Call { name, args } => {
+            let ln = lower_ascii(name.clone())
+            if ln == "enable_profiling" {
+                return Statement.Query(p3h_profile_bare_rel("enable_profiling".clone()))
+            }
+            if ln == "disable_profiling" {
+                return Statement.Query(p3h_profile_reset_rel("enable_profiling".clone(), "".clone()))
+            }
+            if bd.functions.w7_table_exists(ln.clone()) {
+                return Statement.Query(bind_w7_query(ln, name.clone(), false, args, catalog, ctx)?)
+            }
+            fail bd.types.DbError.new(.Catalog, "Table Function with name ${name} does not exist!")
+        },
+        .Reset { scope, target } => {
+            let sc = match scope { .Some(x) => x.clone(), .None => "".clone() }
+            match target {
+                .Setting(sname) => {
+                    return Statement.Query(p3h_profile_reset_rel(sname, sc))
+                },
+                .Variable(vname) => {
+                    return Statement.Query(p8_reset_variable_rel(vname))
+                }
+            }
+        },
+        .Prepare { name, types, stmt } => bd.plan.prepare_stmt(name.clone(), types.clone(), stmt.view().to_owned(), catalog)?,
+        .Execute { name, args } => bd.plan.execute_stmt(name.clone(), args.clone(), catalog)?,
+        .Deallocate { name } => bd.plan.deallocate_stmt(name.clone())?,
         _ => fail bd.types.DbError.new(.NotImplemented, "this statement is not implemented yet")
     }
+}
+
+// P3-H profiling settings: binder validates nothing here; it wraps SET/PRAGMA/CALL
+// assignments in a TableFunction sentinel that exec's Settings-aware seam applies.
+priv fn p3h_is_routed_setting(low: str) -> bool {
+    if low == "enable_profiling" || low == "profiling_mode" || low == "profile_mode"
+        || low == "profiling_output" || low == "profile_output" || low == "profiling_coverage"
+        || low == "profiling_renderer_settings" || low == "custom_profiling_settings"
+        || low == "enable_progress_bar" || low == "enable_progress_bar_print"
+        || low == "progress_bar_time" || low == "disable_timings" {
+        return true
+    }
+    false
+}
+
+priv fn p3h_value(e: bd.parser.Expr) -> str fails { bd.types.DbError } {
+    match e {
+        .Literal(l) => match l {
+            .Text(s) => s.clone(),
+            .Bool(b) => if b { "true".clone() } else { "false".clone() },
+            .Int(x) => "${x}",
+            .BigInt(s) => s.clone(),
+            .Decimal(s) => s.clone(),
+            .Float(x) => std.text.show(x),
+            .Null => "NULL".clone()
+        },
+        .Column { name, .. } => name.clone(),
+        .Func { name, args, .. } => {
+            if name == "struct_pack" {
+                let out = "{"
+                for i in 0..args.len() {
+                    match args[i].clone() {
+                        .NamedArg { name: fname, value } => {
+                            if i > 0 { out.push(", ") }
+                            out.push(fname)
+                            out.push("=")
+                            out.push(p3h_value_text(value.view().to_owned())?)
+                        },
+                        _ => fail bd.types.DbError.new(.NotImplemented, "SET value expression is not implemented yet")
+                    }
+                }
+                out.push("}")
+                out
+            } else if name == "map" && args.len() == 2 {
+                let keys_m = args[0].clone()
+                let vals_m = args[1].clone()
+                match keys_m {
+                    .List(keys) => match vals_m {
+                        .List(vals) => {
+                            if keys.len() != vals.len() {
+                                fail bd.types.DbError.new(.NotImplemented, "SET value expression is not implemented yet")
+                            }
+                            let out = "{"
+                            for i in 0..keys.len() {
+                                if i > 0 { out.push(", ") }
+                                out.push(p3h_value_text(keys[i].clone())?)
+                                out.push("=")
+                                out.push(p3h_value_text(vals[i].clone())?)
+                            }
+                            out.push("}")
+                            out
+                        },
+                        _ => fail bd.types.DbError.new(.NotImplemented, "SET value expression is not implemented yet")
+                    },
+                    _ => fail bd.types.DbError.new(.NotImplemented, "SET value expression is not implemented yet")
+                }
+            } else {
+                fail bd.types.DbError.new(.NotImplemented, "SET value expression is not implemented yet")
+            }
+        },
+        _ => fail bd.types.DbError.new(.NotImplemented, "SET value expression is not implemented yet")
+    }
+}
+
+priv fn p3h_value_text(e: bd.parser.Expr) -> str fails { bd.types.DbError } {
+    match e {
+        .Literal(l) => match l {
+            .Text(s) => s.clone(),
+            .Bool(b) => if b { "true".clone() } else { "false".clone() },
+            .Int(x) => "${x}",
+            .BigInt(s) => s.clone(),
+            .Decimal(s) => s.clone(),
+            .Float(x) => std.text.show(x),
+            .Null => "NULL".clone()
+        },
+        .Column { name, .. } => name.clone(),
+        _ => fail bd.types.DbError.new(.NotImplemented, "SET value expression is not implemented yet")
+    }
+}
+
+priv fn p3h_pragma_value(args: Vec<bd.parser.Expr>) -> str fails { bd.types.DbError } {
+    if args.len() == 0 { return "".clone() }
+    p3h_value(args[0].clone())?
+}
+
+/// SET/PRAGMA-assign value carrier. Literal forms flatten through p3h_value
+/// (oracle-matched raw text); computed forms (e.g. threads=1+1) bind/eval like
+/// SET VARIABLE and reduce to text at exec time before Settings.set validation.
+priv fn p8_setting_set_rel(name: str, e: bd.parser.Expr, catalog: bd.types.Catalog, ctx: Ctx, scope: str) -> Rel needs { std.sys.Fs } fails { bd.types.DbError } {
+    let ln = lower_ascii(name.clone())
+    let is_num = match bd.types.setting_def(name.clone()) {
+        .Some(d) => d.kind is .BigInt || d.kind is .UInt,
+        .None => false
+    }
+    // Boolean literals cast to numeric settings like DuckDB (true -> 1); NULL hits
+    // the per-setting wording before the text validator sees "NULL".
+    let v: Option<str> = match e.clone() {
+        .Literal(.Bool(b)) => if is_num { .Some(if b { "1".clone() } else { "0".clone() }) } else { .None },
+        .Literal(.Null) => {
+            if ln == "threads" || ln == "worker_threads" {
+                fail bd.types.DbError.new(.InvalidInput, "threads must be a positive integer")
+            }
+            if ln == "async_threads" {
+                fail bd.types.DbError.new(.InvalidInput, "async_threads must be a positive integer")
+            }
+            if is_num && (ln == "progress_bar_time" || ln == "default_block_size") {
+                fail bd.types.DbError.new(.InvalidInput, "${ln} setting cannot be NULL")
+            }
+            .None
+        },
+        _ => .None
+    }
+    let v: Option<str> = match v {
+        .Some(t) => .Some(t),
+        .None => try { .Some(p3h_value(e.clone())?) } catch { _ => .None }
+    }
+    match v {
+        .Some(t) => return p3h_set_rel(name, t, false, scope),
+        .None => {}
+    }
+    let bound = p8_bind_const_expr(e, catalog, ctx, "SET".clone())?
+    let args: Vec<bd.plan.Expr> = [
+        bd.plan.Expr { kind: .Literal(.Text(name.clone())), ty: .Varchar },
+        bound,
+        bd.plan.Expr { kind: .Literal(.Text("0".clone())), ty: .Varchar },
+        bd.plan.Expr { kind: .Literal(.Text(scope.clone())), ty: .Varchar }
+    ]
+    Rel { schema: bd.types.Schema { fields: Vec.new() }, node: Node.TableFunction { name: "__p3h_profile_set__".clone(), args: args, inclusive: false } }
+}
+
+priv fn p3h_set_rel(name: str, value: str, bare: bool, scope: str) -> Rel {
+    let bare_s: str = if bare { "1".clone() } else { "0".clone() }
+    let args: Vec<bd.plan.Expr> = [
+        bd.plan.Expr { kind: .Literal(.Text(name.clone())), ty: .Varchar },
+        bd.plan.Expr { kind: .Literal(.Text(value.clone())), ty: .Varchar },
+        bd.plan.Expr { kind: .Literal(.Text(bare_s)), ty: .Varchar },
+        bd.plan.Expr { kind: .Literal(.Text(scope.clone())), ty: .Varchar }
+    ]
+    Rel { schema: bd.types.Schema { fields: Vec.new() }, node: Node.TableFunction { name: "__p3h_profile_set__".clone(), args: args, inclusive: false } }
+}
+
+priv fn p3h_profile_reset_rel(name: str, scope: str) -> Rel {
+    let args: Vec<bd.plan.Expr> = [
+        bd.plan.Expr { kind: .Literal(.Text(name.clone())), ty: .Varchar },
+        bd.plan.Expr { kind: .Literal(.Text(scope.clone())), ty: .Varchar }
+    ]
+    Rel { schema: bd.types.Schema { fields: Vec.new() }, node: Node.TableFunction { name: "__p3h_profile_reset__".clone(), args: args, inclusive: false } }
+}
+
+priv fn p3h_profile_bare_rel(name: str) -> Rel {
+    let args: Vec<bd.plan.Expr> = [
+        bd.plan.Expr { kind: .Literal(.Text(name.clone())), ty: .Varchar },
+        bd.plan.Expr { kind: .Literal(.Text("".clone())), ty: .Varchar },
+        bd.plan.Expr { kind: .Literal(.Text("1".clone())), ty: .Varchar }
+    ]
+    Rel { schema: bd.types.Schema { fields: Vec.new() }, node: Node.TableFunction { name: "__p3h_profile_set__".clone(), args: args, inclusive: false } }
+}
+
+priv fn p8_bind_const_expr(e: bd.parser.Expr, catalog: bd.types.Catalog, ctx: Ctx, clause: str) -> bd.plan.Expr needs { std.sys.Fs } fails { bd.types.DbError } {
+    // SET value bare identifiers are VARCHAR names, not column references.
+    let e2: bd.parser.Expr = match e.clone() {
+        .Column { table, name } => match table {
+            .None => bd.parser.Expr.Literal(bd.parser.Literal.Text(name)),
+            .Some(_) => e.clone()
+        },
+        _ => e.clone()
+    }
+    let eg: Vec<Group> = []
+    let sink: Vec<bd.plan.AggCall> = []
+    bind_expr_in(e2, Scope.empty(), catalog, ctx, clause, false, eg, mut sink, .None)?
+}
+
+priv fn p8_set_variable_rel(name: str, expr: bd.plan.Expr) -> Rel {
+    let args: Vec<bd.plan.Expr> = [
+        bd.plan.Expr { kind: .Literal(.Text(name.clone())), ty: .Varchar },
+        expr.clone()
+    ]
+    Rel { schema: bd.types.Schema { fields: Vec.new() }, node: Node.TableFunction { name: "__p8_set_variable__".clone(), args: args, inclusive: false } }
+}
+
+priv fn p8_reset_variable_rel(name: str) -> Rel {
+    let args: Vec<bd.plan.Expr> = [
+        bd.plan.Expr { kind: .Literal(.Text(name.clone())), ty: .Varchar }
+    ]
+    Rel { schema: bd.types.Schema { fields: Vec.new() }, node: Node.TableFunction { name: "__p8_reset_variable__".clone(), args: args, inclusive: false } }
+}
+
+priv fn p8_show_setting_rel(name: str) -> Rel {
+    let args: Vec<bd.plan.Expr> = [
+        bd.plan.Expr { kind: .Literal(.Text(name.clone())), ty: .Varchar }
+    ]
+    Rel { schema: bd.types.Schema { fields: Vec.new() }, node: Node.TableFunction { name: "__p8_show_setting__".clone(), args: args, inclusive: false } }
+}
+
+priv fn p8_show_variables_rel() -> Rel {
+    let args: Vec<bd.plan.Expr> = Vec.new()
+    Rel { schema: bd.types.Schema { fields: Vec.new() }, node: Node.TableFunction { name: "__p8_show_variables__".clone(), args: args, inclusive: false } }
+}
+
+priv fn p8_view_columns(catalog: bd.types.Catalog, vsql: str, ctx: Ctx) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = Vec.new()
+    let stmts: Vec<bd.parser.Stmt> = try { bd.parser.parse_sql(vsql)? } catch { _ => return out }
+    let q: Option<bd.parser.Query> = .None
+    for i in 0..stmts.len() {
+        let sv = stmts.get_view(i)
+        if sv is .Some(st) {
+            match st {
+                .Query(qq) => { q = .Some(qq.clone()) },
+                _ => {}
+            }
+        }
+    }
+    match q {
+        .Some(qq) => {
+            let rel: Option<Rel> = try { .Some(bind_query(qq, catalog, ctx)?) } catch { _ => .None }
+            match rel {
+                .Some(r) => {
+                    for f in r.schema.fields {
+                        out.push((f.name.clone(), f.ty.name()))
+                    }
+                },
+                .None => {}
+            }
+        },
+        .None => {}
+    }
+    out
+}
+
+priv fn show_all_rel(catalog: bd.types.Catalog, ctx: Ctx) -> Rel needs { std.sys.Fs } {
+    let names: Vec<str> = Vec.new()
+    for i in 0..catalog.tables.len() { names.push(catalog.tables[i].name.clone()) }
+    for i in 0..catalog.views.len() { names.push(catalog.views[i].name.clone()) }
+    names.sort()
+    let rows: Vec<Vec<bd.plan.Expr>> = Vec.new()
+    let lty = bd.types.LogicalType.List(Box.new(.Varchar))
+    for ni in 0..names.len() {
+        let nm = names[ni].clone()
+        let cnames: Vec<bd.types.Value> = Vec.new()
+        let ctypes: Vec<bd.types.Value> = Vec.new()
+        if catalog.find(nm.clone()) is .Some(ti) {
+            let sch = catalog.tables[ti].schema.clone()
+            for fi in 0..sch.fields.len() {
+                cnames.push(.Text(sch.fields[fi].name.clone()))
+                ctypes.push(.Text(sch.fields[fi].ty.name()))
+            }
+        } else if catalog.find_view(nm.clone()) is .Some(vi) {
+            let cols = p8_view_columns(catalog.clone(), catalog.views[vi].sql.clone(), ctx.clone())
+            for ci in 0..cols.len() {
+                cnames.push(.Text(cols[ci].0.clone()))
+                ctypes.push(.Text(cols[ci].1.clone()))
+            }
+        }
+        rows.push([
+            bd.plan.Expr { kind: .Literal(.Text("memory".clone())), ty: .Varchar },
+            bd.plan.Expr { kind: .Literal(.Text("main".clone())), ty: .Varchar },
+            bd.plan.Expr { kind: .Literal(.Text(nm.clone())), ty: .Varchar },
+            bd.plan.Expr { kind: .Literal(.List(cnames)), ty: lty.clone() },
+            bd.plan.Expr { kind: .Literal(.List(ctypes)), ty: lty.clone() },
+            bd.plan.Expr { kind: .Literal(.Bool(false)), ty: .Boolean }
+        ])
+    }
+    let sch = bd.types.Schema { fields: [
+        bd.types.Field.new("database", .Varchar),
+        bd.types.Field.new("schema", .Varchar),
+        bd.types.Field.new("name", .Varchar),
+        bd.types.Field.new("column_names", bd.types.LogicalType.List(Box.new(.Varchar))),
+        bd.types.Field.new("column_types", bd.types.LogicalType.List(Box.new(.Varchar))),
+        bd.types.Field.new("temporary", .Boolean)
+    ] }
+    Rel { schema: sch, node: Node.Values { rows: rows } }
 }
 
 priv fn show_tables_rel(catalog: bd.types.Catalog) -> Rel {
@@ -782,7 +1287,7 @@ priv fn ast_dml_flags(e: bd.parser.Expr, target_excluded: bool) -> (bool, bool) 
             if target_excluded {
                 match table {
                     .Some(t) => if lower_ascii(t.clone()) == "excluded" { amb = true },
-                    .None => {}
+                    .None => amb = true
                 }
             }
             (false, amb)
@@ -1718,13 +2223,13 @@ priv fn prune_rel(rel: bd.plan.Rel, need_out: Vec<bool>) -> (bd.plan.Rel, Vec<bo
     let outer: Vec<bool> = Vec.new()
     let node: Node = match rel.node {
         .Scan { table } => Node.Scan { table: table.clone() },
-        .ScanFile { path, format, cols: _, read_opts } => {
+        .ScanFile { path, format, cols: _, read_opts, json_opts } => {
             let w = need_part(need_out, 0, schema.len())
             let cols: Vec<u64> = Vec.with_capacity(schema.len())
             for i in 0..w.len() {
                 if w[i] { cols.push(i) }
             }
-            Node.ScanFile { path: path.clone(), format: format, cols: .Some(cols), read_opts: read_opts.clone() }
+            Node.ScanFile { path: path.clone(), format: format, cols: .Some(cols), read_opts: read_opts.clone(), json_opts: json_opts.clone() }
         },
         .TableFunction { name, args, inclusive } => {
             let no_need: Vec<bool> = Vec.new()
@@ -1991,7 +2496,7 @@ priv fn prune_stmt(move stmt: Statement) -> Statement {
 
 pub fn bind_query(q: bd.parser.Query, catalog: bd.types.Catalog, ctx: Ctx) -> Rel needs { std.sys.Fs } fails { bd.types.DbError } {
     let env = bind_ctes(q.ctes.clone(), q.recursive, catalog, ctx.env.clone(), ctx)?
-    let lctx = Ctx { env: env, active: ctx.active.clone(), outer: ctx.outer.clone(), corr_blocked: ctx.corr_blocked, flag_cols: 0 }
+    let lctx = Ctx { env: env, active: ctx.active.clone(), outer: ctx.outer.clone(), corr_blocked: ctx.corr_blocked, flag_cols: 0, settings: ctx.settings.clone() }
     bind_query_body(q, catalog, lctx)?
 }
 
@@ -2074,7 +2579,7 @@ priv fn bind_one_cte(ct: bd.parser.Cte, recursive_allowed: bool, catalog: bd.typ
     let env = bind_ctes(q.ctes.clone(), q.recursive, catalog, env_in.clone(), ctx.clone())?
     let act_anchor: Vec<str> = ctx.active.clone()
     act_anchor.push(ct.name.clone())
-    let anchor_ctx = Ctx { env: env.clone(), active: act_anchor.clone(), outer: ctx.outer.clone(), corr_blocked: ctx.corr_blocked, flag_cols: 0 }
+    let anchor_ctx = Ctx { env: env.clone(), active: act_anchor.clone(), outer: ctx.outer.clone(), corr_blocked: ctx.corr_blocked, flag_cols: 0, settings: ctx.settings.clone() }
     let body = q.body.clone()
     match body {
         .SetOp { op, all, by_name, left, right } => {
@@ -2086,7 +2591,7 @@ priv fn bind_one_cte(ct: bd.parser.Cte, recursive_allowed: bool, catalog: bd.typ
                 let ph = Rel { schema: anchor_schema.clone(), node: Node.WorkTable { name: tag.clone() } }
                 let renv: Vec<CteBinding> = env.clone()
                 renv.push(CteBinding { name: ct.name.clone(), rel: ph })
-                let rec_ctx = Ctx { env: renv, active: act_anchor.clone(), outer: ctx.outer.clone(), corr_blocked: ctx.corr_blocked, flag_cols: 0 }
+                let rec_ctx = Ctx { env: renv, active: act_anchor.clone(), outer: ctx.outer.clone(), corr_blocked: ctx.corr_blocked, flag_cols: 0, settings: ctx.settings.clone() }
                 let right_raw = bind_set_expr(right.view(), catalog, rec_ctx.clone())?
                 if rel_has_work(right_raw.clone(), tag.clone()) {
                     if q.order_by.len() > 0 || q.order_by_all is .Some(_) {
@@ -2722,6 +3227,39 @@ priv fn opt_str(v: bd.parser.Expr, optname: str) -> str fails { bd.types.DbError
     }
 }
 
+/// Like opt_str, also accepting an unquoted identifier keyword value.
+priv fn opt_str_ident(v: bd.parser.Expr, optname: str) -> str fails { bd.types.DbError } {
+    match v {
+        .Literal(.Text(s)) => s.clone(),
+        .Literal(.Int(n)) => "${n}",
+        .Column { name, .. } => name.clone(),
+        _ => fail bd.types.DbError.new(.InvalidInput, "Could not cast value to named parameter \"${optname}\" of type VARCHAR")
+    }
+}
+
+priv fn opt_partition_names(v: bd.parser.Expr) -> Vec<str> fails { bd.types.DbError } {
+    let out: Vec<str> = Vec.new()
+    match v {
+        .Literal(.Text(s)) => out.push(s.clone()),
+        .Column { name, .. } => out.push(name.clone()),
+        .List(items) => {
+            for i in 0..items.len() {
+                let iv = items.get_view(i)
+                if iv is .Some(ie) {
+                    out.push(opt_str_ident(ie, "partition_by".clone())?)
+                }
+            }
+        },
+        _ => fail bd.types.DbError.new(.InvalidInput, "Could not cast value to named parameter \"partition_by\"")
+    }
+    out
+}
+
+priv fn json_opt_quoted(nm: str) -> bool {
+    nm == "delimiter" || nm == "quote" || nm == "escape" || nm == "header"
+        || nm == "columns" || nm == "null"
+}
+
 priv fn opt_bool(v: bd.parser.Expr, optname: str) -> bool fails { bd.types.DbError } {
     match v {
         .Literal(.Bool(b)) => b,
@@ -2736,9 +3274,9 @@ priv fn opt_bool(v: bd.parser.Expr, optname: str) -> bool fails { bd.types.DbErr
         },
         .Literal(.Text(s)) => {
             let t = s.trim().lower()
-            if t == "true" || t == "1" {
+            if t == "true" || t == "1" || t == "t" || t == "yes" || t == "y" {
                 true
-            } else if t == "false" || t == "0" {
+            } else if t == "false" || t == "0" || t == "f" || t == "no" || t == "n" {
                 false
             } else {
                 fail bd.types.DbError.new(.InvalidInput, "Could not cast value '${s}' to named parameter \"${optname}\" of type BOOLEAN: Could not convert string '${s}' to BOOL")
@@ -2825,7 +3363,7 @@ priv fn opt_types(v: bd.parser.Expr, catalog: bd.types.Catalog) -> Vec<bd.types.
     }
 }
 
-priv fn apply_read_opt(mut o: bd.storage.CsvReadOptions, name: str, v: bd.parser.Expr, catalog: bd.types.Catalog) fails { bd.types.DbError } {
+priv fn apply_read_opt(mut o: bd.storage.CsvReadOptions, name: str, v: bd.parser.Expr, catalog: bd.types.Catalog, copy_mode: bool) fails { bd.types.DbError } {
     let nm = lower_ascii(name.clone())
     match nm {
         "delim" | "delimiter" | "sep" => { o.delim = opt_delim(v, nm.clone())? },
@@ -2841,7 +3379,12 @@ priv fn apply_read_opt(mut o: bd.storage.CsvReadOptions, name: str, v: bd.parser
         "auto_detect" => { o.auto_detect = opt_bool(v, "auto_detect".clone())? },
         "dateformat" => { o.dateformat = opt_str(v, "dateformat".clone())? },
         "timestampformat" => { o.timestampformat = opt_str(v, "timestampformat".clone())? },
-        _ => fail bd.types.DbError.new(.Binder, "Invalid named parameter \"${name}\" for function read_csv")
+        _ => {
+            if copy_mode {
+                fail bd.types.DbError.new(.NotImplemented, "Unrecognized option \"${name}\" for csv")
+            }
+            fail bd.types.DbError.new(.Binder, "Invalid named parameter \"${name}\" for function read_csv")
+        }
     }
 }
 
@@ -3731,11 +4274,113 @@ priv fn w7f_sniff_rel(args: Vec<bd.parser.Expr>) -> Rel needs { std.sys.Fs } fai
         escape_given, header_given, user_args))
 }
 
+/// read_json/read_json_auto/read_ndjson(_auto)/read_json_objects(_auto)/
+/// read_ndjson_objects: bind the storage JSON reader behind a deferred
+/// Node.ScanFile (format .Json). Options: format, array/records (non-objects),
+/// maximum_object_size, compression. read_ndjson* default to newline_delimited;
+/// read_ndjson_objects_auto does not exist in DuckDB 2.0.1. `columns` dicts are
+/// not supported yet.
+priv fn w7f_read_json_rel(nm: str, args: Vec<bd.parser.Expr>) -> Rel needs { std.sys.Fs } fails { bd.types.DbError } {
+    let objects = nm == "read_json_objects" || nm == "read_json_objects_auto"
+        || nm == "read_ndjson_objects"
+    let (pos, named_all) = w7f_split_args(args)
+    let copy_from: Option<str> = .None
+    let named: Vec<(str, bd.parser.Expr)> = Vec.new()
+    for i in 0..named_all.len() {
+        if lower_ascii(named_all[i].0.clone()) == "__bd_copy_from" {
+            copy_from = .Some(opt_str(named_all[i].1.clone(), "copy_from".clone())?)
+        } else {
+            named.push(named_all[i].clone())
+        }
+    }
+    let allowed: Vec<str> = if objects {
+        ["format".clone(), "maximum_object_size".clone(), "compression".clone()]
+    } else {
+        ["format".clone(), "records".clone(), "maximum_object_size".clone(),
+            "compression".clone(), "array".clone()]
+    }
+    match copy_from {
+        .Some(_) => {
+            for i in 0..named.len() {
+                let low = lower_ascii(named[i].0.clone())
+                let ok = false
+                for j in 0..allowed.len() {
+                    if low == allowed[j] { ok = true }
+                }
+                if !ok {
+                    fail bd.types.DbError.new(.NotImplemented, "Unsupported option for COPY FROM: \"${named[i].0}\"")
+                }
+            }
+        },
+        .None => w7f_named_only(named.clone(), allowed.clone(), nm.clone())?,
+    }
+    let is_nd_name = nm == "read_ndjson" || nm == "read_ndjson_auto"
+        || nm == "read_ndjson_objects"
+    let is_copy = match copy_from { .Some(_) => true, .None => false }
+    let opts = bd.storage.JsonReadOptions {
+        objects: objects,
+        format: if is_nd_name { .NewlineDelimited } else { .Auto },
+        copy_from: is_copy
+    }
+    match w7f_named(named.clone(), "format".clone()) {
+        .Some(v) => {
+            let raw = opt_str(v, "format".clone())?
+            let f = lower_ascii(raw.clone())
+            if f == "array" {
+                opts.format = .Array
+            } else if f == "newline_delimited" || f == "nd" {
+                opts.format = .NewlineDelimited
+            } else if f == "auto" {
+                opts.format = .Auto
+            } else {
+                fail bd.types.DbError.new(.Binder, "format must be one of ['nd', 'array', 'newline_delimited', 'unstructured', 'auto'], not '${raw}'")
+            }
+        },
+        .None => {}
+    }
+    if !objects {
+        match w7f_named(named.clone(), "array".clone()) {
+            .Some(v) => {
+                let b = opt_bool(v, "array".clone())?
+                if b { opts.format = .Array } else { opts.format = .NewlineDelimited }
+            },
+            .None => {}
+        }
+        match w7f_named(named.clone(), "records".clone()) {
+            .Some(v) => opts.records = .Some(opt_bool(v, "records".clone())?),
+            .None => {}
+        }
+    }
+    match w7f_named(named.clone(), "maximum_object_size".clone()) {
+        .Some(v) => opts.maximum_object_size = w7f_opt_sample(v, "maximum_object_size".clone())?.to_u64(),
+        .None => {}
+    }
+    match w7f_named(named, "compression".clone()) {
+        .Some(v) => opts.compression = opt_str(v, "compression".clone())?,
+        .None => {}
+    }
+    let patterns = w7f_path_arg(pos, nm.clone())?
+    if patterns.len() != 1 {
+        fail bd.types.DbError.new(.Binder, "Table function ${nm} requires exactly one constant string path argument")
+    }
+    let paths = w7f_resolve(patterns)?
+    // Bind-time schema resolution: validate the file and infer columns now.
+    let t = if objects {
+        bd.storage.read_json_objects_options(paths[0].clone(), opts.clone())?
+    } else {
+        bd.storage.read_json_options(paths[0].clone(), opts.clone())?
+    }
+    let sch = t.schema.clone()
+    Rel { schema: sch, node: Node.ScanFile { path: paths[0].clone(), format: .Json, cols: .None, json_opts: opts } }
+}
+
 priv fn w7f_read_csv_auto_rel(args: Vec<bd.parser.Expr>, catalog: bd.types.Catalog) -> Rel needs { std.sys.Fs } fails { bd.types.DbError } {
     let ropts = bd.storage.CsvReadOptions {}
     let patterns: Vec<str> = Vec.new()
     let pos_n: u64 = 0
     let filename_col: Option<str> = .None
+    let copy_target: Option<str> = .None
+    let copy_mode = false
     let delim_given = false
     let header_given = false
     let delim_ov: Option<str> = .None
@@ -3750,7 +4395,10 @@ priv fn w7f_read_csv_auto_rel(args: Vec<bd.parser.Expr>, catalog: bd.types.Catal
             .NamedArg { name, value } => {
                 let on = lower_ascii(name.clone())
                 let ve: bd.parser.Expr = value.view().to_owned()
-                if on == "filename" {
+                if on == "__bd_copy_from" {
+                    copy_target = .Some(opt_str(ve, "__bd_copy_from".clone())?)
+                    copy_mode = true
+                } else if on == "filename" {
                     filename_col = w7f_opt_filename(ve)?
                 } else if on == "sample_size" {
                     sample_size = w7f_opt_sample(ve, "sample_size".clone())?
@@ -3770,7 +4418,7 @@ priv fn w7f_read_csv_auto_rel(args: Vec<bd.parser.Expr>, catalog: bd.types.Catal
                     } else if on == "escape" {
                         escape_ov = .Some(opt_char(ve.clone(), on.clone())?)
                     }
-                    apply_read_opt(mut ropts, name.clone(), ve, catalog.clone())?
+                    apply_read_opt(mut ropts, name.clone(), ve, catalog.clone(), copy_mode)?
                 }
             },
             _ => {
@@ -3789,6 +4437,22 @@ priv fn w7f_read_csv_auto_rel(args: Vec<bd.parser.Expr>, catalog: bd.types.Catal
     let info = bd.functions.w7_sniff_csv_info(paths[0].clone(),
         match delim_given { true => delim_ov, false => .None },
         quote_ov, escape_ov, header_ov, sample_size)?
+    if copy_mode {
+        match copy_target {
+            .Some(tn) => match catalog_lookup(catalog.clone(), tn) {
+                .Some(pair) => {
+                    if ropts.columns.is_empty() && ropts.types.is_empty() {
+                        let tsch = pair.1
+                        for fi in 0..tsch.fields.len() {
+                            ropts.columns.push((tsch.fields[fi].name.clone(), tsch.fields[fi].ty.clone()))
+                        }
+                    }
+                },
+                .None => {}
+            },
+            .None => {}
+        }
+    }
     ropts.delim = info.delim_byte
     if !header_given { ropts.header = .Some(info.has_header) }
     let empty = try { std.sys.Fs.stat(paths[0].clone())?.len == 0 } catch { _ => false }
@@ -3856,9 +4520,29 @@ priv fn w7f_union_by_name(tables: Vec<bd.types.Table>) -> bd.types.Table fails {
 }
 
 priv fn w7f_read_parquet_rel(nm: str, args: Vec<bd.parser.Expr>) -> Rel needs { std.sys.Fs } fails { bd.types.DbError } {
-    let (pos, named) = w7f_split_args(args)
-    w7f_named_only(named.clone(), ["filename".clone(), "hive_partitioning".clone(),
-        "union_by_name".clone()], nm.clone())?
+    let (pos, named_all) = w7f_split_args(args)
+    let copy_mode = false
+    let named: Vec<(str, bd.parser.Expr)> = Vec.new()
+    for i in 0..named_all.len() {
+        if lower_ascii(named_all[i].0.clone()) == "__bd_copy_from" {
+            copy_mode = true
+        } else {
+            named.push(named_all[i].clone())
+        }
+    }
+    let allowed: Vec<str> = ["filename".clone(), "hive_partitioning".clone(),
+        "union_by_name".clone()]
+    if copy_mode {
+        for i in 0..named.len() {
+            let low = lower_ascii(named[i].0.clone())
+            let ok = low == "filename" || low == "hive_partitioning" || low == "union_by_name"
+            if !ok {
+                fail bd.types.DbError.new(.NotImplemented, "Unrecognized option \"${named[i].0}\" for parquet")
+            }
+        }
+    } else {
+        w7f_named_only(named.clone(), allowed, nm.clone())?
+    }
     let filename_col: Option<str> = match w7f_named(named.clone(), "filename".clone()) {
         .Some(v) => w7f_opt_filename(v)?,
         .None => .None
@@ -4119,7 +4803,7 @@ priv fn bind_table_ref(r: bd.parser.TableRef, catalog: bd.types.Catalog, ctx: Ct
                             }
                             match q {
                                 .Some(qq) => {
-                                    let vctx = Ctx { env: ctx.env.clone(), active: act, outer: .None, corr_blocked: false, flag_cols: 0 }
+                                    let vctx = Ctx { env: ctx.env.clone(), active: act, outer: .None, corr_blocked: false, flag_cols: 0, settings: ctx.settings.clone() }
                                     let rel = bind_query(qq, catalog, vctx)?
                                     let al: str = match alias { .Some(a) => a.clone(), .None => vname.clone() }
                                     let sc = single_scope(al, rel.schema.clone())
@@ -4137,7 +4821,7 @@ priv fn bind_table_ref(r: bd.parser.TableRef, catalog: bd.types.Catalog, ctx: Ct
             if sample is .Some(_) { fail bd.types.DbError.new(.NotImplemented, "TABLESAMPLE / USING SAMPLE is not implemented yet") }
             if pivot is .Some(_) { fail bd.types.DbError.new(.NotImplemented, "PIVOT/UNPIVOT table refs are not implemented yet") }
             if lateral { fail bd.types.DbError.new(.NotImplemented, "LATERAL subqueries are not implemented yet") }
-            let vctx = Ctx { env: ctx.env.clone(), active: ctx.active.clone(), outer: .None, corr_blocked: false, flag_cols: 0 }
+            let vctx = Ctx { env: ctx.env.clone(), active: ctx.active.clone(), outer: .None, corr_blocked: false, flag_cols: 0, settings: ctx.settings.clone() }
             let rel0 = bind_query(query.view(), catalog, vctx)?
             let rel = if columns.len() > 0 {
                 if columns.len() > rel0.schema.fields.len() {
@@ -4203,11 +4887,18 @@ priv fn bind_table_ref(r: bd.parser.TableRef, catalog: bd.types.Catalog, ctx: Ct
                 return FromRes { rel: rel, scope: sc }
             }
             let w7f_plain_pq = nm == "read_parquet" && w7f_plain_parquet(args.clone())
-            if bd.functions.w7_files_exists(nm.clone()) && !w7f_plain_pq {
-                if !bd.functions.w7_files_supported(nm.clone()) {
-                    fail bd.types.DbError.new(.NotImplemented, "table function ${nm} is not implemented yet")
+            let is_json_tf = nm == "read_json" || nm == "read_json_auto" || nm == "read_ndjson"
+                || nm == "read_ndjson_auto" || nm == "read_json_objects" || nm == "read_json_objects_auto"
+                || nm == "read_ndjson_objects"
+            if (bd.functions.w7_files_exists(nm.clone()) || is_json_tf) && !w7f_plain_pq {
+                let rel0 = if is_json_tf {
+                    w7f_read_json_rel(nm.clone(), args)?
+                } else {
+                    if !bd.functions.w7_files_supported(nm.clone()) {
+                        fail bd.types.DbError.new(.NotImplemented, "table function ${nm} is not implemented yet")
+                    }
+                    bind_w7_files_rel(nm.clone(), nm.clone(), args, catalog, ctx)?
                 }
-                let rel0 = bind_w7_files_rel(nm.clone(), nm.clone(), args, catalog, ctx)?
                 let sch = rel0.schema.clone()
                 if columns.len() > 0 {
                     let rfields: Vec<bd.types.Field> = Vec.new()
@@ -4227,6 +4918,28 @@ priv fn bind_table_ref(r: bd.parser.TableRef, catalog: bd.types.Catalog, ctx: Ct
                     return FromRes { rel: rel, scope: sc }
                 }
                 let base = Rel { schema: sch.clone(), node: rel0.node }
+                let rel = if ordinality {
+                    let oname = if columns.len() > sch.fields.len() { columns[sch.fields.len()].clone() } else { "ordinality".clone() }
+                    apply_ordinality(base, oname)
+                } else {
+                    base
+                }
+                let al: str = match alias { .Some(a) => a.clone(), .None => nm.clone() }
+                let sc = single_scope(al, rel.schema.clone())
+                return FromRes { rel: rel, scope: sc }
+            }
+            if nm == "duckdb_prepared_statements" {
+                if args.len() > 0 {
+                    fail bd.types.DbError.new(.Binder, "No function matches the given name and argument types 'duckdb_prepared_statements(...)'. You might need to add explicit type casts.\n\tCandidate functions:\n\tduckdb_prepared_statements()")
+                }
+                let rel0 = bd.plan.prepared_statements_rel(catalog)
+                let sch = rel0.schema.clone()
+                let fields: Vec<bd.types.Field> = Vec.new()
+                for i in 0..sch.fields.len() {
+                    let fnm = if i < columns.len() { columns[i].clone() } else { sch.fields[i].name.clone() }
+                    fields.push(bd.types.Field.new(fnm, sch.fields[i].ty.clone()))
+                }
+                let base = Rel { schema: bd.types.Schema { fields: fields }, node: rel0.node }
                 let rel = if ordinality {
                     let oname = if columns.len() > sch.fields.len() { columns[sch.fields.len()].clone() } else { "ordinality".clone() }
                     apply_ordinality(base, oname)
@@ -4277,7 +4990,7 @@ priv fn bind_table_ref(r: bd.parser.TableRef, catalog: bd.types.Catalog, ctx: Ct
                             if !is_csv {
                                 fail bd.types.DbError.new(.Binder, "Table function ${nm} does not support named arguments")
                             }
-                            apply_read_opt(mut ropts, oname.clone(), value.view().to_owned(), catalog.clone())?
+                            apply_read_opt(mut ropts, oname.clone(), value.view().to_owned(), catalog.clone(), false)?
                         },
                         .Literal(.Text(s)) => {
                             pos_count += 1
@@ -5646,7 +6359,7 @@ pub fn bind_select(sel: bd.parser.Select, order_by: Vec<bd.parser.OrderItem>, ca
             }
         }
         let flag_n: u64 = if sets_idx.len() > 0 { groups.len() } else { 0 }
-        let ctx_a = Ctx { env: ctx.env.clone(), active: ctx.active.clone(), outer: ctx.outer.clone(), corr_blocked: ctx.corr_blocked, flag_cols: flag_n }
+        let ctx_a = Ctx { env: ctx.env.clone(), active: ctx.active.clone(), outer: ctx.outer.clone(), corr_blocked: ctx.corr_blocked, flag_cols: flag_n, settings: ctx.settings.clone() }
         // 5b. projection
         let pi2: u64 = 0
         while pi2 < items.len() {

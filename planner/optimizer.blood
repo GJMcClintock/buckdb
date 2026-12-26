@@ -98,10 +98,12 @@ priv fn pass_on(cfg: OptimizerConfig, name: str) -> bool {
 pub struct StatsEnv {
     pub entries: Vec<(str, Stats)>
     pub fallback: Option<Stats>
+    // DuckDB approximate distinct counts (HLL + Good-Turing sampling) per table column.
+    pub total_domains: Vec<(str, Vec<u64>)>
 }
 
 pub fn StatsEnv.empty() -> StatsEnv {
-    StatsEnv { entries: Vec.new(), fallback: .None }
+    StatsEnv { entries: Vec.new(), fallback: .None, total_domains: Vec.new() }
 }
 
 priv fn env_key_table(name: str) -> str {
@@ -127,6 +129,13 @@ priv fn env_has_key(env: StatsEnv, key: str) -> bool {
         if env.entries[i].0 == key { return true }
     }
     false
+}
+
+priv fn env_table_domains(env: StatsEnv, key: str) -> Option<Vec<u64>> {
+    for i in 0..env.total_domains.len() {
+        if env.total_domains[i].0 == key { return .Some(env.total_domains[i].1.clone()) }
+    }
+    .None
 }
 
 priv fn collect_env_tables(rel: bd.plan.Rel, mut names: Vec<str>, mut files: Vec<str>) {
@@ -182,7 +191,13 @@ pub fn build_stats_env(rel: bd.plan.Rel, catalog: bd.types.Catalog) -> StatsEnv 
         let low = tname.clone()
         for ti in 0..catalog.tables.len() {
             if opt_lower(catalog.tables[ti].name.clone()) == low {
-                env.entries.push((key.clone(), stats_from_table(catalog.tables[ti].clone())))
+                let tbl = catalog.tables[ti].clone()
+                env.entries.push((key.clone(), stats_from_table(tbl.clone())))
+                let doms: Vec<u64> = Vec.with_capacity(tbl.schema.fields.len())
+                for j in 0..tbl.schema.fields.len() {
+                    doms.push(approx_distinct_table(tbl.clone(), j))
+                }
+                env.total_domains.push((key.clone(), doms))
                 break
             }
         }
@@ -467,9 +482,9 @@ pub fn er_rel(rel: bd.plan.Rel) -> bd.plan.Rel {
     let schema = rel.schema.clone()
     match rel.node.clone() {
         .Scan { table } => bd.plan.Rel { schema: schema, node: .Scan { table: table } },
-        .ScanFile { path, format, cols, read_opts } => bd.plan.Rel {
+        .ScanFile { path, format, cols, read_opts, json_opts } => bd.plan.Rel {
             schema: schema
-            node: .ScanFile { path: path, format: format, cols: cols, read_opts: read_opts }
+            node: .ScanFile { path: path, format: format, cols: cols, read_opts: read_opts, json_opts: json_opts }
         },
         .TableFunction { name, args, inclusive } => {
             let na: Vec<bd.plan.Expr> = Vec.with_capacity(args.len())
@@ -822,8 +837,249 @@ priv fn remap_join_expr(e: bd.plan.Expr, leaves: Vec<JoinLeaf>, new_offsets: Vec
 // ---------------------------------------------------------------------------
 // Estimator.
 
+// DuckDB HLL approximate distinct counts (HyperLogLogP<6>) + sampled Good-Turing.
+@overflow(wrap)
+priv fn hll_murmur64(x: u64) -> u64 {
+    let v: u64 = x
+    v ^= v >> 32
+    v *= 0xd6e8feb86659fd93
+    v ^= v >> 32
+    v *= 0xd6e8feb86659fd93
+    v ^= v >> 32
+    v
+}
+
+@overflow(wrap)
+priv fn hll_hash_bytes(data: [u8]) -> u64 {
+    let n: u64 = data.len
+    let h: u64 = 0xe17a1465 ^ (n * 0xc6a4a7935bd1e995)
+    let rem: u64 = n & 7
+    let full: u64 = n - rem
+    let at: u64 = 0
+    while at < full {
+        let v: u64 = 0
+        let i: u64 = 0
+        while i < 8 {
+            v = v | (data[at + i].to_u64() << (8 * i))
+            i += 1
+        }
+        h ^= v
+        h *= 0xd6e8feb86659fd93
+        at += 8
+    }
+    if rem != 0 {
+        let hr: u64 = 0
+        let i: u64 = 0
+        while i < rem {
+            hr = hr | (data[at + i].to_u64() << (8 * i))
+            i += 1
+        }
+        h ^= hr
+        h *= 0xd6e8feb86659fd93
+    }
+    hll_murmur64(h)
+}
+
+priv fn hll_hash_str(s: str) -> u64 {
+    let b: [u8] = s
+    hll_hash_bytes(b)
+}
+
+priv fn hll_supported(ty: bd.types.LogicalType) -> bool {
+    match ty {
+        .TinyInt | .SmallInt | .Integer | .BigInt | .HugeInt => true,
+        .UTinyInt | .USmallInt | .UInteger | .UBigInt | .UHugeInt => true,
+        .Float | .Double | .Varchar | .Blob | .Json => true,
+        .Date | .Time | .TimeNs | .TimeTz | .Timestamp | .TimestampS | .TimestampMs | .TimestampNs | .TimestampTz | .TimestampTzNs => true,
+        _ => false
+    }
+}
+
+priv fn hll_integral_type(ty: bd.types.LogicalType) -> bool {
+    match ty {
+        .TinyInt | .SmallInt | .Integer | .BigInt | .HugeInt => true,
+        .UTinyInt | .USmallInt | .UInteger | .UBigInt | .UHugeInt => true,
+        _ => false
+    }
+}
+
+@overflow(wrap)
+priv fn hll_hash_value(v: bd.types.Value, ty: bd.types.LogicalType) -> u64 {
+    match v {
+        .Null => 0,
+        .Bool(b) => hll_murmur64(if b { 1 } else { 0 }),
+        .Int(x) => match ty {
+            .TinyInt | .SmallInt | .Integer | .Date => hll_murmur64(x.to_i32().to_u32().to_u64()),
+            _ => hll_murmur64(x.to_u64())
+        },
+        .UInt(x) => match ty {
+            .UTinyInt | .USmallInt | .UInteger => hll_murmur64(x.to_u32().to_u64()),
+            _ => hll_murmur64(x)
+        },
+        .Double(x) => {
+            if x == 0.0 { return hll_murmur64(0) }
+            hll_murmur64(std.f64.to_bits(x))
+        },
+        .Text(s) => hll_hash_str(s),
+        .Blob(b) => hll_hash_bytes(b.view_of()),
+        _ => 0
+    }
+}
+
+priv fn hll_ctz(x: u64) -> u64 {
+    if x == 0 { return 64 }
+    let v: u64 = x
+    let n: u64 = 0
+    while (v & 1) == 0 {
+        v = v >> 1
+        n += 1
+    }
+    n
+}
+
+priv fn hll_tau(x_in: f64) -> f64 {
+    let x: f64 = x_in
+    if x == 0.0 || x == 1.0 { return 0.0 }
+    let y: f64 = 1.0
+    let z: f64 = 1.0 - x
+    let done = false
+    while !done {
+        x = std.f64.sqrt(x)
+        let zp: f64 = z
+        y = y * 0.5
+        let t: f64 = 1.0 - x
+        z = z - t * t * y
+        if zp == z { done = true }
+    }
+    z / 3.0
+}
+
+priv fn hll_sigma(x_in: f64) -> f64 {
+    let x: f64 = x_in
+    if x == 1.0 { return 1.0e300 }
+    let y: f64 = 1.0
+    let z: f64 = x
+    let done = false
+    while !done {
+        x = x * x
+        let zp: f64 = z
+        z = z + x * y
+        y = y + y
+        if zp == z { done = true }
+    }
+    z
+}
+
+priv fn hll_regs_count(regs: Vec<u8>) -> u64 {
+    let c: Vec<u64> = Vec.with_capacity(60)
+    for _ in 0..60 { c.push(0) }
+    for i in 0..64 {
+        let r: u64 = regs[i].to_u64()
+        if r < 60 { c[r] += 1 }
+    }
+    let z: f64 = 64.0 * hll_tau((64.0 - c[58].to_f64()) / 64.0)
+    let kk: u64 = 58
+    while kk >= 1 {
+        z += c[kk].to_f64()
+        z *= 0.5
+        kk -= 1
+    }
+    z += 64.0 * hll_sigma(c[0].to_f64() / 64.0)
+    let val: f64 = 0.721347520444481703680 * 64.0 * 64.0 / z
+    if val <= 0.0 || val != val { return 0 }
+    std.f64.round(val).to_u64()
+}
+
+/// DuckDB table-column distinct estimate: HLL over sampled insert vectors,
+/// then Good-Turing extrapolation (DistinctStatistics::GetCount).
+priv fn approx_distinct_table(t: bd.types.Table, col: u64) -> u64 {
+    if col >= t.schema.fields.len() { return 0 }
+    let ty = t.schema.fields[col].ty.clone()
+    if !hll_supported(ty.clone()) { return 0 }
+    let n = t.row_count()
+    if n == 0 { return 0 }
+    let regs: Vec<u8> = Vec.with_capacity(64)
+    for _ in 0..64 { regs.push(0) }
+    let rate: f64 = if hll_integral_type(ty.clone()) { 0.3 } else { 0.1 }
+    let max_sample: u64 = std.f64.floor(rate * 2048.0).to_u64()
+    let sample_count: u64 = 0
+    let total_count: u64 = 0
+    let off: u64 = 0
+    while off < n {
+        let orig: u64 = if n - off > 2048 { 2048 } else { n - off }
+        total_count += orig
+        let cnt: u64 = if max_sample < orig { max_sample } else { orig }
+        let take: u64 = if cnt < 1 { 1 } else { cnt }
+        // shortcut: full 2048-row vectors use DuckDB's random sample indices;
+        // prefix sampling matches repeated-value fixtures and unique-key caps.
+        let i: u64 = 0
+        while i < take {
+            let v = t.value(off + i, col)
+            if !(v is .Null) {
+                let h = hll_hash_value(v.clone(), ty.clone())
+                let idx: u64 = h & 63
+                let shifted: u64 = (h >> 6) | (1u64 << 58)
+                let z: u64 = hll_ctz(shifted) + 1
+                if z > regs[idx].to_u64() { regs[idx] = z.to_u8() }
+            }
+            i += 1
+        }
+        sample_count += take
+        off += orig
+    }
+    if sample_count == 0 || total_count == 0 { return 0 }
+    let hc = hll_regs_count(regs)
+    let u: f64 = if hc < sample_count { hc.to_f64() } else { sample_count.to_f64() }
+    let s: f64 = sample_count.to_f64()
+    let nn: f64 = total_count.to_f64()
+    let ratio: f64 = u / s
+    let u1: f64 = ratio * ratio * u
+    let est = std.f64.floor(u + (u1 / s) * (nn - s))
+    let out = est.to_u64()
+    if out > total_count { total_count } else { out }
+}
+
+priv fn estimate_distinct_cardinality(counts: Vec<u64>, input_cardinality: u64) -> u64 {
+    if counts.len() == 0 { return input_cardinality / 2 }
+    if counts.len() == 1 {
+        let d: u64 = if counts[0] < 1 { 1 } else { counts[0] }
+        return if d < input_cardinality { d } else { input_cardinality }
+    }
+    let product: f64 = 1.0
+    for i in 0..counts.len() {
+        let d: u64 = if counts[i] < 1 { 1 } else { counts[i] }
+        product *= d.to_f64()
+    }
+    product *= std.f64.pow(0.95, (counts.len() - 1).to_f64())
+    let inp: f64 = input_cardinality.to_f64()
+    let multiplier: f64 = 1.0 - std.f64.exp(-inp / product)
+    let estimate: f64 = if multiplier == 0.0 { inp } else { product * multiplier }
+    let capped: f64 = if estimate < inp { estimate } else { inp }
+    let result: u64 = std.f64.floor(capped).to_u64()
+    if input_cardinality > 0 {
+        if result < 1 { 1 } else { result }
+    } else { 0 }
+}
+
+priv fn estimate_current_domain(count: u64, input_cardinality: u64, output_cardinality: u64) -> u64 {
+    if count == 0 || output_cardinality == 0 || input_cardinality == 0 { return 0 }
+    let c: u64 = if count < input_cardinality { count } else { input_cardinality }
+    if c == 0 { return 0 }
+    if output_cardinality >= input_cardinality { return c }
+    let row_survival: f64 = output_cardinality.to_f64() / input_cardinality.to_f64()
+    let multiplicity: f64 = input_cardinality.to_f64() / c.to_f64()
+    let retained: f64 = -std.f64.expm1(multiplicity * std.f64.log1p(-row_survival))
+    let estimate = std.f64.round(c.to_f64() * retained)
+    let est: u64 = estimate.to_u64()
+    let mut_est: u64 = if est < output_cardinality { est } else { output_cardinality }
+    if mut_est > c { mut_est = c }
+    if mut_est < 1 { 1 } else { mut_est }
+}
+
 priv struct EstCol {
-    tdom: u64
+    total: u64
+    cur: u64
+    legacy: u64
 }
 
 priv struct EstData {
@@ -974,20 +1230,26 @@ priv fn unwrap_lit_expr(e: bd.plan.Expr) -> Option<bd.types.Value> {
     }
 }
 
-priv fn as_col_lit_cmp(e: bd.plan.Expr) -> Option<PredTerm> {
+priv fn as_col_lit_cmp(e: bd.plan.Expr, schema: bd.types.Schema) -> Option<PredTerm> {
     match e.kind.clone() {
         .Binary { op, left, right } => {
             let ok = op is .Eq || op is .NotEq || op is .Less || op is .LessEq || op is .Greater || op is .GreaterEq
             if !ok { return .None }
             match unwrap_col_expr(left.view().to_owned()) {
-                .Some(c) => match unwrap_lit_expr(right.view().to_owned()) {
-                    .Some(v) => return .Some(PredTerm { col: c, op: op, val: v }),
-                    .None => {}
-                },
-                .None => match unwrap_lit_expr(left.view().to_owned()) {
-                    .Some(v) => match unwrap_col_expr(right.view().to_owned()) {
-                        .Some(c) => return .Some(PredTerm { col: c, op: flip_cmp_op(op), val: v }),
+                .Some(c) => {
+                    let cty: bd.types.LogicalType = if c < schema.fields.len() { schema.fields[c].ty.clone() } else { bd.types.LogicalType.Null }
+                    match literal_for_col_type(right.view().to_owned(), cty) {
+                        .Some(v) => return .Some(PredTerm { col: c, op: op, val: v }),
                         .None => {}
+                    }
+                },
+                .None => match unwrap_col_expr(right.view().to_owned()) {
+                    .Some(c) => {
+                        let cty: bd.types.LogicalType = if c < schema.fields.len() { schema.fields[c].ty.clone() } else { bd.types.LogicalType.Null }
+                        match literal_for_col_type(left.view().to_owned(), cty) {
+                            .Some(v) => return .Some(PredTerm { col: c, op: flip_cmp_op(op), val: v }),
+                            .None => {}
+                        }
                     },
                     .None => {}
                 }
@@ -998,7 +1260,7 @@ priv fn as_col_lit_cmp(e: bd.plan.Expr) -> Option<PredTerm> {
     }
 }
 
-priv fn collect_pred_terms(e: bd.plan.Expr, mut out: PredTerms) {
+priv fn collect_pred_terms(e: bd.plan.Expr, schema: bd.types.Schema, mut out: PredTerms) {
     match e.kind.clone() {
         .Binary { op, left, right } => {
             if op is .And {
@@ -1013,11 +1275,11 @@ priv fn collect_pred_terms(e: bd.plan.Expr, mut out: PredTerms) {
                     out.ignored_derived = true
                     return
                 }
-                collect_pred_terms(left.view().to_owned(), mut out)
-                collect_pred_terms(right.view().to_owned(), mut out)
+                collect_pred_terms(left.view().to_owned(), schema.clone(), mut out)
+                collect_pred_terms(right.view().to_owned(), schema, mut out)
                 return
             }
-            match as_col_lit_cmp(e) {
+            match as_col_lit_cmp(e, schema) {
                 .Some(t) => out.terms.push(t),
                 .None => { out.has_unknown = true }
             }
@@ -1076,7 +1338,7 @@ priv fn terms_conflict(a: PredTerm, b: PredTerm) -> bool {
     terms_conflict_dir(a.clone(), b.clone()) || terms_conflict_dir(b, a)
 }
 
-priv fn predicate_selectivity(pred: bd.plan.Expr, est: EstData, cs: Vec<Option<ColStats>>) -> FilterSel {
+priv fn predicate_selectivity(pred: bd.plan.Expr, est: EstData, cs: Vec<Option<ColStats>>, schema: bd.types.Schema) -> FilterSel {
     match pred.kind.clone() {
         .Literal(v) => match v {
             .Bool(b) => return FilterSel { empty: !b, sel: if b { 1.0 } else { 0.0 }, is_eq: false },
@@ -1103,7 +1365,7 @@ priv fn predicate_selectivity(pred: bd.plan.Expr, est: EstData, cs: Vec<Option<C
         _ => {}
     }
     let out = PredTerms { terms: Vec.new(), has_unknown: false, ignored_derived: false }
-    collect_pred_terms(pred, mut out)
+    collect_pred_terms(pred, schema, mut out)
     if out.ignored_derived && out.terms.len() == 0 {
         return FilterSel { empty: false, sel: 1.0, is_eq: false }
     }
@@ -1128,7 +1390,7 @@ priv fn predicate_selectivity(pred: bd.plan.Expr, est: EstData, cs: Vec<Option<C
             }
         }
         let s: f64 = if t.op is .Eq {
-            let tdom: u64 = if t.col < est.cols.len() { est.cols[t.col].tdom } else { 1 }
+            let tdom: u64 = if t.col < est.cols.len() { est.cols[t.col].total } else { 1 }
             let d: f64 = if tdom == 0 { 1.0 } else { tdom.to_f64() }
             1.0 / d
         } else { 0.2 }
@@ -1168,17 +1430,147 @@ priv fn find_join_eq_cols(e: bd.plan.Expr, left_width: u64, right_width: u64) ->
     }
 }
 
+priv fn scan_base_rows(rel: bd.plan.Rel, env: StatsEnv) -> Option<u64> {
+    match rel.node.clone() {
+        .Scan { table } => match env_lookup(env, env_key_table(table)) {
+            .Some(st) => .Some(st.rows),
+            .None => .None
+        },
+        .ScanFile { path, format, .. } => if format is .Parquet {
+            match env_lookup(env, env_key_file(path)) {
+                .Some(st) => .Some(st.rows),
+                .None => .None
+            }
+        } else { .None },
+        .Filter { input, .. } => scan_base_rows(input.view().to_owned(), env),
+        .Project { input, .. } => scan_base_rows(input.view().to_owned(), env),
+        _ => .None
+    }
+}
+
+/// True when every row satisfying the scan stats satisfies the filter predicate.
+/// Used by EXPLAIN to hide filters DuckDB eliminates under optimizer-on stats.
+pub fn filter_is_always_true(rel: bd.plan.Rel, catalog: bd.types.Catalog) -> bool needs { std.sys.Fs } {
+    match rel.node.clone() {
+        .Filter { input, predicate } => {
+            let env = build_stats_env(rel.clone(), catalog)
+            let cs = leaf_colstats(input.view().to_owned(), env)
+            pred_always_true(predicate, input.view().schema.clone(), cs)
+        },
+        _ => false
+    }
+}
+
+priv fn literal_for_col_type(e: bd.plan.Expr, ty: bd.types.LogicalType) -> Option<bd.types.Value> {
+    match e.kind.clone() {
+        .Literal(v) => match v {
+            .Text(s) => match ty {
+                .Date => {
+                    let ms = bd.types.parse_new_temporal(s.clone(), .TimestampMs, "Etc/UTC")?
+                    .Some(bd.types.Value.Int(ms / 86_400_000))
+                },
+                .Timestamp => {
+                    let ms = bd.types.parse_new_temporal(s.clone(), .TimestampMs, "Etc/UTC")?
+                    .Some(bd.types.Value.Int(ms * 1000))
+                },
+                .TimestampS => match bd.types.parse_new_temporal(s.clone(), .TimestampS, "Etc/UTC") {
+                    .Some(x) => .Some(bd.types.Value.Int(x)),
+                    .None => .None
+                },
+                .TimestampMs => match bd.types.parse_new_temporal(s.clone(), .TimestampMs, "Etc/UTC") {
+                    .Some(x) => .Some(bd.types.Value.Int(x)),
+                    .None => .None
+                },
+                .TimestampNs => match bd.types.parse_new_temporal(s.clone(), .TimestampNs, "Etc/UTC") {
+                    .Some(x) => .Some(bd.types.Value.Int(x)),
+                    .None => .None
+                },
+                _ => .Some(bd.types.Value.Text(s.clone()))
+            },
+            _ => .Some(v)
+        },
+        .Cast { arg, .. } => literal_for_col_type(arg.view().to_owned(), ty),
+        _ => .None
+    }
+}
+
+priv fn term_always_true(e: bd.plan.Expr, schema: bd.types.Schema, cs: Vec<Option<ColStats>>) -> bool {
+    match e.kind.clone() {
+        .Binary { op, left, right } => {
+            let ok = op is .Eq || op is .NotEq || op is .Less || op is .LessEq || op is .Greater || op is .GreaterEq
+            if !ok { return false }
+            let col: u64 = 0
+            let lit_e = left.view().to_owned()
+            let cmp_op = op
+            let got = false
+            match unwrap_col_expr(left.view().to_owned()) {
+                .Some(c) => { col = c; lit_e = right.view().to_owned(); got = true },
+                .None => match unwrap_col_expr(right.view().to_owned()) {
+                    .Some(c) => { col = c; lit_e = left.view().to_owned(); cmp_op = flip_cmp_op(op); got = true },
+                    .None => {}
+                }
+            }
+            if !got { return false }
+            if col >= cs.len() { return false }
+            let st = match cs[col].clone() {
+                .Some(x) => x,
+                .None => return false
+            }
+            if st.nulls > 0 { return false }
+            let mn = match st.min.clone() { .Some(x) => x, .None => return false }
+            let mx = match st.max.clone() { .Some(x) => x, .None => return false }
+            if col >= schema.fields.len() { return false }
+            let v = match literal_for_col_type(lit_e.clone(), schema.fields[col].ty.clone()) {
+                .Some(x) => x,
+                .None => return false
+            }
+            let cmn = v.clone().compare(mn.clone())
+            let cmx = v.clone().compare(mx.clone())
+            match cmp_op {
+                .GreaterEq => cmn is .Some(.Less) || cmn is .Some(.Equal),
+                .Greater => cmn is .Some(.Less),
+                .LessEq => cmx is .Some(.Greater) || cmx is .Some(.Equal),
+                .Less => cmx is .Some(.Greater),
+                .Eq => (cmn is .Some(.Equal)) && (cmx is .Some(.Equal)),
+                .NotEq => (cmn is .Some(.Less)) || (cmx is .Some(.Greater)),
+                _ => false
+            }
+        },
+        _ => false
+    }
+}
+
+priv fn pred_always_true(e: bd.plan.Expr, schema: bd.types.Schema, cs: Vec<Option<ColStats>>) -> bool {
+    match e.kind.clone() {
+        .Literal(v) => v is .Bool(true),
+        .Binary { op: .And, left, right } => pred_always_true(left.view().to_owned(), schema.clone(), cs.clone()) && pred_always_true(right.view().to_owned(), schema, cs),
+        .Binary { .. } => term_always_true(e, schema, cs),
+        _ => false
+    }
+}
+
 priv fn estimate_rel(rel: bd.plan.Rel, env: StatsEnv) -> EstData {
     let cols: Vec<EstCol> = Vec.new()
     match rel.node.clone() {
         .Scan { table } => {
-            match env_lookup(env, env_key_table(table)) {
+            let key = env_key_table(table)
+            match env_lookup(env.clone(), key.clone()) {
                 .Some(st) => {
-                    for i in 0..st.cols.len() { cols.push(EstCol { tdom: tdom_of(st.cols[i].clone(), st.rows) }) }
+                    let doms = env_table_domains(env, key)
+                    for i in 0..st.cols.len() {
+                        let old_td = tdom_of(st.cols[i].clone(), st.rows)
+                        let td = old_td
+                        match doms.clone() {
+                            .Some(dv) => if i < dv.len() && dv[i] > 0 { td = dv[i] },
+                            .None => {}
+                        }
+                        let cur: u64 = if td < st.rows { td } else { st.rows }
+                        cols.push(EstCol { total: td, cur: cur, legacy: old_td })
+                    }
                     return EstData { rows: st.rows.to_f64(), cols: cols }
                 },
                 .None => {
-                    for _ in 0..rel.schema.len() { cols.push(EstCol { tdom: 1 }) }
+                    for _ in 0..rel.schema.len() { cols.push(EstCol { total: 1, cur: 1, legacy: 1 }) }
                     return EstData { rows: 0.0, cols: cols }
                 }
             }
@@ -1187,11 +1579,15 @@ priv fn estimate_rel(rel: bd.plan.Rel, env: StatsEnv) -> EstData {
             let ot: Option<Stats> = if format is .Parquet { env_lookup(env, env_key_file(path)) } else { .None }
             match ot {
                 .Some(st) => {
-                    for i in 0..st.cols.len() { cols.push(EstCol { tdom: tdom_of(st.cols[i].clone(), st.rows) }) }
+                    for i in 0..st.cols.len() {
+                        let td = tdom_of(st.cols[i].clone(), st.rows)
+                        let cur: u64 = if td < st.rows { td } else { st.rows }
+                        cols.push(EstCol { total: td, cur: cur, legacy: td })
+                    }
                     return EstData { rows: st.rows.to_f64(), cols: cols }
                 },
                 .None => {
-                    for _ in 0..rel.schema.len() { cols.push(EstCol { tdom: 1 }) }
+                    for _ in 0..rel.schema.len() { cols.push(EstCol { total: 1, cur: 1, legacy: 1 }) }
                     return EstData { rows: 0.0, cols: cols }
                 }
             }
@@ -1199,7 +1595,10 @@ priv fn estimate_rel(rel: bd.plan.Rel, env: StatsEnv) -> EstData {
         .Filter { input, predicate } => {
             let ni = estimate_rel(input.view().to_owned(), env.clone())
             let cs = leaf_colstats(input.view().to_owned(), env)
-            let fs = predicate_selectivity(predicate, ni.clone(), cs)
+            if pred_always_true(predicate.clone(), input.view().schema.clone(), cs.clone()) {
+                return EstData { rows: ni.rows, cols: ni.cols }
+            }
+            let fs = predicate_selectivity(predicate.clone(), ni.clone(), cs, input.view().schema.clone())
             let rows: f64 = if fs.empty {
                 0.0
             } else {
@@ -1211,14 +1610,33 @@ priv fn estimate_rel(rel: bd.plan.Rel, env: StatsEnv) -> EstData {
                     std.f64.floor(raw)
                 }
             }
-            return EstData { rows: rows, cols: ni.cols }
+            let in_rows: u64 = ni.rows.to_u64()
+            let out_rows: u64 = rows.to_u64()
+            let out_cols: Vec<EstCol> = Vec.with_capacity(ni.cols.len())
+            for i in 0..ni.cols.len() {
+                let c = ni.cols[i].clone()
+                let cur = estimate_current_domain(c.cur, in_rows, out_rows)
+                let capped: u64 = if cur > c.total { c.total } else { cur }
+                out_cols.push(EstCol { total: c.total, cur: capped, legacy: c.legacy })
+            }
+            let pt = PredTerms { terms: Vec.new(), has_unknown: false, ignored_derived: false }
+            collect_pred_terms(predicate, input.view().schema.clone(), mut pt)
+            for i in 0..pt.terms.len() {
+                let t = pt.terms[i].clone()
+                if (t.op is .Eq) && t.col < out_cols.len() {
+                    let c = out_cols[t.col].clone()
+                    let cur: u64 = if c.cur > 1 { 1 } else { c.cur }
+                    out_cols[t.col] = EstCol { total: c.total, cur: cur, legacy: c.legacy }
+                }
+            }
+            return EstData { rows: rows, cols: out_cols }
         },
         .Project { input, exprs } => {
             let ni = estimate_rel(input.view().to_owned(), env)
             for i in 0..exprs.len() {
                 match exprs[i].clone().kind {
-                    .Column(idx) => if idx < ni.cols.len() { cols.push(ni.cols[idx].clone()) } else { cols.push(EstCol { tdom: 1 }) },
-                    _ => cols.push(EstCol { tdom: 1 })
+                    .Column(idx) => if idx < ni.cols.len() { cols.push(ni.cols[idx].clone()) } else { cols.push(EstCol { total: 1, cur: 1, legacy: 1 }) },
+                    _ => cols.push(EstCol { total: 1, cur: 1, legacy: 1 })
                 }
             }
             return EstData { rows: ni.rows, cols: cols }
@@ -1226,22 +1644,46 @@ priv fn estimate_rel(rel: bd.plan.Rel, env: StatsEnv) -> EstData {
         .Unnest { input, .. } => {
             let ni = estimate_rel(input.view().to_owned(), env)
             for i in 0..rel.schema.len() {
-                if i < ni.cols.len() { cols.push(ni.cols[i].clone()) } else { cols.push(EstCol { tdom: 1 }) }
+                if i < ni.cols.len() { cols.push(ni.cols[i].clone()) } else { cols.push(EstCol { total: 1, cur: 1, legacy: 1 }) }
             }
             return EstData { rows: ni.rows, cols: cols }
         },
         .Aggregate { input, groups, aggs } => {
-            let ni = estimate_rel(input.view().to_owned(), env)
-            let mut_rows: f64 = if groups.len() == 0 { 1.0 } else { std.f64.floor(ni.rows / 10.0) }
+            let ni = estimate_rel(input.view().to_owned(), env.clone())
+            let mut_rows: f64 = if groups.len() == 0 {
+                1.0
+            } else {
+                let counts: Vec<u64> = Vec.new()
+                for gi in 0..groups.len() {
+                    match groups[gi].clone().kind {
+                        .Column(idx) => {
+                            if idx < ni.cols.len() {
+                                let c = ni.cols[idx].clone()
+                                let d: u64 = if c.cur < 1 { 1 } else { c.cur }
+                                counts.push(d)
+                            }
+                        },
+                        _ => {}
+                    }
+                }
+                estimate_distinct_cardinality(counts, ni.rows.to_u64()).to_f64()
+            }
             if mut_rows < 1.0 && ni.rows > 0.0 { mut_rows = 1.0 }
+            let out_card: u64 = mut_rows.to_u64()
             for gi in 0..groups.len() {
                 match groups[gi].clone().kind {
-                    .Column(idx) => if idx < ni.cols.len() { cols.push(ni.cols[idx].clone()) } else { cols.push(EstCol { tdom: 1 }) },
-                    _ => cols.push(EstCol { tdom: 1 })
+                    .Column(idx) => {
+                        if idx < ni.cols.len() {
+                            let c = ni.cols[idx].clone()
+                            let cur: u64 = if c.cur > out_card { out_card } else { c.cur }
+                            cols.push(EstCol { total: c.total, cur: cur, legacy: c.legacy })
+                        } else { cols.push(EstCol { total: out_card, cur: out_card, legacy: 1 }) }
+                    },
+                    _ => cols.push(EstCol { total: out_card, cur: out_card, legacy: 1 })
                 }
             }
-            for _ in 0..aggs.len() { cols.push(EstCol { tdom: 1 }) }
-            for _ in 0..(rel.schema.len() - cols.len()) { cols.push(EstCol { tdom: 1 }) }
+            for _ in 0..aggs.len() { cols.push(EstCol { total: out_card, cur: out_card, legacy: 1 }) }
+            for _ in 0..(rel.schema.len() - cols.len()) { cols.push(EstCol { total: out_card, cur: out_card, legacy: 1 }) }
             return EstData { rows: mut_rows, cols: cols }
         },
         .Join { left, right, kind, on } => {
@@ -1255,7 +1697,7 @@ priv fn estimate_rel(rel: bd.plan.Rel, env: StatsEnv) -> EstData {
                 .Some(oe) => match find_join_eq_cols(oe, lw, rw) {
                     .Some(pair) => {
                         if pair.0 < le.cols.len() {
-                            denom = le.cols[pair.0].tdom
+                            denom = le.cols[pair.0].legacy
                             found = true
                         }
                     },
@@ -1316,7 +1758,7 @@ priv fn estimate_rel(rel: bd.plan.Rel, env: StatsEnv) -> EstData {
         .Window { input, .. } => {
             let ni = estimate_rel(input.view().to_owned(), env)
             for i in 0..rel.schema.len() {
-                if i < ni.cols.len() { cols.push(ni.cols[i].clone()) } else { cols.push(EstCol { tdom: 1 }) }
+                if i < ni.cols.len() { cols.push(ni.cols[i].clone()) } else { cols.push(EstCol { total: 1, cur: 1, legacy: 1 }) }
             }
             return EstData { rows: ni.rows, cols: cols }
         },
@@ -1326,37 +1768,76 @@ priv fn estimate_rel(rel: bd.plan.Rel, env: StatsEnv) -> EstData {
         },
         .Values { rows } => {
             let vtdom: u64 = if rows.len() > 0 { rows.len() } else { 1 }
-            for _ in 0..rel.schema.len() { cols.push(EstCol { tdom: vtdom }) }
+            for _ in 0..rel.schema.len() { cols.push(EstCol { total: vtdom, cur: vtdom, legacy: vtdom }) }
             return EstData { rows: rows.len().to_f64(), cols: cols }
         },
         .TableFunction { name, args, inclusive } => {
+            let _ = inclusive
             let rows: f64 = 0.0
-            if name == "range" || name == "generate_series" {
-                if args.len() == 1 {
-                    match args[0].clone().kind {
-                        .Literal(v) => match v.as_i64() {
-                            .Some(n) => {
-                                if n > 0 { rows = n.to_f64() } else { rows = 0.0 }
-                                if inclusive && n >= 0 { rows += 1.0 }
-                            },
-                            .None => {}
+            let low = opt_lower(name.clone())
+            if low == "range" || low == "generate_series" {
+                let vals: Vec<i64> = Vec.new()
+                let ok = true
+                for i in 0..args.len() {
+                    match unwrap_lit_expr(args[i].clone()) {
+                        .Some(v) => match v.as_i64() {
+                            .Some(n) => vals.push(n),
+                            .None => ok = false
                         },
-                        _ => {}
+                        .None => ok = false
+                    }
+                }
+                if ok && vals.len() >= 1 && vals.len() <= 3 {
+                    let start: i64 = 0
+                    let stop: i64 = 0
+                    let step: i64 = 1
+                    if vals.len() == 1 {
+                        start = 0
+                        stop = vals[0]
+                    } else if vals.len() == 2 {
+                        start = vals[0]
+                        stop = vals[1]
+                    } else {
+                        start = vals[0]
+                        stop = vals[1]
+                        step = vals[2]
+                    }
+                    if step != 0 {
+                        let cnt: i64 = if low == "range" {
+                            if step > 0 {
+                                if stop <= start { 0 } else { (stop - start + step - 1) / step }
+                            } else {
+                                let st = -step
+                                if stop >= start { 0 } else { (start - stop + st - 1) / st }
+                            }
+                        } else {
+                            if step > 0 {
+                                if stop < start { 0 } else { (stop - start) / step + 1 }
+                            } else {
+                                let st = -step
+                                if stop > start { 0 } else { (start - stop) / st + 1 }
+                            }
+                        }
+                        if cnt > 0 { rows = cnt.to_f64() }
                     }
                 }
             }
-            for _ in 0..rel.schema.len() { cols.push(EstCol { tdom: 1 }) }
+            for _ in 0..rel.schema.len() { cols.push(EstCol { total: 1, cur: 1, legacy: 1 }) }
             return EstData { rows: rows, cols: cols }
+        },
+        .Empty => {
+            for _ in 0..rel.schema.len() { cols.push(EstCol { total: 1, cur: 1, legacy: 1 }) }
+            return EstData { rows: 1.0, cols: cols }
         },
         _ => {}
     }
-    for _ in 0..rel.schema.len() { cols.push(EstCol { tdom: 1 }) }
+    for _ in 0..rel.schema.len() { cols.push(EstCol { total: 1, cur: 1, legacy: 1 }) }
     EstData { rows: 0.0, cols: cols }
 }
 
 /// Estimate a relation using one Stats value for its (single) scan.
 pub fn estimate(rel: bd.plan.Rel, stats: Stats) -> f64 {
-    let env = StatsEnv { entries: Vec.new(), fallback: .Some(stats.clone()) }
+    let env = StatsEnv { entries: Vec.new(), fallback: .Some(stats.clone()), total_domains: Vec.new() }
     estimate_rel(rel, env).rows
 }
 

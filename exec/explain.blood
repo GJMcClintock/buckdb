@@ -1,0 +1,1086 @@
+/// P3-G EXPLAIN / EXPLAIN ANALYZE / FORMAT JSON renderers.
+/// Builds a display tree from the bound plan, attaches P3-A Profile events for
+/// ANALYZE, and renders DuckDB-style text or JSON. Estimates come from the
+/// optional `collect_estimates` hook (P3-F); with no provider every operator
+/// reports 0 rows, matching DuckDB `SET enable_optimizer=false` plans.
+namespace bd.exec
+
+pub const EXPLAIN_NO_EVENT: u64 = 0xffff_ffff_ffff_ffff
+
+priv struct Info {
+    key: str
+    text_key: str
+    text: str
+    json: str
+}
+
+pub struct ExplainNode {
+    name: str
+    ty: str
+    text_name: str
+    extra: Vec<Info>
+    children: Vec<ExplainNode>
+    event_idx: u64 = EXPLAIN_NO_EVENT
+    scan_kind: u8 = 0
+    row_groups_scanned: u64 = 0
+    row_groups_total: u64 = 0
+    rows_scanned: u64 = 0
+    bytes_read: u64 = 0
+    intermediate_rows: u64 = 0
+    timing_ns: u64 = 0
+    has_estimate: bool = false
+    estimate: u64 = 0
+    path: str = ""
+}
+
+/// Estimate hook for P3-F: one estimated row count per bound-plan node in
+/// pre-order (including trivial projections). Returning `.None` uses 0 rows
+/// everywhere (optimizer-off plans match DuckDB's zero estimates).
+pub fn collect_estimates(rel: bd.plan.Rel, catalog: bd.types.Catalog, settings: bd.types.Settings) -> Option<Vec<u64>> needs { std.sys.Fs } {
+    let enabled = settings.get_bool("enable_optimizer") ?? true
+    if !enabled { return .None }
+    let out: Vec<u64> = Vec.new()
+    collect_est_walk(rel, catalog, mut out)
+    .Some(out)
+}
+
+priv fn estimate_node(rel: bd.plan.Rel, catalog: bd.types.Catalog) -> u64 needs { std.sys.Fs } {
+    let e: f64 = match rel.node.clone() {
+        .Limit { input, percent, .. } => {
+            let is_top = !percent && (input.view().node.clone() is .Order { .. })
+            if is_top { bd.plan.estimate_with_catalog(rel, catalog) } else { 0.0 }
+        },
+        _ => bd.plan.estimate_with_catalog(rel, catalog)
+    }
+    std.f64.floor(e).to_u64()
+}
+
+priv fn collect_est_walk(rel: bd.plan.Rel, catalog: bd.types.Catalog, mut out: Vec<u64>) needs { std.sys.Fs } {
+    out.push(estimate_node(rel.clone(), catalog.clone()))
+    match rel.node.clone() {
+        .Filter { input, .. } => collect_est_walk(input.view().to_owned(), catalog, mut out),
+        .Project { input, .. } => collect_est_walk(input.view().to_owned(), catalog, mut out),
+        .Unnest { input, .. } => collect_est_walk(input.view().to_owned(), catalog, mut out),
+        .Aggregate { input, .. } => collect_est_walk(input.view().to_owned(), catalog, mut out),
+        .Order { input, .. } => collect_est_walk(input.view().to_owned(), catalog, mut out),
+        .Limit { input, .. } => collect_est_walk(input.view().to_owned(), catalog, mut out),
+        .Distinct { input, .. } => collect_est_walk(input.view().to_owned(), catalog, mut out),
+        .Window { input, .. } => collect_est_walk(input.view().to_owned(), catalog, mut out),
+        .Join { left, right, .. } => {
+            collect_est_walk(left.view().to_owned(), catalog.clone(), mut out)
+            collect_est_walk(right.view().to_owned(), catalog, mut out)
+        },
+        .SetOp { left, right, .. } => {
+            collect_est_walk(left.view().to_owned(), catalog.clone(), mut out)
+            collect_est_walk(right.view().to_owned(), catalog, mut out)
+        },
+        .RecursiveCte { anchor, recursive, .. } => {
+            collect_est_walk(anchor.view().to_owned(), catalog.clone(), mut out)
+            collect_est_walk(recursive.view().to_owned(), catalog, mut out)
+        },
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Small formatting helpers
+
+priv fn json_quote(s: str) -> str {
+    let t = s.replace("\\", "\\\\")
+    t = t.replace("\"", "\\\"")
+    t = t.replace("\n", "\\n")
+    t = t.replace("\r", "\\r")
+    t = t.replace("\t", "\\t")
+    "\"${t}\""
+}
+
+priv fn info_str(key: str, val: str) -> Info {
+    Info { key: key.clone(), text_key: key.clone(), text: val.clone(), json: json_quote(val) }
+}
+
+priv fn info_text_key(key: str, text_key: str, val: str) -> Info {
+    Info { key: key.clone(), text_key: text_key.clone(), text: val.clone(), json: json_quote(val) }
+}
+
+priv fn info_list(key: str, vals: Vec<str>) -> Info {
+    let text = ""
+    for i in 0..vals.len() {
+        if i > 0 { text.push(", ") }
+        text.push(vals[i].clone())
+    }
+    if vals.len() == 1 {
+        return Info { key: key.clone(), text_key: key.clone(), text: text, json: json_quote(vals[0].clone()) }
+    }
+    let js = "["
+    for i in 0..vals.len() {
+        if i > 0 { js.push(", ") }
+        js.push(json_quote(vals[i].clone()))
+    }
+    js.push("]")
+    Info { key: key.clone(), text_key: key.clone(), text: text, json: js }
+}
+
+priv fn format_u64_commas(x: u64) -> str {
+    let digits = std.text.show(x)
+    let b = std.bytes.Bytes.new()
+    let n = digits.len()
+    for i in 0..n {
+        if i > 0 && (n - i) % 3 == 0 { b.push_byte(',') }
+        b.push_byte(digits.byte(i))
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn pad4(x: u64) -> str {
+    if x < 10 { return "000${x}" }
+    if x < 100 { return "00${x}" }
+    if x < 1000 { return "0${x}" }
+    "${x}"
+}
+
+priv fn fmt_seconds(ns: u64) -> str {
+    let s = ns / 1_000_000_000
+    let frac = (ns % 1_000_000_000) / 100_000
+    "${s}.${pad4(frac)}s"
+}
+
+priv fn fmt_op_time(ns: u64) -> str {
+    if ns >= 1_000_000_000 { return fmt_seconds(ns) }
+    if ns >= 1_000_000 {
+        let ms = ns / 1_000_000
+        let frac = (ns % 1_000_000) / 100_000
+        return "${ms}.${frac}ms"
+    }
+    let us = ns / 1000
+    "${us}µs"
+}
+
+priv fn fmt_bytes(n: u64) -> str {
+    if n < 1000 { return "${n} B" }
+    if n < 1_000_000 {
+        let whole = n / 1000
+        let frac = (n % 1000) / 100
+        return "${whole}.${frac} kB"
+    }
+    if n < 1_000_000_000 {
+        let whole = n / 1_000_000
+        let frac = (n % 1_000_000) / 100_000
+        return "${whole}.${frac} MB"
+    }
+    let whole = n / 1_000_000_000
+    let frac = (n % 1_000_000_000) / 100_000_000
+    "${whole}.${frac} GB"
+}
+
+priv fn row_word(n: u64) -> str {
+    if n == 1 { "1 row".clone() } else { "${format_u64_commas(n)} rows" }
+}
+
+// ---------------------------------------------------------------------------
+// Bound expression rendering (for extra_info / text fields)
+
+priv fn explain_bin_op(op: bd.parser.BinaryOp) -> str {
+    match op {
+        .Add => "+",
+        .Sub => "-",
+        .Mul => "*",
+        .Div => "/",
+        .IntDiv => "//",
+        .Mod => "%",
+        .Eq => "=",
+        .NotEq => "<>",
+        .Less => "<",
+        .LessEq => "<=",
+        .Greater => ">",
+        .GreaterEq => ">=",
+        .And => "AND",
+        .Or => "OR",
+        .Concat => "||"
+    }
+}
+
+priv fn literal_render(v: bd.types.Value) -> str {
+    match v {
+        .Null => "NULL".clone(),
+        .Bool(b) => if b { "true".clone() } else { "false".clone() },
+        .Text(s) => "'${s.replace("'", "''")}'",
+        .Int(x) => "${x}",
+        .UInt(x) => "${x}",
+        .Double(x) => std.text.show(x),
+        _ => v.format(.Varchar)
+    }
+}
+
+priv fn schema_col_name(schema: bd.types.Schema, i: u64) -> str {
+    if i < schema.fields.len() { return schema.fields[i].name.clone() }
+    "#${i}"
+}
+
+priv fn render_bound_expr(e: bd.plan.Expr, schema: bd.types.Schema, use_names: bool) -> str {
+    match e.kind {
+        .Column(i) => if use_names { schema_col_name(schema.clone(), i) } else { "#${i}" },
+        .Literal(v) => literal_render(v),
+        .Unary { op, arg } => {
+            let inner = render_bound_expr(arg.view().to_owned(), schema.clone(), use_names)
+            match op {
+                .Neg => "-${inner}",
+                .Not => "NOT ${inner}"
+            }
+        },
+        .Binary { op, left, right } => {
+            let l = render_bound_expr(left.view().to_owned(), schema.clone(), use_names)
+            let r = render_bound_expr(right.view().to_owned(), schema.clone(), use_names)
+            "(${l} ${explain_bin_op(op)} ${r})"
+        },
+        .Func { name, args } => {
+            let out = "${name}("
+            for i in 0..args.len() {
+                if i > 0 { out.push(", ") }
+                out.push(render_bound_expr(args[i].clone(), schema.clone(), use_names))
+            }
+            out.push(")")
+            out
+        },
+        .Cast { arg, ty, try_ } => {
+            let inner = render_bound_expr(arg.view().to_owned(), schema.clone(), use_names)
+            if try_ { "TRY_CAST(${inner} AS ${ty.name()})" } else { "CAST(${inner} AS ${ty.name()})" }
+        },
+        .Case { whens, else_ } => {
+            let out = "CASE"
+            for i in 0..whens.len() {
+                out.push(" WHEN ")
+                out.push(render_bound_expr(whens[i].0.clone(), schema.clone(), use_names))
+                out.push(" THEN ")
+                out.push(render_bound_expr(whens[i].1.clone(), schema.clone(), use_names))
+            }
+            match else_ {
+                .Some(ee) => {
+                    out.push(" ELSE ")
+                    out.push(render_bound_expr(ee.view().to_owned(), schema.clone(), use_names))
+                },
+                .None => {}
+            }
+            out.push(" END")
+            out
+        },
+        .IsNull { arg, negated } => {
+            let inner = render_bound_expr(arg.view().to_owned(), schema.clone(), use_names)
+            if negated { "${inner} IS NOT NULL" } else { "${inner} IS NULL" }
+        },
+        .InList { arg, list, negated } => {
+            let out = render_bound_expr(arg.view().to_owned(), schema.clone(), use_names)
+            if negated { out.push(" NOT IN (") } else { out.push(" IN (") }
+            for i in 0..list.len() {
+                if i > 0 { out.push(", ") }
+                out.push(render_bound_expr(list[i].clone(), schema.clone(), use_names))
+            }
+            out.push(")")
+            out
+        },
+        .Like { arg, pattern, negated, ilike } => {
+            let l = render_bound_expr(arg.view().to_owned(), schema.clone(), use_names)
+            let r = render_bound_expr(pattern.view().to_owned(), schema.clone(), use_names)
+            let kw = if ilike { "ILIKE" } else { "LIKE" }
+            if negated { "(${l} NOT ${kw} ${r})" } else { "(${l} ${kw} ${r})" }
+        },
+        .ScalarSubquery { .. } => "(SUBQUERY)".clone(),
+        .InSubquery { arg, negated, .. } => {
+            let l = render_bound_expr(arg.view().to_owned(), schema.clone(), use_names)
+            if negated { "(${l} NOT IN (SUBQUERY))" } else { "(${l} IN (SUBQUERY))" }
+        },
+        .Exists { negated, .. } => if negated { "NOT EXISTS (SUBQUERY)".clone() } else { "EXISTS (SUBQUERY)".clone() },
+        .OuterRef(i) => "OUTER(#${i})",
+        .WindowRef(i) => "#${i}"
+    }
+}
+
+priv fn agg_kind_name(k: bd.functions.AggKind) -> str {
+    match k {
+        .Count => "count".clone(),
+        .CountStar => "count_star".clone(),
+        .Sum => "sum".clone(),
+        .Avg => "avg".clone(),
+        .Min => "min".clone(),
+        .Max => "max".clone(),
+        .First => "first".clone(),
+        .CountIf => "count_if".clone(),
+        .BoolAnd => "bool_and".clone(),
+        .BoolOr => "bool_or".clone(),
+        .ArgMin => "arg_min".clone(),
+        .ArgMax => "arg_max".clone(),
+        .StddevSamp => "stddev_samp".clone(),
+        .StddevPop => "stddev_pop".clone(),
+        .VarianceSamp => "var_samp".clone(),
+        .VariancePop => "var_pop".clone(),
+        .Median => "median".clone(),
+        .QuantileCont => "quantile_cont".clone(),
+        .QuantileDisc => "quantile_disc".clone(),
+        .StringAgg => "string_agg".clone(),
+        .List => "list".clone(),
+        .Ext(_) => "agg".clone()
+    }
+}
+
+priv fn agg_render(ac: bd.plan.AggCall, schema: bd.types.Schema) -> str {
+    if ac.kind is .CountStar { return "count_star()".clone() }
+    let out = "${agg_kind_name(ac.kind)}("
+    if ac.distinct { out.push("DISTINCT ") }
+    match ac.arg {
+        .Some(ae) => out.push(render_bound_expr(ae, schema.clone(), true)),
+        .None => out.push("*")
+    }
+    out.push(")")
+    out
+}
+
+priv fn schema_concat(l: bd.types.Schema, r: bd.types.Schema) -> bd.types.Schema {
+    let fields: Vec<bd.types.Field> = Vec.new()
+    for i in 0..l.fields.len() { fields.push(l.fields[i].clone()) }
+    for i in 0..r.fields.len() { fields.push(r.fields[i].clone()) }
+    bd.types.Schema { fields: fields }
+}
+
+priv fn limit_value_text(e: bd.plan.Expr) -> str {
+    match e.kind {
+        .Literal(v) => literal_render(v),
+        _ => render_bound_expr(e, bd.types.Schema.empty(), false)
+    }
+}
+
+priv fn join_left_key_name(on: Option<bd.plan.Expr>, left_schema: bd.types.Schema, left_width: u64, total_width: u64) -> Option<str> {
+    match on {
+        .Some(oe) => join_left_key_expr(oe, left_schema, left_width, total_width),
+        .None => .None
+    }
+}
+
+priv fn join_left_key_expr(e: bd.plan.Expr, left_schema: bd.types.Schema, left_width: u64, total_width: u64) -> Option<str> {
+    match e.kind.clone() {
+        .Binary { op, left, right } => {
+            if op is .Eq {
+                match left.view().kind.clone() {
+                    .Column(a) => match right.view().kind.clone() {
+                        .Column(b) => {
+                            if a < left_width && b >= left_width && b < total_width {
+                                return .Some(schema_col_name(left_schema, a))
+                            }
+                            if b < left_width && a >= left_width && a < total_width {
+                                return .Some(schema_col_name(left_schema, b))
+                            }
+                        },
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            if op is .And {
+                match join_left_key_expr(left.view().to_owned(), left_schema.clone(), left_width, total_width) {
+                    .Some(x) => return .Some(x),
+                    .None => {}
+                }
+                return join_left_key_expr(right.view().to_owned(), left_schema, left_width, total_width)
+            }
+            .None
+        },
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Display tree construction
+
+priv fn is_identity_project(rel: bd.plan.Rel) -> bool {
+    match rel.node {
+        .Project { input, exprs } => {
+            let iw = input.view().schema.len()
+            if exprs.len() != iw || rel.schema.len() != iw { return false }
+            for i in 0..exprs.len() {
+                match exprs[i].kind {
+                    .Column(c) => if c != i { return false },
+                    _ => return false
+                }
+            }
+            true
+        },
+        _ => false
+    }
+}
+
+priv fn effective_input(rel: bd.plan.Rel) -> Option<bd.plan.Rel> {
+    match rel.node {
+        .Project { input, .. } => {
+            if is_identity_project(rel.clone()) { .Some(input.view().to_owned()) } else { .None }
+        },
+        _ => .None
+    }
+}
+
+priv fn limit_child_streams(rel: bd.plan.Rel) -> bool {
+    let slen = rel.schema.len()
+    match rel.node {
+        .Project { input, .. } => limit_child_streams(input.view().to_owned()),
+        // DuckDB pushes table/parquet scan filters into the scan; a filtered
+        // scan behind LIMIT becomes a materializing LIMIT, not streaming.
+        .Filter { input, .. } => match input.view().node.clone() {
+            .Scan { .. } | .ScanFile { .. } => false,
+            _ => limit_child_streams(input.view().to_owned())
+        },
+        // Oracle 2.0.1 probes: LIMIT over column data/order/window/recursive CTE
+        // is a materializing LIMIT; aggregate, distinct and set ops stay streaming.
+        .Order { .. } => false,
+        .Window { .. } => false,
+        .Values { .. } => slen == 0,
+        .RecursiveCte { .. } => false,
+        .WorkTable { .. } => false,
+        _ => true
+    }
+}
+
+priv fn limit_is_streaming(rel: bd.plan.Rel) -> bool {
+    match rel.node {
+        .Limit { input, percent, .. } => {
+            if percent { return false }
+            limit_child_streams(input.view().to_owned())
+        },
+        _ => false
+    }
+}
+
+priv fn limit_percent_text(e: bd.plan.Expr) -> str {
+    match e.kind {
+        .Literal(v) => match v {
+            .Int(x) => "${x}.000000%".clone(),
+            .UInt(x) => "${x}.000000%".clone(),
+            .Double(x) => "${std.text.show(x)}%".clone(),
+            _ => "${literal_render(v)}%".clone()
+        },
+        _ => "${render_bound_expr(e, bd.types.Schema.empty(), false)}%".clone()
+    }
+}
+
+priv fn table_function_title(name: str) -> str {
+    let low = lower_ascii(name.clone())
+    if low == "range" { return "Range".clone() }
+    if low == "generate_series" { return "Generate Series".clone() }
+    "Table Function".clone()
+}
+
+priv fn table_function_json(name: str) -> str {
+    let low = lower_ascii(name.clone())
+    if low == "range" { return "RANGE".clone() }
+    if low == "generate_series" { return "GENERATE_SERIES".clone() }
+    name.clone()
+}
+
+priv fn build_node(rel_in: bd.plan.Rel, analyze: bool, estimates: Option<Vec<u64>>, catalog: bd.types.Catalog, opt_on: bool, mut prof: Profile, mut cursor: u64) -> ExplainNode needs { std.sys.Fs } {
+    let rel = rel_in.clone()
+    let my_idx = cursor
+    cursor += 1
+    if is_identity_project(rel.clone()) {
+        match rel.node.clone() {
+            .Project { input, .. } => {
+                return build_node(input.view().to_owned(), analyze, estimates.clone(), catalog.clone(), opt_on, mut prof, mut cursor)
+            },
+            _ => {}
+        }
+    }
+    let has_ev = my_idx < prof.event_count()
+    let ev = prof.event(my_idx)
+    // shortcut: unprofiled exec child paths yield no event; report explicit zeros
+    // until every exec path enters/leaves an event for each plan node.
+    let timing_ns = if has_ev && ev.end_ns >= ev.start_ns { ev.end_ns - ev.start_ns } else { 0 }
+    let estimate_val: u64 = match estimates.clone() {
+        .Some(vals) => if my_idx < vals.len() { vals[my_idx] } else { 0 },
+        .None => 0
+    }
+    let schema = rel.schema.clone()
+    let child_est = estimates.clone()
+    let kids: Vec<ExplainNode> = Vec.new()
+    let extra: Vec<Info> = Vec.new()
+    let name: str = ""
+    let ty: str = ""
+    let text_name: str = ""
+    let has_estimate = true
+    let scan_kind: u8 = 0
+    let rgs_scanned: u64 = 0
+    let rgs_total: u64 = 0
+    let rows_scanned: u64 = 0
+    let bytes_read: u64 = 0
+    let path_s: str = ""
+    match rel.node.clone() {
+        .Scan { table } => {
+            name = "SEQ_SCAN".clone()
+            ty = "TABLE_SCAN".clone()
+            text_name = if analyze { "Table Scan".clone() } else { "Seq Scan".clone() }
+            scan_kind = 1
+            rgs_scanned = 1
+            rgs_total = 1
+            rows_scanned = if has_ev { ev.rows } else { 0 }
+            extra.push(info_str("Table", "memory.main.${table}"))
+            extra.push(info_str("Type", "Sequential Scan"))
+            extra.push(info_str("Projections", ""))
+        },
+        .ScanFile { path, format, cols, .. } => {
+            let is_pq = format is .Parquet
+            let is_json = format is .Json || format is .JsonArray
+            let fname = if is_pq { "READ_PARQUET".clone() } else if is_json { "READ_JSON".clone() } else { "READ_CSV".clone() }
+            let tname = if is_pq { "Read Parquet".clone() } else if is_json { "Read JSON".clone() } else { "Read CSV".clone() }
+            name = fname.clone()
+            ty = "TABLE_SCAN".clone()
+            text_name = if analyze { "Table Scan".clone() } else { tname.clone() }
+            scan_kind = if is_pq { 2 } else { 3 }
+            path_s = path.clone()
+            extra.push(info_str("Function", fname.clone()))
+            let proj: Vec<str> = Vec.new()
+            match cols {
+                .Some(cs) => {
+                    for ci in 0..cs.len() { proj.push(schema_col_name(schema.clone(), cs[ci])) }
+                },
+                .None => {
+                    for ci in 0..schema.fields.len() { proj.push(schema.fields[ci].name.clone()) }
+                }
+            }
+            extra.push(info_list("Projections", proj))
+            if analyze {
+                let rgs: u64 = if is_pq {
+                    try { bd.storage.ParquetSource.open(path.clone())?.num_row_groups() } catch { _ => 0 }
+                } else {
+                    1
+                }
+                rgs_total = rgs
+                rgs_scanned = rgs
+                rows_scanned = if has_ev { ev.rows } else { 0 }
+                let sz: u64 = try { std.sys.Fs.stat(path.clone())?.len } catch { _ => 0 }
+                bytes_read = if is_pq { sz } else { 0 }
+                extra.push(info_str("Total Files Read", "1"))
+                extra.push(info_str("Filename(s)", path.clone()))
+            }
+        },
+        .TableFunction { name: fn_name, .. } => {
+            let up = table_function_json(fn_name.clone())
+            name = up.clone()
+            ty = "TABLE_SCAN".clone()
+            text_name = if analyze { "Table Scan".clone() } else { table_function_title(fn_name.clone()) }
+            scan_kind = 4
+            rows_scanned = 0
+            extra.push(info_str("Function", up))
+        },
+        .Values { rows } => {
+            let _ = rows
+            if schema.len() == 0 {
+                name = "DUMMY_SCAN".clone()
+                ty = "DUMMY_SCAN".clone()
+                text_name = "Dummy Scan".clone()
+                has_estimate = false
+            } else {
+                name = "COLUMN_DATA_SCAN".clone()
+                ty = "COLUMN_DATA_SCAN".clone()
+                text_name = "Column Data Scan".clone()
+            }
+        },
+        .Filter { input, predicate } => {
+            let child_scan = match input.view().node.clone() {
+                .Scan { .. } => true,
+                .ScanFile { .. } => true,
+                _ => false
+            }
+            if opt_on && child_scan {
+                let in_rel = input.view().to_owned()
+                if bd.plan.filter_is_always_true(rel.clone(), catalog.clone()) {
+                    return build_node(in_rel, analyze, estimates.clone(), catalog, opt_on, mut prof, mut cursor)
+                }
+                let child_node = build_node(in_rel.clone(), analyze, child_est.clone(), catalog.clone(), opt_on, mut prof, mut cursor)
+                let out = child_node
+                out.estimate = estimate_val
+                out.has_estimate = has_estimate
+                out.extra.push(info_str("Filters", render_bound_expr(predicate.clone(), in_rel.schema.clone(), true)))
+                if analyze {
+                    let fr = if has_ev { ev.rows } else { 0 }
+                    out.intermediate_rows = fr
+                    if out.scan_kind == 2 { out.rows_scanned = fr }
+                }
+                return out
+            }
+            name = "FILTER".clone()
+            ty = "FILTER".clone()
+            text_name = "Filter".clone()
+            extra.push(info_text_key("Expression", "Filters", render_bound_expr(predicate.clone(), input.view().schema.clone(), true)))
+            kids.push(build_node(input.view().to_owned(), analyze, child_est.clone(), catalog.clone(), opt_on, mut prof, mut cursor))
+        },
+        .Project { input, exprs } => {
+            name = "PROJECTION".clone()
+            ty = "PROJECTION".clone()
+            text_name = "Projection".clone()
+            let proj: Vec<str> = Vec.new()
+            for i in 0..exprs.len() {
+                proj.push(render_bound_expr(exprs[i].clone(), input.view().schema.clone(), true))
+            }
+            extra.push(info_list("Projections", proj))
+            kids.push(build_node(input.view().to_owned(), analyze, child_est.clone(), catalog.clone(), opt_on, mut prof, mut cursor))
+        },
+        .Aggregate { input, groups, aggs } => {
+            let perfect = groups.len() > 0 && opt_on
+            if perfect {
+                for gi in 0..groups.len() {
+                    match groups[gi].ty.clone() {
+                        .Varchar | .Blob | .Json => { perfect = false },
+                        _ => {}
+                    }
+                }
+            }
+            if groups.len() > 0 {
+                if perfect {
+                    name = "PERFECT_HASH_GROUP_BY".clone()
+                    ty = "PERFECT_HASH_GROUP_BY".clone()
+                    text_name = "Perfect Hash Group By".clone()
+                } else {
+                    name = "HASH_GROUP_BY".clone()
+                    ty = "HASH_GROUP_BY".clone()
+                    text_name = "Hash Group By".clone()
+                }
+            } else {
+                name = "UNGROUPED_AGGREGATE".clone()
+                ty = "UNGROUPED_AGGREGATE".clone()
+                text_name = "Ungrouped Aggregate".clone()
+            }
+            let in_schema = input.view().schema.clone()
+            let gnames: Vec<str> = Vec.new()
+            for i in 0..groups.len() {
+                gnames.push(render_bound_expr(groups[i].clone(), in_schema.clone(), false))
+            }
+            if gnames.len() > 0 { extra.push(info_list("Groups", gnames)) }
+            let anames: Vec<str> = Vec.new()
+            for i in 0..aggs.len() { anames.push(agg_render(aggs[i].clone(), in_schema.clone())) }
+            if anames.len() > 0 { extra.push(info_list("Aggregates", anames)) }
+            kids.push(build_node(input.view().to_owned(), analyze, child_est.clone(), catalog.clone(), opt_on, mut prof, mut cursor))
+        },
+        .Join { left, right, kind, on } => {
+            if kind is .Cross {
+                name = "CROSS_PRODUCT".clone()
+                ty = "CROSS_PRODUCT".clone()
+                text_name = "Cross Product".clone()
+            } else {
+                name = "HASH_JOIN".clone()
+                ty = "HASH_JOIN".clone()
+                text_name = "Hash Join".clone()
+            }
+            let jt = match kind {
+                .Inner => "INNER".clone(),
+                .Left => "LEFT".clone(),
+                .Right => "RIGHT".clone(),
+                .Full => "FULL".clone(),
+                .Cross => "CROSS".clone(),
+                .Semi => "SEMI".clone(),
+                .Anti => "ANTI".clone()
+            }
+            extra.push(info_str("Join Type", jt))
+            match on.clone() {
+                .Some(oe) => {
+                    let js = schema_concat(left.view().schema.clone(), right.view().schema.clone())
+                    extra.push(info_str("Conditions", render_bound_expr(oe, js, true)))
+                },
+                .None => {}
+            }
+            kids.push(build_node(left.view().to_owned(), analyze, child_est.clone(), catalog.clone(), opt_on, mut prof, mut cursor))
+            if analyze && opt_on && !(kind is .Cross) {
+                let li = kids.len() - 1
+                let lname = kids[li].name.clone()
+                if lname == "SEQ_SCAN" || lname == "READ_PARQUET" || lname == "READ_CSV" {
+                    let lw = left.view().schema.len()
+                    let rw = right.view().schema.len()
+                    match join_left_key_name(on.clone(), left.view().schema.clone(), lw, lw + rw) {
+                        .Some(kn) => kids[li].extra.push(info_str("Dynamic Filters", "optional: ${kn} IN PRF(${kn})")),
+                        .None => {}
+                    }
+                }
+            }
+            kids.push(build_node(right.view().to_owned(), analyze, child_est.clone(), catalog.clone(), opt_on, mut prof, mut cursor))
+        },
+        .Order { input, keys } => {
+            name = "ORDER_BY".clone()
+            ty = "ORDER_BY".clone()
+            text_name = "Order By".clone()
+            let in_schema = input.view().schema.clone()
+            let ks: Vec<str> = Vec.new()
+            for i in 0..keys.len() {
+                let mut_s = render_bound_expr(keys[i].expr.clone(), in_schema.clone(), true)
+                if keys[i].desc { mut_s.push(" DESC") } else { mut_s.push(" ASC") }
+                ks.push(mut_s)
+            }
+            extra.push(info_list("Order By", ks))
+            kids.push(build_node(input.view().to_owned(), analyze, child_est.clone(), catalog.clone(), opt_on, mut prof, mut cursor))
+        },
+        .Limit { input, limit, offset, percent } => {
+            let top_active = false
+            if opt_on && !percent {
+                match limit.clone() {
+                    .Some(_) => match input.view().node.clone() {
+                        .Order { .. } => { top_active = true },
+                        _ => {}
+                    },
+                    .None => {}
+                }
+            }
+            if top_active {
+                name = "TOP_N".clone()
+                ty = "TOP_N".clone()
+                text_name = "Top N".clone()
+                match limit.clone() {
+                    .Some(le) => extra.push(info_str("Top", limit_value_text(le))),
+                    .None => {}
+                }
+                match offset.clone() {
+                    .Some(oe) => extra.push(info_str("Offset", limit_value_text(oe))),
+                    .None => {}
+                }
+                match input.view().node.clone() {
+                    .Order { input: oin, keys } => {
+                        let in_schema = oin.view().schema.clone()
+                        let ks: Vec<str> = Vec.new()
+                        for i in 0..keys.len() {
+                            let mut_s = render_bound_expr(keys[i].expr.clone(), in_schema.clone(), true)
+                            if keys[i].desc { mut_s.push(" DESC") } else { mut_s.push(" ASC") }
+                            ks.push(mut_s)
+                        }
+                        extra.push(info_list("Order By", ks))
+                        cursor += 1
+                        kids.push(build_node(oin.view().to_owned(), analyze, child_est.clone(), catalog.clone(), opt_on, mut prof, mut cursor))
+                    },
+                    _ => {}
+                }
+            }
+            if !top_active {
+            let streaming = limit_is_streaming(rel.clone())
+            if percent {
+                name = "LIMIT_PERCENT".clone()
+                ty = "LIMIT_PERCENT".clone()
+                text_name = "Limit Percent".clone()
+            } else if streaming {
+                name = "STREAMING_LIMIT".clone()
+                ty = "STREAMING_LIMIT".clone()
+                text_name = "Streaming Limit".clone()
+            } else {
+                name = "LIMIT".clone()
+                ty = "LIMIT".clone()
+                text_name = "Limit".clone()
+            }
+            let lim_text = ""
+            match limit {
+                .Some(le) => {
+                    lim_text = if percent { limit_percent_text(le.clone()) } else { limit_value_text(le.clone()) }
+                    extra.push(info_str("Limit", lim_text.clone()))
+                },
+                .None => {}
+            }
+            match offset {
+                .Some(oe) => extra.push(info_str("Offset", limit_value_text(oe))),
+                .None => {}
+            }
+            let child_rel = input.view().to_owned()
+            let child_is_distinct = false
+            let child_keys: Vec<u64> = Vec.new()
+            match child_rel.node {
+                .Distinct { keys, .. } => {
+                    child_is_distinct = true
+                    for i in 0..keys.len() { child_keys.push(keys[i]) }
+                },
+                _ => {}
+            }
+            kids.push(build_node(child_rel, analyze, child_est.clone(), catalog.clone(), opt_on, mut prof, mut cursor))
+            // DuckDB pushes a LIMIT into DISTINCT as LIMITED_DISTINCT (no row estimate).
+            if streaming && child_is_distinct && lim_text.len() > 0 {
+                let gs: Vec<str> = Vec.new()
+                for i in 0..child_keys.len() { gs.push("#${child_keys[i]}") }
+                kids[0].name = "LIMITED_DISTINCT".clone()
+                kids[0].ty = "LIMITED_DISTINCT".clone()
+                kids[0].text_name = "Limited Distinct".clone()
+                kids[0].has_estimate = false
+                kids[0].extra.push(info_list("Groups", gs))
+                kids[0].extra.push(info_str("Limit", lim_text.clone()))
+            }
+            }
+        },
+        .Distinct { input, keys } => {
+            let _ = keys
+            name = "DISTINCT".clone()
+            ty = "DISTINCT".clone()
+            text_name = "Distinct".clone()
+            kids.push(build_node(input.view().to_owned(), analyze, child_est.clone(), catalog.clone(), opt_on, mut prof, mut cursor))
+        },
+        .Unnest { input, lists } => {
+            let _ = lists
+            name = "UNNEST".clone()
+            ty = "UNNEST".clone()
+            text_name = "Unnest".clone()
+            kids.push(build_node(input.view().to_owned(), analyze, child_est.clone(), catalog.clone(), opt_on, mut prof, mut cursor))
+        },
+        .SetOp { left, right, kind } => {
+            let _ = kind
+            name = "SET_OPERATION".clone()
+            ty = "SET_OPERATION".clone()
+            text_name = "Set Operation".clone()
+            kids.push(build_node(left.view().to_owned(), analyze, child_est.clone(), catalog.clone(), opt_on, mut prof, mut cursor))
+            kids.push(build_node(right.view().to_owned(), analyze, child_est.clone(), catalog.clone(), opt_on, mut prof, mut cursor))
+        },
+        .Window { input, funcs } => {
+            let _ = funcs
+            name = "WINDOW".clone()
+            ty = "WINDOW".clone()
+            text_name = "Window".clone()
+            kids.push(build_node(input.view().to_owned(), analyze, child_est.clone(), catalog.clone(), opt_on, mut prof, mut cursor))
+        },
+        .RecursiveCte { name: cname, anchor, recursive, union_all } => {
+            let _ = cname
+            let _ = union_all
+            name = "RECURSIVE_CTE".clone()
+            ty = "RECURSIVE_CTE".clone()
+            text_name = "Recursive CTE".clone()
+            kids.push(build_node(anchor.view().to_owned(), analyze, child_est.clone(), catalog.clone(), opt_on, mut prof, mut cursor))
+            kids.push(build_node(recursive.view().to_owned(), analyze, child_est.clone(), catalog.clone(), opt_on, mut prof, mut cursor))
+        },
+        .WorkTable { .. } => {
+            name = "WORK_TABLE".clone()
+            ty = "WORK_TABLE".clone()
+            text_name = "Work Table".clone()
+        },
+        .Empty => {
+            name = "DUMMY_SCAN".clone()
+            ty = "DUMMY_SCAN".clone()
+            text_name = "Dummy Scan".clone()
+            has_estimate = false
+        }
+    }
+    ExplainNode {
+        name: name
+        ty: ty
+        text_name: text_name
+        extra: extra
+        children: kids
+        event_idx: my_idx
+        scan_kind: scan_kind
+        row_groups_scanned: rgs_scanned
+        row_groups_total: rgs_total
+        rows_scanned: rows_scanned
+        bytes_read: bytes_read
+        intermediate_rows: if analyze { if has_ev { ev.rows } else { 0 } } else { 0 }
+        timing_ns: if analyze { timing_ns } else { 0 }
+        has_estimate: has_estimate
+        estimate: estimate_val
+        path: path_s
+    }
+}
+
+priv fn node_bytes(n: ExplainNode) -> u64 {
+    let total = n.bytes_read
+    for i in 0..n.children.len() { total += node_bytes(n.children[i].clone()) }
+    total
+}
+
+priv fn node_intermediate_rows(n: ExplainNode) -> u64 {
+    let total = n.intermediate_rows
+    for i in 0..n.children.len() { total += node_intermediate_rows(n.children[i].clone()) }
+    total
+}
+
+priv fn node_rgs_scanned(n: ExplainNode) -> u64 {
+    let total = n.row_groups_scanned
+    for i in 0..n.children.len() { total += node_rgs_scanned(n.children[i].clone()) }
+    total
+}
+
+priv fn node_rgs_total(n: ExplainNode) -> u64 {
+    let total = n.row_groups_total
+    for i in 0..n.children.len() { total += node_rgs_total(n.children[i].clone()) }
+    total
+}
+
+priv fn node_rows_scanned(n: ExplainNode) -> u64 {
+    let total = n.rows_scanned
+    for i in 0..n.children.len() { total += node_rows_scanned(n.children[i].clone()) }
+    total
+}
+
+// ---------------------------------------------------------------------------
+// Text rendering
+
+priv fn render_text_node(n: ExplainNode, analyze: bool, mut out: str) {
+    out.push("╭─ ${n.text_name} ─╮\n")
+    for i in 0..n.extra.len() {
+        if n.extra[i].text.len() > 0 {
+            out.push("│ ${n.extra[i].text_key}: ${n.extra[i].text} │\n")
+        }
+    }
+    if analyze {
+        if n.scan_kind != 0 && n.scan_kind != 4 {
+            out.push("│ Row Groups Scanned: ${n.row_groups_scanned} / ${n.row_groups_total} │\n")
+        }
+        out.push("│ ${row_word(n.intermediate_rows)}  ${fmt_op_time(n.timing_ns)} │\n")
+    } else {
+        if n.has_estimate {
+            out.push("│ ~${row_word(n.estimate)} │\n")
+        }
+    }
+    out.push("╰────────────────╯\n")
+    for i in 0..n.children.len() {
+        render_text_node(n.children[i].clone(), analyze, mut out)
+    }
+}
+
+pub fn render_explain_text(rel: bd.plan.Rel, analyze: bool, estimates: Option<Vec<u64>>, catalog: bd.types.Catalog, opt_on: bool, mut prof: Profile) -> str needs { std.sys.Fs } {
+    let cursor: u64 = 0
+    let tree = build_node(rel, analyze, estimates, catalog, opt_on, mut prof, mut cursor)
+    let out = ""
+    if analyze {
+        let total_ns = if prof.wall_ns() > 0 { prof.wall_ns() } else { 1 }
+        let bytes = node_bytes(tree.clone())
+        out.push("╭─ Summary ─╮\n")
+        out.push("│ Total Time: ${fmt_seconds(total_ns)} │\n")
+        if bytes > 0 { out.push("│ Data Read: ${fmt_bytes(bytes)} │\n") }
+        out.push("╰───────────╯\n")
+    }
+    render_text_node(tree, analyze, mut out)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// JSON rendering
+
+priv fn extra_json(n: ExplainNode) -> str {
+    let out = "{"
+    let first = true
+    for i in 0..n.extra.len() {
+        if !first { out.push(",") }
+        out.push("${json_quote(n.extra[i].key.clone())}:${n.extra[i].json}")
+        first = false
+    }
+    if n.has_estimate {
+        if !first { out.push(",") }
+        out.push("\"Estimated Cardinality\":${json_quote(std.text.show(n.estimate))}")
+    }
+    out.push("}")
+    out
+}
+
+priv fn node_json(n: ExplainNode, analyze: bool) -> str {
+    let out = "{\"name\":${json_quote(n.name.clone())},\"children\":["
+    for i in 0..n.children.len() {
+        if i > 0 { out.push(",") }
+        out.push(node_json(n.children[i].clone(), analyze))
+    }
+    out.push("],\"extra_info\":${extra_json(n)}")
+    if analyze {
+        out.push(",\"intermediate_rows\":${n.intermediate_rows}")
+        out.push(",\"intermediate_size_bytes\":0")
+        let sec: f64 = n.timing_ns.to_f64() / 1000000000.0
+        out.push(",\"timing\":${std.text.show(sec)}")
+        out.push(",\"type\":${json_quote(n.ty.clone())}")
+        if n.scan_kind != 0 {
+            out.push(",\"rows_scanned\":${n.rows_scanned}")
+            out.push(",\"row_groups_scanned\":${n.row_groups_scanned}")
+            out.push(",\"total_row_groups_to_scan\":${n.row_groups_total}")
+        }
+    }
+    out.push("}")
+    out
+}
+
+pub fn render_explain_json(rel: bd.plan.Rel, analyze: bool, estimates: Option<Vec<u64>>, catalog: bd.types.Catalog, opt_on: bool, mut prof: Profile) -> str needs { std.sys.Fs } {
+    let cursor: u64 = 0
+    let tree = build_node(rel, analyze, estimates, catalog, opt_on, mut prof, mut cursor)
+    if !analyze {
+        return "[${node_json(tree, false)}]"
+    }
+    let total_ns = if prof.wall_ns() > 0 { prof.wall_ns() } else { 1 }
+    let total_sec: f64 = total_ns.to_f64() / 1000000000.0
+    let inter = node_intermediate_rows(tree.clone())
+    let rows_scanned = node_rows_scanned(tree.clone())
+    let rgs_scanned = node_rgs_scanned(tree.clone())
+    let rgs_total = node_rgs_total(tree.clone())
+    // shortcut: io counters are not wired into the executor yet; report zeros
+    // until P3-J/K adds storage read/write accounting.
+    let out = "{\"io\":{\"total_bytes_read\":0,\"total_bytes_written\":0,\"total_read_operations\":0,\"total_read_time\":0.0,\"total_write_operations\":0,\"total_write_time\":0.0}"
+    out.push(",\"operator\":[{\"name\":\"RESULT_COLLECTOR\",\"type\":\"RESULT_COLLECTOR\",\"timing\":0.0,\"intermediate_rows\":0,\"intermediate_size_bytes\":0,\"extra_info\":{},\"children\":[{\"name\":\"EXPLAIN_ANALYZE\",\"type\":\"EXPLAIN_ANALYZE\",\"timing\":${std.text.show(total_sec)},\"intermediate_rows\":0,\"intermediate_size_bytes\":0,\"extra_info\":{},\"children\":[${node_json(tree, true)}]}]}]")
+    // shortcut: optimizer pass timings are not instrumented; report 0.0 until
+    // P3-F exposes per-pass timers.
+    out.push(",\"optimizer\":{")
+    let passes = ["aggregate_function_rewriter","aggregate_reuse","build_side_probe_side","column_lifetime","common_aggregate","common_subexpressions","common_subplan","cte_filter_pusher","cte_inlining","deliminator","duplicate_groups","empty_result_pullup","expression_rewriter","filter_pullup","filter_pushdown","grouping_sets","in_clause","join_elimination","join_filter_pushdown","join_order","late_materialization","limit_pushdown","outer_join_simplification","partial_aggregate_pushdown","partitioned_execution","projection_placement","projection_pullup","redundant_order_keys","regex_range","reorder_filter","row_group_pruner","row_number_rewriter","sampling_pushdown","scalar_fn_pushdown","self_join_aggregate","statistics_propagation","top_n","top_n_window_elimination","type_pushdown","unnest_rewriter","unused_columns","window_self_join"]
+    for i in 0..passes.len() {
+        if i > 0 { out.push(",") }
+        out.push("${json_quote(passes[i].clone())}:0.0")
+    }
+    out.push(",\"total_time\":0.0}")
+    // shortcut: planner phase timings are not instrumented; report 0.0 until
+    // binding/planning timers are threaded through plan_stmt.
+    out.push(",\"physical_planner\":{\"column_binding\":0.0,\"create_plan\":0.0,\"resolve_types\":0.0,\"total_time\":0.0}")
+    out.push(",\"planner\":{\"binding_time\":0.0,\"total_time\":0.0}")
+    // shortcut: source SQL is not carried into exec; query.sql stays "" until
+    // Statement.Query/EXPLAIN carries the original text.
+    out.push(",\"query\":{\"cpu_time\":0.0,\"sql\":\"\",\"total_bytes_scanned\":0,\"total_intermediate_rows\":${inter},\"total_intermediate_size_bytes\":0,\"total_row_groups_scanned\":${rgs_scanned},\"total_row_groups_to_scan\":${rgs_total},\"total_rows_scanned\":${rows_scanned},\"total_time\":${std.text.show(total_sec)}}")
+    // shortcut: total_bytes_scanned and memory/spill counters are hardcoded 0;
+    // fill them from scan and P3-J/K memory accounting.
+    out.push(",\"system\":{\"blocked_thread_time\":0.0,\"peak_buffer_memory\":0,\"peak_streaming_buffer_size\":0,\"peak_temp_dir_size\":0,\"total_bytes_spilled\":0,\"total_memory_allocated\":0}}")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Execution entry (called from exec.blood execute_with seam)
+
+priv fn explain_result(value: str, analyzed: bool, tz: str) -> bd.types.Outcome {
+    let key = if analyzed { "analyzed_plan".clone() } else { "physical_plan".clone() }
+    let fields: Vec<bd.types.Field> = [
+        bd.types.Field.new("explain_key".clone(), .Varchar),
+        bd.types.Field.new("explain_value".clone(), .Varchar)
+    ]
+    let c0 = bd.types.Column.new(.Varchar)
+    c0.push_text(key)
+    let c1 = bd.types.Column.new(.Varchar)
+    c1.push_text(value.clone())
+    let cols: Vec<bd.types.Column> = []
+    cols.push(move c0)
+    cols.push(move c1)
+    let b = make_batch(cols)
+    .Rows(bd.types.ResultSet { schema: bd.types.Schema { fields: fields }, batch: b, timezone: tz.clone() })
+}
+
+pub fn explain_execute(mut catalog: bd.types.Catalog, settings: bd.types.Settings, analyze: bool, format: Option<str>, inner: Box<bd.plan.Statement>) -> bd.types.Outcome needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let opt_on = settings.get_bool("enable_optimizer") ?? true
+    let fmt = match format { .Some(f) => lower_ascii(f.clone()), .None => "text".clone() }
+    let is_json = fmt == "json"
+    let is_text = fmt == "text" || fmt == "default" || fmt == "query_tree" || fmt == "query_tree_optimizer"
+    let is_no_output = fmt == "no_output"
+    if !is_json && !is_text && !is_no_output {
+        fail bd.types.DbError.new(.NotImplemented, "EXPLAIN FORMAT ${fmt} is not implemented yet")
+    }
+    let tz = catalog.timezone.clone()
+    match inner.view().to_owned() {
+        .Query(rel) => {
+            let estimates = collect_estimates(rel.clone(), catalog.clone(), settings.clone())
+            if analyze {
+                let prof = Profile.attached()
+                let spill = SpillSession.ephemeral()
+                let (cols, n) = run_query_planned(catalog.clone(), rel.clone(), parallel_opts_serial(), mut prof, mut spill)?
+                let _ = cols
+                prof.finish(n)
+                let value = if is_json {
+                    render_explain_json(rel, true, estimates, catalog.clone(), opt_on, mut prof)
+                } else if is_text {
+                    render_explain_text(rel, true, estimates, catalog.clone(), opt_on, mut prof)
+                } else {
+                    "".clone()
+                }
+                explain_result(value, true, tz)
+            } else {
+                let dprof = Profile.disabled()
+                let value = if is_json {
+                    render_explain_json(rel, false, estimates, catalog.clone(), opt_on, mut dprof)
+                } else if is_text {
+                    render_explain_text(rel, false, estimates, catalog.clone(), opt_on, mut dprof)
+                } else {
+                    "".clone()
+                }
+                explain_result(value, false, tz)
+            }
+        },
+        _ => fail bd.types.DbError.new(.NotImplemented, "EXPLAIN for this statement kind is not implemented yet")
+    }
+}

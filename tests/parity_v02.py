@@ -95,10 +95,28 @@ except ModuleNotFoundError as _exc:
         raise
 else:
     CASES_V02.extend(getattr(_modw7f, "CASES", []))
+try:
+    _modp5txn = importlib.import_module("cases_p5_txn")
+except ModuleNotFoundError as _exc:
+    if _exc.name != "cases_p5_txn":
+        raise
+else:
+    CASES_V02.extend(getattr(_modp5txn, "CASES", []))
 for _fn in sorted(os.listdir(HERE)):
     if _fn.startswith("cases_p3_") and _fn.endswith(".py"):
         _mod = importlib.import_module(_fn[:-3])
         CASES_V02.extend(getattr(_mod, "CASES", []))
+for _fn in sorted(os.listdir(HERE)):
+    if _fn.startswith("cases_p6_") and _fn.endswith(".py"):
+        _mod = importlib.import_module(_fn[:-3])
+        CASES_V02.extend(getattr(_mod, "CASES", []))
+try:
+    _modp8 = importlib.import_module("cases_p8_set")
+except ModuleNotFoundError as _exc:
+    if _exc.name != "cases_p8_set":
+        raise
+else:
+    CASES_V02.extend(getattr(_modp8, "CASES", []))
 
 
 # ---------------------------------------------------------------- case helpers
@@ -132,7 +150,13 @@ def _duckdb_exec(case):
 
 def _duckdb_child():
     payload = json.loads(sys.stdin.read())
+    # DuckDB writes profiling output straight to fd 1; keep the child's own
+    # JSON line separate when a case turns profiling on.
+    real = os.dup(1)
+    os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
     rows, err = _duckdb_exec(payload)
+    os.dup2(real, 1)
+    os.close(real)
     print(json.dumps({"rows": rows, "error": err}, default=str))
     return 0
 

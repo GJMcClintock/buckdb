@@ -1,0 +1,844 @@
+/// P3-K spill and temp files.
+///
+/// Per-query spill directory (lazy subdirectory + owner file under
+/// `temp_directory`), a checksummed binary format for hash-aggregate groups
+/// (keys + built-in partial AggStates) and partitioned spill/merge helpers for
+/// AggRuntime.  No-spill paths are untouched when the session is unlimited or
+/// the aggregate fits the budget.
+///
+/// shortcut: spill partitions are merged via parallel.blood's merge_partials
+/// (key-string Map) and group values/states are cloned when partitioning; a
+/// typed merge path can replace this when spill throughput matters.
+/// shortcut: spilled floating-point SUM/AVG partials merge in bucket/file order,
+/// so low bits can differ from an in-memory run; upgrade when bit-identical
+/// spill floats are required.
+/// shortcut: per-query temp files live in a duckdb_temp_<pid>_<seq>/ subdirectory
+/// plus a sibling _owner file, whereas oracle 2.0.1 lays flat files directly in
+/// temp_directory; upgrade when tests compare temp-directory layout.
+namespace bd.exec
+
+pub const SPILL_MAGIC: u64 = 0x4244_5350_494C_4C31u64
+pub const SPILL_VERSION: u32 = 1u32
+pub const SPILL_DEFAULT_BUCKETS: u64 = 16u64
+pub const SPILL_DEFAULT_TEMP_DIR: str = ".tmp"
+pub const SPILL_PREFIX: str = "duckdb_temp_"
+pub const SPILL_MAX_DEPTH: u64 = 64u64
+pub const SPILL_AGG_CHUNK_RESERVE: u64 = 2048u64
+
+@derive(Copy, Eq)
+pub struct SpillStats {
+    pub total_bytes_spilled: u64 = 0
+    pub peak_temp_dir_size: u64 = 0
+    pub bytes_read: u64 = 0
+    pub bytes_written: u64 = 0
+    pub spill_events: u64 = 0
+    pub spill_files: u64 = 0
+    pub spilled_records: u64 = 0
+}
+
+pub struct SpillFile {
+    pub path: str
+    pub bucket: u64
+    pub seq: u64
+    pub bytes: u64
+    pub records: u64
+}
+
+pub struct SpillTableStat {
+    pub path: str
+    pub size: u64
+}
+
+pub struct SpillContext {
+    pub temp_directory: str
+    pub max_temp_dir_size: u64
+    pub limit_temp_dir: bool
+    pub temp_file_encryption: bool
+    pub buckets: u64
+    pub pid: u64
+    pub seq: u64
+    pub root_dir: str
+    pub owner_path: str
+    pub active: bool
+    pub next_file_seq: u64
+    pub files: Vec<SpillFile>
+    pub metrics: SpillStats
+}
+
+pub fn SpillContext.new(settings: bd.types.Settings) -> SpillContext fails { bd.types.DbError } {
+    SpillContext.new_with_buckets(settings, SPILL_DEFAULT_BUCKETS)?
+}
+
+pub fn SpillContext.new_with_buckets(settings: bd.types.Settings, buckets_in: u64) -> SpillContext fails { bd.types.DbError } {
+    let td = match settings.get_str("temp_directory") {
+        .Some(s) => {
+            let t = s.trim().clone()
+            if t.is_empty() { SPILL_DEFAULT_TEMP_DIR.clone() } else { t }
+        },
+        .None => SPILL_DEFAULT_TEMP_DIR.clone()
+    }
+    let lim = false
+    let max_sz: u64 = 0
+    match settings.get_str("max_temp_directory_size") {
+        .Some(s) => {
+            let t = s.trim().clone()
+            if !t.is_empty() && t != "90% of available disk space" && !t.contains("%") {
+                let b = parse_memory_limit(t)?
+                lim = true
+                max_sz = b
+            }
+        },
+        .None => {}
+    }
+    let enc = settings.get_bool("temp_file_encryption") ?? false
+    let buckets = if buckets_in == 0u64 { 1u64 } else { buckets_in }
+    SpillContext {
+        temp_directory: td,
+        max_temp_dir_size: max_sz,
+        limit_temp_dir: lim,
+        temp_file_encryption: enc,
+        buckets: buckets,
+        pid: std.os.current_pid().to_u64(),
+        seq: 0u64,
+        root_dir: "",
+        owner_path: "",
+        active: false,
+        next_file_seq: 0u64,
+        files: Vec.new(),
+        metrics: SpillStats { }
+    }
+}
+
+/// Configured `temp_directory` root (default `.tmp`).
+pub fn SpillContext.root(s: SpillContext) -> str { s.temp_directory.clone() }
+
+/// Active per-query spill subdirectory ("" until the first write).
+pub fn SpillContext.spill_dir(s: SpillContext) -> str { s.root_dir.clone() }
+
+pub fn SpillContext.is_active(s: SpillContext) -> bool { s.active }
+
+pub fn SpillContext.stats(s: SpillContext) -> SpillStats { s.metrics.clone() }
+
+pub fn SpillContext.temp_dir_size(s: SpillContext) -> u64 {
+    let total: u64 = 0
+    for i in 0..s.files.len() {
+        total = std.u64.saturating_add(total, s.files[i].bytes)
+    }
+    total
+}
+
+/// Live temp-file table rows (`path`, `size`), matching duckdb_temporary_files().
+pub fn spill_tables(s: SpillContext) -> Vec<SpillTableStat> {
+    let out: Vec<SpillTableStat> = Vec.with_capacity(s.files.len())
+    for i in 0..s.files.len() {
+        out.push(SpillTableStat { path: s.files[i].path.clone(), size: s.files[i].bytes })
+    }
+    out
+}
+
+/// Lazily create `<temp_directory>/duckdb_temp_<pid>_<seq>` and its owner file
+/// `<temp_directory>/duckdb_temp_<pid>_<seq>_owner`.
+pub fn SpillContext.ensure(mut s: SpillContext) -> () needs { std.sys.Fs } fails { bd.types.DbError } {
+    if s.active { return }
+    let base = if s.temp_directory.is_empty() { ".".clone() } else { s.temp_directory.clone() }
+    let base_ok = match try std.sys.Fs.exists(base.clone()) {
+        .Ok(v) => v,
+        .Err(e) => fail spill_io_error("Failed to create directory \"${base}\"", e)
+    }
+    if !base_ok {
+        match try std.sys.Fs.make_dir_all(base.clone()) {
+            .Ok(_) => {},
+            .Err(e) => fail spill_io_error("Failed to create directory \"${base}\"", e)
+        }
+    }
+    let chosen = ""
+    let owner = ""
+    let attempts: u64 = 0
+    while attempts < 1_000_000u64 {
+        let prefix = "${SPILL_PREFIX}${s.pid}_${s.seq}"
+        let dir = std.path.join(base.clone(), prefix.clone())
+        let own = std.path.join(base.clone(), "${prefix}_owner")
+        let de = match try std.sys.Fs.exists(dir.clone()) {
+            .Ok(v) => v,
+            .Err(e) => fail spill_io_error("Failed to create directory \"${dir}\"", e)
+        }
+        let oe = match try std.sys.Fs.exists(own.clone()) {
+            .Ok(v) => v,
+            .Err(e) => fail spill_io_error("Failed to create directory \"${own}\"", e)
+        }
+        if !de && !oe {
+            chosen = dir
+            owner = own
+            break
+        }
+        s.seq += 1u64
+        attempts += 1u64
+    }
+    if chosen.is_empty() {
+        fail bd.types.DbError.new(.Io, "Failed to allocate a spill directory under \"${base}\"")
+    }
+    match try std.sys.Fs.create_dir(chosen.clone()) {
+        .Ok(_) => {},
+        .Err(e) => fail spill_io_error("Failed to create directory \"${chosen}\"", e)
+    }
+    match try std.sys.Fs.write(owner.clone(), Vec.new()) {
+        .Ok(_) => {},
+        .Err(e) => {
+            let _ = try std.sys.Fs.remove_tree(chosen.clone())
+            fail spill_io_error("Failed to create directory \"${owner}\"", e)
+        }
+    }
+    s.root_dir = chosen
+    s.owner_path = owner
+    s.active = true
+}
+
+/// Remove every spill temp file, the spill subdirectory and the owner file.
+/// Errors are swallowed so callers can `defer` this on success and error paths.
+pub fn SpillContext.cleanup(mut s: SpillContext) needs { std.sys.Fs } {
+    if s.active {
+        for i in 0..s.files.len() {
+            let p = s.files[i].path.clone()
+            let _ = try std.sys.Fs.remove(p)
+        }
+        if !s.root_dir.is_empty() {
+            let d = s.root_dir.clone()
+            let _ = try std.sys.Fs.remove_tree(d)
+        }
+        if !s.owner_path.is_empty() {
+            let o = s.owner_path.clone()
+            let _ = try std.sys.Fs.remove(o)
+        }
+    }
+    s.files.clear()
+    s.active = false
+    s.root_dir = ""
+    s.owner_path = ""
+}
+
+pub fn spill_io_error(what: str, e: std.sys.IoError) -> bd.types.DbError {
+    bd.types.DbError.new(.Io, "${what}: ${std.text.show(e)}")
+}
+
+pub fn spill_offload_error(requested: u64, used: u64, limit: u64) -> bd.types.DbError {
+    let req = bd.types.format_memory_bytes(requested)
+    let us = bd.types.format_memory_bytes(used)
+    let lim = bd.types.format_memory_bytes(limit)
+    let msg = "failed to offload data block of size ${req} (${us}/${lim} used).\nThis limit was set by the 'max_temp_directory_size' setting.\nBy default, this setting utilizes the available disk space on the drive where the 'temp_directory' is located.\nYou can adjust this setting, by using (for example) PRAGMA max_temp_directory_size='10GiB'\n\nPossible solutions:\n* Reducing the number of threads (SET threads=X)\n* Disabling insertion-order preservation (SET preserve_insertion_order=false)\n* Increasing the memory limit (SET memory_limit='...GB')\n\nSee also https://duckdb.org/docs/current/guides/performance/how_to_tune_workloads"
+    bd.types.DbError.new(.OutOfMemory, msg)
+}
+
+// ---------------------------------------------------------------------------
+// Spill record model + checksummed binary block format.
+
+pub struct SpillRecord {
+    pub keys: Vec<bd.types.Value>
+    pub states: Vec<bd.functions.AggState>
+}
+
+/// FNV-1a 64-bit over a payload (deterministic, no crypto dependency).
+@overflow(wrap)
+pub fn spill_checksum(data: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    for i in 0..data.len() {
+        h ^= data[i].to_u64()
+        h *= 0x100000001b3u64
+    }
+    h
+}
+
+priv fn rs_fail(what: str) -> bd.types.DbError {
+    bd.types.DbError.new(.Io, "spill file corrupt: ${what}")
+}
+
+priv fn spill_agg_arg_ty(ac: bd.plan.AggCall) -> bd.types.LogicalType {
+    match ac.arg {
+        .Some(ae) => ae.ty,
+        .None => .BigInt
+    }
+}
+
+priv struct SpillReader {
+    r: std.bytes.Reader
+}
+
+priv fn SpillReader.new(bytes: [u8]) -> SpillReader {
+    SpillReader { r: std.bytes.Reader.new(bytes) }
+}
+
+priv fn sr_u8(mut c: SpillReader, what: str) -> u8 fails { bd.types.DbError } {
+    match c.r.u8() {
+        .Some(v) => v,
+        .None => fail rs_fail("truncated ${what}")
+    }
+}
+
+priv fn sr_u32(mut c: SpillReader, what: str) -> u32 fails { bd.types.DbError } {
+    match c.r.u32_le() {
+        .Some(v) => v,
+        .None => fail rs_fail("truncated ${what}")
+    }
+}
+
+priv fn sr_u64(mut c: SpillReader, what: str) -> u64 fails { bd.types.DbError } {
+    match c.r.u64_le() {
+        .Some(v) => v,
+        .None => fail rs_fail("truncated ${what}")
+    }
+}
+
+priv fn sr_bytes(mut c: SpillReader, n: u64, what: str) -> Vec<u8> fails { bd.types.DbError } {
+    match c.r.take(n) {
+        .Some(s) => s.to_vec(),
+        .None => fail rs_fail("truncated ${what}")
+    }
+}
+
+priv fn sr_bool(mut c: SpillReader, what: str) -> bool fails { bd.types.DbError } {
+    let b = sr_u8(mut c, what)?
+    if b > 1u8 { fail rs_fail("invalid ${what}") }
+    b == 1u8
+}
+
+priv fn enc_value(mut w: std.bytes.Writer, v: bd.types.Value) {
+    match v {
+        .Null => { w.push_u8(0u8) },
+        .Bool(b) => {
+            w.push_u8(1u8)
+            w.push_u8(if b { 1u8 } else { 0u8 })
+        },
+        .Int(x) => {
+            w.push_u8(2u8)
+            w.push_u64_le(x.to_u64())
+        },
+        .UInt(x) => {
+            w.push_u8(3u8)
+            w.push_u64_le(x)
+        },
+        .Double(x) => {
+            w.push_u8(4u8)
+            w.push_u64_le(std.f64.to_bits(x))
+        },
+        .Decimal(d) => {
+            w.push_u8(5u8)
+            w.push_u64_le(d.value.high_i64().to_u64())
+            w.push_u64_le(d.value.low_u64())
+            w.push_u8(d.width)
+            w.push_u8(d.scale)
+        },
+        .Text(s) => {
+            w.push_u8(6u8)
+            let b = std.bytes.of_str(s)
+            w.push_u64_le(b.len())
+            w.push_bytes(b.view_of())
+        },
+        .Blob(b) => {
+            w.push_u8(7u8)
+            w.push_u64_le(b.len())
+            w.push_bytes(b)
+        },
+        .HugeInt { hi, lo } => {
+            w.push_u8(8u8)
+            w.push_u64_le(hi.to_u64())
+            w.push_u64_le(lo)
+        },
+        .UHugeInt(u) => {
+            w.push_u8(9u8)
+            w.push_u64_le(u.high_u64())
+            w.push_u64_le(u.low_u64())
+        },
+        .BigNum(b) => {
+            w.push_u8(10u8)
+            enc_bignum(mut w, b)
+        },
+        .Interval { months, days, micros } => {
+            w.push_u8(11u8)
+            w.push_u64_le(months.to_i64().to_u64())
+            w.push_u64_le(days.to_i64().to_u64())
+            w.push_u64_le(micros.to_u64())
+        },
+        .List(xs) => {
+            w.push_u8(12u8)
+            w.push_u64_le(xs.len())
+            for x in xs { enc_value(mut w, x.clone()) }
+        },
+        .Tuple(xs) => {
+            w.push_u8(13u8)
+            w.push_u64_le(xs.len())
+            for x in xs { enc_value(mut w, x.clone()) }
+        },
+        .Struct(xs) => {
+            w.push_u8(14u8)
+            w.push_u64_le(xs.len())
+            for x in xs { enc_value(mut w, x.clone()) }
+        },
+        .Map(xs) => {
+            w.push_u8(15u8)
+            w.push_u64_le(xs.len())
+            for kv in xs {
+                enc_value(mut w, kv.0.clone())
+                enc_value(mut w, kv.1.clone())
+            }
+        },
+        .Union { tag, value } => {
+            w.push_u8(16u8)
+            w.push_u32_le(tag)
+            enc_value(mut w, value.get().clone())
+        }
+    }
+}
+
+priv fn enc_bignum(mut w: std.bytes.Writer, b: bd.types.Bignum) {
+    w.push_u8(if b.negative { 1u8 } else { 0u8 })
+    w.push_u64_le(b.limbs.len())
+    for i in 0..b.limbs.len() {
+        w.push_u64_le(b.limbs[i])
+    }
+}
+
+priv fn dec_bignum(mut c: SpillReader, what: str) -> bd.types.Bignum fails { bd.types.DbError } {
+    let _ = what
+    let neg = sr_bool(mut c, "bignum sign")?
+    let n = sr_u64(mut c, "bignum limbs")?
+    if n > c.r.remaining() / 8u64 {
+        fail rs_fail("bignum limb count exceeds payload")
+    }
+    let limbs: Vec<u64> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let x = sr_u64(mut c, "bignum limb")?
+        if x >= 1_000_000_000u64 { fail rs_fail("bignum limb out of range") }
+        limbs.push(x)
+    }
+    bd.types.Bignum { negative: neg, limbs: limbs }
+}
+
+priv fn dec_value(mut c: SpillReader, depth: u64) -> bd.types.Value fails { bd.types.DbError } {
+    if depth > SPILL_MAX_DEPTH { fail rs_fail("value nesting too deep") }
+    let tag = sr_u8(mut c, "value tag")?
+    match tag {
+        0u8 => .Null,
+        1u8 => .Bool(sr_bool(mut c, "bool")?),
+        2u8 => .Int(sr_u64(mut c, "int")?.to_i64()),
+        3u8 => .UInt(sr_u64(mut c, "uint")?),
+        4u8 => .Double(std.f64.from_bits(sr_u64(mut c, "double")?)),
+        5u8 => {
+            let hi = sr_u64(mut c, "decimal hi")?.to_i64()
+            let lo = sr_u64(mut c, "decimal lo")?
+            let width = sr_u8(mut c, "decimal width")?
+            let scale = sr_u8(mut c, "decimal scale")?
+            if width > 38u8 || scale > 38u8 { fail rs_fail("decimal width/scale out of range") }
+            .Decimal(bd.types.Decimal128 { value: bd.types.I128.from_halves(hi, lo), width: width, scale: scale })
+        },
+        6u8 => {
+            let n = sr_u64(mut c, "text length")?
+            if n > c.r.remaining() { fail rs_fail("text length exceeds payload") }
+            let raw = sr_bytes(mut c, n, "text bytes")?
+            let s = match try std.text.from_utf8(raw) {
+                .Ok(x) => x,
+                .Err(_) => fail rs_fail("invalid utf-8 text")
+            }
+            .Text(s)
+        },
+        7u8 => {
+            let n = sr_u64(mut c, "blob length")?
+            if n > c.r.remaining() { fail rs_fail("blob length exceeds payload") }
+            .Blob(sr_bytes(mut c, n, "blob bytes")?)
+        },
+        8u8 => {
+            let hi = sr_u64(mut c, "hugeint hi")?.to_i64()
+            let lo = sr_u64(mut c, "hugeint lo")?
+            .HugeInt { hi: hi, lo: lo }
+        },
+        9u8 => {
+            let hi = sr_u64(mut c, "uhugeint hi")?
+            let lo = sr_u64(mut c, "uhugeint lo")?
+            .UHugeInt(bd.types.U128.from_halves(hi, lo))
+        },
+        10u8 => .BigNum(dec_bignum(mut c, "bignum")?),
+        11u8 => {
+            let mo = sr_u64(mut c, "interval months")?.to_i64().to_i32()
+            let d = sr_u64(mut c, "interval days")?.to_i64().to_i32()
+            let m = sr_u64(mut c, "interval micros")?.to_i64()
+            .Interval { months: mo, days: d, micros: m }
+        },
+        12u8 => .List(dec_value_list(mut c, depth)?),
+        13u8 => .Tuple(dec_value_list(mut c, depth)?),
+        14u8 => .Struct(dec_value_list(mut c, depth)?),
+        15u8 => {
+            let n = sr_u64(mut c, "map count")?
+            if n > c.r.remaining() / 2u64 { fail rs_fail("map count exceeds payload") }
+            let out: Vec<(bd.types.Value, bd.types.Value)> = Vec.with_capacity(n)
+            for _ in 0..n {
+                let k = dec_value(mut c, depth + 1u64)?
+                let v = dec_value(mut c, depth + 1u64)?
+                out.push((k, v))
+            }
+            .Map(out)
+        },
+        16u8 => {
+            let t = sr_u32(mut c, "union tag")?
+            let v = dec_value(mut c, depth + 1u64)?
+            .Union { tag: t, value: Box.new(v) }
+        },
+        _ => fail rs_fail("unknown value tag ${tag}")
+    }
+}
+
+priv fn dec_value_list(mut c: SpillReader, depth: u64) -> Vec<bd.types.Value> fails { bd.types.DbError } {
+    let n = sr_u64(mut c, "list count")?
+    if n > c.r.remaining() { fail rs_fail("list count exceeds payload") }
+    let out: Vec<bd.types.Value> = Vec.with_capacity(n)
+    for _ in 0..n {
+        out.push(dec_value(mut c, depth + 1u64)?)
+    }
+    out
+}
+
+priv fn enc_parts(mut w: std.bytes.Writer, s: bd.functions.AggState) {
+    let p = bd.functions.agg_state_spill_parts(s)
+    w.push_u64_le(p.count)
+    w.push_u8(if p.has { 1u8 } else { 0u8 })
+    w.push_u8(if p.bool_val { 1u8 } else { 0u8 })
+    w.push_u64_le(std.f64.to_bits(p.dsum))
+    enc_value(mut w, p.best)
+    enc_value(mut w, p.hsum)
+    w.push_u64_le(p.dsum128.high_i64().to_u64())
+    w.push_u64_le(p.dsum128.low_u64())
+    enc_bignum(mut w, p.bsum)
+}
+
+priv fn dec_parts(mut c: SpillReader) -> bd.functions.AggSpillParts fails { bd.types.DbError } {
+    let count = sr_u64(mut c, "state count")?
+    let has = sr_bool(mut c, "state has")?
+    let bv = sr_bool(mut c, "state bool")?
+    let ds = std.f64.from_bits(sr_u64(mut c, "state dsum")?)
+    let best = dec_value(mut c, 0u64)?
+    let hsum = dec_value(mut c, 0u64)?
+    let hi = sr_u64(mut c, "state dsum128 hi")?.to_i64()
+    let lo = sr_u64(mut c, "state dsum128 lo")?
+    let bs = dec_bignum(mut c, "state bignum")?
+    bd.functions.AggSpillParts {
+        count: count,
+        has: has,
+        bool_val: bv,
+        dsum: ds,
+        best: best,
+        hsum: hsum,
+        dsum128: bd.types.I128.from_halves(hi, lo),
+        bsum: bs
+    }
+}
+
+/// Deterministic block encoding: header (magic, version, record count,
+/// payload length, checksum) + payload (records of keys + partial AggStates).
+pub fn spill_encode_block(records: [SpillRecord]) -> Vec<u8> {
+    let pw = std.bytes.Writer.new()
+    pw.push_u64_le(records.len())
+    for ri in 0..records.len() {
+        let rec = records[ri]
+        pw.push_u64_le(rec.keys.len())
+        for k in 0..rec.keys.len() {
+            enc_value(mut pw, rec.keys[k])
+        }
+        pw.push_u64_le(rec.states.len())
+        for s in 0..rec.states.len() {
+            enc_parts(mut pw, rec.states[s])
+        }
+    }
+    let payload = pw.into_vec()
+    let sum = spill_checksum(payload.view_of())
+    let hw = std.bytes.Writer.new()
+    hw.push_u64_le(SPILL_MAGIC)
+    hw.push_u32_le(SPILL_VERSION)
+    hw.push_u32_le(0u32)
+    hw.push_u64_le(records.len())
+    hw.push_u64_le(payload.len())
+    hw.push_u64_le(sum)
+    hw.push_bytes(payload.view_of())
+    hw.into_vec()
+}
+
+pub fn spill_decode_block(bytes: [u8], aggs: Vec<bd.plan.AggCall>, gcount: u64) -> Vec<SpillRecord> fails { bd.types.DbError } {
+    let r = SpillReader.new(bytes)
+    let magic = sr_u64(mut r, "header magic")?
+    if magic != SPILL_MAGIC { fail rs_fail("bad magic") }
+    let ver = sr_u32(mut r, "header version")?
+    if ver != SPILL_VERSION { fail rs_fail("unsupported version ${ver}") }
+    let _reserved = sr_u32(mut r, "header reserved")?
+    let count = sr_u64(mut r, "header record count")?
+    let payload_len = sr_u64(mut r, "header payload length")?
+    let sum = sr_u64(mut r, "header checksum")?
+    let rem = r.r.remaining()
+    if payload_len > rem { fail rs_fail("truncated payload") }
+    if payload_len < rem { fail rs_fail("trailing bytes after payload") }
+    let payload = match r.r.take(payload_len) {
+        .Some(s) => s,
+        .None => fail rs_fail("truncated payload")
+    }
+    if spill_checksum(payload) != sum { fail rs_fail("checksum mismatch") }
+    let pr = SpillReader.new(payload)
+    let pcount = sr_u64(mut pr, "payload record count")?
+    if pcount != count { fail rs_fail("record count mismatch") }
+    if count > payload_len / 2u64 { fail rs_fail("record count exceeds payload") }
+    let out: Vec<SpillRecord> = Vec.new()
+    for _ in 0..count {
+        let kc = sr_u64(mut pr, "record key count")?
+        if kc != gcount { fail rs_fail("key count mismatch") }
+        if kc > pr.r.remaining() { fail rs_fail("key count exceeds payload") }
+        let keys: Vec<bd.types.Value> = Vec.with_capacity(kc)
+        for _k in 0..kc {
+            keys.push(dec_value(mut pr, 0u64)?)
+        }
+        let ac = sr_u64(mut pr, "record aggregate count")?
+        if ac != aggs.len() { fail rs_fail("aggregate count mismatch") }
+        let states: Vec<bd.functions.AggState> = Vec.with_capacity(aggs.len())
+        for ai in 0..aggs.len() {
+            let call = aggs[ai].clone()
+            if !bd.functions.agg_combinable(call.kind) {
+                fail rs_fail("unsupported aggregate kind in spill block")
+            }
+            let parts = dec_parts(mut pr)?
+            let st = bd.functions.agg_state_from_spill_parts(move parts, call.kind, spill_agg_arg_ty(call))
+            states.push(move st)
+        }
+        out.push(SpillRecord { keys: keys, states: states })
+    }
+    if pr.r.remaining() != 0u64 { fail rs_fail("trailing payload bytes") }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// SpillContext partition I/O.
+
+pub fn SpillContext.add_partition(mut s: SpillContext, bucket: u64, records: Vec<SpillRecord>) -> () needs { std.sys.Fs } fails { bd.types.DbError } {
+    if records.len() == 0 { return }
+    s.ensure()?
+    if bucket >= s.buckets {
+        fail bd.types.DbError.new(.Internal, "spill bucket ${bucket} out of range")
+    }
+    let bytes = spill_encode_block(records.view_of())
+    let blen = bytes.len()
+    let cur = s.temp_dir_size()
+    let new_total = std.u64.saturating_add(cur, blen)
+    if s.limit_temp_dir && new_total > s.max_temp_dir_size {
+        fail spill_offload_error(blen, cur, s.max_temp_dir_size)
+    }
+    let fseq = s.next_file_seq
+    let path = std.path.join(s.root_dir.clone(), "storage_p${bucket}_${fseq}.tmp")
+    match try std.sys.Fs.write(path.clone(), bytes) {
+        .Ok(_) => {},
+        .Err(e) => fail spill_io_error("Failed to write temporary file \"${path}\"", e)
+    }
+    s.next_file_seq += 1u64
+    let nrec = records.len()
+    s.files.push(SpillFile { path: path, bucket: bucket, seq: fseq, bytes: blen, records: nrec })
+    s.metrics.total_bytes_spilled = std.u64.saturating_add(s.metrics.total_bytes_spilled, blen)
+    s.metrics.bytes_written = std.u64.saturating_add(s.metrics.bytes_written, blen)
+    s.metrics.spill_files += 1u64
+    s.metrics.spilled_records = std.u64.saturating_add(s.metrics.spilled_records, nrec)
+    let sz = s.temp_dir_size()
+    if sz > s.metrics.peak_temp_dir_size { s.metrics.peak_temp_dir_size = sz }
+}
+
+pub fn SpillContext.read_table(mut s: SpillContext, path: str, aggs: Vec<bd.plan.AggCall>, gcount: u64) -> Vec<SpillRecord> needs { std.sys.Fs } fails { bd.types.DbError } {
+    let bytes = match try std.sys.Fs.read(path.clone()) {
+        .Ok(b) => b,
+        .Err(e) => fail spill_io_error("Cannot read temporary file \"${path}\"", e)
+    }
+    s.metrics.bytes_read = std.u64.saturating_add(s.metrics.bytes_read, bytes.len())
+    spill_decode_block(bytes.view_of(), aggs, gcount)?
+}
+
+// ---------------------------------------------------------------------------
+// SpillSession + AggRuntime partition-aware spill.
+
+pub struct SpillSession {
+    pub ctx: SpillContext
+    pub buckets: u64
+}
+
+pub fn SpillSession.from_settings(settings: bd.types.Settings) -> SpillSession fails { bd.types.DbError } {
+    let ctx = SpillContext.new(settings)?
+    let buckets = ctx.buckets
+    SpillSession { ctx: ctx, buckets: buckets }
+}
+
+/// Unlimited budget with no temp-directory configuration (used by nested
+/// execution paths that do not carry the query spill session).
+pub fn SpillSession.ephemeral() -> SpillSession {
+    let ctx = SpillContext {
+        temp_directory: SPILL_DEFAULT_TEMP_DIR.clone(),
+        max_temp_dir_size: 0u64,
+        limit_temp_dir: false,
+        temp_file_encryption: false,
+        buckets: SPILL_DEFAULT_BUCKETS,
+        pid: 0u64,
+        seq: 0u64,
+        root_dir: "",
+        owner_path: "",
+        active: false,
+        next_file_seq: 0u64,
+        files: Vec.new(),
+        metrics: SpillStats { }
+    }
+    SpillSession { ctx: ctx, buckets: SPILL_DEFAULT_BUCKETS }
+}
+
+pub fn SpillSession.cleanup(mut s: SpillSession) needs { std.sys.Fs } {
+    s.ctx.cleanup()
+}
+
+pub fn SpillSession.stats(s: SpillSession) -> SpillStats { s.ctx.stats() }
+
+pub fn SpillSession.tables(s: SpillSession) -> Vec<SpillTableStat> { spill_tables(s.ctx) }
+
+pub fn SpillSession.spill_ok(s: SpillSession, aggs: Vec<bd.plan.AggCall>) -> bool {
+    for i in 0..aggs.len() {
+        let ac = aggs[i]
+        if ac.distinct { return false }
+        if ac.order_by.len() > 0 { return false }
+        if ac.arg2 is .Some(_) { return false }
+        if !bd.functions.agg_combinable(ac.kind) { return false }
+        // P3-K spill states encode AggSpillParts (no mean/m2/vals), so the
+        // statistical kinds P3-I made parallel-combinable stay in memory.
+        if ac.kind is .StddevSamp || ac.kind is .StddevPop || ac.kind is .VarianceSamp
+            || ac.kind is .VariancePop || ac.kind is .Median { return false }
+    }
+    true
+}
+
+priv fn spill_val_bytes(v: bd.types.Value) -> u64 {
+    match v {
+        .Null => 1u64,
+        .Bool(_) => 2u64,
+        .Int(_) | .UInt(_) | .Double(_) => 9u64,
+        .Decimal(_) => 19u64,
+        .Text(s) => std.u64.saturating_add(9u64, s.len()),
+        .Blob(b) => std.u64.saturating_add(9u64, b.len()),
+        .HugeInt { .. } | .Interval { .. } => 17u64,
+        .UHugeInt(_) => 17u64,
+        .BigNum(b) => std.u64.saturating_add(10u64, b.limbs.len() * 8u64),
+        _ => 64u64
+    }
+}
+
+priv fn spill_runtime_est(rt: AggRuntime) -> u64 {
+    let total: u64 = 0
+    for g in 0..rt.group_vals.len() {
+        total = std.u64.saturating_add(total, 64u64)
+        let row = rt.group_vals[g]
+        for k in 0..row.len() {
+            total = std.u64.saturating_add(total, spill_val_bytes(row[k]))
+        }
+        for ai in 0..rt.states[g].len() {
+            total = std.u64.saturating_add(total, 160u64)
+        }
+    }
+    total
+}
+
+priv fn spill_keys_hash(rt: AggRuntime, g: u64) -> u64 {
+    let s = ""
+    let row = rt.group_vals[g]
+    for k in 0..row.len() {
+        append_key(mut s, row[k].clone())
+    }
+    agg_hash_str(s)
+}
+
+/// Partition every group of `rt` by key hash bucket into temp files and reset
+/// the runtime's hash table.  Caller must have a bounded MemoryManager.
+pub fn agg_spill_flush(mut rt: AggRuntime, mut sp: SpillSession, mut prof: Profile) -> () needs { std.sys.Fs } fails { bd.types.DbError } {
+    if rt.gcount == 0 || rt.group_vals.len() == 0 { return }
+    let nb = sp.ctx.buckets
+    if nb == 0u64 { fail bd.types.DbError.new(.Internal, "spill bucket count is zero") }
+    let hashes: Vec<u64> = Vec.with_capacity(rt.group_vals.len())
+    for g in 0..rt.group_vals.len() {
+        hashes.push(spill_keys_hash(rt, g))
+    }
+    let parts = rt.spill_detach()
+    let groups_out: Vec<Vec<SpillRecord>> = Vec.with_capacity(nb)
+    for _ in 0..nb {
+        groups_out.push(Vec.new())
+    }
+    for g in 0..parts.keys.len() {
+        let b = hashes[g] % nb
+        let rec = SpillRecord { keys: parts.keys[g].clone(), states: parts.states[g].clone() }
+        groups_out[b].push(rec)
+    }
+    let wrote = false
+    for b in 0..nb {
+        if groups_out[b].len() > 0 {
+            let recs = groups_out[b]
+            sp.ctx.add_partition(b, recs)?
+            wrote = true
+        }
+    }
+    if wrote {
+        sp.ctx.metrics.spill_events += 1u64
+        let _ = prof.memory.free("agg_groups")
+    }
+}
+
+/// Trigger partitioning when the aggregate group table no longer fits the
+/// MemoryManager budget; no-op for unlimited budgets or small group tables.
+pub fn agg_spill_maybe(mut rt: AggRuntime, mut sp: SpillSession, mut prof: Profile) -> () needs { std.sys.Fs } fails { bd.types.DbError } {
+    if rt.gcount == 0 || rt.group_vals.len() == 0 { return }
+    if prof.memory.is_unlimited() { return }
+    let est = spill_runtime_est(rt)
+    if prof.memory.try_reserve("agg_groups", est) { return }
+    agg_spill_flush(mut rt, mut sp, mut prof)?
+}
+
+/// Spill-aware typed aggregate feed.  On a spill-impossible aggregate shape
+/// (DISTINCT / ordered / extension) it falls back to the existing in-memory
+/// path unchanged.
+pub fn agg_feed_typed_spill(cat: bd.types.Catalog, outer: [bd.types.Value], cols: [bd.types.Column], n: u64, mut rt: AggRuntime, mut prof: Profile, mut sp: SpillSession, aggs: Vec<bd.plan.AggCall>) -> () needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    if !sp.spill_ok(aggs.clone()) {
+        agg_feed_typed(cat, outer, cols, n, mut rt, mut prof)?
+        return
+    }
+    if prof.memory.is_limited() {
+        prof.memory.reserve("agg_chunk", SPILL_AGG_CHUNK_RESERVE)?
+    }
+    // No pre-emptive hash_aggregate reserve here: agg_spill_maybe try_reserves
+    // and spills instead of OOMing while the table still fits on disk.
+    agg_feed_typed_noreserve(cat, outer, cols, n, mut rt, mut prof)?
+    agg_spill_maybe(mut rt, mut sp, mut prof)?
+}
+
+/// Merge all spilled partitions with the in-memory groups and finalize.
+pub fn agg_finalize_spill(move rt: AggRuntime, mut sp: SpillSession, mut prof: Profile) -> (Vec<bd.types.Column>, u64) needs { std.sys.Fs } fails { bd.types.DbError } {
+    if sp.ctx.files.len() == 0 {
+        let _ = prof.memory.free("agg_chunk")
+        let _ = prof.memory.free("agg_groups")
+        return rt.finalize()?
+    }
+    let schema = rt.schema.clone()
+    let groups = rt.groups.clone()
+    let aggs = rt.aggs.clone()
+    let gcount = groups.len()
+    let parts: Vec<AggPartials> = Vec.with_capacity(sp.ctx.files.len() + 1u64)
+    // Consume this aggregate's files: delete and clear so a nested aggregate
+    // sharing the session never re-merges a child's partitions with its aggs.
+    for i in 0..sp.ctx.files.len() {
+        let path = sp.ctx.files[i].path.clone()
+        let recs = sp.ctx.read_table(path.clone(), aggs.clone(), gcount)?
+        let _ = try std.sys.Fs.remove(path)
+        let keys: Vec<Vec<bd.types.Value>> = Vec.with_capacity(recs.len())
+        let states: Vec<Vec<bd.functions.AggState>> = Vec.with_capacity(recs.len())
+        for ri in 0..recs.len() {
+            keys.push(recs[ri].keys.clone())
+            states.push(recs[ri].states.clone())
+        }
+        parts.push(AggPartials { keys: keys, states: states, gcount: gcount, acount: aggs.len() })
+    }
+    sp.ctx.files.clear()
+    parts.push(rt.partials())
+    let order: Vec<u64> = Vec.with_capacity(parts.len())
+    for i in 0..parts.len() { order.push(i) }
+    let merged = merge_partials(schema, groups, aggs, parts, order)?
+    let _ = prof.memory.free("agg_chunk")
+    let _ = prof.memory.free("agg_groups")
+    merged.finalize()?
+}

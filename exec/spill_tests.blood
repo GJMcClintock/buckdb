@@ -1,0 +1,660 @@
+/// P3-K spill/temp-file tests: lazy per-query spill directory + owner file,
+/// checksummed block roundtrip, partition-aware spill/merge equality against
+/// the in-memory path, cleanup on success/error, corruption and hostile fuzz.
+namespace bd.exec
+
+priv fn sk_agg(kind: bd.functions.AggKind, move arg: Option<bd.plan.Expr>, ty: bd.types.LogicalType) -> bd.plan.AggCall {
+    bd.plan.AggCall { kind: kind, arg: arg, arg2: .None, distinct: false, filter: .None, order_by: [], ty: ty.clone(), name: "a" }
+}
+
+priv fn sk_col(i: u64, ty: bd.types.LogicalType) -> bd.plan.Expr {
+    bd.plan.Expr { kind: .Column(i), ty: ty.clone() }
+}
+
+priv fn sk_schema(groups: Vec<bd.types.Field>, aggs: Vec<bd.types.Field>) -> bd.types.Schema {
+    let fs: Vec<bd.types.Field> = Vec.with_capacity(groups.len() + aggs.len())
+    for f in groups { fs.push(f.clone()) }
+    for f in aggs { fs.push(f.clone()) }
+    bd.types.Schema { fields: fs }
+}
+
+priv fn sk_val_eq(a: bd.types.Value, b: bd.types.Value) -> bool {
+    if a is .Null { return b is .Null }
+    if b is .Null { return false }
+    match a {
+        .Double(x) => match b {
+            .Double(y) => {
+                let d = x - y
+                if d < 0.0 { return d >= -1e-9 }
+                return d <= 1e-9
+            },
+            _ => return false
+        },
+        _ => {}
+    }
+    match a.compare(b) {
+        .Some(o) => o is .Equal,
+        .None => false
+    }
+}
+
+priv fn sk_key_lt(a: str, b: str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca < cb { return true }
+        if ca > cb { return false }
+    }
+    a.len() < b.len()
+}
+
+priv fn sk_row_key(out: [bd.types.Column], r: u64, gcount: u64) -> str {
+    let k = ""
+    for j in 0..gcount {
+        append_key(mut k, out[j].get(r))
+    }
+    k
+}
+
+/// Stable sorted row indices by group-key string (tests compare unordered output).
+priv fn sk_sorted_rows(out: [bd.types.Column], rows: u64, gcount: u64) -> Vec<u64> {
+    let idx: Vec<u64> = Vec.with_capacity(rows)
+    let keys: Vec<str> = Vec.with_capacity(rows)
+    for r in 0..rows {
+        idx.push(r)
+        keys.push(sk_row_key(out, r, gcount))
+    }
+    let i: u64 = 1
+    while i < rows {
+        let j = i
+        while j > 0 && sk_key_lt(keys[j], keys[j - 1]) {
+            let tk = keys[j].clone()
+            keys[j] = keys[j - 1].clone()
+            keys[j - 1] = tk
+            let ti = idx[j]
+            idx[j] = idx[j - 1]
+            idx[j - 1] = ti
+            j -= 1
+        }
+        i += 1
+    }
+    idx
+}
+
+priv fn sk_assert_same(got: [bd.types.Column], gn: u64, want: [bd.types.Column], wn: u64, gcount: u64) {
+    assert gn == wn
+    assert got.len() == want.len()
+    if gn == 0 { return }
+    let gi = sk_sorted_rows(got, gn, gcount)
+    let wi = sk_sorted_rows(want, wn, gcount)
+    for slot in 0..gn {
+        let gr = gi[slot]
+        let wr = wi[slot]
+        for c in 0..got.len() {
+            assert sk_val_eq(got[c].get(gr), want[c].get(wr))
+        }
+    }
+}
+
+priv fn sk_batch_assert_same(a: bd.types.Batch, b: bd.types.Batch) {
+    assert a.len() == b.len()
+    assert a.width() == b.width()
+    for c in 0..a.width() {
+        let ca = a.column(c)
+        let cb = b.column(c)
+        for r in 0..a.len() {
+            assert sk_val_eq(ca.get(r), cb.get(r))
+        }
+    }
+}
+
+priv fn sk_out_batch(o: bd.types.Outcome) -> bd.types.Batch fails { bd.types.DbError } {
+    match o {
+        .Rows(rs) => rs.batch.clone(),
+        .Done => fail bd.types.DbError.new(.Internal, "expected rows")
+    }
+}
+
+/// Four columns: int key (NULLs), varchar key (NULLs), int value, decimal(18,2) value.
+priv fn sk_dataset(start: u64, count: u64) -> (Vec<bd.types.Column>, u64) {
+    let dt: bd.types.LogicalType = .Decimal { width: 18u8, scale: 2u8 }
+    let kc = bd.types.Column.new(.Integer)
+    let tc = bd.types.Column.new(.Varchar)
+    let vc = bd.types.Column.new(.Integer)
+    let dc = bd.types.Column.new(dt)
+    for i in 0..count {
+        let x = (start + i) % 41u64
+        if x % 17u64 == 0u64 { kc.push_null() } else { kc.push_int(x.to_i64()) }
+        let y = (start + i) % 13u64
+        if (start + i) % 19u64 == 0u64 { tc.push_null() } else { tc.push_text("v${y}") }
+        let v = ((start + i) % 7u64).to_i64() - 3i64
+        vc.push_int(v)
+        dc.push_int((x * 100u64).to_i64())
+    }
+    let cols: Vec<bd.types.Column> = Vec.with_capacity(4)
+    cols.push(move kc)
+    cols.push(move tc)
+    cols.push(move vc)
+    cols.push(move dc)
+    (cols, count)
+}
+
+priv fn sk_meta() -> (bd.types.Schema, Vec<bd.plan.Expr>, Vec<bd.plan.AggCall>) {
+    let dt: bd.types.LogicalType = .Decimal { width: 18u8, scale: 2u8 }
+    let dt38: bd.types.LogicalType = .Decimal { width: 38u8, scale: 2u8 }
+    let groups: Vec<bd.plan.Expr> = [sk_col(0u64, .Integer), sk_col(1u64, .Varchar)]
+    let aggs: Vec<bd.plan.AggCall> = [
+        sk_agg(.CountStar, .None, .BigInt),
+        sk_agg(.Count, .Some(sk_col(2u64, .Integer)), .BigInt),
+        sk_agg(.Sum, .Some(sk_col(2u64, .Integer)), .HugeInt),
+        sk_agg(.Min, .Some(sk_col(2u64, .Integer)), .Integer),
+        sk_agg(.Max, .Some(sk_col(2u64, .Integer)), .Integer),
+        sk_agg(.Avg, .Some(sk_col(2u64, .Integer)), .Double),
+        sk_agg(.Sum, .Some(sk_col(3u64, dt.clone())), dt38.clone())
+    ]
+    let sc = sk_schema(
+        [bd.types.Field.new("k", .Integer), bd.types.Field.new("t", .Varchar)],
+        [bd.types.Field.new("c", .BigInt), bd.types.Field.new("ca", .BigInt),
+         bd.types.Field.new("s", .HugeInt), bd.types.Field.new("mn", .Integer),
+         bd.types.Field.new("mx", .Integer), bd.types.Field.new("av", .Double),
+         bd.types.Field.new("sd", dt38)])
+    (sc, groups, aggs)
+}
+
+priv fn sk_ref_run(schema: bd.types.Schema, groups: Vec<bd.plan.Expr>, aggs: Vec<bd.plan.AggCall>, cols: [bd.types.Column], n: u64) -> (Vec<bd.types.Column>, u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let cat = bd.types.Catalog.new()
+    let outer: Vec<bd.types.Value> = Vec.new()
+    let rt = AggRuntime.new(schema, groups, aggs)
+    if n > 0 { rt.update_columns(cat, outer.view_of(), cols, n)? }
+    rt.finalize()?
+}
+
+priv fn sk_block_bytes() -> (Vec<u8>, Vec<bd.plan.AggCall>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let (sc, groups, aggs) = sk_meta()
+    let (cols, n) = sk_dataset(0u64, 30u64)
+    let cat = bd.types.Catalog.new()
+    let outer: Vec<bd.types.Value> = Vec.new()
+    let rt = AggRuntime.new(sc, groups, aggs.clone())
+    rt.update_columns(cat, outer.view_of(), cols.view_of(), n)?
+    let parts = rt.spill_detach()
+    let recs: Vec<SpillRecord> = Vec.with_capacity(parts.keys.len())
+    for g in 0..parts.keys.len() {
+        recs.push(SpillRecord { keys: parts.keys[g].clone(), states: parts.states[g].clone() })
+    }
+    (spill_encode_block(recs.view_of()), aggs)
+}
+
+priv fn sk_wrap_payload(payload: Vec<u8>, count: u64) -> Vec<u8> {
+    let hw = std.bytes.Writer.new()
+    hw.push_u64_le(SPILL_MAGIC)
+    hw.push_u32_le(SPILL_VERSION)
+    hw.push_u32_le(0u32)
+    hw.push_u64_le(count)
+    hw.push_u64_le(payload.len())
+    hw.push_u64_le(spill_checksum(payload.view_of()))
+    hw.push_bytes(payload.view_of())
+    hw.into_vec()
+}
+
+test "p3k spill settings defaults and lazy directory lifecycle" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let s = bd.types.Settings.new()
+        assert s.get_str("temp_directory") == .Some(".tmp".clone())
+        match s.current_setting("temp_directory")? {
+            .Text(t) => assert t == ".tmp",
+            _ => assert false
+        }
+        assert s.get_str("max_temp_directory_size") == .Some("90% of available disk space".clone())
+        let c0 = SpillContext.new(s)?
+        assert c0.root() == ".tmp"
+        assert !c0.is_active()
+        assert c0.spill_dir() == ""
+        assert c0.stats().total_bytes_spilled == 0
+        assert spill_tables(c0).len() == 0
+
+        let ok = std.test.with_temp_dir("buckdb_spill_", { dir =>
+            let s2 = bd.types.Settings.new()
+            s2.set("temp_directory", dir.clone())?
+            s2.set("max_temp_directory_size", "1MB")?
+            s2.set("temp_file_encryption", "true")?
+            let ctx = SpillContext.new(s2)?
+            assert ctx.root() == dir
+            assert !ctx.is_active()
+            assert std.sys.Fs.list(dir.clone())?.len() == 0
+            ctx.ensure()?
+            assert ctx.is_active()
+            let sd = ctx.spill_dir()
+            let op = ctx.owner_path.clone()
+            assert sd.contains("duckdb_temp_")
+            assert op.contains("duckdb_temp_") && op.contains("_owner")
+            assert std.sys.Fs.exists(sd.clone())?
+            assert std.sys.Fs.exists(op.clone())?
+
+            let recs: Vec<SpillRecord> = [
+                SpillRecord { keys: Vec.new(), states: Vec.new() }
+            ]
+            ctx.add_partition(0u64, recs)?
+            assert ctx.stats().spill_files == 1
+            assert ctx.stats().total_bytes_spilled > 0
+            assert ctx.stats().spilled_records == 1
+            assert spill_tables(ctx).len() == 1
+            let live: Vec<bd.plan.AggCall> = Vec.new()
+            let back = ctx.read_table(spill_tables(ctx)[0].path.clone(), live, 0u64)?
+            assert back.len() == 1
+            assert ctx.stats().bytes_read > 0
+            ctx.cleanup()
+            assert !ctx.is_active()
+            assert ctx.stats().total_bytes_spilled > 0
+            assert spill_tables(ctx).len() == 0
+            assert !std.sys.Fs.exists(sd)?
+            assert !std.sys.Fs.exists(op)?
+            assert std.sys.Fs.list(dir)?.len() == 0
+            true
+        })?;
+        assert ok
+    }
+}
+
+test "p3k max_temp_directory_size tiny fails with offload OOM wording and cleans up" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let ok = std.test.with_temp_dir("buckdb_spill_lim_", { dir =>
+            let s = bd.types.Settings.new()
+            s.set("temp_directory", dir.clone())?
+            s.set("max_temp_directory_size", "64B")?
+            let ctx = SpillContext.new(s)?
+            let recs: Vec<SpillRecord> = [
+                SpillRecord { keys: [.Int(1i64)], states: Vec.new() }
+            ]
+            match try ctx.add_partition(0u64, recs) {
+                .Ok(_) => assert false,
+                .Err(e) => {
+                    assert e.kind is .OutOfMemory
+                    let m = e.format()
+                    assert m.contains("Out of Memory Error: failed to offload data block of size ")
+                    assert m.contains("max_temp_directory_size")
+                }
+            }
+            assert ctx.is_active()
+            ctx.cleanup()
+            assert std.sys.Fs.list(dir.clone())?.len() == 0
+
+            let s0 = bd.types.Settings.new()
+            s0.set("temp_directory", dir.clone())?
+            s0.set("max_temp_directory_size", "0B")?
+            let z = SpillContext.new(s0)?
+            let r0: Vec<SpillRecord> = [SpillRecord { keys: [.Int(1i64)], states: Vec.new() }]
+            match try z.add_partition(0u64, r0) {
+                .Ok(_) => assert false,
+                .Err(e) => {
+                    assert e.kind is .OutOfMemory
+                    assert e.format().contains("(0 bytes/0 bytes used)")
+                }
+            }
+            z.cleanup()
+            assert std.sys.Fs.list(dir)?.len() == 0
+            true
+        })?;
+        assert ok
+    }
+}
+
+test "p3k spill block roundtrip is deterministic and lossless" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let (sc, groups, aggs) = sk_meta()
+        let (cols, n) = sk_dataset(0u64, 60u64)
+        let cat = bd.types.Catalog.new()
+        let outer: Vec<bd.types.Value> = Vec.new()
+        let rt = AggRuntime.new(sc, groups, aggs.clone())
+        rt.update_columns(cat, outer.view_of(), cols.view_of(), n)?
+        let parts = rt.spill_detach()
+        let recs: Vec<SpillRecord> = Vec.with_capacity(parts.keys.len())
+        for g in 0..parts.keys.len() {
+            recs.push(SpillRecord { keys: parts.keys[g].clone(), states: parts.states[g].clone() })
+        }
+        let b1 = spill_encode_block(recs.view_of())
+        let b2 = spill_encode_block(recs.view_of())
+        assert b1 == b2
+        assert b1.len() > 40
+        let dec = spill_decode_block(b1.view_of(), aggs.clone(), 2u64)?
+        assert dec.len() == recs.len()
+        for g in 0..recs.len() {
+            assert dec[g].keys.len() == recs[g].keys.len()
+            for k in 0..recs[g].keys.len() {
+                assert sk_val_eq(dec[g].keys[k], recs[g].keys[k])
+            }
+            assert dec[g].states.len() == recs[g].states.len()
+            for a in 0..recs[g].states.len() {
+                assert sk_val_eq(dec[g].states[a].finish()?, recs[g].states[a].finish()?)
+            }
+        }
+    }
+}
+
+test "p3k forced partition spill merge equals in-memory aggregates" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let (sc, groups, aggs) = sk_meta()
+        let (all_cols, all_n) = sk_dataset(0u64, 400u64)
+        let (want, wn) = sk_ref_run(sc.clone(), groups.clone(), aggs.clone(), all_cols.view_of(), all_n)?
+        let ok = std.test.with_temp_dir("buckdb_spill_merge_", { dir =>
+            let s = bd.types.Settings.new()
+            s.set("temp_directory", dir.clone())?
+            s.set("memory_limit", "64KB")?
+            let sp = SpillSession.from_settings(s.clone())?
+            let cat = bd.types.Catalog.new()
+            let outer: Vec<bd.types.Value> = Vec.new()
+            let prof = Profile.disabled()
+            prof.memory = MemoryManager.from_settings(s)?
+            let rt = AggRuntime.new(sc.clone(), groups.clone(), aggs.clone())
+            for chunk in 0..4u64 {
+                let (cols, cn) = sk_dataset(chunk * 100u64, 100u64)
+                agg_feed_typed_spill(cat, outer.view_of(), cols.view_of(), cn, mut rt, mut prof, mut sp, aggs.clone())?
+            }
+            assert sp.stats().total_bytes_spilled > 0
+            assert sp.stats().spill_events >= 2
+            assert sp.stats().spill_files > 0
+            assert sp.stats().spilled_records > 0
+            assert sp.tables().len() > 0
+            let (got, gn) = agg_finalize_spill(move rt, mut sp, mut prof)?
+            assert sp.stats().bytes_read > 0
+            assert sp.tables().len() == 0
+            sk_assert_same(got.view_of(), gn, want.view_of(), wn, 2u64)
+            sp.cleanup()
+            assert std.sys.Fs.list(dir.clone())?.len() == 0
+            true
+        })?;
+        assert ok
+    }
+}
+
+test "p3k no-spill path under limit and unlimited leaves temp dir untouched" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let (sc, groups, aggs) = sk_meta()
+        let (all_cols, all_n) = sk_dataset(0u64, 50u64)
+        let (want, wn) = sk_ref_run(sc.clone(), groups.clone(), aggs.clone(), all_cols.view_of(), all_n)?
+        let ok = std.test.with_temp_dir("buckdb_spill_no_", { dir =>
+            let s = bd.types.Settings.new()
+            s.set("temp_directory", dir.clone())?
+            s.set("memory_limit", "1GB")?
+            let sp = SpillSession.from_settings(s.clone())?
+            let cat = bd.types.Catalog.new()
+            let outer: Vec<bd.types.Value> = Vec.new()
+            let prof = Profile.disabled()
+            prof.memory = MemoryManager.from_settings(s)?
+            let rt = AggRuntime.new(sc.clone(), groups.clone(), aggs.clone())
+            agg_feed_typed_spill(cat, outer.view_of(), all_cols.view_of(), all_n, mut rt, mut prof, mut sp, aggs.clone())?
+            let (got, gn) = agg_finalize_spill(move rt, mut sp, mut prof)?
+            assert sp.stats().total_bytes_spilled == 0
+            assert sp.stats().spill_files == 0
+            assert sp.tables().len() == 0
+            assert std.sys.Fs.list(dir.clone())?.len() == 0
+            sk_assert_same(got.view_of(), gn, want.view_of(), wn, 2u64)
+            sp.cleanup()
+
+            // Unlimited session (ephemeral + unlimited profile) never spills or touches the FS.
+            let sp2 = SpillSession.ephemeral()
+            let prof_u = Profile.disabled()
+            assert prof_u.memory.is_unlimited()
+            let rt2 = AggRuntime.new(sc.clone(), groups.clone(), aggs.clone())
+            agg_feed_typed_spill(cat, outer.view_of(), all_cols.view_of(), all_n, mut rt2, mut prof_u, mut sp2, aggs.clone())?
+            let (got2, gn2) = agg_finalize_spill(move rt2, mut sp2, mut prof_u)?
+            assert sp2.stats().total_bytes_spilled == 0
+            assert std.sys.Fs.list(dir)?.len() == 0
+            sk_assert_same(got2.view_of(), gn2, want.view_of(), wn, 2u64)
+            true
+        })?;
+        assert ok
+    }
+}
+
+test "p3k temp-dir error path cleanup and unwritable directory error" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let ok = std.test.with_temp_dir("buckdb_spill_err_", { dir =>
+            let blocker = std.path.join(dir.clone(), "blocker")
+            std.sys.write_text(blocker.clone(), "x")?
+            let s = bd.types.Settings.new()
+            s.set("temp_directory", std.path.join(dir.clone(), "blocker/sub"))?
+            let ctx = SpillContext.new(s)?
+            match try ctx.ensure() {
+                .Ok(_) => assert false,
+                .Err(e) => {
+                    assert e.kind is .Io
+                    assert e.format().contains("Failed to create directory")
+                }
+            }
+            ctx.cleanup()
+
+            // execute_with error path leaves no spill files behind.
+            let cat = bd.types.Catalog.new()
+            let stmts = bd.plan.plan_sql("SELECT i % 50 AS k, count(*) FROM range(5000) t(i) GROUP BY 1", cat)?
+            let se = bd.types.Settings.new()
+            se.set("temp_directory", dir.clone())?
+            se.set("memory_limit", "1KB")?
+            match try execute_with(mut cat, mut se, stmts[0].clone()) {
+                .Ok(_) => assert false,
+                .Err(e) => {
+                    assert e.kind is .OutOfMemory
+                    assert e.format().contains("Out of Memory Error: failed to allocate data of size ")
+                }
+            }
+            assert std.sys.Fs.list(dir.clone())?.len() == 1 // only the blocker file
+
+            // execute_with spill failure path (offload OOM after creating dir/owner)
+            // still cleans every spill file and the owner file.
+            let cat3 = bd.types.Catalog.new()
+            let stmts3 = bd.plan.plan_sql("SELECT i % 500 AS k, count(*) FROM range(5000) t(i) GROUP BY 1", cat3)?
+            let so = bd.types.Settings.new()
+            so.set("temp_directory", dir.clone())?
+            so.set("memory_limit", "64KB")?
+            so.set("max_temp_directory_size", "64B")?
+            match try execute_with(mut cat3, mut so, stmts3[0].clone()) {
+                .Ok(_) => assert false,
+                .Err(e) => {
+                    assert e.kind is .OutOfMemory
+                    assert e.format().contains("failed to offload data block of size ")
+                }
+            }
+            assert std.sys.Fs.list(dir)?.len() == 1
+            true
+        })?;
+        assert ok
+    }
+}
+
+test "p3k corruption and truncation return clean DbError" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let (bytes, aggs) = sk_block_bytes()?
+        let n = bytes.len()
+        assert n > 40
+        for cut in 0..n {
+            match try spill_decode_block(bytes[0..cut], aggs.clone(), 2u64) {
+                .Ok(_) => assert false,
+                .Err(e) => {
+                    assert e.kind is .Io
+                    assert e.format().contains("spill file corrupt")
+                }
+            }
+        }
+        // Header fields and payload bytes: any error must be a clean DbError.
+        for i in 0..n {
+            let m = bytes.clone()
+            m[i] = m[i] ^ 0x01u8
+            match try spill_decode_block(m.view_of(), aggs.clone(), 2u64) {
+                .Ok(_) => {},
+                .Err(e) => assert e.kind is .Io
+            }
+        }
+        // Missing file is a clean IO error.
+        let ctx = SpillContext.new(bd.types.Settings.new())?
+        match try ctx.read_table("/nonexistent/path/spill_missing.tmp", aggs.clone(), 2u64) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind is .Io
+        }
+    }
+}
+
+test "p3k hostile spill payloads never trap" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let (bytes, aggs) = sk_block_bytes()?
+        // Crafted payloads wrapped in a valid header + checksum.
+        let p1 = std.bytes.Writer.new()
+        p1.push_u64_le(1u64)
+        p1.push_u64_le(0xffff_ffff_ffff_ffffu64)
+        match try spill_decode_block(sk_wrap_payload(p1.into_vec(), 1u64).view_of(), aggs.clone(), 1u64) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.format().contains("spill file corrupt")
+        }
+        let p2 = std.bytes.Writer.new()
+        p2.push_u64_le(1u64)
+        p2.push_u64_le(1u64)
+        p2.push_u8(255u8)
+        match try spill_decode_block(sk_wrap_payload(p2.into_vec(), 1u64).view_of(), aggs.clone(), 1u64) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.format().contains("spill file corrupt")
+        }
+        let p3 = std.bytes.Writer.new()
+        p3.push_u64_le(1u64)
+        p3.push_u64_le(1u64)
+        p3.push_u8(6u8)
+        p3.push_u64_le(0xffff_ffff_ffff_ffffu64)
+        match try spill_decode_block(sk_wrap_payload(p3.into_vec(), 1u64).view_of(), aggs.clone(), 1u64) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.format().contains("spill file corrupt")
+        }
+        let p4 = std.bytes.Writer.new()
+        p4.push_u64_le(1u64)
+        p4.push_u64_le(1u64)
+        for _ in 0..70u64 {
+            p4.push_u8(12u8)
+            p4.push_u64_le(1u64)
+        }
+        p4.push_u8(0u8)
+        match try spill_decode_block(sk_wrap_payload(p4.into_vec(), 1u64).view_of(), aggs.clone(), 1u64) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.format().contains("spill file corrupt")
+        }
+        let p5 = std.bytes.Writer.new()
+        p5.push_u64_le(1u64)
+        p5.push_u64_le(1u64)
+        p5.push_u8(10u8)
+        p5.push_u8(0u8)
+        p5.push_u64_le(1u64)
+        p5.push_u64_le(2_000_000_000u64)
+        match try spill_decode_block(sk_wrap_payload(p5.into_vec(), 1u64).view_of(), aggs.clone(), 1u64) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.format().contains("spill file corrupt")
+        }
+        // Deterministic pseudo-random byte blobs never trap.
+        let errs: u64 = 0
+        for t in 0..200u64 {
+            let len = (t * 3u64) % 137u64
+            let v: Vec<u8> = Vec.with_capacity(len)
+            for j in 0..len {
+                v.push(((j * 37u64 + t * 11u64) % 256u64).to_u8())
+            }
+            match try spill_decode_block(v.view_of(), aggs.clone(), 2u64) {
+                .Ok(_) => {},
+                .Err(e) => {
+                    assert e.kind is .Io
+                    errs += 1
+                }
+            }
+        }
+        assert errs > 0
+        // Sanity: the valid block still decodes.
+        let ok = spill_decode_block(bytes.view_of(), aggs.clone(), 2u64)?
+        assert ok.len() > 0
+        // Expected group count is validated so crafted key counts cannot trap merge/finalize.
+        match try spill_decode_block(bytes.view_of(), aggs.clone(), 3u64) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.format().contains("key count mismatch")
+        }
+    }
+}
+
+test "p3k SQL execute_with spill matches in-memory ordered results and cleans up" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let sql = "SELECT i % 300 AS k, count(*) AS c, sum(i) AS s, min(i) AS mn, max(i) AS mx, avg(i) AS av FROM range(20000) t(i) GROUP BY 1 ORDER BY 1"
+        let cat1 = bd.types.Catalog.new()
+        let q1 = bd.plan.plan_sql(sql, cat1)?
+        let want = sk_out_batch(execute_with(mut cat1, mut bd.types.Settings.new(), q1[0].clone())?)?
+        assert want.len() == 300u64
+        let ok = std.test.with_temp_dir("buckdb_spill_sql_", { dir =>
+            let cat2 = bd.types.Catalog.new()
+            let q2 = bd.plan.plan_sql(sql, cat2)?
+            let s = bd.types.Settings.new()
+            s.set("temp_directory", dir.clone())?
+            s.set("memory_limit", "64KB")?
+            let got = sk_out_batch(execute_with(mut cat2, mut s, q2[0].clone())?)?
+            sk_batch_assert_same(got, want)
+            assert std.sys.Fs.list(dir)?.len() == 0
+            true
+        })?;
+        assert ok
+    }
+}
+
+test "p3k nested aggregates spill independently and match in-memory" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let q1 = "SELECT count(*) AS n FROM (SELECT i % 1000 AS k, count(*) AS c, sum(i) AS s FROM range(40000) t(i) GROUP BY 1) x"
+        let q2 = "SELECT k % 7 AS g, count(*) AS n, sum(c) AS sc, min(s) AS mn FROM (SELECT i % 401 AS k, count(*) AS c, sum(i) AS s FROM range(40000) t(i) GROUP BY 1) x GROUP BY 1 ORDER BY 1"
+        let cat1 = bd.types.Catalog.new()
+        let p1 = bd.plan.plan_sql(q1, cat1)?
+        let want1 = sk_out_batch(execute_with(mut cat1, mut bd.types.Settings.new(), p1[0].clone())?)?
+        let cat2 = bd.types.Catalog.new()
+        let p2 = bd.plan.plan_sql(q2, cat2)?
+        let want2 = sk_out_batch(execute_with(mut cat2, mut bd.types.Settings.new(), p2[0].clone())?)?
+        let ok = std.test.with_temp_dir("buckdb_spill_nested_", { dir =>
+            let s1 = bd.types.Settings.new()
+            s1.set("temp_directory", dir.clone())?
+            s1.set("memory_limit", "64KB")?
+            let cat3 = bd.types.Catalog.new()
+            let p3 = bd.plan.plan_sql(q1, cat3)?
+            let got1 = sk_out_batch(execute_with(mut cat3, mut s1, p3[0].clone())?)?
+            assert got1.len() == want1.len()
+            assert got1.width() == want1.width()
+            for r in 0..want1.len() {
+                for c in 0..want1.width() {
+                    assert sk_val_eq(got1.column(c).get(r), want1.column(c).get(r))
+                }
+            }
+            let s2 = bd.types.Settings.new()
+            s2.set("temp_directory", dir.clone())?
+            s2.set("memory_limit", "64KB")?
+            let cat4 = bd.types.Catalog.new()
+            let p4 = bd.plan.plan_sql(q2, cat4)?
+            let got2 = sk_out_batch(execute_with(mut cat4, mut s2, p4[0].clone())?)?
+            assert got2.len() == want2.len()
+            assert got2.width() == want2.width()
+            for r in 0..want2.len() {
+                for c in 0..want2.width() {
+                    assert sk_val_eq(got2.column(c).get(r), want2.column(c).get(r))
+                }
+            }
+            assert std.sys.Fs.list(dir)?.len() == 0
+            true
+        })?;
+        assert ok
+    }
+}
+
+test "p3k spill_ok gate is false for distinct ordered and extension aggregates" {
+    let base: Vec<bd.plan.AggCall> = [
+        sk_agg(.CountStar, .None, .BigInt),
+        sk_agg(.Sum, .Some(sk_col(0u64, .Integer)), .HugeInt)
+    ]
+    let sp = SpillSession.ephemeral()
+    assert sp.spill_ok(base.clone())
+    let dist: Vec<bd.plan.AggCall> = [sk_agg(.Count, .Some(sk_col(0u64, .Integer)), .BigInt)]
+    // mutate via a fresh call with distinct=true
+    let d = bd.plan.AggCall { kind: .Count, arg: .Some(sk_col(0u64, .Integer)), arg2: .None, distinct: true, filter: .None, order_by: [], ty: .BigInt, name: "a" }
+    let dl: Vec<bd.plan.AggCall> = [d]
+    assert !sp.spill_ok(dl)
+    let _ = dist
+    let o = bd.plan.AggCall { kind: .Sum, arg: .Some(sk_col(0u64, .Integer)), arg2: .None, distinct: false, filter: .None, order_by: [bd.plan.OrderKey { expr: sk_col(0u64, .Integer), desc: false, nulls_first: false }], ty: .HugeInt, name: "a" }
+    let ol: Vec<bd.plan.AggCall> = [o]
+    assert !sp.spill_ok(ol)
+    let e = sk_agg(.Ext(7u64), .None, .Integer)
+    let el: Vec<bd.plan.AggCall> = [e]
+    assert !sp.spill_ok(el)
+}

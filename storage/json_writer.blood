@@ -1,0 +1,321 @@
+/// P6 JSON / NDJSON writer (DuckDB 2.0.1 COPY ... TO (FORMAT json) semantics),
+/// storage-level API. Probed against the 2.0.1 oracle (docs/p6-formats-design.md §2.2):
+/// default (ARRAY false / absent) = one compact object per line (NDJSON);
+/// ARRAY true = "[\n\t" + rows joined with ",\n\t" + "\n]\n" (empty result keeps
+/// the stray tab: "[\n\t\n]\n"). Scalars: BIGINT/UBIGINT/HUGEINT/UHUGEINT/BIGNUM
+/// as bare digits; DOUBLE shortest round-trip repr ("1.0", "0.1", fixed notation
+/// for 1e-6 <= |x| <= 1e20, "1e-7"/"1e21" scientific, NaN/Infinity/-Infinity
+/// unquoted); DECIMAL width<=15 via double repr, else exact scaled digits
+/// ("123456789012345678.90"); DATE/TIME/TIMESTAMP/TIMESTAMPTZ/ENUM/UUID/INTERVAL
+/// as strings via Value.format; BLOB as its UTF-8 text; VARCHAR JSON-escaped
+/// (quote/backslash/control chars as \uXXXX with UPPERCASE hex, UTF-8 passthrough);
+/// JSON-typed columns emit raw text; nested LIST/STRUCT/MAP serialize naturally;
+/// NULL is null. COMPRESSION gzip/zstd writes compressed bytes; PARTITION_BY writes
+/// hive-style `dir/col=val/data_0.json` files.
+/// shortcut: non-UTF-8 BLOB bytes degrade to replacement characters.
+namespace bd.storage
+
+/// Write options mirroring DuckDB's JSON COPY TO subset.
+pub struct JsonWriteOptions {
+    pub array: bool = false
+    pub dateformat: str = ""
+    pub timestampformat: str = ""
+    pub compression: str = ""
+    pub partition_by: Vec<u64> = []
+    pub write_partition_columns: bool = false
+    pub overwrite: bool = false
+    pub file_extension: str = ""
+}
+
+/// Write one JSON object per row (NDJSON, default) or a pretty ARRAY document.
+/// `cols` must align with `schema.fields`; `rows` is the row count.
+pub fn write_json(path: str, schema: bd.types.Schema, cols: Vec<bd.types.Column>, rows: u64, array: bool) needs { std.sys.Fs } fails { bd.types.DbError } {
+    write_json_full(path, schema, cols, rows, JsonWriteOptions { array: array })? 
+}
+
+pub fn write_json_full(path: str, schema: bd.types.Schema, cols: Vec<bd.types.Column>, rows: u64, opts: JsonWriteOptions) needs { std.sys.Fs } fails { bd.types.DbError } {
+    if cols.len() != schema.fields.len() {
+        fail bd.types.DbError.new(.InvalidInput, "write_json: column count does not match schema")
+    }
+    if opts.partition_by.len() > 0 {
+        jw_write_partitioned(path, schema, cols, rows, opts)?
+        return
+    }
+    let out = jw_bytes(schema, cols, rows, opts)
+    jw_write_file(path, out.into_vec(), opts.compression)?
+}
+
+struct JwFmt {
+    dateformat: str
+    timestampformat: str
+}
+
+priv fn jw_bytes(schema: bd.types.Schema, cols: Vec<bd.types.Column>, rows: u64, opts: JsonWriteOptions) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let fmt = JwFmt { dateformat: opts.dateformat.clone(), timestampformat: opts.timestampformat.clone() }
+    if opts.array {
+        out.push_str("[\n\t")
+        for r in 0..rows {
+            if r > 0 { out.push_str(",\n\t") }
+            jw_row(mut out, schema.clone(), cols, r, fmt.clone())
+        }
+        out.push_str("\n]\n")
+    } else {
+        for r in 0..rows {
+            jw_row(mut out, schema.clone(), cols, r, fmt.clone())
+            out.push_byte(10)
+        }
+    }
+    out
+}
+
+priv fn jw_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn jw_write_file(path: str, data: Vec<u8>, compression: str) needs { std.sys.Fs } fails { bd.types.DbError } {
+    let c = jw_lower(compression.clone())
+    let out: Vec<u8> = if c == "gzip" {
+        std.compress.gzip.compress(data.view_of())
+    } else if c == "zstd" {
+        std.compress.zstd.compress(data.view_of())
+    } else if c == "" || c == "none" || c == "auto" {
+        data.clone()
+    } else {
+        fail bd.types.DbError.new(.NotImplemented, "Attempting to open a compressed file, but the compression type is not supported (compression type \"${c}\")")
+    }
+    let wr: Result<(), std.sys.IoError> = try {
+        .Ok(std.sys.Fs.write(path, out)?)
+    } catch { e => .Err(e) }
+    match wr {
+        .Ok(_) => {}
+        .Err(_) => fail bd.types.DbError.new(.Io, "Cannot write file '$path': write failed"),
+    }
+}
+
+priv fn jw_part_text(v: bd.types.Value, ty: bd.types.LogicalType) -> str {
+    match v {
+        .Null => "NULL".clone(),
+        .Text(s) => s.clone(),
+        other => bd.types.Value.format(other, ty),
+    }
+}
+
+priv fn jw_row_key(schema: bd.types.Schema, cols: Vec<bd.types.Column>, r: u64, part: Vec<u64>) -> str {
+    let key = ""
+    for pi in 0..part.len() {
+        let c = part[pi]
+        if pi > 0 { key.push("/") }
+        key.push(schema.fields[c].name.clone())
+        key.push("=")
+        key.push(jw_part_text(cols[c].get(r), schema.fields[c].ty.clone()))
+    }
+    key
+}
+
+priv fn jw_write_partitioned(path: str, schema: bd.types.Schema, cols: Vec<bd.types.Column>, rows: u64, opts: JsonWriteOptions) needs { std.sys.Fs } fails { bd.types.DbError } {
+    if opts.overwrite {
+        let ex: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(path)
+        match ex {
+            .Ok(b) => if b {
+                let rm: Result<(), std.sys.IoError> = try std.sys.Fs.remove_tree(path)
+                match rm { .Ok(_) => {}, .Err(_) => fail bd.types.DbError.new(.Io, "Cannot remove directory '$path'") }
+            },
+            .Err(_) => {}
+        }
+    }
+    let keys: Vec<str> = Vec.new()
+    for r in 0..rows {
+        let key = jw_row_key(schema.clone(), cols.clone(), r, opts.partition_by.clone())
+        let found = false
+        for k in 0..keys.len() {
+            if keys[k] == key { found = true; break }
+        }
+        if !found { keys.push(key) }
+    }
+    let fields2: Vec<bd.types.Field> = Vec.new()
+    let keep: Vec<u64> = Vec.new()
+    for c in 0..schema.fields.len() {
+        let is_part = opts.partition_by.contains(c)
+        if !is_part || opts.write_partition_columns {
+            fields2.push(schema.fields[c].clone())
+            keep.push(c)
+        }
+    }
+    let sch2 = bd.types.Schema { fields: fields2.clone() }
+    let ext = if opts.file_extension.is_empty() { "json".clone() } else { opts.file_extension.clone() }
+    for g in 0..keys.len() {
+        let tbl = bd.types.Table.new("json_part", sch2.clone())
+        let nrows: u64 = 0
+        for r in 0..rows {
+            let key = jw_row_key(schema.clone(), cols.clone(), r, opts.partition_by.clone())
+            if key != keys[g] { continue }
+            let row: Vec<bd.types.Value> = Vec.new()
+            for k in 0..keep.len() {
+                row.push(cols[keep[k]].get(r))
+            }
+            tbl.push_row(row)?
+            nrows += 1
+        }
+        let gcols = tbl.into_columns()
+        let bytes = jw_bytes(sch2.clone(), gcols, nrows, opts.clone())
+        let dir = path.clone()
+        dir.push("/")
+        dir.push(keys[g].clone())
+        let md: Result<(), std.sys.IoError> = try {
+            .Ok(std.sys.Fs.make_dir_all(dir.clone())?)
+        } catch { e => .Err(e) }
+        match md { .Ok(_) => {}, .Err(_) => fail bd.types.DbError.new(.Io, "Cannot create directory '$dir'") }
+        let fpath = dir.clone()
+        fpath.push("/data_0.")
+        fpath.push(ext.clone())
+        jw_write_file(fpath, bytes.into_vec(), opts.compression.clone())?
+    }
+}
+
+priv fn jw_row(mut out: std.bytes.Bytes, schema: bd.types.Schema, cols: [bd.types.Column], r: u64, fmt: JwFmt) {
+    out.push_byte('{')
+    for c in 0..schema.fields.len() {
+        if c > 0 { out.push_byte(',') }
+        out.push_str(json_escape_str(schema.fields[c].name.clone()))
+        out.push_byte(':')
+        jw_value(mut out, cols[c].get(r), schema.fields[c].ty.clone(), fmt.clone())
+    }
+    out.push_byte('}')
+}
+
+priv fn jw_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(json_escape_str(s))
+}
+
+priv fn jw_int(mut out: std.bytes.Bytes, x: i64, ty: bd.types.LogicalType, fmt: JwFmt) {
+    match ty {
+        .Date => {
+            if !fmt.dateformat.is_empty() {
+                jw_str(mut out, format_strftime(x, 0, fmt.dateformat.clone()))
+            } else {
+                jw_str(mut out, bd.types.Value.format(.Int(x), ty))
+            }
+        }
+        .Timestamp | .TimestampTz => {
+            if !fmt.timestampformat.is_empty() {
+                let days = bd.types.civil_days_from_timestamp(x)
+                jw_str(mut out, format_strftime(days, x - days * 86_400_000_000, fmt.timestampformat.clone()))
+            } else {
+                jw_str(mut out, bd.types.Value.format(.Int(x), ty))
+            }
+        }
+        .Time | .TimeNs | .TimeTz | .TimestampS | .TimestampMs
+        | .TimestampNs | .TimestampTzNs | .Interval | .Enum { .. } => {
+            jw_str(mut out, bd.types.Value.format(.Int(x), ty))
+        }
+        _ => out.push_str(std.text.show(x))
+    }
+}
+
+/// DuckDB JSON double text: shortest repr, fixed notation for 1e-6 <= |x| <= 1e20.
+priv fn jw_double(x: f64) -> str {
+    if std.f64.is_nan(x) { return "NaN".clone() }
+    if std.f64.is_infinite(x) {
+        if x < 0.0 { return "-Infinity".clone() }
+        return "Infinity".clone()
+    }
+    let s = json_double_text(x)
+    let has_dot = false
+    let has_e = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '.' { has_dot = true }
+        if c == 'e' || c == 'E' { has_e = true }
+    }
+    if !has_dot && !has_e { s.push(".0") }
+    s
+}
+
+priv fn jw_value(mut out: std.bytes.Bytes, v: bd.types.Value, ty: bd.types.LogicalType, fmt: JwFmt) {
+    match v {
+        .Null => out.push_str("null")
+        .Bool(b) => out.push_str(if b { "true" } else { "false" })
+        .Int(x) => jw_int(mut out, x, ty, fmt)
+        .UInt(x) => out.push_str(std.text.show(x))
+        .Double(x) => out.push_str(jw_double(x))
+        .Decimal(d) => {
+            // Oracle: width<=15 serializes via double shortest-repr, wider keeps scale.
+            if d.width <= 15 {
+                out.push_str(jw_double(bd.types.Decimal128.to_f64(d)))
+            } else {
+                out.push_str(bd.types.Decimal128.format(d))
+            }
+        }
+        .Text(s) => {
+            if ty is .Json { out.push_str(s.clone()) } else { jw_str(mut out, s.clone()) }
+        }
+        .Blob(b) => {
+            let s = std.text.from_utf8_lossy(b.view_of())
+            jw_str(mut out, s)
+        }
+        .HugeInt { .. } => out.push_str(bd.types.Value.format(v, ty))
+        .UHugeInt(_) => out.push_str(bd.types.Value.format(v, ty))
+        .BigNum(_) => out.push_str(bd.types.Value.format(v, ty))
+        .Interval { .. } => jw_str(mut out, bd.types.Value.format(v, ty))
+        .List(items) => {
+            let elem = match ty {
+                .List(e) => e.get(),
+                .Array(e, _) => e.get(),
+                _ => bd.types.LogicalType.Null
+            }
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                jw_value(mut out, items[i], elem.clone(), fmt.clone())
+            }
+            out.push_byte(']')
+        }
+        .Struct(items) => {
+            let fields = match ty {
+                .Struct(fs) => fs,
+                _ => {
+                    let none: Vec<bd.types.Field> = Vec.new()
+                    none
+                }
+            }
+            out.push_byte('{')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                let fname = if i < fields.len() { fields[i].name.clone() } else { std.text.show(i.to_i64()) }
+                out.push_str(json_escape_str(fname))
+                out.push_byte(':')
+                let fty = if i < fields.len() { fields[i].ty.clone() } else { bd.types.LogicalType.Null }
+                jw_value(mut out, items[i], fty, fmt.clone())
+            }
+            out.push_byte('}')
+        }
+        .Map(kvs) => {
+            let kt = match ty { .Map(k, _) => k.get(), _ => bd.types.LogicalType.Varchar }
+            let vt = match ty { .Map(_, v2) => v2.get(), _ => bd.types.LogicalType.Null }
+            out.push_byte('{')
+            for i in 0..kvs.len() {
+                if i > 0 { out.push_byte(',') }
+                let ktxt = match kvs[i].0 {
+                    .Text(s) => s.clone(),
+                    other => bd.types.Value.format(other, kt.clone())
+                }
+                out.push_str(json_escape_str(ktxt))
+                out.push_byte(':')
+                jw_value(mut out, kvs[i].1, vt.clone(), fmt.clone())
+            }
+            out.push_byte('}')
+        }
+        // Union/Variant/Tuple/Geometry: DuckDB JSON renders these as strings.
+        _ => jw_str(mut out, bd.types.Value.format(v, ty))
+    }
+}
