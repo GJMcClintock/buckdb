@@ -1,0 +1,229 @@
+/// P3-C streaming pipeline unit tests: chunk counts, LIMIT/OFFSET short-circuit,
+/// offset/limit edge cases and Limit above Aggregate.
+namespace bd.exec
+
+priv fn pc_lit_i(x: i64) -> bd.plan.Expr {
+    bd.plan.Expr { kind: .Literal(bd.types.Value.Int(x)), ty: .BigInt }
+}
+
+priv fn pc_col(i: u64, ty: bd.types.LogicalType) -> bd.plan.Expr {
+    bd.plan.Expr { kind: .Column(i), ty: ty.clone() }
+}
+
+priv fn pc_bin(op: bd.parser.BinaryOp, move l: bd.plan.Expr, move r: bd.plan.Expr, ty: bd.types.LogicalType) -> bd.plan.Expr {
+    bd.plan.Expr { kind: .Binary { op: op, left: Box.new(l), right: Box.new(r) }, ty: ty.clone() }
+}
+
+priv fn pc_range(n: i64) -> bd.plan.Rel {
+    let sc = bd.types.Schema { fields: [bd.types.Field.new("range", .BigInt)] }
+    let args: Vec<bd.plan.Expr> = [pc_lit_i(n)]
+    bd.plan.Rel { schema: sc, node: .TableFunction { name: "range", args: args, inclusive: false } }
+}
+
+priv fn pc_limit_rel(move input: bd.plan.Rel, limit: Option<i64>, offset: Option<i64>) -> bd.plan.Rel {
+    let sc = input.schema.clone()
+    let le: Option<bd.plan.Expr> = match limit {
+        .Some(x) => Option.Some(pc_lit_i(x)),
+        .None => Option.None
+    }
+    let oe: Option<bd.plan.Expr> = match offset {
+        .Some(x) => Option.Some(pc_lit_i(x)),
+        .None => Option.None
+    }
+    bd.plan.Rel { schema: sc, node: .Limit { input: Box.new(input), limit: le, offset: oe, percent: false } }
+}
+
+priv fn pc_filter_rel(move input: bd.plan.Rel, move pred: bd.plan.Expr) -> bd.plan.Rel {
+    let sc = input.schema.clone()
+    bd.plan.Rel { schema: sc, node: .Filter { input: Box.new(input), predicate: pred } }
+}
+
+priv fn pc_project_rel(move input: bd.plan.Rel, move exprs: Vec<bd.plan.Expr>, move schema: bd.types.Schema) -> bd.plan.Rel {
+    bd.plan.Rel { schema: schema, node: .Project { input: Box.new(input), exprs: exprs } }
+}
+
+priv fn pc_count_agg(move input: bd.plan.Rel) -> bd.plan.Rel {
+    let out_sc = bd.types.Schema { fields: [bd.types.Field.new("count_star", .BigInt)] }
+    let aggs: Vec<bd.plan.AggCall> = [
+        bd.plan.AggCall {
+            kind: .CountStar
+            arg: Option.None
+            arg2: Option.None
+            distinct: false
+            filter: Option.None
+            order_by: []
+            ty: .BigInt
+            name: "count_star"
+        }
+    ]
+    bd.plan.Rel { schema: out_sc, node: .Aggregate { input: Box.new(input), groups: [], aggs: aggs } }
+}
+
+priv fn pc_run(cat: bd.types.Catalog, rel: bd.plan.Rel, mut prof: Profile) -> (Vec<bd.types.Column>, u64) needs { std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let outer: Vec<bd.types.Value> = Vec.new()
+    match try_stream(cat, rel, outer.view_of(), mut prof)? {
+        .Some(pair) => pair,
+        .None => {
+            assert false
+            (Vec.new(), 0)
+        }
+    }
+}
+
+priv fn pc_i64(v: bd.types.Value) -> i64 {
+    match v {
+        .Int(x) => x,
+        .HugeInt { hi, lo } => {
+            assert hi == 0 || hi == -1
+            lo.to_i64()
+        },
+        _ => {
+            assert false
+            0
+        }
+    }
+}
+
+test "pipeline limit n pulls exactly ceil((limit+offset)/2048) chunks" {
+    provide { std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let prof = Profile.attached()
+        let (cols, n) = pc_run(cat, pc_limit_rel(pc_range(10000), Option.Some(5), Option.None), mut prof)?
+        assert n == 5
+        assert cols[0].len() == 5
+        assert pc_i64(cols[0].get(0)) == 0
+        assert pc_i64(cols[0].get(4)) == 4
+        assert prof.counters.scan_chunks == 1
+        assert prof.counters.rows == 2048
+    }
+    provide { std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let prof = Profile.attached()
+        let (_c1, n1) = pc_run(cat, pc_limit_rel(pc_range(10000), Option.Some(3000), Option.None), mut prof)?
+        assert n1 == 3000
+        assert prof.counters.scan_chunks == 2
+        assert prof.counters.rows == 4096
+    }
+    provide { std.sys.Host } {
+        // offset + limit = 2600 rows -> ceil(2600/2048) = 2 chunks
+        let cat = bd.types.Catalog.new()
+        let prof = Profile.attached()
+        let (cols, n) = pc_run(cat, pc_limit_rel(pc_range(10000), Option.Some(100), Option.Some(2500)), mut prof)?
+        assert n == 100
+        assert pc_i64(cols[0].get(0)) == 2500
+        assert pc_i64(cols[0].get(99)) == 2599
+        assert prof.counters.scan_chunks == 2
+    }
+}
+
+test "pipeline limit zero reads no chunks" {
+    provide { std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let prof = Profile.attached()
+        let (_cols, n) = pc_run(cat, pc_limit_rel(pc_range(10000), Option.Some(0), Option.None), mut prof)?
+        assert n == 0
+        assert prof.counters.scan_chunks == 0
+        assert prof.counters.rows == 0
+    }
+    provide { std.sys.Host } {
+        // LIMIT 0 with an offset still reads nothing.
+        let cat = bd.types.Catalog.new()
+        let prof = Profile.attached()
+        let (_cols, n) = pc_run(cat, pc_limit_rel(pc_range(10000), Option.Some(0), Option.Some(50)), mut prof)?
+        assert n == 0
+        assert prof.counters.scan_chunks == 0
+    }
+}
+
+test "pipeline offset past end reads all chunks once returns zero rows" {
+    provide { std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let prof = Profile.attached()
+        let (_cols, n) = pc_run(cat, pc_limit_rel(pc_range(5000), Option.Some(10), Option.Some(10000)), mut prof)?
+        assert n == 0
+        assert prof.counters.scan_chunks == 3
+        assert prof.counters.rows == 5000
+    }
+}
+
+test "pipeline filter project limit across chunks" {
+    provide { std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let src = pc_range(10000)
+        let filt = pc_filter_rel(src, pc_bin(.Greater, pc_col(0, .BigInt), pc_lit_i(20), .Boolean))
+        let exprs: Vec<bd.plan.Expr> = [pc_bin(.Mul, pc_col(0, .BigInt), pc_lit_i(2), .BigInt)]
+        let psc = bd.types.Schema { fields: [bd.types.Field.new("d", .BigInt)] }
+        let proj = pc_project_rel(filt, exprs, psc)
+        let rel = pc_limit_rel(proj, Option.Some(3), Option.Some(2))
+        let prof = Profile.attached()
+        let (cols, n) = pc_run(cat, rel, mut prof)?
+        assert n == 3
+        assert pc_i64(cols[0].get(0)) == 46
+        assert pc_i64(cols[0].get(1)) == 48
+        assert pc_i64(cols[0].get(2)) == 50
+    }
+}
+
+test "pipeline limit above aggregate waits for aggregate" {
+    provide { std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let rel = pc_limit_rel(pc_count_agg(pc_range(5000)), Option.Some(1), Option.None)
+        let prof = Profile.attached()
+        let (cols, n) = pc_run(cat, rel, mut prof)?
+        assert n == 1
+        assert pc_i64(cols[0].get(0)) == 5000
+        // Aggregate consumed every source chunk; the Limit cannot stop the scan.
+        assert prof.counters.scan_chunks == 3
+        assert prof.counters.rows == 5000
+    }
+}
+
+test "pipeline parquet limit slices row groups into 2048 chunks" {
+    provide { std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let sc = bd.storage.parquet_schema("tests/fixtures/dec_dict_mixed.parquet")?
+        let scan = bd.plan.Rel {
+            schema: sc
+            node: .ScanFile { path: "tests/fixtures/dec_dict_mixed.parquet", format: .Parquet, cols: Option.None }
+        }
+        let prof = Profile.attached()
+        let (_cols, n) = pc_run(cat, pc_limit_rel(scan, Option.Some(5), Option.None), mut prof)?
+        assert n == 5
+        assert prof.counters.scan_chunks == 1
+        assert prof.counters.rows == 2048
+    }
+    provide { std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let sc = bd.storage.parquet_schema("tests/fixtures/dec_dict_mixed.parquet")?
+        let scan = bd.plan.Rel {
+            schema: sc
+            node: .ScanFile { path: "tests/fixtures/dec_dict_mixed.parquet", format: .Parquet, cols: Option.None }
+        }
+        let prof = Profile.attached()
+        // OFFSET 2047 spans the first two 2048-row row groups/chunks.
+        let (_cols, n) = pc_run(cat, pc_limit_rel(scan, Option.Some(3), Option.Some(2047)), mut prof)?
+        assert n == 3
+        assert prof.counters.scan_chunks == 2
+    }
+}
+
+test "pipeline unsupported shapes fall back and streaming marker hook" {
+    provide { std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let rel = pc_limit_rel(pc_range(10), Option.Some(3), Option.None)
+        assert can_stream(rel.clone())
+        assert stream_limit_label() == "Streaming Limit"
+        let outer: Vec<bd.types.Value> = Vec.new()
+        let prof = Profile.disabled()
+        // Order above Limit is unsupported -> None so run_rel_m keeps its materialized path.
+        let ord = bd.plan.Rel {
+            schema: rel.schema.clone()
+            node: .Order {
+                input: Box.new(rel)
+                keys: [bd.plan.OrderKey { expr: pc_col(0, .BigInt), desc: false, nulls_first: false }]
+            }
+        }
+        let got = try_stream(cat, ord, outer.view_of(), mut prof)?
+        assert got is .None
+    }
+}

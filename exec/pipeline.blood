@@ -1,0 +1,583 @@
+/// P3-C chunked streaming pipeline: 2048-row chunks through
+/// Filter/Project/Limit/Aggregate, with LIMIT/OFFSET short-circuiting the source.
+///
+/// Only chains with a Limit are intercepted; plain aggregates keep the existing
+/// P3-A fast path. Anything else returns .None and run_rel_m falls back unchanged.
+/// EXPLAIN (P3-G) can call `stream_limit_label()` / `can_stream()` for the
+/// "Streaming Limit" marker.
+namespace bd.exec
+
+pub const STREAMING_LIMIT_LABEL: str = "Streaming Limit"
+
+/// Plan label hook for EXPLAIN text (P3-G).
+pub fn stream_limit_label() -> str {
+    "Streaming Limit".clone()
+}
+
+/// True when `rel` is a supported streaming chain with a Limit.
+pub fn can_stream(rel: bd.plan.Rel) -> bool {
+    let nodes: Vec<bd.plan.Rel> = Vec.new()
+    if !pipe_flatten(rel, mut nodes) { return false }
+    let has_limit = false
+    let has_agg = false
+    for i in 1..nodes.len() {
+        match nodes[i].node.clone() {
+            .Limit { percent, .. } => {
+                if percent { return false }
+                has_limit = true
+            },
+            .Aggregate { .. } => {
+                if has_agg { return false }
+                has_agg = true
+            },
+            .Filter { .. } | .Project { .. } => {},
+            _ => return false
+        }
+    }
+    has_limit
+}
+
+// ---------------------------------------------------------------------------
+// Chain flattening and stages
+
+/// Flatten a linear leaf -> Filter/Project/Limit/Aggregate chain bottom-up.
+/// Returns false for unsupported shapes (CSV/values/joins/order/window/...).
+priv fn pipe_flatten(rel: bd.plan.Rel, mut out: Vec<bd.plan.Rel>) -> bool {
+    match rel.node.clone() {
+        .Filter { input, .. } => {
+            if !pipe_flatten(input.view().to_owned(), mut out) { return false }
+            out.push(rel.clone())
+            true
+        },
+        .Project { input, .. } => {
+            if !pipe_flatten(input.view().to_owned(), mut out) { return false }
+            out.push(rel.clone())
+            true
+        },
+        .Limit { input, .. } => {
+            if !pipe_flatten(input.view().to_owned(), mut out) { return false }
+            out.push(rel.clone())
+            true
+        },
+        .Aggregate { input, .. } => {
+            if !pipe_flatten(input.view().to_owned(), mut out) { return false }
+            out.push(rel.clone())
+            true
+        },
+        .Scan { .. } => {
+            out.push(rel.clone())
+            true
+        },
+        .ScanFile { format, .. } => {
+            if format is .Parquet {
+                out.push(rel.clone())
+                true
+            } else {
+                false
+            }
+        },
+        .TableFunction { name, .. } => {
+            let low = lower_ascii(name)
+            if low == "range" || low == "generate_series" {
+                out.push(rel.clone())
+                true
+            } else {
+                false
+            }
+        },
+        _ => false
+    }
+}
+
+struct PipeStage {
+    kind: u64 // 0 Filter, 1 Project, 2 Limit
+    pred: Option<bd.plan.Expr> = .None
+    exprs: Vec<bd.plan.Expr> = []
+    limit: Option<u64> = .None
+    offset: u64 = 0
+    skip_left: u64 = 0
+    emitted: u64 = 0
+    done: bool = false
+}
+
+priv fn pipe_stage_from(cat: bd.types.Catalog, outer: [bd.types.Value], rel: bd.plan.Rel) -> PipeStage needs { std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    match rel.node.clone() {
+        .Filter { predicate, .. } => PipeStage { kind: 0, pred: .Some(predicate) },
+        .Project { exprs, .. } => PipeStage { kind: 1, exprs: exprs },
+        .Limit { limit, offset, .. } => {
+            let empty: Vec<bd.types.Column> = Vec.new()
+            let empty_ref: [bd.types.Column] = empty.view_of()
+            let lim: Option<u64> = .None
+            match limit {
+                .Some(le) => {
+                    let v = eval(cat, outer, le, empty_ref, 0)?
+                    if !(v is .Null) {
+                        match v.as_i64() {
+                            .Some(x) => {
+                                if x < 0 { fail bd.types.DbError.new(.Binder, "LIMIT/OFFSET cannot be negative") }
+                                lim = .Some(x.to_u64())
+                            },
+                            .None => fail bd.types.DbError.new(.Binder, "LIMIT/OFFSET must be an integer")
+                        }
+                    }
+                },
+                .None => {}
+            }
+            let off: u64 = 0
+            match offset {
+                .Some(oe) => {
+                    let v = eval(cat, outer, oe, empty_ref, 0)?
+                    if !(v is .Null) {
+                        match v.as_i64() {
+                            .Some(x) => {
+                                if x < 0 { fail bd.types.DbError.new(.Binder, "LIMIT/OFFSET cannot be negative") }
+                                off = x.to_u64()
+                            },
+                            .None => fail bd.types.DbError.new(.Binder, "LIMIT/OFFSET must be an integer")
+                        }
+                    }
+                },
+                .None => {}
+            }
+            let zero = match lim {
+                .Some(x) => x == 0,
+                .None => false
+            }
+            PipeStage { kind: 2, limit: lim, offset: off, skip_left: off, done: zero }
+        },
+        _ => PipeStage { kind: 0 }
+    }
+}
+
+priv fn pipe_started_stopped(stages: Vec<PipeStage>) -> bool {
+    for i in 0..stages.len() {
+        if stages[i].kind == 2 && stages[i].done { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Chunk helpers
+
+/// Materialise a selection into fresh columns; identity chunks pass through.
+priv fn chunk_materialize(move ch: Chunk) -> Chunk {
+    if ch.sel.len() == 0 { return ch }
+    let sel_vec = ch.sel.clone()
+    let sel: [u32] = sel_vec.view_of()
+    let out: Vec<ChunkCol> = Vec.with_capacity(ch.cols.len())
+    for k in 0..ch.cols.len() {
+        match ch.cols[k] {
+            .Plain(col) => out.push(.Plain(gather(col, sel, ch.n))),
+            .Dict(d) => out.push(.Plain(gather(d.to_column(), sel, ch.n)))
+        }
+    }
+    Chunk { cols: out, n: ch.sel.len(), sel: Vec.new() }
+}
+
+priv fn chunk_zeroed(move ch: Chunk) -> Chunk {
+    Chunk { cols: ch.cols, n: 0, sel: Vec.new() }
+}
+
+/// Apply Filter/Project/Limit stages in order. Returns (chunk, any Limit done).
+/// `done` lets the source loop stop pulling after the chunk is consumed.
+priv fn pipe_apply_stages(cat: bd.types.Catalog, outer: [bd.types.Value], mut stages: Vec<PipeStage>, move ch_in: Chunk, mut prof: Profile) -> (Chunk, bool) needs { std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let ch = ch_in
+    let stopped = false
+    for i in 0..stages.len() {
+        let kind = stages[i].kind
+        if kind == 0 {
+            let pred = match stages[i].pred {
+                .Some(p) => p,
+                .None => { continue }
+            }
+            let m = ch.effective_len()
+            if m == 0 {
+                ch = chunk_zeroed(ch)
+                continue
+            }
+            ch = chunk_materialize(ch)
+            let pcols = ch.plain_columns()
+            let pcols_ref: [bd.types.Column] = pcols.view_of()
+            let mask = match pred.clone().kind {
+                .Binary { op, left, right } => {
+                    if is_cmp_op(op) {
+                        pred_leaf_mask(cat, outer, left.view().to_owned(), right.view().to_owned(), op, pcols_ref, ch.n)?
+                    } else {
+                        pred_mask(cat, outer, pred, pcols_ref, ch.n)?
+                    }
+                },
+                _ => pred_mask(cat, outer, pred, pcols_ref, ch.n)?
+            }
+            let no_sel: Vec<u32> = Vec.new()
+            let sel = mask_to_sel(mask.view_of(), no_sel.view_of())
+            if sel.len() == 0 {
+                ch = chunk_zeroed(ch)
+            } else {
+                ch = Chunk.with_sel(ch.cols, ch.n, move sel)
+            }
+        } else if kind == 1 {
+            let exprs = stages[i].exprs.clone()
+            let m = ch.effective_len()
+            let out: Vec<ChunkCol> = Vec.with_capacity(exprs.len())
+            for j in 0..exprs.len() {
+                out.push(project_vec(cat, outer, exprs[j].clone(), ch.clone())?)
+            }
+            ch = Chunk.new(out, m)
+        } else if kind == 2 {
+            if stages[i].done {
+                ch = chunk_zeroed(ch)
+                stopped = true
+                continue
+            }
+            let lim_left: Option<u64> = match stages[i].limit {
+                .Some(lim) => {
+                    let e = stages[i].emitted
+                    if lim > e { Option.Some(lim - e) } else { Option.Some(0) }
+                },
+                .None => Option.None
+            }
+            let m = ch.effective_len()
+            if m == 0 {
+                ch = chunk_zeroed(ch)
+                if lim_left is .Some(0) {
+                    stages[i].done = true
+                    stopped = true
+                }
+                continue
+            }
+            let skip_left = stages[i].skip_left
+            let skip_n = if skip_left > m { m } else { skip_left }
+            stages[i].skip_left = skip_left - skip_n
+            let avail = m - skip_n
+            let take_n = match lim_left {
+                .Some(left) => if avail > left { left } else { avail },
+                .None => avail
+            }
+            stages[i].emitted += take_n
+            if take_n == 0 {
+                ch = chunk_zeroed(ch)
+            } else if skip_n == 0 && take_n == m {
+                // Whole chunk survives; keep any upstream selection.
+            } else {
+                let new_sel: Vec<u32> = Vec.with_capacity(take_n)
+                let end = skip_n + take_n
+                if ch.sel.len() == 0 {
+                    for e in skip_n..end { new_sel.push(e.to_u32()) }
+                } else {
+                    for e in skip_n..end { new_sel.push(ch.sel[e]) }
+                }
+                ch = Chunk.with_sel(ch.cols, ch.n, move new_sel)
+            }
+            let hit_limit = match stages[i].limit {
+                .Some(lim) => stages[i].emitted >= lim,
+                .None => false
+            }
+            if hit_limit {
+                stages[i].done = true
+                stopped = true
+            }
+        }
+    }
+    (ch, stopped)
+}
+
+struct PipeSink {
+    cols: Vec<bd.types.Column>
+    rows: u64
+}
+
+priv fn pipe_sink_append(mut s: PipeSink, move ch: Chunk) fails { bd.types.DbError } {
+    let m = ch.effective_len()
+    if m == 0 { return }
+    let cm = chunk_materialize(ch)
+    let src = cm.plain_columns()
+    let src_ref: [bd.types.Column] = src.view_of()
+    for k in 0..s.cols.len() {
+        if k >= src_ref.len() { break }
+        for r in 0..m {
+            push_typed(mut s.cols[k], src_ref[k].get(r))?
+        }
+    }
+    s.rows += m
+}
+
+// ---------------------------------------------------------------------------
+// Aggregate state
+
+struct AggRun {
+    active: bool
+    groups: Vec<bd.plan.Expr>
+    aggs: Vec<bd.plan.AggCall>
+    schema: bd.types.Schema
+    gmap: Map<str, u64>
+    group_vals: Vec<Vec<bd.types.Value>>
+    states: Vec<Vec<bd.functions.AggState>>
+    seen: Vec<Vec<Set<str>>>
+}
+
+priv fn agg_run_feed(mut a: AggRun, cat: bd.types.Catalog, outer: [bd.types.Value], move ch: Chunk, mut prof: Profile) -> () needs { std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    if !a.active { return }
+    let m = ch.effective_len()
+    if m == 0 { return }
+    let cm = chunk_materialize(ch)
+    let cols = cm.plain_columns()
+    let cols_ref: [bd.types.Column] = cols.view_of()
+    agg_feed(cat, outer, a.groups.clone(), a.aggs.clone(), cols_ref, m, mut a.gmap, mut a.group_vals, mut a.states, mut a.seen, mut prof)?
+}
+
+priv fn agg_run_finish(mut a: AggRun, mut prof: Profile) -> (Vec<bd.types.Column>, u64) fails { bd.types.DbError } {
+    agg_result(a.schema.clone(), a.groups.clone(), a.aggs.clone(), a.group_vals, mut a.states)?
+}
+
+// ---------------------------------------------------------------------------
+// Source helpers
+
+priv fn pipe_note_chunk(mut prof: Profile, n: u64) {
+    if prof.is_enabled() {
+        prof.note_scan_chunk()
+        prof.counters.rows += n
+    }
+}
+
+priv fn pipe_scan_want(ncols: u64, cols: Option<Vec<u64>>) -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity(ncols)
+    for _ in 0..ncols { out.push(false) }
+    match cols {
+        .Some(list) => {
+            for i in 0..list.len() {
+                if list[i] < ncols { out[list[i]] = true }
+            }
+        },
+        .None => {
+            for i in 0..ncols { out[i] = true }
+        }
+    }
+    out
+}
+
+priv fn pipe_deliver(cat: bd.types.Catalog, outer: [bd.types.Value], mut prefix: Vec<PipeStage>, move ch: Chunk, mut agg: AggRun, mut sink: PipeSink, mut prof: Profile) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let res = pipe_apply_stages(cat, outer, mut prefix, ch, mut prof)?
+    let out_ch = res.0
+    if agg.active {
+        agg_run_feed(mut agg, cat, outer, out_ch, mut prof)?
+    } else {
+        pipe_sink_append(mut sink, out_ch)?
+    }
+    res.1
+}
+
+// ---------------------------------------------------------------------------
+// Entry
+
+pub fn try_stream(cat: bd.types.Catalog, rel: bd.plan.Rel, outer: [bd.types.Value], mut prof: Profile) -> Option<(Vec<bd.types.Column>, u64)> needs { std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let nodes: Vec<bd.plan.Rel> = Vec.new()
+    if !pipe_flatten(rel.clone(), mut nodes) { return .None }
+    if nodes.len() < 2 { return .None }
+    let has_limit = false
+    let has_agg = false
+    let agg_i: u64 = 0
+    for i in 1..nodes.len() {
+        match nodes[i].node.clone() {
+            .Filter { .. } | .Project { .. } => {},
+            .Limit { percent, .. } => {
+                if percent { return .None }
+                has_limit = true
+            },
+            .Aggregate { .. } => {
+                if has_agg { return .None }
+                has_agg = true
+                agg_i = i
+            },
+            _ => return .None
+        }
+    }
+    // shortcut: P3-C intercepts Limit-bearing chains only; plain aggregates keep the P3-A fast path.
+    if !has_limit { return .None }
+
+    let agg_rel = nodes[agg_i].clone()
+    let agg_groups: Vec<bd.plan.Expr> = match agg_rel.node.clone() {
+        .Aggregate { groups, .. } => groups,
+        _ => Vec.new()
+    }
+    let agg_aggs: Vec<bd.plan.AggCall> = match agg_rel.node.clone() {
+        .Aggregate { aggs, .. } => aggs,
+        _ => Vec.new()
+    }
+
+    let prefix: Vec<PipeStage> = Vec.new()
+    let suffix: Vec<PipeStage> = Vec.new()
+    let split: u64 = if has_agg { agg_i } else { nodes.len() }
+    for i in 1..split {
+        prefix.push(pipe_stage_from(cat, outer, nodes[i].clone())?)
+    }
+    if has_agg {
+        for i in agg_i + 1..nodes.len() {
+            suffix.push(pipe_stage_from(cat, outer, nodes[i].clone())?)
+        }
+    }
+
+    let root_schema = rel.schema.clone()
+    let sink: PipeSink = PipeSink { cols: new_cols(root_schema.clone()), rows: 0 }
+    let gmap: Map<str, u64> = Map.new()
+    let group_vals: Vec<Vec<bd.types.Value>> = Vec.new()
+    let states: Vec<Vec<bd.functions.AggState>> = Vec.new()
+    let seen: Vec<Vec<Set<str>>> = Vec.new()
+    if has_agg && agg_groups.len() == 0 {
+        let (rs, rv) = new_agg_states(agg_aggs.clone())
+        states.push(move rs)
+        seen.push(move rv)
+        group_vals.push(Vec.new())
+    }
+    let agg_schema = if has_agg { agg_rel.schema.clone() } else { root_schema.clone() }
+    let agg: AggRun = AggRun {
+        active: has_agg
+        groups: agg_groups
+        aggs: agg_aggs
+        schema: agg_schema
+        gmap: move gmap
+        group_vals: move group_vals
+        states: move states
+        seen: move seen
+    }
+
+    let leaf = nodes[0].clone()
+    match leaf.node.clone() {
+        .Scan { table } => {
+            let nm = table.clone()
+            let idx = match cat.find(nm) {
+                .Some(i) => i,
+                .None => fail bd.types.DbError.new(.Catalog, "Table with name $nm does not exist!")
+            }
+            let total = cat.tables[idx].batch.len()
+            let ncols = cat.tables[idx].batch.columns.len()
+            let off: u64 = 0
+            while off < total {
+                if pipe_started_stopped(prefix) { break }
+                let end = if total - off > VECTOR_SIZE { off + VECTOR_SIZE } else { total }
+                let cols: Vec<bd.types.Column> = Vec.with_capacity(ncols)
+                for k in 0..ncols {
+                    cols.push(cat.tables[idx].batch.columns[k].slice(off, end))
+                }
+                let cn = end - off
+                pipe_note_chunk(mut prof, cn)
+                let ch = Chunk.from_columns(cols, cn)
+                let r = pipe_deliver(cat, outer, mut prefix, ch, mut agg, mut sink, mut prof)?
+                off = end
+                if r { break }
+            }
+        },
+        .ScanFile { path, cols, .. } => {
+            let src = bd.storage.ParquetSource.open(path)? 
+            let ncols = leaf.schema.len()
+            let want = pipe_scan_want(ncols, cols)
+            let want_ref: [bool] = want.view_of()
+            let nrg = src.num_row_groups()
+            let rg: u64 = 0
+            let stopped = false
+            while rg < nrg {
+                if stopped || pipe_started_stopped(prefix) { break }
+                // shortcut: Parquet chunks slice a fully decoded row group; upgrade to per-chunk decode when LIMIT I/O dominates.
+                let (pcols, pn) = src.read_group(rg, want_ref)? 
+                let pcols_ref: [bd.types.Column] = pcols.view_of()
+                validate_scan_cols(pcols_ref)?
+                let off: u64 = 0
+                while off < pn {
+                    if pipe_started_stopped(prefix) { stopped = true; break }
+                    let end = if pn - off > VECTOR_SIZE { off + VECTOR_SIZE } else { pn }
+                    let ccols: Vec<bd.types.Column> = Vec.with_capacity(pcols.len())
+                    for k in 0..pcols.len() {
+                        ccols.push(pcols[k].slice(off, end))
+                    }
+                    let cn = end - off
+                    pipe_note_chunk(mut prof, cn)
+                    let ch = Chunk.from_columns(ccols, cn)
+                    let r = pipe_deliver(cat, outer, mut prefix, ch, mut agg, mut sink, mut prof)?
+                    off = end
+                    if r { stopped = true; break }
+                }
+                rg += 1
+            }
+        },
+        .TableFunction { name, args, inclusive } => {
+            let empty: Vec<bd.types.Column> = Vec.new()
+            let empty_ref: [bd.types.Column] = empty.view_of()
+            let vals: Vec<bd.types.Value> = Vec.new()
+            for i in 0..args.len() {
+                vals.push(eval(cat, outer, args[i], empty_ref, 0)?)
+            }
+            let null_arg = false
+            for i in 0..vals.len() {
+                if vals[i] is .Null { null_arg = true }
+            }
+            if !null_arg {
+                let start: i64 = 0
+                let stop: i64 = 0
+                let step: i64 = 1
+                if vals.len() == 1 {
+                    stop = vals[0].as_i64() ?? 0
+                } else if vals.len() == 2 {
+                    start = vals[0].as_i64() ?? 0
+                    stop = vals[1].as_i64() ?? 0
+                } else if vals.len() >= 3 {
+                    start = vals[0].as_i64() ?? 0
+                    stop = vals[1].as_i64() ?? 0
+                    step = vals[2].as_i64() ?? 0
+                }
+                if step == 0 {
+                    fail bd.types.DbError.new(.Binder, "interval cannot be 0!")
+                }
+                let cur = start
+                let alive = true
+                while alive {
+                    if pipe_started_stopped(prefix) { break }
+                    let col = bd.types.Column.new(.BigInt)
+                    let count: u64 = 0
+                    while count < VECTOR_SIZE {
+                        let go = if step > 0 {
+                            if inclusive { cur <= stop } else { cur < stop }
+                        } else {
+                            if inclusive { cur >= stop } else { cur > stop }
+                        }
+                        if !go {
+                            alive = false
+                            break
+                        }
+                        col.push_int(cur)
+                        count += 1
+                        if cur == stop {
+                            alive = false
+                            break
+                        }
+                        cur = iadd(cur, step)?
+                    }
+                    if count == 0 { break }
+                    let ccols: Vec<bd.types.Column> = Vec.new()
+                    ccols.push(move col)
+                    pipe_note_chunk(mut prof, count)
+                    let ch = Chunk.from_columns(ccols, count)
+                    let r = pipe_deliver(cat, outer, mut prefix, ch, mut agg, mut sink, mut prof)?
+                    if r { break }
+                }
+            }
+        },
+        _ => return .None
+    }
+
+    if has_agg {
+        let (acols, an) = agg_run_finish(mut agg, mut prof)?
+        let off: u64 = 0
+        while off < an {
+            let end = if an - off > VECTOR_SIZE { off + VECTOR_SIZE } else { an }
+            let ccols: Vec<bd.types.Column> = Vec.with_capacity(acols.len())
+            for k in 0..acols.len() {
+                ccols.push(acols[k].slice(off, end))
+            }
+            let ch = Chunk.from_columns(ccols, end - off)
+            let res = pipe_apply_stages(cat, outer, mut suffix, ch, mut prof)?
+            pipe_sink_append(mut sink, res.0)?
+            off = end
+        }
+    }
+
+    .Some((sink.cols, sink.rows))
+}
