@@ -1,0 +1,515 @@
+/// P3-E dictionary-code group keys and dict-preserving aggregate path.
+///
+/// DictText keys are canonicalised by dictionary value (one hash/compare per
+/// distinct dictionary entry, cheap u32 code columns per row), grouped by
+/// AggRuntime using a plain GroupKeyTable, and only converted to Varchar text
+/// after finalize. This avoids per-row owned strings for string group keys.
+namespace bd.exec
+
+/// Convert storage decode output into exec vector types.
+pub fn DictText.from_storage(move d: bd.storage.DictText) -> DictText {
+    DictText { dict: d.dict, codes: d.codes, validity: d.validity, n: d.n }
+}
+
+pub fn ChunkCol.from_dict_col(move c: bd.storage.DictCol) -> ChunkCol {
+    match c {
+        .Plain(col) => .Plain(col),
+        .Dict(d) => .Dict(DictText.from_storage(move d))
+    }
+}
+
+/// Persistent canonical dictionary per group-key position across row groups.
+pub struct DictKeys {
+    pub gcount: u64
+    pub dicts: Vec<Vec<str>>
+    maps: Vec<Map<str, u32>>
+}
+
+pub fn DictKeys.new(gcount: u64) -> DictKeys {
+    let dicts: Vec<Vec<str>> = Vec.with_capacity(gcount)
+    let maps: Vec<Map<str, u32>> = Vec.with_capacity(gcount)
+    for _ in 0..gcount {
+        dicts.push(Vec.new())
+        let m: Map<str, u32> = Map.new()
+        maps.push(move m)
+    }
+    DictKeys { gcount: gcount, dicts: dicts, maps: maps }
+}
+
+/// Build a GroupKeyTable for selected rows `sel` (empty = identity) over `n`
+/// input rows from one chunk's DictText key columns. Codes are remapped to the
+/// persistent canonical dictionary so equal text always has an equal u32 code.
+pub fn DictKeys.table(mut s: DictKeys, key_dicts: [bd.storage.DictText], sel: [u32], n: u64) -> GroupKeyTable fails { bd.types.DbError } {
+    if key_dicts.len() != s.gcount {
+        fail bd.types.DbError.new(.Internal, "dict key column count mismatch")
+    }
+    let m = sel_len(n, sel)
+    let kcols: Vec<ChunkCol> = Vec.with_capacity(s.gcount)
+    for k in 0..s.gcount {
+        let d = key_dicts[k]
+        let col = bd.types.Column.with_capacity(.UInteger, m)
+        for slot in 0..m {
+            let row = sel_row(sel, slot)
+            if !d.is_valid(row) {
+                col.push_null()
+                continue
+            }
+            let old = d.code(row).to_u64()
+            if old >= d.dict.len() {
+                fail bd.types.DbError.new(.InvalidInput, "parquet: dictionary code out of range")
+            }
+            let val = d.dict[old]
+            let canon: u32 = match s.maps[k].lookup(val) {
+                .Some(c) => c,
+                .None => {
+                    let c = s.dicts[k].len().to_u32()
+                    s.dicts[k].push(val.clone())
+                    s.maps[k].insert(val.clone(), c)
+                    c
+                }
+            }
+            col.push_uint(canon.to_u64())
+        }
+        kcols.push(.Plain(move col))
+    }
+    GroupKeyTable.from_cols(kcols, m)
+}
+
+/// Replace the leading `gcount` UInteger code columns of a finalized aggregate
+/// result with Varchar text from the canonical dictionaries. This is the only
+/// place group-key text is materialised.
+pub fn DictKeys.materialize(move s: DictKeys, move out: Vec<bd.types.Column>, n: u64) -> Vec<bd.types.Column> fails { bd.types.DbError } {
+    let res: Vec<bd.types.Column> = Vec.with_capacity(out.len())
+    let k: u64 = 0
+    for c in move out {
+        if k >= s.gcount {
+            res.push(move c)
+            k += 1
+            continue
+        }
+        let dst = bd.types.Column.with_capacity(.Varchar, n)
+        for r in 0..n {
+            if !c.is_valid(r) {
+                dst.push_null()
+                continue
+            }
+            match c.get(r) {
+                .UInt(code) => {
+                    if code >= s.dicts[k].len() {
+                        fail bd.types.DbError.new(.Internal, "dict key code out of range")
+                    }
+                    dst.push_text(s.dicts[k][code].clone())
+                },
+                _ => fail bd.types.DbError.new(.Internal, "expected canonical dict key code")
+            }
+        }
+        res.push(move dst)
+        k += 1
+    }
+    res
+}
+
+// ---------------------------------------------------------------------------
+// Dict-preserving aggregate stream
+
+priv fn dict_need_cols(e: bd.plan.Expr, ncols: u64) -> Option<Vec<bool>> {
+    let need: Vec<bool> = Vec.with_capacity(ncols)
+    for _ in 0..ncols { need.push(false) }
+    if !mark_expr(e, mut need) { return .None }
+    .Some(need)
+}
+
+priv fn dict_text_ty(ty: bd.types.LogicalType) -> bool {
+    ty is .Varchar || ty is .Json
+}
+
+priv fn dict_agg_input(
+    cat: bd.types.Catalog,
+    outer: [bd.types.Value],
+    e: bd.plan.Expr,
+    cols: [bd.types.Column],
+    n: u64,
+    sel: [u32],
+) -> ChunkCol needs { std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let m = sel_len(n, sel)
+    if sel.len() == 0 {
+        // Columns are already selected; project directly without copying them.
+        let cc = project_vec_cols(cat, outer, e, cols, m)?
+        return match cc {
+            .Plain(col) => .Plain(col),
+            .Dict(d) => .Plain(d.to_column())
+        }
+    }
+    let need = match dict_need_cols(e.clone(), cols.len()) {
+        .Some(v) => v,
+        .None => {
+            // Unsupported subquery expression: materialise all columns and fall back.
+            let all: Vec<bool> = Vec.with_capacity(cols.len())
+            for _ in 0..cols.len() { all.push(true) }
+            all
+        }
+    }
+    let scols: Vec<bd.types.Column> = Vec.with_capacity(cols.len())
+    for i in 0..cols.len() {
+        if i < need.len() && need[i] {
+            scols.push(gather(cols[i], sel, n))
+        } else {
+            scols.push(bd.types.Column.new(cols[i].ty()))
+        }
+    }
+    let scols_ref: [bd.types.Column] = scols.view_of()
+    let cc = project_vec_cols(cat, outer, e, scols_ref, m)?
+    match cc {
+        .Plain(col) => .Plain(col),
+        .Dict(d) => .Plain(d.to_column())
+    }
+}
+
+priv fn dict_pred_mask(
+    cat: bd.types.Catalog,
+    outer: [bd.types.Value],
+    pred: bd.plan.Expr,
+    cols: [bd.types.Column],
+    n: u64,
+) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    match pred.clone().kind {
+        .Binary { op, left, right } => {
+            if is_cmp_op(op) {
+                pred_leaf_mask(cat, outer, left.view().to_owned(), right.view().to_owned(), op, cols, n)?
+            } else {
+                pred_mask(cat, outer, pred, cols, n)?
+            }
+        },
+        _ => pred_mask(cat, outer, pred, cols, n)?
+    }
+}
+
+/// Parquet ScanFile -> Filter(s) -> Aggregate -> Project(s) path that preserves
+/// dictionary-encoded string group keys. Returns .None for any other shape or
+/// when a key column chunk is not dictionary encoded (normal materialising path).
+pub fn dict_agg_stream(
+    cat: bd.types.Catalog,
+    rel: bd.plan.Rel,
+    outer: [bd.types.Value],
+    mut prof: Profile,
+) -> Option<(Vec<bd.types.Column>, u64)> needs { std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let nodes: Vec<bd.plan.Rel> = Vec.new()
+    if !pipe_flatten(rel.clone(), mut nodes) { return .None }
+    if nodes.len() < 2 { return .None }
+
+    let agg_i: u64 = 0
+    let has_agg = false
+    for i in 1..nodes.len() {
+        match nodes[i].node.clone() {
+            .Aggregate { .. } => {
+                if has_agg { return .None }
+                has_agg = true
+                agg_i = i
+            },
+            .Filter { .. } => {
+                if has_agg { return .None }
+            },
+            .Project { .. } => {
+                if !has_agg { return .None }
+            },
+            _ => return .None
+        }
+    }
+    if !has_agg || agg_i == 0 { return .None }
+
+    let leaf = nodes[0].clone()
+    let scan_path: str = ""
+    let scan_cols: Option<Vec<u64>> = .None
+    match leaf.node.clone() {
+        .ScanFile { path, format, cols, .. } => {
+            if format != .Parquet { return .None }
+            scan_path = path
+            scan_cols = cols
+        },
+        _ => return .None
+    }
+    let nc = leaf.schema.len()
+
+    let agg_rel = nodes[agg_i].clone()
+    let agg_groups: Vec<bd.plan.Expr> = match agg_rel.node.clone() {
+        .Aggregate { groups, .. } => groups,
+        _ => Vec.new()
+    }
+    let agg_aggs: Vec<bd.plan.AggCall> = match agg_rel.node.clone() {
+        .Aggregate { aggs, .. } => aggs,
+        _ => Vec.new()
+    }
+    let gcount = agg_groups.len()
+    if gcount == 0 || gcount > 64 { return .None }
+
+    // Group keys must be direct references to text columns (the dict candidates).
+    let gidx: Vec<u64> = Vec.with_capacity(gcount)
+    for gi in 0..gcount {
+        match agg_groups[gi].kind {
+            .Column(ci) => {
+                if ci >= nc { return .None }
+                let ty = leaf.schema.fields[ci].ty.clone()
+                if !dict_text_ty(ty) { return .None }
+                for prev in 0..gidx.len() {
+                    if gidx[prev] == ci { return .None }
+                }
+                gidx.push(ci)
+            },
+            _ => return .None
+        }
+    }
+
+    // Aggregate args/filters must not touch text columns (those may be dict).
+    let agg_need: Vec<bool> = Vec.with_capacity(nc)
+    for _ in 0..nc { agg_need.push(false) }
+    for ai in 0..agg_aggs.len() {
+        let ac = agg_aggs[ai]
+        if ac.order_by.len() > 0 { return .None }
+        match ac.arg {
+            .Some(e) => match dict_need_cols(e.clone(), nc) {
+                .Some(need) => {
+                    for c in 0..need.len() {
+                        if need[c] {
+                            agg_need[c] = true
+                            if leaf.schema.fields[c].ty.clone().is_text() { return .None }
+                        }
+                    }
+                },
+                .None => return .None
+            },
+            .None => {}
+        }
+        match ac.arg2 {
+            .Some(e) => match dict_need_cols(e.clone(), nc) {
+                .Some(need) => {
+                    for c in 0..need.len() {
+                        if need[c] {
+                            agg_need[c] = true
+                            if leaf.schema.fields[c].ty.clone().is_text() { return .None }
+                        }
+                    }
+                },
+                .None => return .None
+            },
+            .None => {}
+        }
+        match ac.filter {
+            .Some(e) => match dict_need_cols(e.clone(), nc) {
+                .Some(need) => {
+                    for c in 0..need.len() {
+                        if need[c] {
+                            agg_need[c] = true
+                            if leaf.schema.fields[c].ty.clone().is_text() { return .None }
+                        }
+                    }
+                },
+                .None => return .None
+            },
+            .None => {}
+        }
+    }
+
+    // Prefix filters.
+    let filter_need: Vec<bool> = Vec.with_capacity(nc)
+    for _ in 0..nc { filter_need.push(false) }
+    let filters: Vec<bd.plan.Expr> = Vec.with_capacity(agg_i)
+    for i in 1..agg_i {
+        match nodes[i].node.clone() {
+            .Filter { predicate, .. } => {
+                match dict_need_cols(predicate.clone(), nc) {
+                    .Some(need) => {
+                        for c in 0..need.len() {
+                            if need[c] {
+                                filter_need[c] = true
+                                if leaf.schema.fields[c].ty.clone().is_text() { return .None }
+                            }
+                        }
+                    },
+                    .None => return .None
+                }
+                filters.push(predicate)
+            },
+            _ => return .None
+        }
+    }
+
+    // Suffix projections only (HAVING/other filters fall back).
+    let suffix_projs: Vec<Vec<bd.plan.Expr>> = Vec.with_capacity(nodes.len())
+    for i in agg_i + 1..nodes.len() {
+        match nodes[i].node.clone() {
+            .Project { exprs, .. } => suffix_projs.push(exprs),
+            _ => return .None
+        }
+    }
+
+    // AggRuntime works on canonical UInteger key codes; group exprs/schema adjusted.
+    let agfields: Vec<bd.types.Field> = Vec.with_capacity(agg_rel.schema.fields.len())
+    for fi in 0..agg_rel.schema.fields.len() {
+        if fi < gcount {
+            agfields.push(bd.types.Field.new(agg_rel.schema.fields[fi].name.clone(), .UInteger))
+        } else {
+            agfields.push(agg_rel.schema.fields[fi].clone())
+        }
+    }
+    let uschema = bd.types.Schema { fields: agfields }
+    let ugroups: Vec<bd.plan.Expr> = Vec.with_capacity(gcount)
+    for gi in 0..gcount {
+        ugroups.push(bd.plan.Expr { kind: agg_groups[gi].kind.clone(), ty: .UInteger })
+    }
+    let rt = AggRuntime.new(uschema, ugroups, agg_aggs.clone())
+    let dk = DictKeys.new(gcount)
+
+    let src = bd.storage.ParquetSource.open(scan_path)?
+    let want = pipe_scan_want(nc, scan_cols)
+    let want_plain: Vec<bool> = want.clone()
+    for ci in 0..want_plain.len() {
+        let need_full = if filters.len() > 0 { filter_need[ci] } else { filter_need[ci] || agg_need[ci] }
+        want_plain[ci] = want[ci] && need_full
+    }
+    for k in 0..gcount {
+        let ci = gidx[k]
+        if ci < want_plain.len() { want_plain[ci] = false }
+    }
+    let want_plain_ref: [bool] = want_plain.view_of()
+    let nrg = src.num_row_groups()
+    let prof_on = prof.is_enabled()
+    let total_rows: u64 = 0
+    let total_sel: u64 = 0
+    let p_pred: u64 = 0
+    let p_filt: u64 = 0
+    let p_dec: u64 = 0
+    let p_copy: u64 = 0
+    let p_agg: u64 = 0
+    for rg in 0..nrg {
+        let t0 = if prof_on { std.sys.Clock.now() } else { 0u64 }
+        let (dcols, nr) = src.read_dict_group(rg, want_plain_ref)?
+        let t1 = if prof_on { std.sys.Clock.now() } else { 0u64 }
+        p_pred += t1 - t0
+        total_rows += nr
+        if dcols.len() != nc { return .None }
+        let cols: Vec<bd.types.Column> = Vec.with_capacity(nc)
+        for cc in move dcols {
+            match cc {
+                .Plain(col) => cols.push(move col),
+                .Dict(d) => cols.push(d.to_column())
+            }
+        }
+        let cols_ref: [bd.types.Column] = cols.view_of()
+        let mask: Vec<u8> = Vec.new()
+        let sel_vec: Vec<u32> = Vec.new()
+        let t2 = if prof_on { std.sys.Clock.now() } else { 0u64 }
+        if filters.len() > 0 {
+            let have_mask = false
+            for fi in 0..filters.len() {
+                let fm = dict_pred_mask(cat, outer, filters[fi].clone(), cols_ref, nr)?
+                if !have_mask {
+                    mask = fm
+                    have_mask = true
+                } else {
+                    mask = sel_and(mask.view_of(), fm.view_of())
+                }
+            }
+            let no_sel: Vec<u32> = Vec.new()
+            sel_vec = mask_to_sel(mask.view_of(), no_sel.view_of())
+        }
+        let t3 = if prof_on { std.sys.Clock.now() } else { 0u64 }
+        p_filt += t3 - t2
+        let sel: [u32] = sel_vec.view_of()
+        if filters.len() > 0 && sel_vec.len() == 0 { continue }
+        let m = sel_len(nr, sel)
+        let key_dicts: Vec<bd.storage.DictText> = Vec.with_capacity(gcount)
+        for k in 0..gcount {
+            let ci = gidx[k]
+            match src.read_dict_masked(rg, ci, mask.view_of(), m)? {
+                .Some(d) => key_dicts.push(move d),
+                .None => return .None
+            }
+        }
+        let no_sel_keys: Vec<u32> = Vec.new()
+        let keys = dk.table(key_dicts.view_of(), no_sel_keys.view_of(), m)?
+        let t4 = if prof_on { std.sys.Clock.now() } else { 0u64 }
+        p_dec += t4 - t3
+        let no_sel2: Vec<u32> = Vec.new()
+        let inputs: Vec<ChunkCol> = Vec.with_capacity(agg_aggs.len() * 3)
+        if filters.len() > 0 {
+            // Only selected rows of non-predicate aggregate columns are decoded.
+            let sel_cols: Vec<bd.types.Column> = Vec.with_capacity(nc)
+            for ci in 0..nc {
+                if ci < agg_need.len() && agg_need[ci] {
+                    if filter_need[ci] {
+                        sel_cols.push(gather(cols[ci], sel, nr))
+                    } else {
+                        let c = src.read_col_masked(rg, ci, mask.view_of(), m)?
+                        c.validate_temporal()?
+                        sel_cols.push(move c)
+                    }
+                } else {
+                    sel_cols.push(bd.types.Column.new(leaf.schema.fields[ci].ty.clone()))
+                }
+            }
+            let sel_cols_ref: [bd.types.Column] = sel_cols.view_of()
+            for ai in 0..agg_aggs.len() {
+                let ac = agg_aggs[ai]
+                match ac.arg {
+                    .Some(e) => inputs.push(dict_agg_input(cat.clone(), outer, e, sel_cols_ref, m, no_sel2.view_of())?),
+                    .None => {}
+                }
+                match ac.arg2 {
+                    .Some(e) => inputs.push(dict_agg_input(cat.clone(), outer, e, sel_cols_ref, m, no_sel2.view_of())?),
+                    .None => {}
+                }
+                match ac.filter {
+                    .Some(e) => inputs.push(dict_agg_input(cat.clone(), outer, e, sel_cols_ref, m, no_sel2.view_of())?),
+                    .None => {}
+                }
+            }
+        } else {
+            for ai in 0..agg_aggs.len() {
+                let ac = agg_aggs[ai]
+                match ac.arg {
+                    .Some(e) => inputs.push(dict_agg_input(cat.clone(), outer, e, cols_ref, nr, sel)?),
+                    .None => {}
+                }
+                match ac.arg2 {
+                    .Some(e) => inputs.push(dict_agg_input(cat.clone(), outer, e, cols_ref, nr, sel)?),
+                    .None => {}
+                }
+                match ac.filter {
+                    .Some(e) => inputs.push(dict_agg_input(cat.clone(), outer, e, cols_ref, nr, sel)?),
+                    .None => {}
+                }
+            }
+        }
+        let t5 = if prof_on { std.sys.Clock.now() } else { 0u64 }
+        p_copy += t5 - t4
+        rt.update(inputs.view_of(), no_sel2.view_of(), move keys)?
+        let t6 = if prof_on { std.sys.Clock.now() } else { 0u64 }
+        p_agg += t6 - t5
+        total_sel += m
+        if prof_on { prof.note_group_lookups(m) }
+    }
+    if prof_on {
+        prof.record_fast_phases(p_pred, p_filt, p_dec, p_copy, p_agg, nrg, total_rows, total_sel)
+        prof.emit_fast_phase()
+        prof.set_groups(rt.group_count())
+    }
+
+    let (acols, an) = rt.finalize()?
+    let cur = dk.materialize(acols, an)?
+    let row_n = an
+    for si in 0..suffix_projs.len() {
+        let exprs = suffix_projs[si].clone()
+        let ch = Chunk.from_columns(cur, row_n)
+        let out: Vec<bd.types.Column> = Vec.with_capacity(exprs.len())
+        for j in 0..exprs.len() {
+            let cc = project_vec(cat.clone(), outer, exprs[j].clone(), ch.clone())?
+            match cc {
+                .Plain(col) => out.push(col),
+                .Dict(d) => out.push(d.to_column())
+            }
+        }
+        cur = out
+        row_n = ch.effective_len()
+    }
+    .Some((cur, row_n))
+}
