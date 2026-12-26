@@ -114,57 +114,346 @@ priv fn plan_stmt_raw(stmt: bd.parser.Stmt, catalog: bd.types.Catalog, settings:
             if or_replace { fail bd.types.DbError.new(.NotImplemented, "CREATE OR REPLACE TABLE is not implemented yet") }
             if temp { fail bd.types.DbError.new(.NotImplemented, "temporary tables are not implemented yet") }
             let fields: Vec<bd.types.Field> = []
-            let keys: Vec<bd.plan.TableKey> = []
+            let col_meta: Vec<bd.types.CatColumn> = []
+            // Pass A: declare columns, validate DEFAULT expressions, record metadata.
             for i in 0..columns.len() {
                 let cv = columns.get_view(i)
                 if cv is .Some(col) {
-                    if col.default is .Some(_) || col.not_null
-                        || col.check is .Some(_) || col.fk is .Some(_) || col.generated is .Some(_) {
-                        fail bd.types.DbError.new(.NotImplemented, "CREATE TABLE column constraints, defaults and generated columns are not implemented yet")
+                    let ty: bd.types.LogicalType = .Integer
+                    if col.type_name.len() > 0 {
+                        ty = resolve_type_catalog(col.type_name.clone(), catalog.clone())?
+                    } else if col.generated is .None {
+                        fail bd.types.DbError.new(.Parser, "Column ${col.name} must have a type or be defined as a GENERATED column.")
                     }
-                    let ty = resolve_type_catalog(col.type_name, catalog)?
-                    fields.push(bd.types.Field.new(col.name.clone(), ty))
-                    let idx = fields.len() - 1
-                    if col.pk {
-                        let kc: Vec<u64> = [idx]
-                        keys.push(bd.plan.TableKey { columns: kc, primary: true })
+                    let not_null = col.not_null || col.pk
+                    fields.push(bd.types.Field { name: col.name.clone(), ty: ty.clone(), nullable: !not_null })
+                    let dsql: Option<str> = .None
+                    if col.default is .Some(de) {
+                        if col.generated is .Some(_) {
+                            fail bd.types.DbError.new(.Parser, "Not allowed to set default on a generated column")
+                        }
+                        let fl = ast_default_flags(de.clone())
+                        if fl.0 { fail bd.types.DbError.new(.Binder, "DEFAULT value cannot contain subqueries") }
+                        if fl.1 { fail bd.types.DbError.new(.Binder, "DEFAULT value cannot contain column names") }
+                        let dsql_txt = render_expr(de.clone())
+                        let _ = bind_stored_expr(dsql_txt.clone(), Scope.empty(), catalog.clone(), Ctx.top(), "DEFAULT", ty.clone())?
+                        dsql = .Some(dsql_txt)
                     }
-                    if col.unique {
-                        let kc: Vec<u64> = [idx]
-                        keys.push(bd.plan.TableKey { columns: kc, primary: false })
+                    let gsql: Option<str> = .None
+                    let isgen = false
+                    if col.generated is .Some(g) {
+                        if g.stored { fail bd.types.DbError.new(.InvalidInput, "Can not create a STORED generated column!") }
+                        gsql = .Some(render_expr(g.expr.clone()))
+                        isgen = true
+                    }
+                    col_meta.push(bd.types.CatColumn { name: col.name.clone(), ty: ty.clone(), not_null: not_null, default_sql: dsql, generated_sql: gsql, is_generated: isgen })
+                }
+            }
+            // Pass B: infer/validate generated column types (declaration order; a
+            // generated column may reference base columns declared later).
+            let gen_deps: Vec<Vec<u64>> = Vec.new()
+            for _ in 0..columns.len() { gen_deps.push(Vec.new()) }
+            for i in 0..columns.len() {
+                let cv = columns.get_view(i)
+                if cv is .Some(col) {
+                    if col.generated is .Some(g) {
+                        let sc_cur = bd.types.Schema { fields: fields.clone() }
+                        let scope_cur = single_scope(name.clone(), sc_cur.clone())
+                        let eg: Vec<Group> = []
+                        let sink: Vec<bd.plan.AggCall> = []
+                        let ge = bind_expr_in(g.expr.clone(), scope_cur, catalog.clone(), ctx.clone(), "GENERATED", false, eg, mut sink, .None)?
+                        let deps: Vec<u64> = Vec.new()
+                        expr_collect_cols(ge.clone(), mut deps)
+                        gen_deps[i] = deps
+                        if col.type_name.len() == 0 {
+                            fields[i].ty = ge.ty.clone()
+                            col_meta[i].ty = ge.ty.clone()
+                        } else {
+                            let _ = to_cast(ge, fields[i].ty.clone())
+                        }
+                        col_meta[i].generated_sql = .Some("CAST(${render_expr(g.expr.clone())} AS ${fields[i].ty.name()})".clone())
                     }
                 }
             }
-            let schema = bd.types.Schema { fields: fields }
+            // Generated columns cannot depend on themselves (directly or via others).
+            for i in 0..columns.len() {
+                if gen_deps[i].len() > 0 {
+                    let stack: Vec<u64> = [i]
+                    let seen: Vec<u64> = []
+                    let cyc = false
+                    let qi: u64 = 0
+                    while qi < stack.len() {
+                        let x = stack[qi]
+                        qi += 1
+                        for d in gen_deps[x].clone() {
+                            if d == i { cyc = true }
+                            let has = false
+                            for s in seen.clone() { if s == d { has = true } }
+                            if !has && d < columns.len() {
+                                seen.push(d)
+                                stack.push(d)
+                            }
+                        }
+                    }
+                    if cyc {
+                        fail bd.types.DbError.new(.InvalidInput, "Circular dependency encountered when resolving generated column expressions")
+                    }
+                }
+            }
+            let schema = bd.types.Schema { fields: fields.clone() }
+            let constraints_out: Vec<bd.types.TableConstraint> = []
+            let keys: Vec<bd.plan.TableKey> = []
+            let key_cons: Vec<bd.types.TableConstraint> = []
+            // Pre-validate column/table constraints and mark PK columns NOT NULL.
+            for i in 0..columns.len() {
+                let cv = columns.get_view(i)
+                if cv is .Some(col) {
+                    if col.generated is .Some(_) {
+                        if col.pk || col.unique || col.not_null || col.check is .Some(_) {
+                            fail bd.types.DbError.new(.Binder, "Constraints on generated columns are not supported yet")
+                        }
+                        if col.fk is .Some(_) {
+                            fail bd.types.DbError.new(.Binder, "Failed to create foreign key: referenced column \"${col.name}\" is a generated column")
+                        }
+                    }
+                    if col.pk {
+                        fields[i].nullable = false
+                        col_meta[i].not_null = true
+                        let idxs: Vec<u64> = [i]
+                        let names: Vec<str> = [schema.fields[i].name.clone()]
+                        let cname = constraint_auto_name(name.clone(), .PrimaryKey, names.clone(), [])
+                        let csql = constraint_text_sql(.PrimaryKey, names.clone(), "".clone(), "".clone(), [])
+                        key_cons.push(bd.types.TableConstraint { index: key_cons.len(), name: .Some(cname), kind: .PrimaryKey, sql: csql, column_indexes: idxs, column_names: names })
+                    }
+                    if col.unique {
+                        let idxs: Vec<u64> = [i]
+                        let names: Vec<str> = [schema.fields[i].name.clone()]
+                        let cname = constraint_auto_name(name.clone(), .Unique, names.clone(), [])
+                        let csql = constraint_text_sql(.Unique, names.clone(), "".clone(), "".clone(), [])
+                        key_cons.push(bd.types.TableConstraint { index: key_cons.len(), name: .Some(cname), kind: .Unique, sql: csql, column_indexes: idxs, column_names: names })
+                    }
+                }
+            }
             for ci in 0..constraints.len() {
                 let cv = constraints.get_view(ci)
                 if cv is .Some(tc) {
                     match tc.kind.clone() {
                         .PrimaryKey(cols) => {
                             let idxs: Vec<u64> = []
+                            let names: Vec<str> = []
                             for cn in cols {
                                 match find_column(schema.clone(), cn.clone()) {
-                                    .Some(j) => idxs.push(j),
+                                    .Some(j) => {
+                                        if col_meta[j].is_generated {
+                                            fail bd.types.DbError.new(.Binder, "Constraints on generated columns are not supported yet")
+                                        }
+                                        idxs.push(j)
+                                        names.push(schema.fields[j].name.clone())
+                                        fields[j].nullable = false
+                                        col_meta[j].not_null = true
+                                    },
                                     .None => fail bd.types.DbError.new(.Binder, "Table \"${name}\" does not have a column with name \"${cn}\"")
                                 }
                             }
-                            keys.push(bd.plan.TableKey { columns: idxs, primary: true })
+                            let cname = constraint_auto_name(name.clone(), .PrimaryKey, names.clone(), [])
+                            let csql = constraint_text_sql(.PrimaryKey, names.clone(), "".clone(), "".clone(), [])
+                            key_cons.push(bd.types.TableConstraint { index: key_cons.len(), name: .Some(cname), kind: .PrimaryKey, sql: csql, column_indexes: idxs, column_names: names })
                         },
                         .Unique(cols) => {
                             let idxs: Vec<u64> = []
+                            let names: Vec<str> = []
                             for cn in cols {
                                 match find_column(schema.clone(), cn.clone()) {
-                                    .Some(j) => idxs.push(j),
+                                    .Some(j) => {
+                                        if col_meta[j].is_generated {
+                                            fail bd.types.DbError.new(.Binder, "Constraints on generated columns are not supported yet")
+                                        }
+                                        idxs.push(j)
+                                        names.push(schema.fields[j].name.clone())
+                                    },
                                     .None => fail bd.types.DbError.new(.Binder, "Table \"${name}\" does not have a column with name \"${cn}\"")
                                 }
                             }
-                            keys.push(bd.plan.TableKey { columns: idxs, primary: false })
+                            let cname = constraint_auto_name(name.clone(), .Unique, names.clone(), [])
+                            let csql = constraint_text_sql(.Unique, names.clone(), "".clone(), "".clone(), [])
+                            key_cons.push(bd.types.TableConstraint { index: key_cons.len(), name: .Some(cname), kind: .Unique, sql: csql, column_indexes: idxs, column_names: names })
                         },
-                        _ => fail bd.types.DbError.new(.NotImplemented, "CREATE TABLE constraints are not implemented yet")
+                        _ => {}
                     }
                 }
             }
-            Statement.CreateTable { name: name.clone(), schema: schema, if_not_exists: if_not_exists, keys: keys }
+            let schema2 = bd.types.Schema { fields: fields.clone() }
+            let check_scope = single_scope(name.clone(), schema2.clone())
+            let pk_col_sets: Vec<Vec<u64>> = Vec.new()
+            // Pass C: constraints in DuckDB metadata order: column-level (in
+            // column order), then table-level (in declaration order).
+            for i in 0..columns.len() {
+                let cv = columns.get_view(i)
+                if cv is .Some(col) {
+                    let fname = schema2.fields[i].name.clone()
+                    if col.pk {
+                        let idxs: Vec<u64> = [i]
+                        let names: Vec<str> = [fname.clone()]
+                        let cname = constraint_auto_name(name.clone(), .PrimaryKey, names.clone(), [])
+                        let csql = constraint_text_sql(.PrimaryKey, names.clone(), "".clone(), "".clone(), [])
+                        constraints_out.push(bd.types.TableConstraint { index: constraints_out.len(), name: .Some(cname), kind: .PrimaryKey, sql: csql, column_indexes: idxs.clone(), column_names: names.clone(), col_inline: true })
+                        keys.push(bd.plan.TableKey { columns: idxs.clone(), primary: true })
+                        pk_col_sets.push(idxs)
+                    }
+                    if col.not_null {
+                        let idxs: Vec<u64> = [i]
+                        let names: Vec<str> = [fname.clone()]
+                        let cname = constraint_auto_name(name.clone(), .NotNull, names.clone(), [])
+                        let csql = constraint_text_sql(.NotNull, names.clone(), "".clone(), "".clone(), [])
+                        constraints_out.push(bd.types.TableConstraint { index: constraints_out.len(), name: .Some(cname), kind: .NotNull, sql: csql, column_indexes: idxs, column_names: names })
+                    }
+                    if col.unique {
+                        let idxs: Vec<u64> = [i]
+                        let names: Vec<str> = [fname.clone()]
+                        let cname = constraint_auto_name(name.clone(), .Unique, names.clone(), [])
+                        let csql = constraint_text_sql(.Unique, names.clone(), "".clone(), "".clone(), [])
+                        constraints_out.push(bd.types.TableConstraint { index: constraints_out.len(), name: .Some(cname), kind: .Unique, sql: csql, column_indexes: idxs.clone(), column_names: names.clone(), col_inline: true })
+                        keys.push(bd.plan.TableKey { columns: idxs, primary: false })
+                    }
+                    if col.check is .Some(ce) {
+                        let eg: Vec<Group> = []
+                        let sink: Vec<bd.plan.AggCall> = []
+                        let be = bind_expr_in(ce.clone(), check_scope.clone(), catalog.clone(), ctx.clone(), "CHECK", false, eg, mut sink, .None)?
+                        let _ = to_cast(be.clone(), .Boolean)
+                        let deps: Vec<u64> = Vec.new()
+                        expr_collect_cols(be, mut deps)
+                        let ucols = unique_cols_sorted(deps)
+                        for dc in ucols.clone() {
+                            if dc < col_meta.len() && col_meta[dc].is_generated {
+                                fail bd.types.DbError.new(.Binder, "Constraints on generated columns are not supported yet")
+                            }
+                        }
+                        let idxs: Vec<u64> = if ucols.len() > 0 { ucols } else { [i] }
+                        let names: Vec<str> = []
+                        for jj in idxs.clone() { names.push(schema2.fields[jj].name.clone()) }
+                        let expr_sql = ast_render(ce.clone())
+                        let cname = constraint_auto_name(name.clone(), .Check, names.clone(), [])
+                        let csql = constraint_text_sql(.Check, names.clone(), expr_sql.clone(), "".clone(), [])
+                        constraints_out.push(bd.types.TableConstraint { index: constraints_out.len(), name: .Some(cname), kind: .Check, sql: csql, expression_sql: .Some(expr_sql), column_indexes: idxs, column_names: names })
+                    }
+                    if col.fk is .Some(fk) {
+                        let child_names: Vec<str> = [fname.clone()]
+                        let resolved = resolve_fk_ref(catalog.clone(), name.clone(), schema2.clone(), key_cons.clone(), fk.table.clone(), fk.columns.clone())?
+                        let idxs: Vec<u64> = [i]
+                        let cname = constraint_auto_name(name.clone(), .ForeignKey, child_names.clone(), resolved.1.clone())
+                        let csql = constraint_text_sql(.ForeignKey, child_names.clone(), "".clone(), resolved.0.clone(), resolved.1.clone())
+                        constraints_out.push(bd.types.TableConstraint { index: constraints_out.len(), name: .Some(cname), kind: .ForeignKey, sql: csql, column_indexes: idxs, column_names: child_names, referenced_table: .Some(resolved.0.clone()), referenced_columns: resolved.1.clone() })
+                    }
+                }
+            }
+            for ci in 0..constraints.len() {
+                let cv = constraints.get_view(ci)
+                if cv is .Some(tc) {
+                    match tc.kind.clone() {
+                        .PrimaryKey(cols) => {
+                            let idxs: Vec<u64> = []
+                            let names: Vec<str> = []
+                            for cn in cols {
+                                match find_column(schema2.clone(), cn.clone()) {
+                                    .Some(j) => {
+                                        idxs.push(j)
+                                        names.push(schema2.fields[j].name.clone())
+                                    },
+                                    .None => fail bd.types.DbError.new(.Binder, "Table \"${name}\" does not have a column with name \"${cn}\"")
+                                }
+                            }
+                            let cname = constraint_auto_name(name.clone(), .PrimaryKey, names.clone(), [])
+                            let csql = constraint_text_sql(.PrimaryKey, names.clone(), "".clone(), "".clone(), [])
+                            constraints_out.push(bd.types.TableConstraint { index: constraints_out.len(), name: .Some(cname), kind: .PrimaryKey, sql: csql, column_indexes: idxs.clone(), column_names: names.clone() })
+                            keys.push(bd.plan.TableKey { columns: idxs.clone(), primary: true })
+                            pk_col_sets.push(idxs)
+                        },
+                        .Unique(cols) => {
+                            let idxs: Vec<u64> = []
+                            let names: Vec<str> = []
+                            for cn in cols {
+                                match find_column(schema2.clone(), cn.clone()) {
+                                    .Some(j) => {
+                                        idxs.push(j)
+                                        names.push(schema2.fields[j].name.clone())
+                                    },
+                                    .None => fail bd.types.DbError.new(.Binder, "Table \"${name}\" does not have a column with name \"${cn}\"")
+                                }
+                            }
+                            let cname = constraint_auto_name(name.clone(), .Unique, names.clone(), [])
+                            let csql = constraint_text_sql(.Unique, names.clone(), "".clone(), "".clone(), [])
+                            constraints_out.push(bd.types.TableConstraint { index: constraints_out.len(), name: .Some(cname), kind: .Unique, sql: csql, column_indexes: idxs.clone(), column_names: names.clone() })
+                            keys.push(bd.plan.TableKey { columns: idxs, primary: false })
+                        },
+                        .Check(ce) => {
+                            let eg: Vec<Group> = []
+                            let sink: Vec<bd.plan.AggCall> = []
+                            let be = bind_expr_in(ce.clone(), check_scope.clone(), catalog.clone(), ctx.clone(), "CHECK", false, eg, mut sink, .None)?
+                            let _ = to_cast(be.clone(), .Boolean)
+                            let deps: Vec<u64> = Vec.new()
+                            expr_collect_cols(be, mut deps)
+                            let ucols = unique_cols_sorted(deps)
+                            for dc in ucols.clone() {
+                                if dc < col_meta.len() && col_meta[dc].is_generated {
+                                    fail bd.types.DbError.new(.Binder, "Constraints on generated columns are not supported yet")
+                                }
+                            }
+                            let names: Vec<str> = []
+                            for jj in ucols.clone() { names.push(schema2.fields[jj].name.clone()) }
+                            let expr_sql = ast_render(ce.clone())
+                            let cname = constraint_auto_name(name.clone(), .Check, names.clone(), [])
+                            let csql = constraint_text_sql(.Check, names.clone(), expr_sql.clone(), "".clone(), [])
+                            constraints_out.push(bd.types.TableConstraint { index: constraints_out.len(), name: .Some(cname), kind: .Check, sql: csql, expression_sql: .Some(expr_sql), column_indexes: ucols, column_names: names })
+                        },
+                        .ForeignKey { columns: cols, ref_table, ref_columns, .. } => {
+                            let idxs: Vec<u64> = []
+                            let names: Vec<str> = []
+                            for cn in cols {
+                                match find_column(schema2.clone(), cn.clone()) {
+                                    .Some(j) => {
+                                        if col_meta[j].is_generated {
+                                            fail bd.types.DbError.new(.Binder, "Failed to create foreign key: referenced column \"${cn}\" is a generated column")
+                                        }
+                                        idxs.push(j)
+                                        names.push(schema2.fields[j].name.clone())
+                                    },
+                                    .None => fail bd.types.DbError.new(.Binder, "Table \"${name}\" does not have a column with name \"${cn}\"")
+                                }
+                            }
+                            let resolved = resolve_fk_ref(catalog.clone(), name.clone(), schema2.clone(), key_cons.clone(), ref_table, ref_columns)?
+                            let cname = constraint_auto_name(name.clone(), .ForeignKey, names.clone(), resolved.1.clone())
+                            let csql = constraint_text_sql(.ForeignKey, names.clone(), "".clone(), resolved.0.clone(), resolved.1.clone())
+                            constraints_out.push(bd.types.TableConstraint { index: constraints_out.len(), name: .Some(cname), kind: .ForeignKey, sql: csql, column_indexes: idxs, column_names: names, referenced_table: .Some(resolved.0.clone()), referenced_columns: resolved.1.clone() })
+                        }
+                    }
+                }
+            }
+            // Implicit PK NOT NULL constraints come after explicit constraints.
+            for pkk in 0..pk_col_sets.len() {
+                for j in pk_col_sets[pkk].clone() {
+                    let explicit_nn = false
+                    for ck in 0..columns.len() {
+                        if ck == j {
+                            let cv = columns.get_view(ck)
+                            if cv is .Some(cz) { if cz.not_null { explicit_nn = true } }
+                        }
+                    }
+                    if explicit_nn { continue }
+                    let already = false
+                    for ex in constraints_out.clone() {
+                        if ex.kind is .NotNull {
+                            for ei in ex.column_indexes.clone() { if ei == j { already = true } }
+                        }
+                    }
+                    if already { continue }
+                    let idxs: Vec<u64> = [j]
+                    let names: Vec<str> = [schema2.fields[j].name.clone()]
+                    let cname = constraint_auto_name(name.clone(), .NotNull, names.clone(), [])
+                    let csql = constraint_text_sql(.NotNull, names.clone(), "".clone(), "".clone(), [])
+                    constraints_out.push(bd.types.TableConstraint { index: constraints_out.len(), name: .Some(cname), kind: .NotNull, sql: csql, column_indexes: idxs, column_names: names })
+                }
+            }
+            Statement.CreateTable { name: name.clone(), schema: schema2, if_not_exists: if_not_exists, keys: keys, constraints: constraints_out, col_meta: col_meta }
         }
         .CreateTableAs { name, query, as_columns, if_not_exists, or_replace, temp, with_data } => {
             if as_columns.len() > 0 { fail bd.types.DbError.new(.NotImplemented, "CTAS column name lists are not implemented yet") }
@@ -194,15 +483,24 @@ priv fn plan_stmt_raw(stmt: bd.parser.Stmt, catalog: bd.types.Catalog, settings:
             }
             if overriding is .Some(_) { fail bd.types.DbError.new(.NotImplemented, "OVERRIDING is not implemented yet") }
             let _ = on_conflict
-            let sch = insert_target(table, catalog)?
-            let canon = canon_name(table, catalog)
-            let cplan = bind_conflict(conflict, or_action, canon.clone(), sch.clone(), catalog, ctx)?
-            let assigned = insert_mapping(table, sch, columns)?
+            let sch = insert_target(table.clone(), catalog.clone())?
+            let canon = canon_name(table.clone(), catalog.clone())
+            let meta = table_meta_of(catalog.clone(), canon.clone())
+            let cplan = bind_conflict(conflict, or_action, canon.clone(), sch.clone(), catalog.clone(), ctx.clone())?
+            let assigned = insert_mapping(table.clone(), sch.clone(), meta.clone(), columns)?
             let omitted: Vec<u64> = []
+            let visible: u64 = if columns.len() > 0 { columns.len() } else {
+                let c: u64 = 0
+                for ci in 0..sch.len() {
+                    let isgen = if ci < meta.len() { meta[ci].is_generated } else { false }
+                    if !isgen { c += 1 }
+                }
+                c
+            }
             for ci in 0..sch.len() {
                 if assigned[ci] is .None { omitted.push(ci) }
             }
-            let width: u64 = if columns.len() > 0 { columns.len() } else { sch.len() }
+            let width = visible
             let out_rows: Vec<Vec<bd.plan.Expr>> = []
             let eg: Vec<Group> = []
             let empty_scope = Scope.empty()
@@ -210,7 +508,12 @@ priv fn plan_stmt_raw(stmt: bd.parser.Stmt, catalog: bd.types.Catalog, settings:
                 let orow: Vec<bd.plan.Expr> = []
                 for ci in 0..sch.len() {
                     let fty = sch.fields[ci].ty.clone()
-                    orow.push(default_plan_expr(fty))
+                    let isgen = ci < meta.len() && meta[ci].is_generated
+                    if isgen {
+                        orow.push(default_plan_expr(fty))
+                    } else {
+                        orow.push(default_expr_for_col(catalog.clone(), canon.clone(), ci, fty)?)
+                    }
                 }
                 out_rows.push(orow)
             } else {
@@ -218,44 +521,57 @@ priv fn plan_stmt_raw(stmt: bd.parser.Stmt, catalog: bd.types.Catalog, settings:
                     let rv = rows.get_view(ri)
                     if rv is .Some(row) {
                         if row.len() != width {
-                            fail bd.types.DbError.new(.Binder, "table ${table} has ${sch.len()} columns but ${row.len()} values were supplied")
+                            fail bd.types.DbError.new(.Binder, "table \"${table}\" has ${width} columns but ${row.len()} values were supplied")
                         }
                         let orow: Vec<bd.plan.Expr> = []
                         for ci in 0..sch.len() {
                             let fty = sch.fields[ci].ty.clone()
+                            let isgen = ci < meta.len() && meta[ci].is_generated
                             if assigned[ci] is .Some(p) {
                                 let cellv = row.get_view(p)
                                 if cellv is .Some(cell) {
                                     if cell is .Default {
-                                        orow.push(default_plan_expr(fty))
+                                        if isgen {
+                                            orow.push(default_plan_expr(fty))
+                                        } else {
+                                            orow.push(default_expr_for_col(catalog.clone(), canon.clone(), ci, fty)?)
+                                        }
                                     } else {
                                         let sink: Vec<bd.plan.AggCall> = []
-                                        let be = bind_expr_in(cell, empty_scope.clone(), catalog, ctx, "INSERT", false, eg, mut sink, .None)?
+                                        let be = bind_expr_in(cell, empty_scope.clone(), catalog.clone(), ctx.clone(), "INSERT", false, eg, mut sink, .None)?
                                         orow.push(to_cast(be, fty))
                                     }
                                 }
                             } else {
-                                orow.push(default_plan_expr(fty))
+                                if isgen {
+                                    orow.push(default_plan_expr(fty))
+                                } else {
+                                    orow.push(default_expr_for_col(catalog.clone(), canon.clone(), ci, fty)?)
+                                }
                             }
                         }
                         out_rows.push(orow)
                     }
                 }
             }
-            let src = Rel { schema: sch.clone(), node: Node.Values { rows: out_rows } }
+            let src0 = Rel { schema: sch.clone(), node: Node.Values { rows: out_rows } }
+            let src = apply_generated_rel(canon.clone(), sch.clone(), meta.clone(), src0, catalog.clone(), ctx.clone())?
             let rscope = single_scope(canon.clone(), sch.clone())
-            let ret = bind_returning(returning, sch.clone(), rscope, canon.clone(), catalog, ctx)?
-            Statement.Insert { table: canon, source: src, returning: ret, conflict: cplan, omitted: omitted }
+            let ret = bind_returning(returning, sch.clone(), rscope, canon.clone(), catalog.clone(), ctx.clone())?
+            let checks = table_checks_for(catalog.clone(), canon.clone(), sch.clone(), ctx.clone())?
+            let generated = generated_assignments_for(catalog.clone(), canon.clone(), sch.clone(), ctx.clone())?
+            Statement.Insert { table: canon, source: src, returning: ret, conflict: cplan, omitted: omitted, checks: checks, generated: generated }
         }
         .InsertSelect { table, columns, query, returning, or_action, by_name, overriding, conflict } => {
             if overriding is .Some(_) { fail bd.types.DbError.new(.NotImplemented, "OVERRIDING is not implemented yet") }
-            let sch = insert_target(table, catalog)?
-            let canon = canon_name(table, catalog)
-            let cplan = bind_conflict(conflict, or_action, canon.clone(), sch.clone(), catalog, ctx)?
+            let sch = insert_target(table.clone(), catalog.clone())?
+            let canon = canon_name(table.clone(), catalog.clone())
+            let meta = table_meta_of(catalog.clone(), canon.clone())
+            let cplan = bind_conflict(conflict, or_action, canon.clone(), sch.clone(), catalog.clone(), ctx.clone())?
             if by_name && columns.len() > 0 { fail bd.types.DbError.new(.Binder, "INSERT BY NAME cannot be combined with an explicit column list") }
-            let rel = bind_query(query, catalog, ctx)?
+            let rel = bind_query(query, catalog.clone(), ctx.clone())?
             let omitted: Vec<u64> = []
-            let proj: Rel = if by_name {
+            let proj0: Rel = if by_name {
                 for ci in 0..sch.len() {
                     let low = lower_ascii(sch.fields[ci].name.clone())
                     let found = false
@@ -264,44 +580,61 @@ priv fn plan_stmt_raw(stmt: bd.parser.Stmt, catalog: bd.types.Catalog, settings:
                     }
                     if !found { omitted.push(ci) }
                 }
-                insert_by_name_proj(table, sch.clone(), rel)?
+                insert_by_name_proj(table.clone(), sch.clone(), meta.clone(), rel, catalog.clone(), canon.clone(), ctx.clone())?
             } else {
-                let assigned = insert_mapping(table, sch, columns)?
+                let assigned = insert_mapping(table.clone(), sch.clone(), meta.clone(), columns)?
                 for ci in 0..sch.len() {
                     if assigned[ci] is .None { omitted.push(ci) }
                 }
-                let width: u64 = if columns.len() > 0 { columns.len() } else { sch.len() }
+                let width: u64 = if columns.len() > 0 { columns.len() } else {
+                    let c: u64 = 0
+                    for ci in 0..sch.len() {
+                        let isgen = ci < meta.len() && meta[ci].is_generated
+                        if !isgen { c += 1 }
+                    }
+                    c
+                }
                 if rel.schema.len() != width {
-                    fail bd.types.DbError.new(.Binder, "table ${table} has ${width} columns but query has ${rel.schema.len()}")
+                    if columns.len() > 0 {
+                        fail bd.types.DbError.new(.Binder, "Column name/value mismatch for insert on \"${table}\": expected ${width} columns but ${rel.schema.len()} values were supplied")
+                    }
+                    fail bd.types.DbError.new(.Binder, "table \"${table}\" has ${width} columns but ${rel.schema.len()} values were supplied")
                 }
                 let exprs: Vec<bd.plan.Expr> = []
                 for ci in 0..sch.len() {
                     let fty = sch.fields[ci].ty.clone()
+                    let isgen = ci < meta.len() && meta[ci].is_generated
                     if assigned[ci] is .Some(p) {
                         let pu = p
                         let st = rel.schema.fields[pu].ty.clone()
                         let col = bd.plan.Expr { kind: .Column(pu), ty: st }
                         exprs.push(to_cast(col, fty))
-                    } else {
+                    } else if isgen {
                         exprs.push(default_plan_expr(fty))
+                    } else {
+                        exprs.push(default_expr_for_col(catalog.clone(), canon.clone(), ci, fty)?)
                     }
                 }
                 Rel { schema: sch.clone(), node: Node.Project { input: Box.new(rel), exprs: exprs } }
             }
+            let proj = apply_generated_rel(canon.clone(), sch.clone(), meta.clone(), proj0, catalog.clone(), ctx.clone())?
             let rscope = single_scope(canon.clone(), sch.clone())
-            let ret = bind_returning(returning, sch.clone(), rscope, canon.clone(), catalog, ctx)?
-            Statement.Insert { table: canon, source: proj, returning: ret, conflict: cplan, omitted: omitted }
+            let ret = bind_returning(returning, sch.clone(), rscope, canon.clone(), catalog.clone(), ctx.clone())?
+            let checks = table_checks_for(catalog.clone(), canon.clone(), sch.clone(), ctx.clone())?
+            let generated = generated_assignments_for(catalog.clone(), canon.clone(), sch.clone(), ctx.clone())?
+            Statement.Insert { table: canon, source: proj, returning: ret, conflict: cplan, omitted: omitted, checks: checks, generated: generated }
         }
         .Update { table, alias, assignments, tuple_sets, from_, where_, returning } => {
-            let tup = dml_table(table, catalog, "Can only update base table!")?
+            let tup = dml_table(table, catalog.clone(), "Can only update base table!")?
             let canon = tup.0.clone()
             let sch = tup.1.clone()
+            let meta = table_meta_of(catalog.clone(), canon.clone())
             let al: str = match alias { .Some(a) => a.clone(), .None => canon.clone() }
             let tscope = single_scope(al, sch.clone())
             let scope = tscope.clone()
             let from_b: Option<Rel> = .None
             if from_.len() > 0 {
-                let fr = bind_from(from_, catalog, ctx)?
+                let fr = bind_from(from_, catalog.clone(), ctx.clone())?
                 from_b = .Some(fr.rel)
                 scope = combine_scopes(tscope.clone(), fr.scope, sch.len())
             }
@@ -312,15 +645,18 @@ priv fn plan_stmt_raw(stmt: bd.parser.Stmt, catalog: bd.types.Catalog, settings:
                 let av = assignments.get_view(i)
                 if av is .Some(pair) {
                     let colname = pair.0.clone()
-                    match find_column(sch.clone(), colname) {
+                    match find_column(sch.clone(), colname.clone()) {
                         .None => fail bd.types.DbError.new(.Binder, "Referenced update column ${colname} not found in table!\n\nDid you mean: ${usugg}"),
                         .Some(c) => {
                             if used.contains(c) {
                                 fail bd.types.DbError.new(.Binder, "Multiple assignments to same column \"${colname}\"")
                             }
+                            if c < meta.len() && meta[c].is_generated {
+                                fail bd.types.DbError.new(.Binder, "Cant update column \"${colname}\" because it is a generated column!")
+                            }
                             used.push(c)
                             let fty = sch.fields[c].ty.clone()
-                            let be = bind_dml_rhs(pair.1, scope.clone(), catalog, ctx, "UPDATE", fty)?
+                            let be = bind_dml_rhs_col(pair.1, scope.clone(), catalog.clone(), ctx.clone(), "UPDATE", fty, canon.clone(), c)?
                             assigns.push(Assignment { col: c, expr: be })
                         }
                     }
@@ -334,11 +670,14 @@ priv fn plan_stmt_raw(stmt: bd.parser.Stmt, catalog: bd.types.Catalog, settings:
                     let cidx: Vec<u64> = []
                     for k in 0..cols.len() {
                         let colname = cols[k].clone()
-                        match find_column(sch.clone(), colname) {
+                        match find_column(sch.clone(), colname.clone()) {
                             .None => fail bd.types.DbError.new(.Binder, "Referenced update column ${colname} not found in table!\n\nDid you mean: ${usugg}"),
                             .Some(c) => {
                                 if used.contains(c) {
                                     fail bd.types.DbError.new(.Binder, "Multiple assignments to same column \"${colname}\"")
+                                }
+                                if c < meta.len() && meta[c].is_generated {
+                                    fail bd.types.DbError.new(.Binder, "Cant update column \"${colname}\" because it is a generated column!")
                                 }
                                 used.push(c)
                                 cidx.push(c)
@@ -350,7 +689,7 @@ priv fn plan_stmt_raw(stmt: bd.parser.Stmt, catalog: bd.types.Catalog, settings:
                             if items.len() == 1 {
                                 for k in 0..cidx.len() {
                                     let fty = sch.fields[cidx[k]].ty.clone()
-                                    let be = bind_dml_rhs(items[0].clone(), scope.clone(), catalog, ctx, "UPDATE", fty)?
+                                    let be = bind_dml_rhs_col(items[0].clone(), scope.clone(), catalog.clone(), ctx.clone(), "UPDATE", fty, canon.clone(), cidx[k])?
                                     assigns.push(Assignment { col: cidx[k], expr: be })
                                 }
                             } else {
@@ -359,7 +698,7 @@ priv fn plan_stmt_raw(stmt: bd.parser.Stmt, catalog: bd.types.Catalog, settings:
                                 }
                                 for k in 0..cidx.len() {
                                     let fty = sch.fields[cidx[k]].ty.clone()
-                                    let be = bind_dml_rhs(items[k].clone(), scope.clone(), catalog, ctx, "UPDATE", fty)?
+                                    let be = bind_dml_rhs_col(items[k].clone(), scope.clone(), catalog.clone(), ctx.clone(), "UPDATE", fty, canon.clone(), cidx[k])?
                                     assigns.push(Assignment { col: cidx[k], expr: be })
                                 }
                             }
@@ -367,7 +706,7 @@ priv fn plan_stmt_raw(stmt: bd.parser.Stmt, catalog: bd.types.Catalog, settings:
                         other => {
                             for k in 0..cidx.len() {
                                 let fty = sch.fields[cidx[k]].ty.clone()
-                                let be = bind_dml_rhs(other.clone(), scope.clone(), catalog, ctx, "UPDATE", fty)?
+                                let be = bind_dml_rhs_col(other.clone(), scope.clone(), catalog.clone(), ctx.clone(), "UPDATE", fty, canon.clone(), cidx[k])?
                                 assigns.push(Assignment { col: cidx[k], expr: be })
                             }
                         }
@@ -378,11 +717,13 @@ priv fn plan_stmt_raw(stmt: bd.parser.Stmt, catalog: bd.types.Catalog, settings:
             if where_ is .Some(we) {
                 let eg: Vec<Group> = []
                 let sink: Vec<bd.plan.AggCall> = []
-                let wb = bind_expr_in(we, scope.clone(), catalog, ctx, "WHERE", false, eg, mut sink, .None)?
+                let wb = bind_expr_in(we, scope.clone(), catalog.clone(), ctx.clone(), "WHERE", false, eg, mut sink, .None)?
                 where_b = .Some(to_cast(wb, .Boolean))
             }
-            let ret = bind_returning(returning, sch.clone(), tscope.clone(), al.clone(), catalog, ctx)?
-            Statement.Update { table: canon, assignments: assigns, where_: where_b, returning: ret, from_: from_b }
+            let ret = bind_returning(returning, sch.clone(), tscope.clone(), al.clone(), catalog.clone(), ctx.clone())?
+            let checks = table_checks_for(catalog.clone(), canon.clone(), sch.clone(), ctx.clone())?
+            let generated = generated_assignments_for(catalog.clone(), canon.clone(), sch.clone(), ctx.clone())?
+            Statement.Update { table: canon, assignments: assigns, where_: where_b, returning: ret, from_: from_b, checks: checks, generated: generated }
         }
         .Delete { table, alias, using_, where_, returning } => {
             let tup = dml_table(table, catalog, "Can only delete from base table!")?
@@ -432,31 +773,220 @@ priv fn plan_stmt_raw(stmt: bd.parser.Stmt, catalog: bd.types.Catalog, settings:
                 }
             }
             let pact: AlterAction = match action {
-                .AlterColumn { .. } => fail bd.types.DbError.new(.NotImplemented, "ALTER COLUMN is not implemented yet")
-                .AddConstraint(_) => fail bd.types.DbError.new(.NotImplemented, "ALTER TABLE ADD/DROP CONSTRAINT is not implemented yet")
-                .AddColumn { name, type_name, default, if_not_exists } => {
-                    let ty = resolve_type_catalog(type_name, catalog)?
+                .AlterColumn { name, kind } => {
+                    let ci = match find_column(sch.clone(), name.clone()) {
+                        .Some(i) => i,
+                        .None => fail bd.types.DbError.new(.Binder, "Table \"${canon}\" does not have a column with name \"${name}\"")
+                    }
+                    let meta = table_meta_of(catalog.clone(), canon.clone())
+                    let isgen = ci < meta.len() && meta[ci].is_generated
+                    let fty = sch.fields[ci].ty.clone()
+                    let pk: bd.plan.AlterColKind = match kind {
+                        .SetDefault(de) => {
+                            if isgen { fail bd.types.DbError.new(.Binder, "Cannot SET DEFAULT for generated column \"${name}\"") }
+                            let fl = ast_default_flags(de.clone())
+                            if fl.0 { fail bd.types.DbError.new(.Binder, "DEFAULT value cannot contain subqueries") }
+                            if fl.1 { fail bd.types.DbError.new(.Binder, "DEFAULT value cannot contain column names") }
+                            let sql = render_expr(de.clone())
+                            let be = bind_stored_expr(sql.clone(), Scope.empty(), catalog.clone(), Ctx.top(), "DEFAULT", fty)?
+                            bd.plan.AlterColKind.SetDefault(be, .Some(sql))
+                        },
+                        .DropDefault => {
+                            if isgen { fail bd.types.DbError.new(.Binder, "Cannot SET DEFAULT for generated column \"${name}\"") }
+                            bd.plan.AlterColKind.DropDefault
+                        },
+                        .SetNotNull => {
+                            if isgen { fail bd.types.DbError.new(.Binder, "Unsupported constraint for generated column!") }
+                            bd.plan.AlterColKind.SetNotNull
+                        },
+                        .DropNotNull => {
+                            for con in table_constraints_of(catalog.clone(), canon.clone()) {
+                                if con.kind is .PrimaryKey {
+                                    if con.column_indexes.contains(ci) {
+                                        fail bd.types.DbError.new(.Catalog, "column \"${name}\" is in a primary key")
+                                    }
+                                    for cn in con.column_names.clone() {
+                                        if lower_ascii(cn) == lower_ascii(name.clone()) {
+                                            fail bd.types.DbError.new(.Catalog, "column \"${name}\" is in a primary key")
+                                        }
+                                    }
+                                }
+                            }
+                            bd.plan.AlterColKind.DropNotNull
+                        },
+                        .Type { .. } => fail bd.types.DbError.new(.NotImplemented, "ALTER COLUMN TYPE is not implemented yet")
+                    }
+                    AlterAction.AlterColumn { name: name.clone(), kind: pk }
+                }
+                .AddConstraint(tc) => {
+                    let meta = table_meta_of(catalog.clone(), canon.clone())
+                    match tc.kind.clone() {
+                        .Check(_) => fail bd.types.DbError.new(.NotImplemented, "No support for adding CHECK constraints with ALTER TABLE"),
+                        .ForeignKey { .. } => fail bd.types.DbError.new(.NotImplemented, "No support for adding FOREIGN_KEY constraints with ALTER TABLE"),
+                        .PrimaryKey(cols) => {
+                            let idxs: Vec<u64> = []
+                            let names: Vec<str> = []
+                            for cn in cols {
+                                match find_column(sch.clone(), cn.clone()) {
+                                    .Some(j) => {
+                                        if j < meta.len() && meta[j].is_generated {
+                                            fail bd.types.DbError.new(.Binder, "cannot create a PRIMARY KEY on a generated column: ${sch.fields[j].name.clone()}")
+                                        }
+                                        idxs.push(j)
+                                        names.push(sch.fields[j].name.clone())
+                                    },
+                                    .None => fail bd.types.DbError.new(.Binder, "Table \"${canon}\" does not have a column with name \"${cn}\"")
+                                }
+                            }
+                            for con in table_constraints_of(catalog.clone(), canon.clone()) {
+                                if con.kind is .PrimaryKey {
+                                    let existing = if con.sql.len() > 0 { con.sql.clone() } else {
+                                        let ns: Vec<str> = []
+                                        for jj in con.column_indexes.clone() { if jj < sch.fields.len() { ns.push(sch.fields[jj].name.clone()) } }
+                                        constraint_text_sql(.PrimaryKey, ns, "".clone(), "".clone(), [])
+                                    }
+                                    fail bd.types.DbError.new(.Catalog, "table \"${canon}\" can have only one primary key: ${existing}")
+                                }
+                            }
+                            let cname = constraint_auto_name(canon.clone(), .PrimaryKey, names.clone(), [])
+                            let csql = constraint_text_sql(.PrimaryKey, names.clone(), "".clone(), "".clone(), [])
+                            let con = bd.types.TableConstraint { index: 0, name: .Some(cname), kind: .PrimaryKey, sql: csql, column_indexes: idxs, column_names: names }
+                            AlterAction.AddConstraint(con)
+                        },
+                        .Unique(cols) => {
+                            let idxs: Vec<u64> = []
+                            let names: Vec<str> = []
+                            for cn in cols {
+                                match find_column(sch.clone(), cn.clone()) {
+                                    .Some(j) => {
+                                        if j < meta.len() && meta[j].is_generated {
+                                            fail bd.types.DbError.new(.Binder, "cannot create a UNIQUE constraint on a generated column: ${sch.fields[j].name.clone()}")
+                                        }
+                                        idxs.push(j)
+                                        names.push(sch.fields[j].name.clone())
+                                    },
+                                    .None => fail bd.types.DbError.new(.Binder, "Table \"${canon}\" does not have a column with name \"${cn}\"")
+                                }
+                            }
+                            for con in table_constraints_of(catalog.clone(), canon.clone()) {
+                                if con.kind is .Unique {
+                                    let same = same_u64_ordered(con.column_indexes.clone(), idxs.clone())
+                                    if same {
+                                        let existing = if con.sql.len() > 0 { con.sql.clone() } else {
+                                            let ns: Vec<str> = []
+                                            for jj in con.column_indexes.clone() { if jj < sch.fields.len() { ns.push(sch.fields[jj].name.clone()) } }
+                                            constraint_text_sql(.Unique, ns, "".clone(), "".clone(), [])
+                                        }
+                                        fail bd.types.DbError.new(.Catalog, "table \"${canon}\" already has the constraint ${existing}")
+                                    }
+                                }
+                            }
+                            let cname = constraint_auto_name(canon.clone(), .Unique, names.clone(), [])
+                            let csql = constraint_text_sql(.Unique, names.clone(), "".clone(), "".clone(), [])
+                            let con = bd.types.TableConstraint { index: 0, name: .Some(cname), kind: .Unique, sql: csql, column_indexes: idxs, column_names: names }
+                            AlterAction.AddConstraint(con)
+                        }
+                    }
+                }
+                .DropConstraint { .. } => fail bd.types.DbError.new(.NotImplemented, "No support for that ALTER TABLE option yet!")
+                .AddColumn { name, type_name, default, not_null, unique, if_not_exists } => {
+                    let ty = resolve_type_catalog(type_name, catalog.clone())?
                     let def_b: Option<bd.plan.Expr> = .None
+                    let def_sql: Option<str> = .None
                     if default is .Some(de) {
-                        let fl = ast_default_flags(de)
+                        let fl = ast_default_flags(de.clone())
                         if fl.0 {
                             fail bd.types.DbError.new(.Binder, "DEFAULT value cannot contain subqueries")
                         }
                         if fl.1 {
                             fail bd.types.DbError.new(.Binder, "DEFAULT value cannot contain column names")
                         }
+                        let sql = render_expr(de.clone())
                         let eg: Vec<Group> = []
                         let sink: Vec<bd.plan.AggCall> = []
-                        let db = bind_expr_in(de, Scope.empty(), catalog, ctx, "DEFAULT", false, eg, mut sink, .None)?
-                        def_b = .Some(to_cast(db, ty))
+                        let db = bind_expr_in(de, Scope.empty(), catalog.clone(), ctx.clone(), "DEFAULT", false, eg, mut sink, .None)?
+                        def_b = .Some(to_cast(db, ty.clone()))
+                        def_sql = .Some(sql)
                     }
-                    AlterAction.AddColumn { name: name.clone(), ty: ty, default: def_b, if_not_exists: if_not_exists }
+                    AlterAction.AddColumn { name: name.clone(), ty: ty, default: def_b, not_null: not_null, unique: unique, default_sql: def_sql, if_not_exists: if_not_exists }
                 }
                 .DropColumn { name, if_exists, cascade } => {
-                    match find_column(sch.clone(), name) {
-                        .Some(_) => {
+                    match find_column(sch.clone(), name.clone()) {
+                        .Some(col_i) => {
                             if sch.len() == 1 {
                                 fail bd.types.DbError.new(.Catalog, "Cannot drop column: table only has one column remaining!")
+                            }
+                            let meta = table_meta_of(catalog.clone(), canon.clone())
+                            let scope = single_scope(canon.clone(), sch.clone())
+                            for j in 0..meta.len() {
+                                if j != col_i && meta[j].is_generated {
+                                    match meta[j].generated_sql.clone() {
+                                        .Some(sql) => {
+                                            let ty = sch.fields[j].ty.clone()
+                                            let be = bind_stored_expr(sql, scope.clone(), catalog.clone(), Ctx.top(), "GENERATED", ty)?
+                                            let deps: Vec<u64> = Vec.new()
+                                            expr_collect_cols(be, mut deps)
+                                            if deps.contains(col_i) {
+                                                fail bd.types.DbError.new(.Catalog, "Cannot drop column: column is a dependency of 1 or more generated column(s)")
+                                            }
+                                        },
+                                        .None => {}
+                                    }
+                                }
+                            }
+                            let cons = table_constraints_of(catalog.clone(), canon.clone())
+                            for con in cons.clone() {
+                                let member = con.column_indexes.contains(col_i)
+                                if !member { continue }
+                                match con.kind {
+                                    .PrimaryKey => {
+                                        if con.col_inline {
+                                            fail bd.types.DbError.new(.Catalog, "Cannot drop column \"${name}\" because there is a PRIMARY KEY constraint that depends on it")
+                                        }
+                                        fail bd.types.DbError.new(.Catalog, "Cannot drop column \"${name}\" because it is referenced in primary key constraint ${con.sql}")
+                                    },
+                                    .Unique => {
+                                        if con.col_inline {
+                                            fail bd.types.DbError.new(.Catalog, "Cannot drop column \"${name}\" because there is a UNIQUE constraint that depends on it")
+                                        }
+                                        fail bd.types.DbError.new(.Catalog, "Cannot drop column \"${name}\" because it is referenced in unique constraint ${con.sql}")
+                                    },
+                                    .ForeignKey => {
+                                        fail bd.types.DbError.new(.Catalog, "Cannot drop column \"${name}\" because there is a FOREIGN KEY constraint that depends on it")
+                                    },
+                                    .Check => {
+                                        if con.column_indexes.len() > 1 {
+                                            fail bd.types.DbError.new(.Catalog, "Cannot drop column \"${name}\" because there is a CHECK constraint that depends on it")
+                                        }
+                                    },
+                                    .NotNull => {}
+                                }
+                            }
+                            for con in cons.clone() {
+                                if con.kind is .PrimaryKey || con.kind is .Unique || con.kind is .ForeignKey {
+                                    if con.column_indexes.contains(col_i) { continue }
+                                    for ci in con.column_indexes.clone() {
+                                        if ci > col_i {
+                                            fail bd.types.DbError.new(.Catalog, "Cannot drop this column: an index depends on a column after it!")
+                                        }
+                                    }
+                                }
+                            }
+                            let self_idx = table_index_ci(catalog.clone(), canon.clone())
+                            for ti in 0..catalog.tables.len() {
+                                if self_idx is .Some(si) { if ti == si { continue } }
+                                for con in catalog.tables[ti].constraints.clone() {
+                                    if con.kind is .ForeignKey {
+                                        match con.referenced_table.clone() {
+                                            .Some(rt) => {
+                                                if lower_ascii(rt) == lower_ascii(canon.clone()) {
+                                                    fail bd.types.DbError.new(.Dependency, "Cannot alter entry \"${canon}\" because there are entries that depend on it.")
+                                                }
+                                            },
+                                            .None => {}
+                                        }
+                                    }
+                                }
                             }
                         }
                         .None => {
@@ -1258,15 +1788,328 @@ priv fn view_lookup(catalog: bd.types.Catalog, name: str) -> Option<(str, str)> 
     .None
 }
 
-/// Default value for a DML target column: CREATE TABLE defaults are not stored
-/// yet, so DEFAULT resolves to NULL of the target column's type.
+/// Default value for a DML target column.
 priv fn default_plan_expr(ty: bd.types.LogicalType) -> bd.plan.Expr {
     bd.plan.Expr { kind: .Literal(bd.types.Value.Null), ty: ty.clone() }
+}
+
+priv fn table_index_ci(catalog: bd.types.Catalog, name: str) -> Option<u64> {
+    match catalog.find(name) {
+        .Some(i) => return .Some(i),
+        .None => {}
+    }
+    let low = lower_ascii(name)
+    for i in 0..catalog.tables.len() {
+        if lower_ascii(catalog.tables[i].name.clone()) == low { return .Some(i) }
+    }
+    .None
+}
+
+priv fn table_meta_of(catalog: bd.types.Catalog, name: str) -> Vec<bd.types.CatColumn> {
+    match table_index_ci(catalog, name) {
+        .Some(i) => {
+            let sc = catalog.tables[i].schema.clone()
+            if catalog.tables[i].col_meta.len() == sc.fields.len() {
+                return catalog.tables[i].col_meta.clone()
+            }
+            let out: Vec<bd.types.CatColumn> = []
+            for f in sc.fields {
+                out.push(bd.types.CatColumn { name: f.name.clone(), ty: f.ty.clone(), not_null: !f.nullable })
+            }
+            out
+        },
+        .None => []
+    }
+}
+
+priv fn table_constraints_of(catalog: bd.types.Catalog, name: str) -> Vec<bd.types.TableConstraint> {
+    match table_index_ci(catalog, name) {
+        .Some(i) => catalog.tables[i].constraints.clone(),
+        .None => []
+    }
+}
+
+priv fn bind_stored_expr(sql: str, scope: Scope, catalog: bd.types.Catalog, ctx: Ctx, clause: str, ty: bd.types.LogicalType) -> bd.plan.Expr needs { std.sys.Fs } fails { bd.types.DbError } {
+    let ast = bd.parser.parse_expr_sql(sql)?
+    let eg: Vec<Group> = []
+    let sink: Vec<bd.plan.AggCall> = []
+    let be = bind_expr_in(ast, scope, catalog, ctx, clause, false, eg, mut sink, .None)?
+    to_cast(be, ty)
+}
+
+priv fn default_expr_for_col(catalog: bd.types.Catalog, table: str, col: u64, ty: bd.types.LogicalType) -> bd.plan.Expr needs { std.sys.Fs } fails { bd.types.DbError } {
+    let meta = table_meta_of(catalog, table)
+    if col < meta.len() {
+        match meta[col].default_sql {
+            .Some(sql) => return bind_stored_expr(sql, Scope.empty(), catalog, Ctx.top(), "DEFAULT", ty)?,
+            .None => {}
+        }
+    }
+    default_plan_expr(ty)
+}
+
+priv fn table_checks_for(catalog: bd.types.Catalog, table: str, sch: bd.types.Schema, ctx: Ctx) -> Vec<bd.plan.TableCheck> needs { std.sys.Fs } fails { bd.types.DbError } {
+    let out: Vec<bd.plan.TableCheck> = []
+    let cons = table_constraints_of(catalog, table.clone())
+    let scope = single_scope(table, sch.clone())
+    for con in cons {
+        if con.kind is .Check {
+            let sql = match con.expression_sql.clone() {
+                .Some(x) => x.clone(),
+                .None => if con.sql.len() > 0 { con.sql.clone() } else { "true".clone() }
+            }
+            let text = match con.expression_sql { .Some(x) => x.clone(), .None => sql.clone() }
+            let ast = bd.parser.parse_expr_sql(sql)?
+            let eg: Vec<Group> = []
+            let sink: Vec<bd.plan.AggCall> = []
+            let be = bind_expr_in(ast, scope.clone(), catalog.clone(), ctx.clone(), "CHECK", false, eg, mut sink, .None)?
+            out.push(bd.plan.TableCheck { expr: to_cast(be, .Boolean), text: text })
+        }
+    }
+    out
+}
+
+priv fn unique_cols_sorted(v: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for x in v {
+        if !out.contains(x) { out.push(x) }
+    }
+    let n = out.len()
+    let i: u64 = 1
+    while i < n {
+        let cur = out[i]
+        let j = i
+        while j > 0 && out[j - 1] > cur {
+            out[j] = out[j - 1]
+            j -= 1
+        }
+        out[j] = cur
+        i += 1
+    }
+    out
+}
+
+priv fn same_u64_ordered(a: Vec<u64>, b: Vec<u64>) -> bool {
+    if a.len() != b.len() || a.len() == 0 { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn generated_col_order(catalog: bd.types.Catalog, table: str, sch: bd.types.Schema, meta: Vec<bd.types.CatColumn>, ctx: Ctx) -> Vec<u64> needs { std.sys.Fs } fails { bd.types.DbError } {
+    let gen: Vec<u64> = Vec.new()
+    let deps: Vec<Vec<u64>> = Vec.new()
+    let scope = single_scope(table, sch.clone())
+    for j in 0..meta.len() {
+        let d: Vec<u64> = Vec.new()
+        if meta[j].is_generated {
+            gen.push(j)
+            match meta[j].generated_sql.clone() {
+                .Some(sql) => {
+                    let ty = sch.fields[j].ty.clone()
+                    let be = bind_stored_expr(sql, scope.clone(), catalog.clone(), ctx.clone(), "GENERATED", ty)?
+                    expr_collect_cols(be, mut d)
+                },
+                .None => {}
+            }
+        }
+        deps.push(d)
+    }
+    let out: Vec<u64> = Vec.new()
+    let done: Vec<bool> = Vec.new()
+    for _ in 0..meta.len() { done.push(false) }
+    let pending = gen.clone()
+    let guard: u64 = 0
+    while pending.len() > 0 && guard <= meta.len() + 1 {
+        let progressed = false
+        let i: u64 = 0
+        while i < pending.len() {
+            let j = pending[i]
+            let ready = true
+            for d in deps[j].clone() {
+                if d < meta.len() && meta[d].is_generated && !done[d] { ready = false }
+            }
+            if ready {
+                out.push(j)
+                done[j] = true
+                let _ = pending.try_remove(i)
+                progressed = true
+            } else {
+                i += 1
+            }
+        }
+        if !progressed { break }
+        guard += 1
+    }
+    for j in pending { out.push(j) }
+    out
+}
+
+priv fn generated_assignments_for(catalog: bd.types.Catalog, table: str, sch: bd.types.Schema, ctx: Ctx) -> Vec<bd.plan.GenAssignment> needs { std.sys.Fs } fails { bd.types.DbError } {
+    let out: Vec<bd.plan.GenAssignment> = []
+    let meta = table_meta_of(catalog.clone(), table.clone())
+    let scope = single_scope(table.clone(), sch.clone())
+    for j in generated_col_order(catalog.clone(), table.clone(), sch.clone(), meta.clone(), ctx.clone())? {
+        if meta[j].is_generated {
+            match meta[j].generated_sql.clone() {
+                .Some(sql) => {
+                    let ty = sch.fields[j].ty.clone()
+                    let be = bind_stored_expr(sql, scope.clone(), catalog.clone(), ctx.clone(), "GENERATED", ty)?
+                    out.push(bd.plan.GenAssignment { col: j, expr: be })
+                },
+                .None => {}
+            }
+        }
+    }
+    out
+}
+
+/// Replace generated columns in an insert source relation (target order) with
+/// their bound expressions in dependency order so forward references work.
+priv fn apply_generated_rel(table: str, sch: bd.types.Schema, meta: Vec<bd.types.CatColumn>, rel: Rel, catalog: bd.types.Catalog, ctx: Ctx) -> Rel needs { std.sys.Fs } fails { bd.types.DbError } {
+    let out = rel.clone()
+    let scope = single_scope(table.clone(), sch.clone())
+    let order = generated_col_order(catalog.clone(), table.clone(), sch.clone(), meta.clone(), ctx.clone())?
+    for j in order {
+        if meta[j].is_generated {
+            match meta[j].generated_sql.clone() {
+                .Some(sql) => {
+                    let ty = sch.fields[j].ty.clone()
+                    let ge = bind_stored_expr(sql, scope.clone(), catalog.clone(), ctx.clone(), "GENERATED", ty)?
+                    let exprs: Vec<bd.plan.Expr> = []
+                    for k in 0..sch.fields.len() {
+                        if k == j {
+                            exprs.push(ge.clone())
+                        } else {
+                            exprs.push(bd.plan.Expr { kind: .Column(k), ty: sch.fields[k].ty.clone() })
+                        }
+                    }
+                    let prev = out.clone()
+                    out = Rel { schema: sch.clone(), node: Node.Project { input: Box.new(move prev), exprs: exprs } }
+                },
+                .None => {}
+            }
+        }
+    }
+    out.clone()
+}
+
+/// Resolve a foreign key's parent table/key; returns (canonical parent name,
+/// referenced column names).
+priv fn resolve_fk_ref(catalog: bd.types.Catalog, child_table: str, own_schema: bd.types.Schema, own_constraints: Vec<bd.types.TableConstraint>, ref_table: str, ref_cols: Vec<str>) -> (str, Vec<str>) fails { bd.types.DbError } {
+    let parent_name = ref_table.clone()
+    let parent_schema = own_schema.clone()
+    let pcons = own_constraints.clone()
+    let is_self = lower_ascii(ref_table.clone()) == lower_ascii(child_table.clone())
+    if !is_self {
+        match table_index_ci(catalog, ref_table.clone()) {
+            .Some(i) => {
+                parent_name = catalog.tables[i].name.clone()
+                parent_schema = catalog.tables[i].schema.clone()
+                pcons = catalog.tables[i].constraints.clone()
+            },
+            .None => fail bd.types.DbError.new(.Catalog, "Table with name ${ref_table} does not exist!")
+        }
+    }
+    let resolved: Vec<str> = []
+    if ref_cols.len() == 0 {
+        let pk: Option<bd.types.TableConstraint> = .None
+        for con in pcons.clone() {
+            if con.kind is .PrimaryKey && pk is .None { pk = .Some(con.clone()) }
+        }
+        match pk {
+            .Some(con) => {
+                if con.column_names.len() > 0 {
+                    for cn in con.column_names { resolved.push(cn.clone()) }
+                } else {
+                    for ci in con.column_indexes {
+                        if ci < parent_schema.fields.len() { resolved.push(parent_schema.fields[ci].name.clone()) }
+                    }
+                }
+            },
+            .None => {
+                let has_unique = false
+                for con in pcons.clone() { if con.kind is .Unique { has_unique = true } }
+                if has_unique {
+                    fail bd.types.DbError.new(.Binder, "Failed to create foreign key: there is no primary key for referenced table \"${ref_table}\"")
+                }
+                fail bd.types.DbError.new(.Binder, "Failed to create foreign key: there is no primary key or unique constraint for referenced table \"${ref_table}\"")
+            }
+        }
+    } else {
+        for cn in ref_cols.clone() {
+            match find_column(parent_schema.clone(), cn.clone()) {
+                .Some(ci) => resolved.push(parent_schema.fields[ci].name.clone()),
+                .None => fail bd.types.DbError.new(.Binder, "Failed to create foreign key: referenced table \"${ref_table}\" does not have a column named \"${cn}\"")
+            }
+        }
+        let matched = false
+        let has_key = false
+        for con in pcons.clone() {
+            if con.kind is .PrimaryKey || con.kind is .Unique {
+                has_key = true
+                let cnames: Vec<str> = []
+                if con.column_names.len() > 0 {
+                    for cn in con.column_names { cnames.push(cn.clone()) }
+                } else {
+                    for ci in con.column_indexes {
+                        if ci < parent_schema.fields.len() { cnames.push(parent_schema.fields[ci].name.clone()) }
+                    }
+                }
+                if cnames.len() == resolved.len() {
+                    let all = true
+                    for k in 0..cnames.len() {
+                        if lower_ascii(resolved[k].clone()) != lower_ascii(cnames[k].clone()) { all = false }
+                    }
+                    if all { matched = true }
+                }
+            }
+        }
+        if !matched {
+            if has_key {
+                let cols_s = ""
+                let k: u64 = 0
+                for cn in ref_cols.clone() {
+                    if k > 0 { cols_s.push(",") }
+                    cols_s.push(cn.clone())
+                    k += 1
+                }
+                fail bd.types.DbError.new(.Binder, "Failed to create foreign key: referenced table \"${ref_table}\" does not have a primary key or unique constraint on the columns ${cols_s}")
+            }
+            fail bd.types.DbError.new(.Binder, "Failed to create foreign key: there is no primary key or unique constraint for referenced table \"${ref_table}\"")
+        }
+    }
+    (parent_name, resolved)
 }
 
 priv fn table_keys(catalog: bd.types.Catalog, table: str) -> Vec<bd.plan.TableKey> {
     let out: Vec<bd.plan.TableKey> = []
     let low = lower_ascii(table)
+    for i in 0..catalog.tables.len() {
+        if lower_ascii(catalog.tables[i].name.clone()) != low { continue }
+        let sc = catalog.tables[i].schema.clone()
+        for con in catalog.tables[i].constraints {
+            if con.kind is .PrimaryKey || con.kind is .Unique {
+                let cols: Vec<u64> = []
+                if con.column_indexes.len() > 0 {
+                    for ci in con.column_indexes { cols.push(ci) }
+                } else {
+                    for cn in con.column_names {
+                        match find_column(sc.clone(), cn.clone()) {
+                            .Some(ci) => cols.push(ci),
+                            .None => {}
+                        }
+                    }
+                }
+                if cols.len() > 0 {
+                    out.push(bd.plan.TableKey { columns: cols, primary: con.kind is .PrimaryKey })
+                }
+            }
+        }
+    }
+    if out.len() > 0 { return out }
+    // Fallback: legacy sentinel labels (tables built by hand in tests).
     for i in 0..catalog.enums.len() {
         if catalog.enums[i].name == bd.plan.CONSTRAINT_ENUM {
             for j in 0..catalog.enums[i].labels.len() {
@@ -1676,6 +2519,20 @@ priv fn bind_dml_rhs(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog,
     }
 }
 
+/// UPDATE/ON-CONFLICT RHS: DEFAULT resolves to the target column's stored
+/// default (or NULL when none).
+priv fn bind_dml_rhs_col(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog, ctx: Ctx, clause: str, ty: bd.types.LogicalType, table: str, col: u64) -> bd.plan.Expr needs { std.sys.Fs } fails { bd.types.DbError } {
+    match e {
+        .Default => default_expr_for_col(catalog, table, col, ty)?,
+        other => {
+            let eg: Vec<Group> = []
+            let sink: Vec<bd.plan.AggCall> = []
+            let be = bind_expr_in(other, scope, catalog, ctx, clause, false, eg, mut sink, .None)?
+            to_cast(be, ty)
+        }
+    }
+}
+
 /// Name DuckDB reports when bare INSERT in a BY SOURCE clause tries to resolve
 /// the USING source columns outside the clause scope: alias if present, else
 /// catalog-qualified table/view name (`memory.<schema>.<name>`).
@@ -1926,7 +2783,7 @@ priv fn bind_merge(target: str, alias: Option<str>, using: bd.parser.TableRef, o
 
 /// INSERT ... BY NAME: align source columns to target columns by name
 /// (case-insensitive), NULL-filling target columns the source omits.
-priv fn insert_by_name_proj(table: str, sch: bd.types.Schema, rel: Rel) -> Rel fails { bd.types.DbError } {
+priv fn insert_by_name_proj(table: str, sch: bd.types.Schema, meta: Vec<bd.types.CatColumn>, rel: Rel, catalog: bd.types.Catalog, canon: str, ctx: Ctx) -> Rel needs { std.sys.Fs } fails { bd.types.DbError } {
     let mapped: Vec<Option<u64>> = []
     for _ in 0..sch.len() { mapped.push(.None) }
     for si in 0..rel.schema.len() {
@@ -1953,11 +2810,21 @@ priv fn insert_by_name_proj(table: str, sch: bd.types.Schema, rel: Rel) -> Rel f
         let fty = sch.fields[ci].ty.clone()
         match mapped[ci] {
             .Some(si) => {
+                if ci < meta.len() && meta[ci].is_generated {
+                    fail bd.types.DbError.new(.Binder, "Cannot insert into a generated column")
+                }
                 let st = rel.schema.fields[si].ty.clone()
                 let col = bd.plan.Expr { kind: .Column(si), ty: st }
                 exprs.push(to_cast(col, fty))
             },
-            .None => exprs.push(default_plan_expr(fty))
+            .None => {
+                let isgen = ci < meta.len() && meta[ci].is_generated
+                if isgen {
+                    exprs.push(default_plan_expr(fty))
+                } else {
+                    exprs.push(default_expr_for_col(catalog.clone(), canon.clone(), ci, fty)?)
+                }
+            }
         }
     }
     Rel { schema: sch.clone(), node: Node.Project { input: Box.new(rel.clone()), exprs: exprs } }
@@ -2055,15 +2922,20 @@ priv fn catalog_lookup(catalog: bd.types.Catalog, name: str) -> Option<(str, bd.
     }
 }
 
-priv fn insert_mapping(table: str, schema: bd.types.Schema, columns: Vec<str>) -> Vec<Option<u64>> fails { bd.types.DbError } {
+priv fn insert_mapping(table: str, schema: bd.types.Schema, meta: Vec<bd.types.CatColumn>, columns: Vec<str>) -> Vec<Option<u64>> fails { bd.types.DbError } {
     let n = schema.len()
     let assigned: Vec<Option<u64>> = []
     for _ in 0..n {
         assigned.push(.None)
     }
     if columns.len() == 0 {
+        // Implicit column list skips generated columns (matches 2.0.1 width/error).
+        let p: u64 = 0
         for i in 0..n {
-            assigned[i] = .Some(i)
+            let isgen = if i < meta.len() { meta[i].is_generated } else { false }
+            if isgen { continue }
+            assigned[i] = .Some(p)
+            p += 1
         }
         return assigned
     }
@@ -2074,6 +2946,9 @@ priv fn insert_mapping(table: str, schema: bd.types.Schema, columns: Vec<str>) -
                 .Some(ci) => {
                     if assigned[ci].is_some() {
                         fail bd.types.DbError.new(.Binder, "Duplicate column name \"${cn}\" in INSERT")
+                    }
+                    if ci < meta.len() && meta[ci].is_generated {
+                        fail bd.types.DbError.new(.Binder, "Cannot insert into a generated column")
                     }
                     assigned[ci] = .Some(p)
                 }
@@ -2096,6 +2971,9 @@ priv fn insert_mapping(table: str, schema: bd.types.Schema, columns: Vec<str>) -
                     }
                     if assigned[ci].is_some() {
                         fail bd.types.DbError.new(.Binder, "Duplicate column name \"${cname}\" in INSERT")
+                    }
+                    if ci < meta.len() && meta[ci].is_generated {
+                        fail bd.types.DbError.new(.Binder, "Cannot insert into a generated column")
                     }
                     assigned[ci] = .Some(p)
                 }
@@ -2512,12 +3390,14 @@ priv fn prune_stmt(move stmt: Statement) -> Statement {
             if_not_exists: if_not_exists
             or_replace: or_replace
         },
-        .Insert { table, source, returning, conflict, omitted } => Statement.Insert {
+        .Insert { table, source, returning, conflict, omitted, checks, generated } => Statement.Insert {
             table: table.clone()
             source: prune_query_rel(source)
             returning: returning
             conflict: conflict
             omitted: omitted
+            checks: checks
+            generated: generated
         },
         .Copy { query, path, format, header, write_opts } => Statement.Copy {
             query: prune_query_rel(query)

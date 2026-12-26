@@ -734,6 +734,132 @@ priv fn ast_flags_merge(a: (bool, bool), b: (bool, bool)) -> (bool, bool) {
     (a.0 || b.0, a.1 || b.1)
 }
 
+/// Bind-time evaluation of constant expressions used as current_setting/getvariable names.
+priv fn const_eval(settings: bd.types.Settings, e: bd.plan.Expr) -> Option<bd.types.Value> needs { std.sys.Fs } fails { bd.types.DbError } {
+    let ety = e.ty.clone()
+    match e.kind {
+        .Literal(v) => .Some(v.clone()),
+        .Unary { op, arg } => {
+            let av = match const_eval(settings.clone(), arg.view().clone())? {
+                .Some(x) => x,
+                .None => return .None
+            }
+            match op {
+                .Not => match av {
+                    .Bool(b) => .Some(.Bool(!b)),
+                    .Null => .Some(.Null),
+                    _ => .None
+                },
+                .Neg => match av {
+                    .Int(x) => .Some(.Int(-x)),
+                    .Double(x) => .Some(.Double(-x)),
+                    .Null => .Some(.Null),
+                    _ => .None
+                }
+            }
+        },
+        .Binary { op, left, right } => {
+            if op is .Concat {
+                let l = match const_eval(settings.clone(), left.view().clone())? {
+                    .Some(x) => x,
+                    .None => return .None
+                }
+                let r = match const_eval(settings.clone(), right.view().clone())? {
+                    .Some(x) => x,
+                    .None => return .None
+                }
+                if l is .Null || r is .Null { return .Some(.Null) }
+                let out = const_text(l.clone())
+                out.push(const_text(r.clone()))
+                return .Some(.Text(out))
+            }
+            .None
+        },
+        .Cast { arg, ty, .. } => {
+            let av = match const_eval(settings.clone(), arg.view().clone())? {
+                .Some(x) => x,
+                .None => return .None
+            }
+            if av is .Null { return .Some(.Null) }
+            let from = arg.view().ty.clone()
+            if from == ty { return .Some(av) }
+            if ty is .Varchar { return .Some(.Text(av.format(from))) }
+            .None
+        },
+        .Func { name, args } => {
+            let vals: Vec<bd.types.Value> = Vec.new()
+            let tys: Vec<bd.types.LogicalType> = Vec.new()
+            for i in 0..args.len() {
+                let a = args[i].clone()
+                let av = match const_eval(settings.clone(), a.clone())? {
+                    .Some(x) => x,
+                    .None => return .None
+                }
+                tys.push(a.ty.clone())
+                vals.push(av)
+            }
+            // exec's scalar evaluator has no session state, so nested
+            // getvariable/current_setting resolve against live settings here.
+            let nm = lower_ascii(name.clone())
+            if args.len() == 1 && (nm == "getvariable" || nm == "current_setting") {
+                match vals.get_cloned(0) {
+                    .Some(.Text(sname)) => {
+                        if nm == "current_setting" {
+                            return .Some(settings.current(sname)?)
+                        }
+                        return .Some(settings.get_variable(sname))
+                    },
+                    .Some(.Null) => return .Some(.Null),
+                    _ => return .None
+                }
+            }
+            .Some(bd.functions.eval_scalar_typed_rt(name, vals, tys, ety)?)
+        },
+        .Case { whens, else_ } => {
+            for i in 0..whens.len() {
+                let cv = match const_eval(settings.clone(), whens[i].0.clone())? {
+                    .Some(x) => x,
+                    .None => return .None
+                }
+                let truth = match const_truth(cv) {
+                    .Some(b) => b,
+                    .None => return .None
+                }
+                if truth { return const_eval(settings.clone(), whens[i].1.clone())? }
+            }
+            match else_ {
+                .Some(ee) => const_eval(settings.clone(), ee.view().clone())?,
+                .None => .Some(.Null)
+            }
+        },
+        .IsNull { arg, negated } => {
+            let av = match const_eval(settings.clone(), arg.view().clone())? {
+                .Some(x) => x,
+                .None => return .None
+            }
+            let isn = av is .Null
+            .Some(.Bool(if negated { !isn } else { isn }))
+        },
+        _ => .None
+    }
+}
+
+priv fn const_text(v: bd.types.Value) -> str {
+    match v {
+        .Text(s) => s.clone(),
+        .Null => "".clone(),
+        _ => v.format(.Varchar)
+    }
+}
+
+priv fn const_truth(v: bd.types.Value) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b),
+        .Null => .Some(false),
+        _ => .None
+    }
+}
+
 priv fn bin_op_text(op: bd.parser.BinaryOp) -> str {
     match op {
         .Add => "+"
@@ -743,7 +869,7 @@ priv fn bin_op_text(op: bd.parser.BinaryOp) -> str {
         .IntDiv => "//"
         .Mod => "%"
         .Eq => "="
-        .NotEq => "<>"
+        .NotEq => "!="
         .Less => "<"
         .LessEq => "<="
         .Greater => ">"
@@ -758,9 +884,9 @@ pub fn ast_render(e: bd.parser.Expr) -> str {
     match e {
         .Column { table, name } => {
             if table is .Some(t) {
-                return "${t}.${name}"
+                return "${meta_ident(t)}.${meta_ident(name)}"
             }
-            name.clone()
+            meta_ident(name)
         }
         .Literal(l) => match l {
             .Null => "NULL".clone()
@@ -775,7 +901,7 @@ pub fn ast_render(e: bd.parser.Expr) -> str {
             let inner = ast_render(arg.view())
             match op {
                 .Neg => "-${inner}"
-                .Not => "NOT ${inner}"
+                .Not => "(NOT ${inner})"
             }
         }
         .Binary { op, left, right } => {
@@ -2458,6 +2584,70 @@ pub fn bind_expr_with_wins(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Ca
     bind_expr_go(e, scope, catalog, ctx, clause, agg_mode, groups, mut aggs, mut wins, alias)?
 }
 
+priv fn p8_bind_setting_like(nm: str, arg: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog, ctx: Ctx, clause: str, agg_mode: bool, groups: Vec<Group>, mut aggs: Vec<bd.plan.AggCall>, mut wins: Vec<bd.plan.WindowCall>) -> Option<bd.plan.Expr> needs { std.sys.Fs } fails { bd.types.DbError } {
+    let a0 = arg.clone()
+    match a0 {
+        .Literal(l) => match l {
+            .Text(sname) => {
+                if nm == "current_setting" {
+                    let v = ctx.settings.current(sname.clone())?
+                    let ty = match bd.types.setting_def(sname.clone()) {
+                        .Some(d) => bd.types.settings_setting_ty(d, v.clone()),
+                        .None => bd.types.settings_value_ty(v.clone())
+                    }
+                    return .Some(bd.plan.Expr { kind: .Literal(v), ty: ty })
+                }
+                let v = ctx.settings.get_variable(sname.clone())
+                let ty = ctx.settings.get_variable_ty(sname.clone())
+                return .Some(bd.plan.Expr { kind: .Literal(v), ty: ty })
+            },
+            _ => .None
+        },
+        _ => {
+            let (has_sub, has_col) = ast_default_flags(a0.clone())
+            if has_sub || has_col || ast_has_agg(a0.clone()) {
+                let an = if nm == "current_setting" { "setting_name" } else { "variable_name" }
+                fail bd.types.DbError.new(.Binder, "The \"${an}\" argument in function \"${nm}\" must be a constant expression")
+            }
+            let ba = bind_expr_go(arg.clone(), scope.clone(), catalog.clone(), ctx.clone(), clause, agg_mode, groups.clone(), mut aggs, mut wins, .None)?
+            if !expr_is_const(ba.clone()) {
+                let an = if nm == "current_setting" { "setting_name" } else { "variable_name" }
+                fail bd.types.DbError.new(.Binder, "The \"${an}\" argument in function \"${nm}\" must be a constant expression")
+            }
+            if ba.ty.is_text() || ba.ty is .Null {
+                match const_eval(ctx.settings.clone(), ba.clone())? {
+                    .Some(v) => match v {
+                        .Null => {
+                            if nm == "current_setting" {
+                                fail bd.types.DbError.new(.Binder, "The \"setting_name\" argument in function \"current_setting\" must not be NULL")
+                            }
+                            return .Some(bd.plan.Expr { kind: .Literal(.Null), ty: .Null })
+                        },
+                        .Text(sname) => {
+                            let rt_args: Vec<bd.plan.Expr> = [ba.clone()]
+                            if nm == "current_setting" {
+                                let cv = ctx.settings.current(sname.clone())?
+                                let ty = match bd.types.setting_def(sname.clone()) {
+                                    .Some(d) => bd.types.settings_setting_ty(d, cv.clone()),
+                                    .None => bd.types.settings_value_ty(cv.clone())
+                                }
+                                return .Some(bd.plan.Expr { kind: .Func { name: nm.clone(), args: move rt_args }, ty: ty })
+                            }
+                            let ty = ctx.settings.get_variable_ty(sname.clone())
+                            return .Some(bd.plan.Expr { kind: .Func { name: nm.clone(), args: move rt_args }, ty: ty })
+                        },
+                        _ => .None
+                    },
+                    .None => .None
+                }
+            } else {
+                // Unsupported constant expression: exec evaluates the name per row.
+                .None
+            }
+        }
+    }
+}
+
 priv fn bind_expr_go(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog, ctx: Ctx, clause: str, agg_mode: bool, groups: Vec<Group>, mut aggs: Vec<bd.plan.AggCall>, mut wins: Vec<bd.plan.WindowCall>, alias: Option<str>) -> bd.plan.Expr needs { std.sys.Fs } fails { bd.types.DbError } {
     if agg_mode && !ast_has_agg(e) {
         let sink: Vec<bd.plan.AggCall> = []
@@ -2660,30 +2850,9 @@ priv fn bind_expr_go(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog,
                 fail bd.types.DbError.new(.Binder, "Invalid use of * in function ${nm}")
             }
             if (nm == "current_setting" || nm == "getvariable") && args.len() == 1 {
-                let a0 = args[0].clone()
-                match a0 {
-                    .Literal(l) => match l {
-                        .Text(sname) => {
-                            if nm == "current_setting" {
-                                let v = ctx.settings.current(sname.clone())?
-                                let ty = match bd.types.setting_def(sname.clone()) {
-                                    .Some(d) => bd.types.settings_setting_ty(d, v.clone()),
-                                    .None => bd.types.settings_value_ty(v.clone())
-                                }
-                                return bd.plan.Expr { kind: .Literal(v), ty: ty }
-                            }
-                            let v = ctx.settings.get_variable(sname.clone())
-                            let ty = ctx.settings.get_variable_ty(sname.clone())
-                            return bd.plan.Expr { kind: .Literal(v), ty: ty }
-                        },
-                        _ => {}
-                    },
-                    // shortcut: DuckDB folds constant expressions (e.g. concat of literals) and binds them;
-                    // this engine has no bind-time scalar evaluator, so only literal text names fold.
-                    _ => {
-                        let an = if nm == "current_setting" { "setting_name" } else { "variable_name" }
-                        fail bd.types.DbError.new(.Binder, "The \"${an}\" argument in function \"${nm}\" must be a constant expression")
-                    }
+                match p8_bind_setting_like(nm.clone(), args[0].clone(), scope.clone(), catalog.clone(), ctx.clone(), clause, agg_mode, groups.clone(), mut aggs, mut wins)? {
+                    .Some(x) => return x,
+                    .None => {}
                 }
             }
             let bound_args: Vec<bd.plan.Expr> = []

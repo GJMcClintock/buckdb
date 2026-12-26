@@ -1164,13 +1164,18 @@ priv fn eval(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Expr, co
             }
             if name == "current_setting" {
                 let sname = match vals.get_cloned(0) {
-                    .Some(.Text(s)) => s.trim().clone(),
+                    .Some(.Text(s)) => s.clone(),
+                    .Some(.Null) => fail bd.types.DbError.new(.Binder, "The \"setting_name\" argument in function \"current_setting\" must not be NULL"),
                     _ => "".clone()
                 }
-                if lower_ascii(sname) == "timezone" {
-                    return .Text(cat.timezone.clone())
+                return cat.settings.current(sname)?
+            }
+            if name == "getvariable" {
+                let vname = match vals.get_cloned(0) {
+                    .Some(.Text(s)) => s.clone(),
+                    _ => return .Null
                 }
-                fail bd.types.DbError.new(.Catalog, "Setting with name \"$sname\" does not exist")
+                return cat.settings.get_variable(vname)
             }
             if bd.functions.w9a_should_dispatch(name.clone(), arg_tys.clone()) {
                 return bd.functions.w9a_eval_typed_rt(name, vals, arg_tys, res_ty)?
@@ -4850,6 +4855,21 @@ priv fn count_outcome(cat: bd.types.Catalog, n: u64) -> bd.types.Outcome fails {
 
 priv fn table_keys_of(cat: bd.types.Catalog, table: str) -> Vec<bd.plan.TableKey> {
     let out: Vec<bd.plan.TableKey> = []
+    match find_table_idx_ci(cat, table.clone()) {
+        .Some(i) => {
+            let sc = cat.tables[i].schema.clone()
+            for con in cat.tables[i].constraints.clone() {
+                if con.kind is .PrimaryKey || con.kind is .Unique {
+                    let cols = constraint_key_cols(sc.clone(), con.clone())
+                    if cols.len() > 0 {
+                        out.push(bd.plan.TableKey { columns: cols, primary: con.kind is .PrimaryKey })
+                    }
+                }
+            }
+        },
+        .None => {}
+    }
+    if out.len() > 0 { return out }
     let low = lower_ascii(table)
     for i in 0..cat.enums.len() {
         if cat.enums[i].name == bd.plan.CONSTRAINT_ENUM {
@@ -5017,6 +5037,221 @@ priv fn col_in_table_keys(keys: Vec<bd.plan.TableKey>, col: u64) -> bool {
     false
 }
 
+priv fn find_table_idx_ci(cat: bd.types.Catalog, name: str) -> Option<u64> {
+    match cat.find(name.clone()) {
+        .Some(i) => return .Some(i),
+        .None => {}
+    }
+    let low = lower_ascii(name)
+    for i in 0..cat.tables.len() {
+        if lower_ascii(cat.tables[i].name.clone()) == low { return .Some(i) }
+    }
+    .None
+}
+
+priv fn constraint_key_cols(sc: bd.types.Schema, con: bd.types.TableConstraint) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if con.column_indexes.len() > 0 {
+        for ci in con.column_indexes { out.push(ci) }
+        return out
+    }
+    for cn in con.column_names {
+        match find_field_ci(sc.clone(), cn.clone()) {
+            .Some(ci) => out.push(ci),
+            .None => {}
+        }
+    }
+    out
+}
+
+priv fn key_of_cols(cols: [bd.types.Column], row: u64, key_cols: Vec<u64>) -> (str, bool) {
+    let k = ""
+    let has_null = false
+    for ci in key_cols {
+        let v = cols[ci].get(row)
+        if v is .Null { has_null = true }
+        append_key(mut k, v)
+    }
+    (k, has_null)
+}
+
+/// Validate final rows against NOT NULL, CHECK, and outgoing FOREIGN KEY
+/// constraints before committing a DML mutation (atomicity preserved).
+priv fn enforce_rows(cat: bd.types.Catalog, idx: u64, cols_vec: Vec<bd.types.Column>, n: u64, checks: Vec<bd.plan.TableCheck>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let tsc = cat.tables[idx].schema.clone()
+    let tname = cat.tables[idx].name.clone()
+    let cons = cat.tables[idx].constraints.clone()
+    let cols_ref: [bd.types.Column] = cols_vec.view_of()
+    let eo: Vec<bd.types.Value> = Vec.new()
+    let eo_ref: [bd.types.Value] = eo.view_of()
+    for r in 0..n {
+        for j in 0..tsc.fields.len() {
+            if !tsc.fields[j].nullable {
+                let v = cols_ref[j].get(r)
+                if v is .Null {
+                    fail bd.types.DbError.new(.Constraint, "NOT NULL constraint failed: ${tname}.${tsc.fields[j].name}")
+                }
+            }
+        }
+        for ci in 0..checks.len() {
+            let v = eval(cat, eo_ref, checks[ci].expr.clone(), cols_ref, r)?
+            let pass = match value_truth(v) {
+                .Some(false) => false,
+                _ => true
+            }
+            if !pass {
+                fail bd.types.DbError.new(.Constraint, "CHECK constraint failed on table \"${tname}\" with expression CHECK(${checks[ci].text})")
+            }
+        }
+        for ki in 0..cons.len() {
+            let con = cons[ki].clone()
+            if con.kind is .ForeignKey {
+                let child_cols = constraint_key_cols(tsc.clone(), con.clone())
+                let ref_names = con.referenced_columns.clone()
+                if child_cols.len() == ref_names.len() && child_cols.len() > 0 {
+                    let rk = key_of_cols(cols_ref, r, child_cols.clone())
+                    if !rk.1 {
+                        let pname: str = match con.referenced_table.clone() { .Some(x) => x.clone(), .None => "".clone() }
+                        match find_table_idx_ci(cat, pname.clone()) {
+                            .Some(pi) => {
+                                let psc = cat.tables[pi].schema.clone()
+                                let pcols: Vec<u64> = []
+                                for rn in ref_names.clone() {
+                                    match find_field_ci(psc.clone(), rn.clone()) {
+                                        .Some(x) => pcols.push(x),
+                                        .None => {}
+                                    }
+                                }
+                                let pn = cat.tables[pi].batch.len()
+                                let found = false
+                                if pcols.len() == child_cols.len() {
+                                    for pr in 0..pn {
+                                        let pk = ""
+                                        for pc in pcols.clone() {
+                                            let pv = cat.tables[pi].batch.columns[pc].get(pr)
+                                            append_key(mut pk, pv)
+                                        }
+                                        if pk == rk.0 { found = true }
+                                    }
+                                }
+                                if !found {
+                                    let disp = ""
+                                    for k in 0..child_cols.len() {
+                                        if k > 0 { disp.push(", ") }
+                                        disp.push(ref_names[k].clone())
+                                        disp.push(": ")
+                                        let vv = cols_ref[child_cols[k]].get(r)
+                                        disp.push(vv.format(tsc.fields[child_cols[k]].ty.clone()))
+                                    }
+                                    fail bd.types.DbError.new(.Constraint, "Violates foreign key constraint because key \"${disp}\" does not exist in the referenced table")
+                                }
+                            },
+                            .None => {
+                                fail bd.types.DbError.new(.Catalog, "Table with name ${pname} does not exist!")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Recompute generated columns (bound to the target schema) over one new row.
+priv fn apply_generated_vals(cat: bd.types.Catalog, gen: Vec<bd.plan.GenAssignment>, tsc: bd.types.Schema, vals: Vec<bd.types.Value>) -> Vec<bd.types.Value> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let cur = vals.clone()
+    let eo: Vec<bd.types.Value> = Vec.new()
+    let eo_ref: [bd.types.Value] = eo.view_of()
+    for g in 0..gen.len() {
+        let rowcols: Vec<bd.types.Column> = Vec.new()
+        for j in 0..tsc.fields.len() {
+            let c = bd.types.Column.new(tsc.fields[j].ty.clone())
+            c.push_value(cur[j].clone())?
+            rowcols.push(move c)
+        }
+        let rc_ref: [bd.types.Column] = rowcols.view_of()
+        let v = eval(cat, eo_ref, gen[g].expr.clone(), rc_ref, 0)?
+        cur[gen[g].col] = v
+    }
+    cur
+}
+
+/// Block DELETE / parent-key UPDATE when a child FK still references a key
+/// value that is no longer present in the parent's new rows.
+priv fn check_parent_refs(cat: bd.types.Catalog, pidx: u64, old_cols: Vec<bd.types.Column>, new_cols: Vec<bd.types.Column>, old_n: u64, new_n: u64, modified: Vec<bool>, assigned_cols: Vec<u64>) fails { bd.types.DbError } {
+    let pname = cat.tables[pidx].name.clone()
+    let psc = cat.tables[pidx].schema.clone()
+    let oldref: [bd.types.Column] = old_cols.view_of()
+    let newref: [bd.types.Column] = new_cols.view_of()
+    for ti in 0..cat.tables.len() {
+        let csc = cat.tables[ti].schema.clone()
+        let ccons = cat.tables[ti].constraints.clone()
+        let cn = cat.tables[ti].batch.len()
+        for con in ccons {
+            if con.kind is .ForeignKey {
+                let rt: str = match con.referenced_table.clone() { .Some(x) => x.clone(), .None => "".clone() }
+                if lower_ascii(rt.clone()) != lower_ascii(pname.clone()) { continue }
+                let ccols = constraint_key_cols(csc.clone(), con.clone())
+                let ref_names = con.referenced_columns.clone()
+                let pcols: Vec<u64> = []
+                for rn in ref_names.clone() {
+                    match find_field_ci(psc.clone(), rn.clone()) {
+                        .Some(x) => pcols.push(x),
+                        .None => {}
+                    }
+                }
+                if ccols.len() == pcols.len() && ccols.len() > 0 {
+                    let assigns_ref = false
+                    for ac in assigned_cols.clone() {
+                        if pcols.contains(ac) { assigns_ref = true }
+                    }
+                    for op in 0..old_n {
+                        let ok = key_of_cols(oldref, op, pcols.clone())
+                        if ok.1 { continue }
+                        let still_there = false
+                        for np in 0..new_n {
+                            let nk = key_of_cols(newref, np, pcols.clone())
+                            if nk.0 == ok.0 { still_there = true }
+                        }
+                        let referenced = false
+                        let cref: u64 = 0
+                        for cr in 0..cn {
+                            let ck = key_of_cols(cat.tables[ti].batch.columns.view_of(), cr, ccols.clone())
+                            if !ck.1 && ck.0 == ok.0 { referenced = true; cref = cr }
+                        }
+                        if !referenced { continue }
+                        let row_touched = if op < modified.len() { modified[op] } else { false }
+                        if still_there && !(row_touched && assigns_ref) { continue }
+                        let disp = ""
+                        for k in 0..ccols.len() {
+                            if k > 0 { disp.push(", ") }
+                            disp.push(csc.fields[ccols[k]].name.clone())
+                            disp.push(": ")
+                            let vv = cat.tables[ti].batch.columns[ccols[k]].get(cref)
+                            disp.push(vv.format(csc.fields[ccols[k]].ty.clone()))
+                        }
+                        fail bd.types.DbError.new(.Constraint, "Violates foreign key constraint because key \"${disp}\" is still referenced by a foreign key in a different table. If this is an unexpected constraint violation, please refer to our foreign key limitations in the documentation")
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn check_duplicate_rows(rows: Vec<Vec<bd.types.Value>>, cols: Vec<u64>) fails { bd.types.DbError } {
+    for i in 0..rows.len() {
+        let rk = row_key_vals(rows[i].clone(), cols.clone())
+        if rk.1 { continue }
+        for j in i+1..rows.len() {
+            let rk2 = row_key_vals(rows[j].clone(), cols.clone())
+            if rk2.1 { continue }
+            if rk.0 == rk2.0 {
+                fail bd.types.DbError.new(.Constraint, "Data contains duplicates on indexed column(s)")
+            }
+        }
+    }
+}
+
 priv fn check_table_keys(sch: bd.types.Schema, rows: Vec<Vec<bd.types.Value>>, keys: Vec<bd.plan.TableKey>, is_new: Vec<bool>, modified: Vec<bool>) fails { bd.types.DbError } {
     for ki in 0..keys.len() {
         let key = keys[ki].clone()
@@ -5064,7 +5299,7 @@ priv fn check_table_keys(sch: bd.types.Schema, rows: Vec<Vec<bd.types.Value>>, k
 /// INSERT/ON CONFLICT over a table with PRIMARY KEY/UNIQUE keys. Works on a
 /// row-major copy and commits atomically at the end; conflict probe is a linear
 /// scan (shortcut: linear conflict probe, P5 ART index makes it O(log n)).
-priv fn run_insert_with_keys(mut cat: bd.types.Catalog, idx: u64, scols: Vec<bd.types.Column>, sn: u64, returning: Vec<bd.plan.ReturnItem>, conflict: Option<bd.plan.ConflictPlan>, omitted: Vec<u64>) -> bd.types.Outcome needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+priv fn run_insert_with_keys(mut cat: bd.types.Catalog, idx: u64, scols: Vec<bd.types.Column>, sn: u64, returning: Vec<bd.plan.ReturnItem>, conflict: Option<bd.plan.ConflictPlan>, omitted: Vec<u64>, checks: Vec<bd.plan.TableCheck>, generated: Vec<bd.plan.GenAssignment>) -> bd.types.Outcome needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
     let tsc = cat.tables[idx].schema.clone()
     let tw = tsc.len()
     let tname = cat.tables[idx].name.clone()
@@ -5138,6 +5373,7 @@ priv fn run_insert_with_keys(mut cat: bd.types.Catalog, idx: u64, scols: Vec<bd.
                                 merged[oc] = old[oc].clone()
                             }
                         }
+                        let merged2 = apply_generated_vals(cat.clone(), generated.clone(), tsc.clone(), merged.clone())?
                         for k in 0..cr.len() {
                             let pos = cr[cr.len() - 1 - k]
                             let _ = rows.try_remove(pos)
@@ -5145,11 +5381,11 @@ priv fn run_insert_with_keys(mut cat: bd.types.Catalog, idx: u64, scols: Vec<bd.
                             let _ = is_new.try_remove(pos)
                             let _ = modified.try_remove(pos)
                         }
-                        rows.push(merged.clone())
-                        probe_rows.push(merged.clone())
+                        rows.push(merged2.clone())
+                        probe_rows.push(merged2.clone())
                         is_new.push(true)
                         modified.push(false)
-                        push_aff_row(mut aff, merged.clone())?
+                        push_aff_row(mut aff, merged2.clone())?
                         aff_n += 1
                     },
                     .DoUpdate { assignments, where_ } => {
@@ -5185,16 +5421,17 @@ priv fn run_insert_with_keys(mut cat: bd.types.Catalog, idx: u64, scols: Vec<bd.
                                 if ok {
                                     let newrow = old.clone()
                                     for a in 0..assignments.len() {
-                                        let v = eval(cat, eo_ref, assignments[a].expr.clone(), cref, 0)?
+                                        let v = eval(cat.clone(), eo_ref, assignments[a].expr.clone(), cref, 0)?
                                         newrow[assignments[a].col] = v
                                     }
+                                    let newrow2 = apply_generated_vals(cat.clone(), generated.clone(), tsc.clone(), newrow.clone())?
                                     let touches_key = false
                                     for a in 0..assignments.len() {
                                         if col_in_table_keys(keys.clone(), assignments[a].col) { touches_key = true }
                                     }
-                                    rows[ri] = newrow.clone()
+                                    rows[ri] = newrow2.clone()
                                     if touches_key && !is_new[ri] { modified[ri] = true }
-                                    push_aff_row(mut aff, newrow.clone())?
+                                    push_aff_row(mut aff, newrow2.clone())?
                                     aff_n += 1
                                 }
                             },
@@ -5217,6 +5454,7 @@ priv fn run_insert_with_keys(mut cat: bd.types.Catalog, idx: u64, scols: Vec<bd.
     for r in 0..rows.len() {
         for j in 0..tw { out[j].push_value(rows[r][j].clone())? }
     }
+    enforce_rows(cat, idx, out.clone(), rows.len(), checks)?
     let idxs = range_idxs(aff_n)
     let aff_ref: [bd.types.Column] = aff.view_of()
     let idxs_ref: [u64] = idxs.view_of()
@@ -5684,7 +5922,7 @@ priv fn execute_stmt(mut catalog: bd.types.Catalog, mut settings: bd.types.Setti
             let sc = rel.schema.clone()
             .Rows(bd.types.ResultSet { schema: sc, batch: b, timezone: catalog.timezone.clone() })
         }
-        .CreateTable { name, schema, if_not_exists, keys } => {
+        .CreateTable { name, schema, if_not_exists, keys, constraints, col_meta } => {
             let nm = name.clone()
             let has_table = catalog.find(nm) is .Some(_)
             let has_view = catalog.contains_view(nm)
@@ -5696,6 +5934,20 @@ priv fn execute_stmt(mut catalog: bd.types.Catalog, mut settings: bd.types.Setti
             }
             let sc = schema.clone()
             let t = bd.types.Table.new(move nm, move sc)
+            t.constraints = constraints.clone()
+            if t.constraints.len() == 0 && keys.len() > 0 {
+                // Preserve hand-built plan CreateTable nodes that only carry keys.
+                for k in keys.clone() {
+                    let names: Vec<str> = []
+                    for ci in k.columns.clone() {
+                        if ci < t.schema.fields.len() { names.push(t.schema.fields[ci].name.clone()) }
+                    }
+                    t.constraints.push(bd.types.TableConstraint { index: t.constraints.len(), name: .None, kind: if k.primary { .PrimaryKey } else { .Unique }, sql: "".clone(), column_indexes: k.columns.clone(), column_names: names })
+                }
+            }
+            if col_meta.len() == t.schema.fields.len() && col_meta.len() > 0 {
+                t.col_meta = col_meta.clone()
+            }
             catalog.add_table(move t)
             add_table_key_labels(mut catalog, name.clone(), keys)
             .Done
@@ -5752,7 +6004,7 @@ priv fn execute_stmt(mut catalog: bd.types.Catalog, mut settings: bd.types.Setti
             remove_table_key_labels(mut catalog, name.clone())
             .Done
         }
-        .Insert { table, source, returning, conflict, omitted } => {
+        .Insert { table, source, returning, conflict, omitted, checks, generated } => {
             let nm = table.clone()
             let idx = match catalog.find(nm) {
                 .Some(i) => i,
@@ -5777,8 +6029,9 @@ priv fn execute_stmt(mut catalog: bd.types.Catalog, mut settings: bd.types.Setti
                 }
             }
             if conflict is .Some(_) || table_has_keys(catalog, nm.clone()) {
-                return run_insert_with_keys(mut catalog, idx, tmp, sn, returning, conflict, omitted)?
+                return run_insert_with_keys(mut catalog, idx, tmp, sn, returning, conflict, omitted, checks, generated)?
             }
+            enforce_rows(catalog, idx, tmp.clone(), sn, checks.clone())?
             let idxs = range_idxs(sn)
             let ret = returning_outcome(catalog, returning.view_of(), tmp.view_of(), idxs.view_of())?
             let start_row = catalog.tables[idx].batch.len()
@@ -5792,7 +6045,7 @@ priv fn execute_stmt(mut catalog: bd.types.Catalog, mut settings: bd.types.Setti
             bd.storage.txn_stamp_inserted(mut catalog, idx, start_row)
             ret
         }
-        .Update { table, assignments, where_, returning, from_ } => {
+        .Update { table, assignments, where_, returning, from_, checks, generated } => {
             let nm = table.clone()
             let idx = match catalog.find(nm) {
                 .Some(i) => i,
@@ -5815,6 +6068,8 @@ priv fn execute_stmt(mut catalog: bd.types.Catalog, mut settings: bd.types.Setti
             let ret_new = new_cols(tsc.clone())
             let matched: Vec<u64> = Vec.new()
             let ret_n: u64 = 0
+            let mod_flags: Vec<bool> = Vec.new()
+            for _ in 0..n { mod_flags.push(false) }
             let eo: Vec<bd.types.Value> = Vec.new()
             let eo_ref: [bd.types.Value] = eo.view_of()
             let src_cols: Vec<bd.types.Column> = Vec.new()
@@ -5858,17 +6113,19 @@ priv fn execute_stmt(mut catalog: bd.types.Catalog, mut settings: bd.types.Setti
                                     nv.push(oldref[j].get(r))
                                 }
                             }
+                            let nv2 = apply_generated_vals(catalog, generated.clone(), tsc.clone(), nv)?
                             for j in 0..width {
-                                ret_new[j].push_value(nv[j].clone())?
+                                ret_new[j].push_value(nv2[j].clone())?
                             }
                             ret_n += 1
                             if !got_first {
-                                for j in 0..width { first_vals.push(nv[j].clone()) }
+                                for j in 0..width { first_vals.push(nv2[j].clone()) }
                                 got_first = true
                             }
                         }
                     }
                     if got_first {
+                        mod_flags[r] = true
                         for j in 0..width { out[j].push_value(first_vals[j].clone())? }
                     } else {
                         copy_cols_to(mut out, 0, oldref, r)?
@@ -5884,27 +6141,41 @@ priv fn execute_stmt(mut catalog: bd.types.Catalog, mut settings: bd.types.Setti
                         .None => true
                     }
                     if is_match {
+                        let newrow: Vec<bd.types.Value> = Vec.new()
                         for j in 0..width {
                             let assigned = false
                             for a in 0..assignments.len() {
                                 if assignments[a].col == j {
                                     // Every RHS evaluates against the old row value.
                                     let v = eval(catalog, eo_ref, assignments[a].expr, oldref, r)?
-                                    out[j].push_value(v)?
+                                    newrow.push(v)
                                     assigned = true
                                     break
                                 }
                             }
                             if !assigned {
-                                out[j].push_value(oldref[j].get(r))?
+                                newrow.push(oldref[j].get(r))
                             }
                         }
+                        let newrow2 = apply_generated_vals(catalog, generated.clone(), tsc.clone(), newrow)?
+                        for j in 0..width { out[j].push_value(newrow2[j].clone())? }
+                        mod_flags[r] = true
                         matched.push(r)
                     } else {
                         copy_cols_to(mut out, 0, oldref, r)?
                     }
                 }
             }
+            let out_rows: Vec<Vec<bd.types.Value>> = Vec.new()
+            for r in 0..n { out_rows.push(row_vals(out.view_of(), r)) }
+            enforce_rows(catalog, idx, out.clone(), n, checks.clone())?
+            let keys = table_keys_of(catalog, nm.clone())
+            let zeros: Vec<bool> = Vec.new()
+            for _ in 0..n { zeros.push(false) }
+            check_table_keys(tsc.clone(), out_rows, keys, zeros, mod_flags.clone())?
+            let assigned_cols: Vec<u64> = Vec.new()
+            for a in 0..assignments.len() { assigned_cols.push(assignments[a].col) }
+            check_parent_refs(catalog, idx, oldcols.clone(), out.clone(), n, n, mod_flags.clone(), assigned_cols)?
             let ret = if has_src {
                 let ridx = range_idxs(ret_n)
                 returning_outcome(catalog, returning.view_of(), ret_new.view_of(), ridx.view_of())?
@@ -5978,6 +6249,10 @@ priv fn execute_stmt(mut catalog: bd.types.Catalog, mut settings: bd.types.Setti
                 }
             }
             let idxs = range_idxs(dn)
+            let dzeros: Vec<bool> = Vec.new()
+            for _ in 0..n { dzeros.push(false) }
+            let no_assigned: Vec<u64> = Vec.new()
+            check_parent_refs(catalog, idx, oldcols.clone(), kept.clone(), n, n - dn, dzeros, no_assigned)?
             let ret = returning_outcome(catalog, returning.view_of(), deleted.view_of(), idxs.view_of())?
             catalog.tables[idx].set_batch(make_batch(move kept))
             ret
@@ -6003,7 +6278,7 @@ priv fn execute_stmt(mut catalog: bd.types.Catalog, mut settings: bd.types.Setti
                 .None => fail bd.types.DbError.new(.Catalog, "Table with name $nm does not exist!")
             }
             match action {
-                .AddColumn { name, ty, default, if_not_exists } => {
+                .AddColumn { name, ty, default, not_null, unique, default_sql, if_not_exists } => {
                     let tsc = catalog.tables[idx].schema.clone()
                     if find_field_ci(tsc, name) is .Some(_) {
                         if if_not_exists { return .Done }
@@ -6016,22 +6291,51 @@ priv fn execute_stmt(mut catalog: bd.types.Catalog, mut settings: bd.types.Setti
                         .None => .Null
                     }
                     let n = catalog.tables[idx].batch.len()
+                    if not_null && n > 0 && dv is .Null {
+                        fail bd.types.DbError.new(.Constraint, "NOT NULL constraint failed: ${nm}.${name}")
+                    }
+                    let old_width = catalog.tables[idx].batch.columns.len()
                     let out: Vec<bd.types.Column> = Vec.new()
-                    for j in 0..catalog.tables[idx].batch.columns.len() {
+                    for j in 0..old_width {
                         out.push(catalog.tables[idx].batch.columns[j].clone())
                     }
-                    let c = bd.types.Column.new(ty)
+                    let c = bd.types.Column.new(ty.clone())
                     for _ in 0..n {
                         c.push_value(dv.clone())?
                     }
                     out.push(move c)
+                    if unique {
+                        let rows: Vec<Vec<bd.types.Value>> = Vec.new()
+                        for r in 0..n { rows.push(row_vals(out.view_of(), r)) }
+                        let kc: Vec<u64> = [old_width]
+                        check_duplicate_rows(rows, kc)?
+                    }
                     let fs: Vec<bd.types.Field> = Vec.new()
                     for j in 0..tsc.fields.len() {
                         fs.push(tsc.fields[j].clone())
                     }
-                    fs.push(bd.types.Field.new(name.clone(), ty))
+                    fs.push(bd.types.Field { name: name.clone(), ty: ty.clone(), nullable: !not_null })
                     catalog.tables[idx].schema = bd.types.Schema { fields: fs }
                     catalog.tables[idx].set_batch(make_batch(move out))
+                    catalog.tables[idx].col_meta.push(bd.types.CatColumn { name: name.clone(), ty: ty.clone(), not_null: not_null, default_sql: default_sql.clone(), generated_sql: .None, is_generated: false })
+                    if not_null {
+                        let cons = catalog.tables[idx].constraints.clone()
+                        let idxs: Vec<u64> = [old_width]
+                        let names: Vec<str> = [name.clone()]
+                        let cname = bd.plan.constraint_auto_name(nm.clone(), .NotNull, names.clone(), [])
+                        let csql = bd.plan.constraint_text_sql(.NotNull, names.clone(), "".clone(), "".clone(), [])
+                        cons.push(bd.types.TableConstraint { index: cons.len(), name: .Some(cname), kind: .NotNull, sql: csql, column_indexes: idxs, column_names: names })
+                        catalog.tables[idx].constraints = cons
+                    }
+                    if unique {
+                        let cons = catalog.tables[idx].constraints.clone()
+                        let idxs: Vec<u64> = [old_width]
+                        let names: Vec<str> = [name.clone()]
+                        let cname = bd.plan.constraint_auto_name(nm.clone(), .Unique, names.clone(), [])
+                        let csql = bd.plan.constraint_text_sql(.Unique, names.clone(), "".clone(), "".clone(), [])
+                        cons.push(bd.types.TableConstraint { index: cons.len(), name: .Some(cname), kind: .Unique, sql: csql, column_indexes: idxs, column_names: names })
+                        catalog.tables[idx].constraints = cons
+                    }
                     .Done
                 }
                 .DropColumn { name, if_exists, cascade } => {
@@ -6046,6 +6350,16 @@ priv fn execute_stmt(mut catalog: bd.types.Catalog, mut settings: bd.types.Setti
                     if tsc.len() == 1 {
                         fail bd.types.DbError.new(.Catalog, "Cannot drop column: table only has one column remaining!")
                     }
+                    for con in catalog.tables[idx].constraints.clone() {
+                        if con.kind is .PrimaryKey || con.kind is .Unique {
+                            for ci in con.column_indexes.clone() {
+                                if ci == col_i {
+                                    let what = if con.kind is .PrimaryKey { "PRIMARY KEY" } else { "UNIQUE" }
+                                    fail bd.types.DbError.new(.Catalog, "Cannot drop column \"${name}\" because there is a ${what} constraint that depends on it")
+                                }
+                            }
+                        }
+                    }
                     let fs: Vec<bd.types.Field> = Vec.new()
                     let out: Vec<bd.types.Column> = Vec.new()
                     for j in 0..tsc.fields.len() {
@@ -6056,29 +6370,156 @@ priv fn execute_stmt(mut catalog: bd.types.Catalog, mut settings: bd.types.Setti
                     }
                     catalog.tables[idx].schema = bd.types.Schema { fields: fs }
                     catalog.tables[idx].set_batch(make_batch(move out))
+                    let oldmeta = catalog.tables[idx].col_meta.clone()
+                    let newmeta: Vec<bd.types.CatColumn> = Vec.new()
+                    for j in 0..oldmeta.len() {
+                        if j != col_i { newmeta.push(oldmeta[j].clone()) }
+                    }
+                    catalog.tables[idx].col_meta = newmeta
+                    let newcons: Vec<bd.types.TableConstraint> = Vec.new()
+                    for con in catalog.tables[idx].constraints.clone() {
+                        let references = false
+                        for ci in con.column_indexes.clone() {
+                            if ci == col_i { references = true }
+                        }
+                        if references { continue }
+                        let nc = con.clone()
+                        let ni: Vec<u64> = Vec.new()
+                        for ci in con.column_indexes.clone() {
+                            if ci > col_i { ni.push(ci - 1) } else { ni.push(ci) }
+                        }
+                        nc.column_indexes = ni
+                        newcons.push(nc)
+                    }
+                    catalog.tables[idx].constraints = newcons
                     remove_table_key_labels(mut catalog, nm.clone())
                     .Done
                 }
                 .RenameColumn { old, new } => {
                     let tsc = catalog.tables[idx].schema.clone()
-                    let oi = match find_field_ci(tsc, old) {
+                    let oi = match find_field_ci(tsc, old.clone()) {
                         .Some(i) => i,
                         .None => fail bd.types.DbError.new(.Binder, "Table \"$nm\" does not have a column with name \"$old\"")
                     }
-                    let ni = find_field_ci(tsc, new)
+                    let ni = find_field_ci(tsc, new.clone())
                     if ni is .Some(j) {
                         if j == oi { return .Done }
                         fail bd.types.DbError.new(.Catalog, "Column with name ${new} already exists!")
                     }
+                    for ti in 0..catalog.tables.len() {
+                        let tcons = catalog.tables[ti].constraints.clone()
+                        for con in tcons {
+                            if con.kind is .ForeignKey {
+                                if ti == idx {
+                                    let in_child = con.column_indexes.contains(oi)
+                                    for cn in con.column_names.clone() {
+                                        if lower_ascii(cn) == lower_ascii(old.clone()) { in_child = true }
+                                    }
+                                    if in_child {
+                                        fail bd.types.DbError.new(.Catalog, "Cannot rename column \"${old}\" because this is involved in the foreign key constraint")
+                                    }
+                                }
+                                match con.referenced_table.clone() {
+                                    .Some(rt) => {
+                                        if lower_ascii(rt) == lower_ascii(nm.clone()) {
+                                            for rn in con.referenced_columns.clone() {
+                                                if lower_ascii(rn) == lower_ascii(old.clone()) {
+                                                    fail bd.types.DbError.new(.Catalog, "Cannot rename column \"${old}\" because this is involved in the foreign key constraint")
+                                                }
+                                            }
+                                        }
+                                    },
+                                    .None => {}
+                                }
+                            }
+                        }
+                    }
+                    for ti in 0..catalog.tables.len() {
+                        if ti == idx { continue }
+                        for con in catalog.tables[ti].constraints.clone() {
+                            if con.kind is .ForeignKey {
+                                match con.referenced_table.clone() {
+                                    .Some(rt) => {
+                                        if lower_ascii(rt) == lower_ascii(nm.clone()) {
+                                            fail bd.types.DbError.new(.Dependency, "Cannot alter entry \"${nm}\" because there are entries that depend on it.")
+                                        }
+                                    },
+                                    .None => {}
+                                }
+                            }
+                        }
+                    }
                     let fs: Vec<bd.types.Field> = Vec.new()
                     for j in 0..tsc.fields.len() {
                         if j == oi {
-                            fs.push(bd.types.Field.new(new.clone(), tsc.fields[j].ty))
+                            fs.push(bd.types.Field { name: new.clone(), ty: tsc.fields[j].ty.clone(), nullable: tsc.fields[j].nullable })
                         } else {
                             fs.push(tsc.fields[j].clone())
                         }
                     }
                     catalog.tables[idx].schema = bd.types.Schema { fields: fs }
+                    let oldmeta = catalog.tables[idx].col_meta.clone()
+                    let newmeta: Vec<bd.types.CatColumn> = Vec.new()
+                    for j in 0..oldmeta.len() {
+                        let mc = oldmeta[j].clone()
+                        match mc.default_sql.clone() {
+                            .Some(d) => { mc.default_sql = .Some(bd.plan.rename_sql_ident(d, old.clone(), new.clone())) },
+                            .None => {}
+                        }
+                        match mc.generated_sql.clone() {
+                            .Some(g) => { mc.generated_sql = .Some(bd.plan.rename_sql_ident(g, old.clone(), new.clone())) },
+                            .None => {}
+                        }
+                        if j == oi { mc.name = new.clone() }
+                        newmeta.push(mc)
+                    }
+                    catalog.tables[idx].col_meta = newmeta
+                    let cons = catalog.tables[idx].constraints.clone()
+                    for ci in 0..cons.len() {
+                        let nc = cons[ci].clone()
+                        let names: Vec<str> = Vec.new()
+                        let changed = false
+                        for cn in nc.column_names.clone() {
+                            if lower_ascii(cn.clone()) == lower_ascii(old.clone()) {
+                                names.push(new.clone())
+                                changed = true
+                            } else {
+                                names.push(cn.clone())
+                            }
+                        }
+                        let touch = changed
+                        if nc.kind is .Check {
+                            let ex = match nc.expression_sql.clone() {
+                                .Some(x) => bd.plan.rename_sql_ident(x, old.clone(), new.clone()),
+                                .None => bd.plan.rename_sql_ident(nc.sql.clone(), old.clone(), new.clone())
+                            }
+                            nc.expression_sql = .Some(ex.clone())
+                            nc.sql = "CHECK(${ex})".clone()
+                            nc.name = .Some(bd.plan.constraint_auto_name(nm.clone(), .Check, names.clone(), []))
+                            touch = true
+                        } else if changed {
+                            match nc.kind {
+                                .PrimaryKey => {
+                                    nc.sql = bd.plan.constraint_text_sql(.PrimaryKey, names.clone(), "".clone(), "".clone(), [])
+                                    nc.name = .Some(bd.plan.constraint_auto_name(nm.clone(), .PrimaryKey, names.clone(), []))
+                                },
+                                .Unique => {
+                                    nc.sql = bd.plan.constraint_text_sql(.Unique, names.clone(), "".clone(), "".clone(), [])
+                                    nc.name = .Some(bd.plan.constraint_auto_name(nm.clone(), .Unique, names.clone(), []))
+                                },
+                                .NotNull => {
+                                    nc.sql = "NOT NULL".clone()
+                                    nc.name = .Some(bd.plan.constraint_auto_name(nm.clone(), .NotNull, names.clone(), []))
+                                },
+                                _ => {}
+                            }
+                        }
+                        if touch {
+                            nc.column_names = names
+                            cons[ci] = nc
+                        }
+                    }
+                    catalog.tables[idx].constraints = cons
                     .Done
                 }
                 .RenameTable { new } => {
@@ -6087,10 +6528,174 @@ priv fn execute_stmt(mut catalog: bd.types.Catalog, mut settings: bd.types.Setti
                     if (catalog.find(new) is .Some(_)) || catalog.contains_view(new) {
                         fail bd.types.DbError.new(.Catalog, "Could not rename \"${cur}\" to \"${new}\": another entry with this name already exists!")
                     }
+                    for ti in 0..catalog.tables.len() {
+                        if ti == idx { continue }
+                        for con in catalog.tables[ti].constraints.clone() {
+                            if con.kind is .ForeignKey {
+                                match con.referenced_table.clone() {
+                                    .Some(rt) => {
+                                        if lower_ascii(rt) == lower_ascii(cur.clone()) {
+                                            fail bd.types.DbError.new(.Dependency, "Cannot alter entry \"${cur}\" because there are entries that depend on it.")
+                                        }
+                                    },
+                                    .None => {}
+                                }
+                            }
+                        }
+                    }
                     catalog.tables[idx].name = new.clone()
+                    for ti in 0..catalog.tables.len() {
+                        let ccons = catalog.tables[ti].constraints.clone()
+                        let changed = false
+                        for ci in 0..ccons.len() {
+                            let nc = ccons[ci].clone()
+                            if nc.kind is .ForeignKey {
+                                let rt: str = match nc.referenced_table.clone() { .Some(x) => x.clone(), .None => "".clone() }
+                                if lower_ascii(rt.clone()) == lower_ascii(cur.clone()) {
+                                    nc.referenced_table = .Some(new.clone())
+                                    ccons[ci] = nc
+                                    changed = true
+                                }
+                            }
+                        }
+                        if changed { catalog.tables[ti].constraints = ccons }
+                    }
                     rename_table_key_labels(mut catalog, cur.clone(), new.clone())
                     .Done
                 }
+                .AddConstraint(con) => {
+                    let tsc = catalog.tables[idx].schema.clone()
+                    let cols = constraint_key_cols(tsc.clone(), con.clone())
+                    let n = catalog.tables[idx].batch.len()
+                    let oldcols: Vec<bd.types.Column> = Vec.new()
+                    for j in 0..catalog.tables[idx].batch.columns.len() {
+                        oldcols.push(catalog.tables[idx].batch.columns[j].clone())
+                    }
+                    let oldref: [bd.types.Column] = oldcols.view_of()
+                    let rows = table_rows(catalog, idx)
+                    match con.kind.clone() {
+                        .PrimaryKey => {
+                            for r in 0..n {
+                                for ci in cols.clone() {
+                                    if oldref[ci].get(r) is .Null {
+                                        fail bd.types.DbError.new(.Constraint, "NOT NULL constraint failed: \"PRIMARY_${nm}_${tsc.fields[ci].name}\"")
+                                    }
+                                }
+                            }
+                            check_duplicate_rows(rows, cols.clone())?
+                            let fs: Vec<bd.types.Field> = Vec.new()
+                            for j in 0..tsc.fields.len() {
+                                let f = tsc.fields[j].clone()
+                                for ci in cols.clone() { if ci == j { f.nullable = false } }
+                                fs.push(f)
+                            }
+                            catalog.tables[idx].schema = bd.types.Schema { fields: fs }
+                            for ci in cols.clone() { if ci < catalog.tables[idx].col_meta.len() { catalog.tables[idx].col_meta[ci].not_null = true } }
+                            let cons = catalog.tables[idx].constraints.clone()
+                            let nc = con.clone()
+                            nc.index = cons.len()
+                            nc.column_indexes = cols.clone()
+                            let names: Vec<str> = nc.column_names.clone()
+                            if names.len() != cols.len() {
+                                names = Vec.new()
+                                for ci in cols.clone() { names.push(tsc.fields[ci].name.clone()) }
+                            }
+                            nc.column_names = names
+                            cons.push(nc)
+                            catalog.tables[idx].constraints = cons
+                            for ci in cols.clone() {
+                                let has_nn = false
+                                for ex in catalog.tables[idx].constraints.clone() {
+                                    if ex.kind is .NotNull && ex.column_indexes.contains(ci) { has_nn = true }
+                                }
+                                if has_nn { continue }
+                                let cons2 = catalog.tables[idx].constraints.clone()
+                                let idxs: Vec<u64> = [ci]
+                                let nms: Vec<str> = [tsc.fields[ci].name.clone()]
+                                let cname = bd.plan.constraint_auto_name(nm.clone(), .NotNull, nms.clone(), [])
+                                cons2.push(bd.types.TableConstraint { index: cons2.len(), name: .Some(cname), kind: .NotNull, sql: "NOT NULL".clone(), column_indexes: idxs, column_names: nms })
+                                catalog.tables[idx].constraints = cons2
+                            }
+                        },
+                        .Unique => {
+                            check_duplicate_rows(rows, cols.clone())?
+                            let cons = catalog.tables[idx].constraints.clone()
+                            let nc = con.clone()
+                            nc.index = cons.len()
+                            nc.column_indexes = cols
+                            cons.push(nc)
+                            catalog.tables[idx].constraints = cons
+                        },
+                        _ => fail bd.types.DbError.new(.NotImplemented, "No support for that ALTER TABLE option yet!")
+                    }
+                    .Done
+                }
+                .AlterColumn { name, kind } => {
+                    let tsc = catalog.tables[idx].schema.clone()
+                    let ci = match find_field_ci(tsc, name.clone()) {
+                        .Some(i) => i,
+                        .None => fail bd.types.DbError.new(.Binder, "Table \"${nm}\" does not have a column with name \"${name}\"")
+                    }
+                    match kind {
+                        .SetDefault(_expr, sql) => {
+                            if ci < catalog.tables[idx].col_meta.len() { catalog.tables[idx].col_meta[ci].default_sql = sql.clone() }
+                        },
+                        .DropDefault => {
+                            if ci < catalog.tables[idx].col_meta.len() { catalog.tables[idx].col_meta[ci].default_sql = .None }
+                        },
+                        .SetNotNull => {
+                            let oldcols: Vec<bd.types.Column> = Vec.new()
+                            for j in 0..catalog.tables[idx].batch.columns.len() {
+                                oldcols.push(catalog.tables[idx].batch.columns[j].clone())
+                            }
+                            let n = catalog.tables[idx].batch.len()
+                            let oldref: [bd.types.Column] = oldcols.view_of()
+                            for r in 0..n {
+                                if oldref[ci].get(r) is .Null {
+                                    fail bd.types.DbError.new(.Constraint, "NOT NULL constraint failed: ${nm}.${name}")
+                                }
+                            }
+                            let fs: Vec<bd.types.Field> = Vec.new()
+                            for j in 0..tsc.fields.len() {
+                                let f = tsc.fields[j].clone()
+                                if j == ci { f.nullable = false }
+                                fs.push(f)
+                            }
+                            catalog.tables[idx].schema = bd.types.Schema { fields: fs }
+                            if ci < catalog.tables[idx].col_meta.len() { catalog.tables[idx].col_meta[ci].not_null = true }
+                            let has_nn = false
+                            for ex in catalog.tables[idx].constraints.clone() {
+                                if ex.kind is .NotNull && ex.column_indexes.contains(ci) { has_nn = true }
+                            }
+                            if !has_nn {
+                                let cons = catalog.tables[idx].constraints.clone()
+                                let idxs: Vec<u64> = [ci]
+                                let nms: Vec<str> = [tsc.fields[ci].name.clone()]
+                                let cname = bd.plan.constraint_auto_name(nm.clone(), .NotNull, nms.clone(), [])
+                                cons.push(bd.types.TableConstraint { index: cons.len(), name: .Some(cname), kind: .NotNull, sql: "NOT NULL".clone(), column_indexes: idxs, column_names: nms })
+                                catalog.tables[idx].constraints = cons
+                            }
+                        },
+                        .DropNotNull => {
+                            let fs: Vec<bd.types.Field> = Vec.new()
+                            for j in 0..tsc.fields.len() {
+                                let f = tsc.fields[j].clone()
+                                if j == ci { f.nullable = true }
+                                fs.push(f)
+                            }
+                            catalog.tables[idx].schema = bd.types.Schema { fields: fs }
+                            if ci < catalog.tables[idx].col_meta.len() { catalog.tables[idx].col_meta[ci].not_null = false }
+                            let cons: Vec<bd.types.TableConstraint> = Vec.new()
+                            for ex in catalog.tables[idx].constraints.clone() {
+                                if ex.kind is .NotNull && ex.column_indexes.contains(ci) { continue }
+                                cons.push(ex.clone())
+                            }
+                            catalog.tables[idx].constraints = cons
+                        }
+                    }
+                    .Done
+                }
+                .DropConstraint { .. } => fail bd.types.DbError.new(.NotImplemented, "No support for that ALTER TABLE option yet!")
             }
         }
         .CreateView { name, sql, or_replace, if_not_exists } => {
