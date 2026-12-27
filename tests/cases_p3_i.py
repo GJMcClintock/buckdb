@@ -113,4 +113,33 @@ CASES = [
      "query": "SELECT id, count(*), sum(id) FROM read_parquet('tests/fixtures/typed.parquet') GROUP BY id ORDER BY id",
      "order_sensitive": True,
      "note": "single-row-group Parquet falls back to serial"},
+
+    {"name": "p3i_range_step_i64_min_range",
+     "setup": [],
+     "query": "SELECT * FROM range(5, -9223372036854775808, -9223372036854775808) t(i)",
+     "order_sensitive": True,
+     "note": "step i64.MIN advances one checked add before the range ends"},
+
+    {"name": "p3i_range_step_i64_min_generate_series",
+     "setup": [],
+     "query": "SELECT * FROM generate_series(0, -9223372036854775808, -9223372036854775808) t(i)",
+     "order_sensitive": True,
+     "note": "inclusive generate_series lands on i64.MIN as second row"},
+
+    {"name": "p3i_range_step_i64_min_cross_boundary",
+     "setup": [],
+     "query": "SELECT * FROM generate_series(9223372036854775807, -1, -9223372036854775808) t(i)",
+     "order_sensitive": True,
+     "note": "step i64.MIN wraps across zero to -1"},
+
+    {"name": "p3i_range_step_i64_min_aggregate",
+     "setup": [],
+     "query": "SELECT count(*), sum(i), min(i), max(i) FROM range(5, -9223372036854775808, -9223372036854775808) t(i)",
+     "note": "vectorized chunk marks only emitted rows valid (no bounds trap)"},
+
+    {"name": "p3i_range_step_i64_min_streaming_limit",
+     "setup": [],
+     "query": "SELECT i FROM generate_series(0, -9223372036854775808, -9223372036854775808) t(i) LIMIT 5",
+     "order_sensitive": True,
+     "note": "streaming range chunk emits exactly emitted rows, no blank row"},
 ]

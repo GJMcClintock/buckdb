@@ -1711,7 +1711,11 @@ priv fn validate_scan_cols(cols: [bd.types.Column]) fails { bd.types.DbError } {
 priv fn copy_cols_to(mut out: Vec<bd.types.Column>, out_start: u64, src: [bd.types.Column], row: u64) fails { bd.types.DbError } {
     for k in 0..src.len() {
         if src[k].len() == 0 { continue }
-        push_typed(mut out[out_start + k], src[k].get(row))?
+        if out[out_start + k].ty() == src[k].ty() {
+            push_row_typed(mut out[out_start + k], src[k], row)
+        } else {
+            push_typed(mut out[out_start + k], src[k].get(row))?
+        }
     }
 }
 
@@ -2690,6 +2694,10 @@ priv fn run_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box
             .Some(r) => return r,
             .None => {}
         }
+        match bd.exec.try_range_aggregate(cat.clone(), schema.clone(), input.view().to_owned(), groups.clone(), aggs.clone(), outer, opts, mut prof, mut spill, seqs)? {
+            .Some(r) => return r,
+            .None => {}
+        }
     }
     let rt = bd.exec.AggRuntime.new(schema.clone(), groups.clone(), aggs.clone())
     let out = new_cols(schema)
@@ -2880,6 +2888,27 @@ priv fn run_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box
             if typed_ok { bd.exec.agg_finalize_spill(move rt, mut spill, mut prof)? } else { agg_result(schema, groups, aggs, group_vals, mut states)? }
         },
         .None => {
+            // In-memory table aggregate: feed the catalog columns directly
+            // instead of cloning the whole table through run_rel_m.
+            if typed_ok {
+                match input.view().node {
+                    .Scan { table } => {
+                        let idx = match cat.find(table.clone()) {
+                            .Some(i) => i,
+                            .None => fail bd.types.DbError.new(.Catalog, "Table with name $table does not exist!")
+                        }
+                        let ev_ts = if prof_on { prof.enter(op_name(input.view().to_owned()), op_type(input.view().to_owned())) } else { PROFILE_NO_PARENT }
+                        let n = cat.tables[idx].batch.len()
+                        let cols_ref0: [bd.types.Column] = cat.tables[idx].batch.columns.view_of()
+                        if n > 0 {
+                            bd.exec.agg_feed_typed_spill(cat.clone(), outer, cols_ref0, n, mut rt, mut prof, mut spill, aggs.clone())?
+                        }
+                        if prof_on { prof.leave(ev_ts, n, 0) }
+                        return agg_finalize_spill(move rt, mut spill, mut prof)?
+                    },
+                    _ => {}
+                }
+            }
             let (icols, inrows) = run_rel_m(cat, input.view(), outer, smask, opts, mut prof, mut spill, seqs)?
             let icols_ref: [bd.types.Column] = icols.view_of()
             if inrows > 0 {
@@ -3099,14 +3128,75 @@ priv fn is_join_null_key(v: bd.types.Value) -> bool {
     }
 }
 
+priv fn fast_key_col(c: bd.types.Column) -> bool {
+    let ty = c.ty()
+    ty is .Boolean || (ty.is_unsigned() && !(ty is .UHugeInt)) || ty.uses_int_storage() || ty.is_text()
+}
+
+/// Append the canonical key encoding directly from a column vector (same bytes
+/// as append_key(col.get(row))) without boxing a Value per row.
+priv fn append_key_col(mut out: str, col: bd.types.Column, row: u64) {
+    if !col.is_valid(row) { out.push("N;"); return }
+    let ty = col.ty()
+    if ty is .Boolean && row < col.bools.len() {
+        if col.bools[row] { out.push("B1;") } else { out.push("B0;") }
+        return
+    }
+    if ty.is_unsigned() && !(ty is .UHugeInt) && row < col.uints.len() {
+        out.push("U")
+        out.push_u64(col.uints[row])
+        out.push(";")
+        return
+    }
+    if ty.uses_int_storage() && row < col.ints.len() {
+        out.push("I")
+        out.push_i64(col.ints[row])
+        out.push(";")
+        return
+    }
+    if ty.is_text() && row < col.texts.len() {
+        let s = col.texts[row]
+        out.push("T")
+        out.push_u64(s.len())
+        out.push(":")
+        out.push(s)
+        out.push(";")
+        return
+    }
+    append_key(mut out, col.get(row))
+}
+
 priv fn build_hash(cat: bd.types.Catalog, outer: [bd.types.Value], keys: [bd.plan.Expr], cols: [bd.types.Column], n: u64, mut gmap: Map<str, u64>, mut buckets: Vec<Vec<u64>>, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let kfast: Vec<bool> = Vec.with_capacity(keys.len())
+    let kidx: Vec<u64> = Vec.with_capacity(keys.len())
+    for k in 0..keys.len() {
+        let ok = false
+        let ci: u64 = 0
+        match keys[k].kind {
+            .Column(c) => {
+                if c < cols.len() && fast_key_col(cols[c]) {
+                    ok = true
+                    ci = c
+                }
+            },
+            _ => {}
+        }
+        kfast.push(ok)
+        kidx.push(ci)
+    }
     for j in 0..n {
         let key = ""
         let has_null = false
         for k in 0..keys.len() {
-            let v = eval(cat, outer, keys[k], cols, j, seqs)?
-            if is_join_null_key(v) { has_null = true }
-            append_key(mut key, v)
+            if kfast[k] {
+                let ci = kidx[k]
+                if !cols[ci].is_valid(j) { has_null = true }
+                append_key_col(mut key, cols[ci], j)
+            } else {
+                let v = eval(cat, outer, keys[k], cols, j, seqs)?
+                if is_join_null_key(v.clone()) { has_null = true }
+                append_key(mut key, v)
+            }
         }
         if has_null { continue }
         match gmap.lookup(key) {
@@ -3135,14 +3225,37 @@ priv fn run_hash_join(cat: bd.types.Catalog, outer: [bd.types.Value], schema: bd
     }
     let is_semi = kind is .Semi
     let is_anti = kind is .Anti
+    let lkfast: Vec<bool> = Vec.with_capacity(lkeys.len())
+    let lkidx: Vec<u64> = Vec.with_capacity(lkeys.len())
+    for k in 0..lkeys.len() {
+        let ok = false
+        let ci: u64 = 0
+        match lkeys[k].kind {
+            .Column(c) => {
+                if c < lref.len() && fast_key_col(lref[c]) {
+                    ok = true
+                    ci = c
+                }
+            },
+            _ => {}
+        }
+        lkfast.push(ok)
+        lkidx.push(ci)
+    }
     let count: u64 = 0
     for i in 0..ln {
         let key = ""
         let has_null = false
         for k in 0..lkeys.len() {
-            let v = eval(cat, outer, lkeys[k], lref, i, seqs)?
-            if is_join_null_key(v) { has_null = true }
-            append_key(mut key, v)
+            if lkfast[k] {
+                let ci = lkidx[k]
+                if !lref[ci].is_valid(i) { has_null = true }
+                append_key_col(mut key, lref[ci], i)
+            } else {
+                let v = eval(cat, outer, lkeys[k], lref, i, seqs)?
+                if is_join_null_key(v.clone()) { has_null = true }
+                append_key(mut key, v)
+            }
         }
         let left_matched = false
         if !has_null {
@@ -5470,53 +5583,63 @@ priv fn run_rel_m(cat: bd.types.Catalog, rel: bd.plan.Rel, outer: [bd.types.Valu
                 cols.push(move out)
                 return (cols, 0)
             }
-            let start: i64 = 0
-            let stop: i64 = 0
-            let step: i64 = 1
-            if vals.len() == 1 {
-                stop = vals[0].as_i64() ?? 0
-            } else if vals.len() == 2 {
-                start = vals[0].as_i64() ?? 0
-                stop = vals[1].as_i64() ?? 0
-            } else {
-                start = vals[0].as_i64() ?? 0
-                stop = vals[1].as_i64() ?? 0
-                step = vals[2].as_i64() ?? 0
-            }
-            if step == 0 {
-                fail bd.types.DbError.new(.Binder, "interval cannot be 0!")
-            }
-            let cur = start
-            let count: u64 = 0
-            loop {
-                let go = if step > 0 {
-                    if inclusive { cur <= stop } else { cur < stop }
-                } else {
-                    if inclusive { cur >= stop } else { cur > stop }
+            match bd.exec.range_spec(vals.view_of(), inclusive)? {
+                .None => {
+                    cols.push(move out)
+                    (cols, 0)
+                },
+                .Some(rs) => {
+                    // shortcut: reserve one chunk up front; grow as rows are
+                    // pushed so u64::MAX counts don't preallocate eagerly.
+                    let col = bd.types.Column.with_capacity(.BigInt, bd.exec.range_reserve_cap(rs.count))
+                    let emitted: u64 = 0
+                    let remaining = rs.count
+                    let cur = rs.start
+                    while remaining > 0 {
+                        let n = if remaining > bd.exec.RANGE_MORSEL_ROWS { bd.exec.RANGE_MORSEL_ROWS } else { remaining }
+                        col.begin_valid_rows(n)
+                        let k: u64 = 0
+                        while k < n {
+                            col.push_prevalid_int(cur)
+                            k += 1
+                            if k < n || remaining > n {
+                                match bd.exec.range_next(cur, rs.step) {
+                                    .Some(x) => cur = x,
+                                    .None => {
+                                        col.finish_prevalid_rows(k)
+                                        emitted += k
+                                        cols.push(move col)
+                                        return (cols, emitted)
+                                    }
+                                }
+                            }
+                        }
+                        col.finish_prevalid_rows(k)
+                        emitted += k
+                        remaining -= n
+                    }
+                    cols.push(move col)
+                    (cols, emitted)
                 }
-                if !go { break }
-                out.push_value(.Int(cur))?
-                count += 1
-                if cur == stop { break }
-                cur = iadd(cur, step)?
             }
-            cols.push(move out)
-            (cols, count)
         }
         .Values { rows } => {
             let ncols = schema.len()
-            let out = new_cols(schema)
+            let out: Vec<bd.types.Column> = Vec.with_capacity(ncols)
+            for f in schema.fields {
+                out.push(bd.types.Column.with_capacity(f.ty, rows.len()))
+            }
             let empty: Vec<bd.types.Column> = Vec.new()
             let empty_ref: [bd.types.Column] = empty.view_of()
             for r in 0..rows.len() {
                 let row = rows[r]
                 for j in 0..ncols {
                     let v: bd.types.Value = if j < row.len() {
-                        eval(cat, outer, row[j], empty_ref, 0, seqs)?
+                        eval(cat, outer, row[j].clone(), empty_ref, 0, seqs)?
                     } else {
                         .Null
                     }
-                    out[j].push_value(v)?
+                    push_elem_typed(mut out[j], v)?
                 }
             }
             (out, rows.len())
@@ -5530,33 +5653,69 @@ priv fn run_rel_m(cat: bd.types.Catalog, rel: bd.plan.Rel, outer: [bd.types.Valu
             let n_lists = lists.len()
             let total: u64 = 0
             let icol_ref: [bd.types.Column] = icols.view_of()
-            for r in 0..inrows {
-                let row_lists: Vec<Vec<bd.types.Value>> = Vec.with_capacity(n_lists)
-                let max_len: u64 = 0
-                for li in 0..n_lists {
-                    let lv = eval(cat, outer, lists[li].clone(), icol_ref, r, seqs)?
+            // Hoist row-independent list expressions out of the per-row loop.
+            let empty: Vec<bd.types.Column> = Vec.new()
+            let empty_ref: [bd.types.Column] = empty.view_of()
+            let const_ok: Vec<bool> = Vec.with_capacity(n_lists)
+            let const_lists: Vec<Vec<bd.types.Value>> = Vec.with_capacity(n_lists)
+            let const_max: u64 = 0
+            for li in 0..n_lists {
+                if expr_const_list_safe(lists[li].clone()) {
+                    let lv = eval(cat, outer, lists[li].clone(), empty_ref, 0, seqs)?
                     match lv {
                         .List(items) => {
-                            if items.len() > max_len { max_len = items.len() }
-                            row_lists.push(items)
-                        }
+                            if items.len() > const_max { const_max = items.len() }
+                            const_ok.push(true)
+                            const_lists.push(items)
+                        },
                         .Null => {
-                            let empty: Vec<bd.types.Value> = Vec.new()
-                            row_lists.push(move empty)
-                        }
+                            const_ok.push(true)
+                            const_lists.push(Vec.new())
+                        },
                         _ => fail bd.types.DbError.new(.Binder, "UNNEST requires a list argument")
+                    }
+                } else {
+                    const_ok.push(false)
+                    const_lists.push(Vec.new())
+                }
+            }
+            for r in 0..inrows {
+                let row_lists: Vec<Vec<bd.types.Value>> = Vec.with_capacity(n_lists)
+                let max_len: u64 = const_max
+                for li in 0..n_lists {
+                    if const_ok[li] {
+                        row_lists.push(Vec.new())
+                    } else {
+                        let lv = eval(cat, outer, lists[li].clone(), icol_ref, r, seqs)?
+                        match lv {
+                            .List(items) => {
+                                if items.len() > max_len { max_len = items.len() }
+                                row_lists.push(items)
+                            },
+                            .Null => {
+                                let empty: Vec<bd.types.Value> = Vec.new()
+                                row_lists.push(move empty)
+                            },
+                            _ => fail bd.types.DbError.new(.Binder, "UNNEST requires a list argument")
+                        }
                     }
                 }
                 for k in 0..max_len {
-                    for j in 0..n_in {
-                        out[j].push_value(icols[j].get(r))?
-                    }
+                    copy_cols_to(mut out, 0, icol_ref, r)?
                     for li in 0..n_lists {
-                        let xs = row_lists[li].clone()
-                        if k < xs.len() {
-                            out[n_in + li].push_value(xs[k].clone())?
+                        if const_ok[li] {
+                            if k < const_lists[li].len() {
+                                push_elem_typed(mut out[n_in + li], const_lists[li][k].clone())?
+                            } else {
+                                out[n_in + li].push_null()
+                            }
                         } else {
-                            out[n_in + li].push_value(.Null)?
+                            let xs = row_lists[li].clone()
+                            if k < xs.len() {
+                                push_elem_typed(mut out[n_in + li], xs[k].clone())?
+                            } else {
+                                out[n_in + li].push_null()
+                            }
                         }
                     }
                     total += 1
@@ -5590,6 +5749,24 @@ priv fn run_rel_m(cat: bd.types.Catalog, rel: bd.plan.Rel, outer: [bd.types.Valu
 
 // ---------------------------------------------------------------------------
 // DML / DDL helpers
+
+priv fn expr_const_list_safe(e: bd.plan.Expr) -> bool {
+    match e.kind {
+        .Literal(_) => true,
+        .Unary { arg, .. } => expr_const_list_safe(arg.view().to_owned()),
+        .Binary { left, right, .. } => expr_const_list_safe(left.view().to_owned()) && expr_const_list_safe(right.view().to_owned()),
+        .Cast { arg, .. } => expr_const_list_safe(arg.view().to_owned()),
+        .Func { name, args } => {
+            let low = lower_ascii(name)
+            if !(low == "__list" || low == "list_value" || low == "list_pack") { return false }
+            for i in 0..args.len() {
+                if !expr_const_list_safe(args[i].clone()) { return false }
+            }
+            true
+        },
+        _ => false
+    }
+}
 
 priv fn lower_ascii(s: str) -> str {
     let b = std.bytes.Bytes.new()

@@ -97,6 +97,74 @@ pub fn env_threads() -> Option<str> needs { std.sys.Fs } {
     }
 }
 
+/// Parsed range()/generate_series() bounds with an exact row count.
+pub struct RangeSpec {
+    pub start: i64
+    pub stop: i64
+    pub step: i64
+    pub inclusive: bool
+    pub count: u64
+}
+
+/// None when any argument is NULL or the row count exceeds u64.
+pub fn range_spec(vals: [bd.types.Value], inclusive: bool) -> Option<RangeSpec> fails { bd.types.DbError } {
+    for i in 0..vals.len() {
+        if vals[i] is .Null { return .None }
+    }
+    let start: i64 = if vals.len() == 1 { 0 } else { vals[0].as_i64() ?? 0 }
+    let stop: i64 = if vals.len() == 1 { vals[0].as_i64() ?? 0 } else if vals.len() >= 2 { vals[1].as_i64() ?? 0 } else { 0 }
+    let step: i64 = if vals.len() >= 3 { vals[2].as_i64() ?? 0 } else { 1 }
+    if step == 0 {
+        fail bd.types.DbError.new(.Binder, "interval cannot be 0!")
+    }
+    let sm = bd.types.I128.from_i64(start)
+    let em = bd.types.I128.from_i64(stop)
+    let sp = bd.types.I128.from_i64(step)
+    let diff = if step > 0 { bd.types.I128.sub(em, sm)? } else { bd.types.I128.sub(sm, em)? }
+    if bd.types.I128.is_negative(diff) {
+        return .Some(RangeSpec { start: start, stop: stop, step: step, inclusive: inclusive, count: 0 })
+    }
+    let mag = bd.types.I128.magnitude(diff)
+    let stmag = bd.types.I128.magnitude(sp)
+    if bd.types.I128.is_zero(diff) {
+        let c: u64 = if inclusive { 1 } else { 0 }
+        return .Some(RangeSpec { start: start, stop: stop, step: step, inclusive: inclusive, count: c })
+    }
+    let q = bd.types.U128.div(bd.types.U128 { bits: mag }, bd.types.U128 { bits: stmag })?
+    let r = bd.types.U128.rem(bd.types.U128 { bits: mag }, bd.types.U128 { bits: stmag })?
+    let total = q
+    if inclusive {
+        total = bd.types.U128.add(q, bd.types.U128.from_u64(1))?
+    } else if !bd.types.U128.is_zero(r) {
+        total = bd.types.U128.add(q, bd.types.U128.from_u64(1))?
+    }
+    match bd.types.U128.to_u64(total) {
+        .Some(c) => .Some(RangeSpec { start: start, stop: stop, step: step, inclusive: inclusive, count: c }),
+        .None => .None
+    }
+}
+
+/// Value of row `idx` in a RangeSpec (idx < count).
+pub fn range_value_at(rs: RangeSpec, idx: u64) -> i64 fails { bd.types.DbError } {
+    let base = bd.types.I128.from_i64(rs.start)
+    let delta = try { bd.types.I128.mul(bd.types.I128.from_i64(rs.step), bd.types.I128.from_u64(idx))? } catch {
+        bd.types.DbError { .. } => return std.i64.MAX
+    }
+    let v = try { bd.types.I128.add(base, delta)? } catch {
+        bd.types.DbError { .. } => return std.i64.MAX
+    }
+    v.to_i64() ?? std.i64.MAX
+}
+
+/// Next range value or None when adding step would overflow i64 (the range
+/// ends there, matching DuckDB 2.0.1 rather than trapping).
+pub fn range_next(cur: i64, step: i64) -> Option<i64> {
+    match try std.i64.checked_add(cur, step) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None
+    }
+}
+
 /// Assign morsels to worker slots round-robin; ids preserve file order.
 pub fn schedule_morsels(nrg: u64, threads: u64) -> MorselSchedule {
     let t = if threads == 0 { 1u64 } else { threads }
@@ -248,6 +316,192 @@ priv fn run_morsel(cat: bd.types.Catalog, outer: [bd.types.Value], input: bd.pla
         prof.counters.scan_chunks += 1
     }
     rt.partials()
+}
+
+/// Materialise rows [row_idx, row_idx + n) of a range into one BigInt column.
+pub fn range_chunk_col(rs: RangeSpec, row_idx: u64, n: u64) -> bd.types.Column fails { bd.types.DbError } {
+    let col = bd.types.Column.with_capacity(.BigInt, n)
+    if n == 0 { return col }
+    col.begin_valid_rows(n)
+    let cur = range_value_at(rs, row_idx)?
+    let emitted: u64 = 0
+    for k in 0..n {
+        col.push_prevalid_int(cur)
+        emitted += 1
+        if k + 1 < n {
+            match range_next(cur, rs.step) {
+                .Some(x) => cur = x,
+                .None => break
+            }
+        }
+    }
+    col.finish_prevalid_rows(emitted)
+    col
+}
+
+/// Streaming aggregate over range()/generate_series(): feeds 2048-row chunks
+/// without materialising the whole range, splitting morsels across threads when
+/// threads > 1 (combinable aggregates). Morsel ids fix merge order so group
+/// order and integer results match the serial path.
+/// shortcut: budgets below 1 GiB use the legacy spill path; parallel morsels
+/// bypass per-worker spill accounting, upgrade by spilling worker partials.
+pub const RANGE_PARALLEL_MIN_MEM: u64 = 1_000_000_000u64;
+pub const RANGE_MORSEL_ROWS: u64 = 65536;
+
+/// Ceiling morsel count without overflowing on near-u64::MAX ranges.
+pub fn range_morsel_count(count: u64) -> u64 {
+    let q = count / RANGE_MORSEL_ROWS
+    if count % RANGE_MORSEL_ROWS != 0 { q + 1u64 } else { q }
+}
+
+/// Eager initial capacity for range materialisation; Vec grows on demand.
+pub fn range_reserve_cap(count: u64) -> u64 {
+    if count > RANGE_MORSEL_ROWS { RANGE_MORSEL_ROWS } else { count }
+}
+
+pub fn try_range_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, input: bd.plan.Rel, groups: Vec<bd.plan.Expr>, aggs: Vec<bd.plan.AggCall>, outer: [bd.types.Value], opts: ParallelOpts, mut prof: Profile, mut spill: SpillSession, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> Option<(Vec<bd.types.Column>, u64)> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { bd.types.DbError } {
+    let (targs, inclusive): (Vec<bd.plan.Expr>, bool) = match input.clone().node {
+        .TableFunction { name, args, inclusive } => {
+            let low = lower_ascii(name)
+            if !(low == "range" || low == "generate_series") { return .None }
+            (args, inclusive)
+        },
+        _ => return .None
+    }
+    let empty: Vec<bd.types.Column> = Vec.new()
+    let empty_ref: [bd.types.Column] = empty.view_of()
+    let vals: Vec<bd.types.Value> = Vec.new()
+    for i in 0..targs.len() {
+        vals.push(eval(cat.clone(), outer, targs[i].clone(), empty_ref, 0, seqs)?)
+    }
+    let rs = match range_spec(vals.view_of(), inclusive)? {
+        .Some(x) => x,
+        .None => return .None
+    }
+    // Shortcut: tight budgets stay on the legacy materialise + single-feed
+    // path so existing spill flush cadence is unchanged; parallel range
+    // morsels also bypass per-worker spill accounting, so only >= 1 GiB
+    // budgets take the streaming/parallel path (upgrade by spilling worker
+    // partials).
+    if prof.memory.is_limited() && prof.memory.limit() < RANGE_PARALLEL_MIN_MEM { return .None }
+    let prof_on = prof.is_enabled()
+    let ev_scan = if prof_on { prof.enter(op_name(input.clone()), op_type(input.clone())) } else { PROFILE_NO_PARENT }
+
+    if opts.threads <= 1 || rs.count < RANGE_MORSEL_ROWS || !aggs_parallel_ok(aggs.clone()) {
+        let rt = AggRuntime.new(schema.clone(), groups.clone(), aggs.clone())
+        let row_idx: u64 = 0
+        while row_idx < rs.count {
+            let n = if rs.count - row_idx > VECTOR_SIZE { VECTOR_SIZE } else { rs.count - row_idx }
+            let col = range_chunk_col(rs, row_idx, n)?
+            let got = col.len()
+            let cols: Vec<bd.types.Column> = Vec.with_capacity(1)
+            cols.push(move col)
+            let cols_ref: [bd.types.Column] = cols.view_of()
+            if got > 0 {
+                agg_feed_typed_spill(cat.clone(), outer, cols_ref, got, mut rt, mut prof, mut spill, aggs.clone())?
+                if prof_on {
+                    prof.note_scan_chunk()
+                    prof.counters.rows += got
+                }
+            }
+            row_idx += n
+            if got < n { break }
+        }
+        if prof_on {
+            prof.leave(ev_scan, rs.count, 0)
+            prof.note_group_lookups(rs.count)
+            if rt.gcount > 0 { prof.set_groups(rt.group_count()) }
+        }
+        let (ocols, on) = agg_finalize_spill(move rt, mut spill, mut prof)?
+        return .Some((ocols, on))
+    }
+
+    let nmors = range_morsel_count(rs.count)
+    // shortcut: cap eager per-worker/main metadata for huge ranges (>268M rows);
+    // vectors grow on demand, upgrade to streaming morsel results if needed.
+    let meta_cap = if nmors > 4096u64 { 4096u64 } else { nmors }
+    let nworkers = if opts.threads > nmors { nmors } else { opts.threads }
+    let slots: Vec<u64> = Vec.with_capacity(nworkers)
+    for s in 0..nworkers { slots.push(s) }
+    let outer_v: Vec<bd.types.Value> = Vec.with_capacity(outer.len())
+    for i in 0..outer.len() { outer_v.push(outer[i].clone()) }
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let results = std.tasks.par_map(slots.view_of(), |_slot| {
+        let wp = if prof_on { Profile.attached() } else { Profile.disabled() }
+        let r: Result<Vec<(u64, AggPartials)>, bd.types.DbError> = try {
+            let out: Vec<(u64, AggPartials)> = Vec.with_capacity(meta_cap)
+            loop {
+                let mi = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                if mi >= nmors { break }
+                let row_idx = mi * RANGE_MORSEL_ROWS
+                let mcount = if rs.count - row_idx > RANGE_MORSEL_ROWS { RANGE_MORSEL_ROWS } else { rs.count - row_idx }
+                let rt = AggRuntime.new(schema.clone(), groups.clone(), aggs.clone())
+                let off: u64 = 0
+                while off < mcount {
+                    let n = if mcount - off > VECTOR_SIZE { VECTOR_SIZE } else { mcount - off }
+                    let col = range_chunk_col(rs, row_idx + off, n)?
+                    let got = col.len()
+                    let cols: Vec<bd.types.Column> = Vec.with_capacity(1)
+                    cols.push(move col)
+                    let cols_ref: [bd.types.Column] = cols.view_of()
+                    if got > 0 {
+                        agg_feed_typed_noreserve(cat.clone(), outer_v.view_of(), cols_ref, got, mut rt, mut wp)?
+                        if prof_on {
+                            wp.note_scan_chunk()
+                            wp.counters.rows += got
+                        }
+                    }
+                    off += n
+                    if got < n { break }
+                }
+                out.push((mi, rt.partials()))
+            }
+            .Ok(out)
+        } catch { e => .Err(e) }
+        (r, wp.counters)
+    })
+    let parts: Vec<AggPartials> = Vec.with_capacity(meta_cap)
+    let positions: Vec<u64> = Vec.with_capacity(meta_cap)
+    for _ in 0..nmors { positions.push(0u64) }
+    let idx: u64 = 0
+    for (r, c) in move results {
+        if prof_on {
+            prof.counters.pred_decode_ns += c.pred_decode_ns
+            prof.counters.filter_ns += c.filter_ns
+            prof.counters.other_decode_ns += c.other_decode_ns
+            prof.counters.copy_ns += c.copy_ns
+            prof.counters.agg_ns += c.agg_ns
+            prof.counters.rgs += c.rgs
+            prof.counters.rows += c.rows
+            prof.counters.sel += c.sel
+            prof.counters.scan_chunks += c.scan_chunks
+            prof.counters.group_lookups += c.group_lookups
+        }
+        match r {
+            .Ok(ps) => {
+                for pair in move ps {
+                    positions[pair.0] = idx
+                    idx += 1
+                    parts.push(move pair.1)
+                }
+            },
+            .Err(e) => fail e
+        }
+    }
+    if idx != nmors {
+        fail bd.types.DbError.new(.Internal, "parallel range workers returned ${idx} partials for ${nmors} morsels")
+    }
+    let order: Vec<u64> = Vec.with_capacity(meta_cap)
+    for i in 0..nmors { order.push(positions[i]) }
+    let rt = merge_partials(schema, groups, aggs, parts, order)?
+    let ngroups = rt.group_count()
+    let (ocols, on) = rt.finalize()?
+    if prof_on {
+        prof.leave(ev_scan, rs.count, 0)
+        prof.note_group_lookups(rs.count)
+        if ngroups > 0 { prof.set_groups(ngroups) }
+    }
+    .Some((ocols, on))
 }
 
 /// Parallel Parquet scan -> Filter/Project -> partial aggregate -> merge.

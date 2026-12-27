@@ -738,6 +738,51 @@ priv fn vec_minmax(mut rt: AggRuntime, ai: u64, col: bd.types.Column, is_min: bo
     }
 }
 
+/// Bulk hsum accumulation for ungrouped/grouped integer SUM: accumulate each
+/// group in a local I128 and add to the checked state once per batch instead of
+/// cloning/formatting a Value per row.
+priv fn vec_sum_hsum_fast(mut rt: AggRuntime, ai: u64, col: bd.types.Column, kind: u8, row_group: [u64], m: u64, tyname: str) -> bool fails { bd.types.DbError } {
+    let ng = rt.states.len()
+    if ng > 4096u64 || !all_valid(col, m) { return false }
+    if kind == 0 && col.bools.len() < m { return false }
+    if kind == 1 && col.uints.len() < m { return false }
+    if kind == 2 && col.ints.len() < m { return false }
+    let sums: Vec<bd.types.I128> = Vec.with_capacity(ng)
+    for _ in 0..ng {
+        sums.push(bd.types.I128.ZERO)
+    }
+    let counts: Vec<u64> = Vec.with_capacity(ng)
+    for _ in 0..ng { counts.push(0u64) }
+    for slot in 0..m {
+        let g = row_group[slot]
+        let inc: bd.types.I128 = if kind == 0 {
+            bd.types.I128.from_i64(if col.bools[slot] { 1 } else { 0 })
+        } else if kind == 1 {
+            bd.types.I128.from_u64(col.uints[slot])
+        } else {
+            bd.types.I128.from_i64(col.ints[slot])
+        }
+        let cur = sums[g]
+        let nv = try { bd.types.I128.add(cur, inc)? } catch {
+            bd.types.DbError { .. } => fail sum_overflow_err(tyname.clone())
+        }
+        sums[g] = nv
+        counts[g] += 1u64
+    }
+    for g in 0..ng {
+        if counts[g] > 0 {
+            rt.states[g][ai].count += counts[g]
+            let s = sums[g]
+            let pv = bd.types.Value.HugeInt { hi: s.high_i64(), lo: s.low_u64() }
+            let nv = try { bd.types.hugeint_add_checked(rt.states[g][ai].hsum.clone(), pv)? } catch {
+                bd.types.DbError { .. } => fail sum_overflow_err(tyname.clone())
+            }
+            rt.states[g][ai].hsum = nv
+        }
+    }
+    true
+}
+
 priv fn vec_sum(mut rt: AggRuntime, ai: u64, col: bd.types.Column, arg_ty: bd.types.LogicalType, sel: [u32], row_group: [u64], m: u64) fails { bd.types.DbError } {
     let tyname = arg_ty.name()
     if arg_ty.is_decimal() {
@@ -797,6 +842,7 @@ priv fn vec_sum(mut rt: AggRuntime, ai: u64, col: bd.types.Column, arg_ty: bd.ty
         return
     }
     if arg_ty is .Boolean {
+        if sel.len() == 0 && vec_sum_hsum_fast(mut rt, ai, col, 0u8, row_group, m, tyname.clone())? { return }
         for slot in 0..m {
             let row = if sel.len() == 0 { slot } else { sel_row(sel, slot) }
             if !col.is_valid(row) { continue }
@@ -810,6 +856,7 @@ priv fn vec_sum(mut rt: AggRuntime, ai: u64, col: bd.types.Column, arg_ty: bd.ty
         return
     }
     if arg_ty.is_unsigned() {
+        if sel.len() == 0 && vec_sum_hsum_fast(mut rt, ai, col, 1u8, row_group, m, tyname.clone())? { return }
         for slot in 0..m {
             let row = if sel.len() == 0 { slot } else { sel_row(sel, slot) }
             if !col.is_valid(row) { continue }
@@ -822,6 +869,7 @@ priv fn vec_sum(mut rt: AggRuntime, ai: u64, col: bd.types.Column, arg_ty: bd.ty
         }
         return
     }
+    if sel.len() == 0 && vec_sum_hsum_fast(mut rt, ai, col, 2u8, row_group, m, tyname.clone())? { return }
     for slot in 0..m {
         let row = if sel.len() == 0 { slot } else { sel_row(sel, slot) }
         if !col.is_valid(row) { continue }
@@ -1047,8 +1095,10 @@ pub fn AggRuntime.update_columns(mut rt: AggRuntime, cat: bd.types.Catalog, oute
             .None => {}
         }
     }
-    let hashes: Vec<u64> = if typed && fast_text2 { Vec.new() } else { Vec.with_capacity(n) }
-    if typed && fast_text2 {
+    let hashes: Vec<u64> = if (typed && fast_text2) || rt.gcount == 0 { Vec.new() } else { Vec.with_capacity(n) }
+    if rt.gcount == 0 {
+        // Ungrouped aggregates never consult key hashes.
+    } else if typed && fast_text2 {
         // hashes are computed fused with the lookup in run_update.
     } else if typed {
         for row in 0..n {

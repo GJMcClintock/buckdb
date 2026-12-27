@@ -53,7 +53,8 @@ AGENT_HELP_OUTPUT = (
     "tips: .tables lists tables with their columns; duckdb_functions() has descriptions and examples; "
     "duckdb_types() lists data types\n"
     "switches: -agent / -no-agent force the mode, and so does DUCKDB_AGENT_MODE=1 / 0 in the "
-    "environment (the flags win); an output mode flag (-csv, -json, ...) leaves it off\n"
+    "environment (the flags win); an output mode flag (-csv, -json, ...) selects that output mode "
+    "and keeps agent mode on when forced, otherwise leaves it off\n"
 )
 CLI_GOLDENS = [
     {"name": "flag_csv_mode",
@@ -353,6 +354,352 @@ CLI_GOLDENS = [
      "err_contains": "Invalid Input Error: Cannot execute statement of type \"INSERT\" "
                      "on database \"rw\" which is attached in read-only mode!",
      "err_not_contains": ["Error: Invalid Input Error:"]},
+    {"name": "agent_csv_flag_first",
+     "args": ["-agent", "-csv", "-c", "SELECT 1 AS a, 2 AS b"],
+     "env_drop": ["AI_AGENT", "DUCKDB_AGENT_MODE"],
+     "out": "a,b\n1,2\n",
+     "err_contains": "duckdb agent mode on (-agent); .help agent explains the output"},
+    {"name": "agent_csv_flag_last",
+     "args": ["-csv", "-agent", "-c", "SELECT 1 AS a, 2 AS b"],
+     "env_drop": ["AI_AGENT", "DUCKDB_AGENT_MODE"],
+     "out": "a,b\n1,2\n"},
+    {"name": "agent_json_flag",
+     "args": ["-agent", "-json", "-c", "SELECT 1 AS a"],
+     "env_drop": ["AI_AGENT", "DUCKDB_AGENT_MODE"],
+     "out": "[{\"a\":1}]\n"},
+    {"name": "agent_box_flag",
+     "args": ["-agent", "-box", "-c", "SELECT 1 AS a"],
+     "env_drop": ["AI_AGENT", "DUCKDB_AGENT_MODE"],
+     "out": "┌───┐\n│ a │\n├───┤\n│ 1 │\n└───┘\n"},
+    {"name": "agent_csv_keeps_label",
+     "args": ["-agent", "-csv", "-c", ".show"],
+     "env_drop": ["DUCKDB_AGENT_MODE"],
+     "env_set": {"AI_AGENT": "hermes-agent"},
+     "out": "        echo: off\n     headers: on\n        mode: csv\n   nullvalue: \"NULL\"\n"
+            "      output: stdout\ncolseparator: \",\"\nrowseparator: \"\\n\"\n       width: \n"
+            "    filename: :memory:\n       agent: hermes-agent\n"},
+    {"name": "dot_mode_keeps_agent_label",
+     "args": ["-agent"],
+     "env_drop": ["DUCKDB_AGENT_MODE"],
+     "env_set": {"AI_AGENT": "hermes-agent"},
+     "stdin": ".mode csv\n.show\n",
+     "out": "        echo: off\n     headers: on\n        mode: csv\n   nullvalue: \"NULL\"\n"
+            "      output: stdout\ncolseparator: \",\"\nrowseparator: \"\\r\\n\"\n       width: \n"
+            "    filename: :memory:\n       agent: hermes-agent\n"},
+    {"name": "dot_cd_missing_dir",
+     "args": ["-no-agent"],
+     "stdin": ".cd /no/such/dir\n.print after\n",
+     "rc": 1, "out": "after\n",
+     "err_contains": "Cannot change to directory \"/no/such/dir\""},
+    {"name": "dot_cd_relative_changes_cwd",
+     "args": ["-no-agent"],
+     "files": {"marker.txt": "x\n"},
+     "stdin": ".shell mkdir sub\n.cd sub\n.shell test -f ../marker.txt && echo FOUND\n",
+     "out": "FOUND\n"},
+    {"name": "dot_cd_usage",
+     "args": ["-no-agent"],
+     "stdin": ".cd\n",
+     "rc": 1, "out": "",
+     "err_contains": "Invalid Command Error: Invalid usage of command '.cd'"},
+    {"name": "dot_shell_and_system_run",
+     "args": ["-no-agent"],
+     "stdin": ".shell echo hi\n.system echo hi\n",
+     "out": "hi\nhi\n"},
+    {"name": "dot_shell_nonzero_status_only",
+     "args": ["-no-agent"],
+     "stdin": ".shell sh -c 'exit 7'\n.print after\n",
+     "out": "after\n",
+     "err_contains": "System command returns 7"},
+    {"name": "dot_shell_usage",
+     "args": ["-no-agent"],
+     "stdin": ".shell\n",
+     "rc": 1, "out": "",
+     "err_contains": "Invalid Command Error: Invalid usage of command '.shell'"},
+    {"name": "dot_once_pipe_sed",
+     "args": ["-no-agent"],
+     "stdin": ".mode csv\n.once '|sed s/1/9/'\nSELECT 1 AS a;\nSELECT 2 AS b;\n",
+     "out": "a\r\n9\r\nb\r\n2\r\n"},
+    {"name": "dot_output_pipe_cat",
+     "args": ["-no-agent"],
+     "stdin": ".mode csv\n.output |cat\nSELECT 1 AS a;\n",
+     "out": "a\r\n1\r\n"},
+    {"name": "dot_output_pipe_space_error",
+     "args": ["-no-agent"],
+     "stdin": ".mode csv\n.output | cat\nSELECT 1 AS a;\n",
+     "rc": 1,
+     "out": "ERROR: extra parameter: \"cat\".  Usage:\n"
+            "\x1b[32m.output\x1b[00m\x1b[33m ?FILE?\x1b[00m    Send output to FILE or stdout if FILE is omitted\n"
+            "  If FILE begins with '|' then open as a pipe\n"
+            "\x1b[33m    --bom\x1b[00m         Put a UTF8 byte-order mark at the beginning\n"
+            "\x1b[33m    -e\x1b[00m            Send output to the system text editor\n"
+            "\x1b[33m    -x\x1b[00m            Send output as CSV to a spreadsheet (same as \".excel\")\n"
+            "a\r\n1\r\n"},
+    {"name": "dot_once_pipe_space_error",
+     "args": ["-no-agent"],
+     "stdin": ".mode csv\n.once | cat\nSELECT 1 AS a;\n",
+     "rc": 1,
+     "out": "ERROR: extra parameter: \"cat\".  Usage:\n"
+            "\x1b[32m.once\x1b[00m\x1b[33m ?FILE?\x1b[00m    Output for the next SQL command only to FILE\n"
+            "  If FILE begins with '|' then open as a pipe\n"
+            "\x1b[33m    --bom\x1b[00m       Put a UTF8 byte-order mark at the beginning\n"
+            "\x1b[33m    -e\x1b[00m          Send output to the system text editor\n"
+            "\x1b[33m    -x\x1b[00m          Send output as CSV to a spreadsheet (same as \".excel\")\n"
+            "a\r\n1\r\n"},
+    {"name": "dot_history_piped_no_file",
+     "args": ["-no-agent"],
+     "stdin": "SELECT 1 AS a;\n",
+     "out": "┌───────┐\n│   a   │\n│ int32 │\n├───────┤\n│     1 │\n└───────┘\n",
+     "home_absent": [".duckdb_history"]},
+    {"name": "dot_history_piped_ignores_file",
+     "args": ["-no-agent"],
+     "home_files": {".duckdb_history": "SELECT 42;\n"},
+     "stdin": ".history\n",
+     "out": "    1  .history\n",
+     "home_files_out": {".duckdb_history": "SELECT 42;\n"}},
+    {"name": "dot_pager_non_tty_noop",
+     "args": ["-no-agent"],
+     "env_drop": ["PAGER", "DUCKDB_PAGER"],
+     "stdin": ".mode csv\n.pager cat\n.pager on\nSELECT 1 AS a;\n",
+     "out": "a\r\n1\r\n"},
+    {"name": "dot_pager_row_threshold",
+     "args": ["-no-agent"],
+     "stdin": ".pager set_row_threshold 10\n.pager\n",
+     "out": "Pager mode: automatic\nTrigger pager when rows exceed 10 or result set is wider than "
+            "terminalPager command: \n"},
+    {"name": "dot_excel_csv_open",
+     "args": ["-no-agent"],
+     "path_scripts": {"xdg-open": "#!/bin/sh\ncp \"$1\" excel_copy.txt\n"},
+     "stdin": ".excel\nSELECT 1 AS a, 'x,y' AS b, NULL AS c;\n",
+     "out": "",
+     "files_out": {"excel_copy.txt": "a,b,c\r\n1,\"x,y\",NULL\r\n"}},
+    {"name": "dot_excel_bom",
+     "args": ["-no-agent"],
+     "path_scripts": {"xdg-open": "#!/bin/sh\ncp \"$1\" excel_copy.txt\n"},
+     "stdin": ".excel --bom\nSELECT 1 AS a;\n",
+     "out": "",
+     "files_out": {"excel_copy.txt": "\ufeffa\r\n1\r\n"}},
+    {"name": "dot_excel_headers_off_restores_mode",
+     "args": ["-no-agent"],
+     "path_scripts": {"xdg-open": "#!/bin/sh\ncp \"$1\" excel_copy.txt\n"},
+     "stdin": ".mode json\n.headers off\n.excel\nSELECT 1 AS a;\nSELECT 2 AS b;\n",
+     "out": "[{\"b\":2}]\n",
+     "files_out": {"excel_copy.txt": "1\r\n"}},
+    {"name": "dot_excel_silent_ddl_opens_empty",
+     "args": ["-no-agent"],
+     "path_scripts": {"xdg-open": "#!/bin/sh\ncp \"$1\" excel_copy.txt\n"},
+     "stdin": ".excel\nCREATE TABLE t(a int);\n",
+     "out": "",
+     "files_out": {"excel_copy.txt": ""}},
+    {"name": "dot_excel_xdg_failure_message",
+     "args": ["-no-agent"],
+     "path_scripts": {"xdg-open": "#!/bin/sh\nexit 3\n"},
+     "stdin": ".excel\nSELECT 1 AS a;\n",
+     "out": "",
+     "err_contains": "Failed: [xdg-open "},
+    {"name": "dot_excel_multi_statement_single_open",
+     "args": ["-no-agent"],
+     "path_scripts": {"xdg-open": "#!/bin/sh\ncp \"$1\" excel_copy.txt\n"},
+     "stdin": ".mode csv\n.excel\nSELECT 1 AS a; SELECT 2 AS b;\n",
+     "out": "",
+     "files_out": {"excel_copy.txt": "a\r\n1\r\nb\r\n2\r\n"}},
+    {"name": "dot_excel_resets_output",
+     "args": ["-no-agent"],
+     "path_scripts": {"xdg-open": "#!/bin/sh\nexit 0\n"},
+     "stdin": ".mode csv\n.output out.txt\n.excel\nSELECT 1 AS a;\n.show\nSELECT 2 AS b;\n",
+     "out": "        echo: off\n     headers: on\n        mode: csv\n   nullvalue: \"NULL\"\n"
+            "      output: stdout\ncolseparator: \",\"\nrowseparator: \"\\r\\n\"\n       width: \n"
+            "    filename: :memory:\n       agent: off\nb\r\n2\r\n",
+     "files_out": {"out.txt": ""}},
+    {"name": "dot_output_pipe_stateful_cat_n",
+     "args": ["-no-agent"],
+     "stdin": ".mode csv\n.output '|cat -n'\nSELECT 1 AS a;\nSELECT 2 AS b;\n",
+     "out": "     1\ta\r\n     2\t1\r\n     3\tb\r\n     4\t2\r\n"},
+    {"name": "dot_output_pipe_cat_redirect_keeps_all",
+     "args": ["-no-agent"],
+     "stdin": ".mode csv\n.output '|cat > red.txt'\nSELECT 1 AS a;\nSELECT 2 AS b;\n",
+     "out": "",
+     "files_out": {"red.txt": "a\r\n1\r\nb\r\n2\r\n"}},
+    {"name": "dot_output_unknown_long_option",
+     "args": ["-no-agent"],
+     "stdin": ".mode csv\n.output --nope\nSELECT 1 AS a;\n",
+     "rc": 1,
+     "out": "ERROR: unknown option: \"--nope\".  Usage:\n"
+            "\x1b[32m.output\x1b[00m\x1b[33m ?FILE?\x1b[00m    Send output to FILE or stdout if FILE is omitted\n"
+            "  If FILE begins with '|' then open as a pipe\n"
+            "\x1b[33m    --bom\x1b[00m         Put a UTF8 byte-order mark at the beginning\n"
+            "\x1b[33m    -e\x1b[00m            Send output to the system text editor\n"
+            "\x1b[33m    -x\x1b[00m            Send output as CSV to a spreadsheet (same as \".excel\")\n"
+            "a\r\n1\r\n"},
+    {"name": "dot_output_unknown_short_option",
+     "args": ["-no-agent"],
+     "stdin": ".mode csv\n.output -z f.csv\nSELECT 1 AS a;\n",
+     "rc": 1,
+     "out": "ERROR: unknown option: \"-z\".  Usage:\n"
+            "\x1b[32m.output\x1b[00m\x1b[33m ?FILE?\x1b[00m    Send output to FILE or stdout if FILE is omitted\n"
+            "  If FILE begins with '|' then open as a pipe\n"
+            "\x1b[33m    --bom\x1b[00m         Put a UTF8 byte-order mark at the beginning\n"
+            "\x1b[33m    -e\x1b[00m            Send output to the system text editor\n"
+            "\x1b[33m    -x\x1b[00m            Send output as CSV to a spreadsheet (same as \".excel\")\n"
+            "a\r\n1\r\n"},
+    {"name": "dot_output_bom_stdout",
+     "args": ["-no-agent"],
+     "stdin": ".mode csv\n.output --bom\nSELECT 1 AS a;\n",
+     "out": "\ufeffa\r\n1\r\n"},
+    {"name": "dot_output_bom_file",
+     "args": ["-no-agent"],
+     "stdin": ".mode csv\n.output --bom f.csv\nSELECT 1 AS a;\n",
+     "out": "",
+     "files_out": {"f.csv": "\ufeffa\r\n1\r\n"}},
+    {"name": "dot_once_bom_file",
+     "args": ["-no-agent"],
+     "stdin": ".mode csv\n.once --bom f.csv\nSELECT 1 AS a;\nSELECT 2 AS b;\n",
+     "out": "b\r\n2\r\n",
+     "files_out": {"f.csv": "\ufeffa\r\n1\r\n"}},
+    {"name": "dot_excel_unknown_option_not_armed",
+     "args": ["-no-agent"],
+     "stdin": ".mode csv\n.excel --junk\nSELECT 1 AS a;\n",
+     "rc": 1,
+     "out": "ERROR: unknown option: \"--junk\".  Usage:\n"
+            "\x1b[32m.excel\x1b[00m\x1b[33m \x1b[00m    Display the output of next command in spreadsheet\n"
+            "\x1b[33m  --bom\x1b[00m    Put a UTF8 byte-order mark on intermediate file\n"
+            "a\r\n1\r\n"},
+    {"name": "dot_excel_extra_parameter",
+     "args": ["-no-agent"],
+     "stdin": ".excel foo bar\n",
+     "rc": 1,
+     "out": "ERROR: extra parameter: \"bar\".  Usage:\n"
+            "\x1b[32m.excel\x1b[00m\x1b[33m \x1b[00m    Display the output of next command in spreadsheet\n"
+            "\x1b[33m  --bom\x1b[00m    Put a UTF8 byte-order mark on intermediate file\n"},
+    {"name": "dot_excel_temp_prefers_temp",
+     "args": ["-no-agent"],
+     "env_set": {"TEMP": "tdir", "TMP": "tmdir"},
+     "files": {"tdir/keep": "", "tmdir/keep": ""},
+     "path_scripts": {"xdg-open": "#!/bin/sh\ndirname \"$1\" > xdg_dir.txt\ncp \"$1\" excel_copy.txt\n"},
+     "stdin": ".mode csv\n.excel\nSELECT 1 AS a;\n",
+     "out": "",
+     "files_out": {"xdg_dir.txt": "tdir\n", "excel_copy.txt": "a\r\n1\r\n"}},
+    {"name": "dot_excel_temp_uses_tmp_when_no_temp",
+     "args": ["-no-agent"],
+     "env_drop": ["TEMP"],
+     "env_set": {"TMP": "tmdir"},
+     "files": {"tmdir/keep": ""},
+     "path_scripts": {"xdg-open": "#!/bin/sh\ndirname \"$1\" > xdg_dir.txt\ncp \"$1\" excel_copy.txt\n"},
+     "stdin": ".mode csv\n.excel\nSELECT 1 AS a;\n",
+     "out": "",
+     "files_out": {"xdg_dir.txt": "tmdir\n", "excel_copy.txt": "a\r\n1\r\n"}},
+    {"name": "dot_excel_temp_empty_tmp_literal_root",
+     "args": ["-no-agent"],
+     "env_drop": ["TEMP"],
+     "env_set": {"TMP": ""},
+     "path_scripts": {"xdg-open": "#!/bin/sh\ndirname \"$1\" > xdg_dir.txt\nexit 0\n"},
+     "stdin": ".mode csv\n.excel\nSELECT 1 AS a;\n",
+     "rc": 1,
+     "out": "a\r\n1\r\n",
+     "err_contains_all": ["Error: cannot open \"/temp", "Error: cannot write to \"/temp"],
+     "files_out": {"xdg_dir.txt": "/\n"}},
+    {"name": "dot_excel_write_failure_echoes_and_rc1",
+     "args": ["-no-agent"],
+     "env_drop": ["TMP"],
+     "env_set": {"TEMP": "nodir"},
+     "path_scripts": {"xdg-open": "#!/bin/sh\ndirname \"$1\" > xdg_dir.txt\nexit 0\n"},
+     "stdin": ".mode csv\n.excel\nSELECT 1 AS a;\nSELECT 2 AS b;\n",
+     "rc": 1,
+     "out": "a\r\n1\r\nb\r\n2\r\n",
+     "err_contains_all": ["Error: cannot open \"nodir/temp", "Error: cannot write to \"nodir/temp"],
+     "files_out": {"xdg_dir.txt": "nodir\n"}},
+    {"name": "dot_excel_bom_ignores_positional_file",
+     "args": ["-no-agent"],
+     "path_scripts": {"xdg-open": "#!/bin/sh\ncp \"$1\" excel_copy.txt\n"},
+     "stdin": ".mode csv\n.excel --bom f.csv\nSELECT 1 AS a;\n",
+     "out": "",
+     "files_out": {"excel_copy.txt": "\ufeffa\r\n1\r\n"}},
+    {"name": "dot_once_excel_open",
+     "args": ["-no-agent"],
+     "path_scripts": {"xdg-open": "#!/bin/sh\ncp \"$1\" excel_copy.txt\n"},
+     "stdin": ".mode csv\n.once -x\nSELECT 1 AS a;\nSELECT 2 AS b;\n",
+     "out": "b\r\n2\r\n",
+     "files_out": {"excel_copy.txt": "a\r\n1\r\n"}},
+    {"name": "dot_once_excel_bom",
+     "args": ["-no-agent"],
+     "path_scripts": {"xdg-open": "#!/bin/sh\ncp \"$1\" excel_copy.txt\n"},
+     "stdin": ".mode csv\n.once -x --bom\nSELECT 1 AS a;\nSELECT 2 AS b;\n",
+     "out": "b\r\n2\r\n",
+     "files_out": {"excel_copy.txt": "\ufeffa\r\n1\r\n"}},
+    {"name": "dot_once_excel_bom_single_dash",
+     "args": ["-no-agent"],
+     "path_scripts": {"xdg-open": "#!/bin/sh\ncp \"$1\" excel_copy.txt\n"},
+     "stdin": ".mode csv\n.once -bom -x\nSELECT 1 AS a;\nSELECT 2 AS b;\n",
+     "out": "b\r\n2\r\n",
+     "files_out": {"excel_copy.txt": "\ufeffa\r\n1\r\n"}},
+    {"name": "dot_once_editor_txt",
+     "args": ["-no-agent"],
+     "path_scripts": {"xdg-open": "#!/bin/sh\necho \"${1##*.}\" > xdg_ext.txt\ncp \"$1\" excel_copy.txt\n"},
+     "stdin": ".mode csv\n.once -e\nSELECT 1 AS a;\nSELECT 2 AS b;\n",
+     "out": "b\r\n2\r\n",
+     "files_out": {"xdg_ext.txt": "txt\n", "excel_copy.txt": "a\r\n1\r\n"}},
+    {"name": "dot_once_editor_excel_last_wins",
+     "args": ["-no-agent"],
+     "path_scripts": {"xdg-open": "#!/bin/sh\necho \"${1##*.}\" > xdg_ext.txt\ncp \"$1\" excel_copy.txt\n"},
+     "stdin": ".mode csv\n.once -e -x\nSELECT 1 AS a;\n",
+     "out": "",
+     "files_out": {"xdg_ext.txt": "csv\n", "excel_copy.txt": "a\r\n1\r\n"}},
+    {"name": "dot_once_excel_editor_last_wins",
+     "args": ["-no-agent"],
+     "path_scripts": {"xdg-open": "#!/bin/sh\necho \"${1##*.}\" > xdg_ext.txt\ncp \"$1\" excel_copy.txt\n"},
+     "stdin": ".mode csv\n.once -x -e\nSELECT 1 AS a;\n",
+     "out": "",
+     "files_out": {"xdg_ext.txt": "txt\n", "excel_copy.txt": "a\r\n1\r\n"}},
+    {"name": "dot_once_excel_print_only",
+     "args": ["-no-agent"],
+     "path_scripts": {"xdg-open": "#!/bin/sh\ncp \"$1\" excel_copy.txt\n"},
+     "stdin": ".mode csv\n.once -x\n.print hi\n",
+     "out": "",
+     "files_out": {"excel_copy.txt": "hi\n"}},
+    {"name": "dot_once_excel_print_then_select",
+     "args": ["-no-agent"],
+     "path_scripts": {"xdg-open": "#!/bin/sh\ncp \"$1\" excel_copy.txt\n"},
+     "stdin": ".mode csv\n.once -x\n.print hi\nSELECT 1 AS a;\n",
+     "out": "a\r\n1\r\n",
+     "files_out": {"excel_copy.txt": "hi\n"}},
+    {"name": "dot_once_excel_dotmode_then_select",
+     "args": ["-no-agent"],
+     "path_scripts": {"xdg-open": "#!/bin/sh\ncp \"$1\" excel_copy.txt\n"},
+     "stdin": ".mode csv\n.once -x\n.mode json\nSELECT 1 AS a;\n",
+     "out": "a\r\n1\r\n",
+     "files_out": {"excel_copy.txt": ""}},
+    {"name": "dot_once_excel_after_output_x",
+     "args": ["-no-agent"],
+     "path_scripts": {"xdg-open": "#!/bin/sh\ncat \"$1\" >> all_opens.txt\n"},
+     "stdin": ".mode csv\n.output -x\nSELECT 1 AS a;\n.once -x\nSELECT 2 AS b;\nSELECT 3 AS c;\n",
+     "out": "c\r\n3\r\n",
+     "files_out": {"all_opens.txt": "a\r\n1\r\nb\r\n2\r\n"}},
+    {"name": "dot_once_excel_eof_no_open",
+     "args": ["-no-agent"],
+     "path_scripts": {"xdg-open": "#!/bin/sh\ntouch xdg_called.txt\n"},
+     "stdin": ".mode csv\n.once -x\n",
+     "out": "",
+     "files_absent": ["xdg_called.txt"]},
+    {"name": "dot_excel_eof_no_open",
+     "args": ["-no-agent"],
+     "path_scripts": {"xdg-open": "#!/bin/sh\ntouch xdg_called.txt\n"},
+     "stdin": ".mode csv\n.excel\n",
+     "out": "",
+     "files_absent": ["xdg_called.txt"]},
+    {"name": "dot_once_bom_single_dash_file",
+     "args": ["-no-agent"],
+     "stdin": ".mode csv\n.once -bom f.csv\nSELECT 1 AS a;\nSELECT 2 AS b;\n",
+     "out": "b\r\n2\r\n",
+     "files_out": {"f.csv": "\ufeffa\r\n1\r\n"}},
+    {"name": "dot_excel_bom_single_dash",
+     "args": ["-no-agent"],
+     "path_scripts": {"xdg-open": "#!/bin/sh\ncp \"$1\" excel_copy.txt\n"},
+     "stdin": ".mode csv\n.excel -bom\nSELECT 1 AS a;\n",
+     "out": "",
+     "files_out": {"excel_copy.txt": "\ufeffa\r\n1\r\n"}},
+    {"name": "dot_output_bom_single_dash_stdout",
+     "args": ["-no-agent"],
+     "stdin": ".mode csv\n.output -bom\nSELECT 1 AS a;\n",
+     "out": "\ufeffa\r\n1\r\n"},
 ]
 
 
@@ -363,7 +710,12 @@ def _run_goldens(bin_path):
         home = tempfile.mkdtemp(prefix="bdclihome-")
         try:
             for fn, content in g.get("files", {}).items():
-                with open(os.path.join(td, fn), "w") as fh:
+                path = os.path.join(td, fn)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w") as fh:
+                    fh.write(content)
+            for fn, content in g.get("home_files", {}).items():
+                with open(os.path.join(home, fn), "w") as fh:
                     fh.write(content)
             env = dict(os.environ)
             for k in g.get("env_drop", []):
@@ -371,6 +723,16 @@ def _run_goldens(bin_path):
             for k, v in g.get("env_set", {}).items():
                 env[k] = v
             env["HOME"] = home
+            scripts = g.get("path_scripts", {})
+            if scripts:
+                bindir = os.path.join(td, "__bin")
+                os.makedirs(bindir, exist_ok=True)
+                for fn, content in scripts.items():
+                    path = os.path.join(bindir, fn)
+                    with open(path, "w") as fh:
+                        fh.write(content)
+                    os.chmod(path, 0o755)
+                env["PATH"] = bindir + ":" + env.get("PATH", "")
             p = subprocess.run([bin_path] + g["args"],
                                input=None if g.get("stdin") is None else g["stdin"].encode(),
                                capture_output=True, cwd=td, env=env, timeout=30)
@@ -399,6 +761,21 @@ def _run_goldens(bin_path):
                 got = open(path, newline="").read() if os.path.exists(path) else None
                 if got != content:
                     failures.append(f"{g['name']}: file {fn} {got!r} != {content!r}")
+                    continue
+            for fn, content in g.get("home_files_out", {}).items():
+                path = os.path.join(home, fn)
+                got = open(path, newline="").read() if os.path.exists(path) else None
+                if got != content:
+                    failures.append(f"{g['name']}: home file {fn} {got!r} != {content!r}")
+                    continue
+            for fn in g.get("home_absent", []):
+                if os.path.exists(os.path.join(home, fn)):
+                    failures.append(f"{g['name']}: home file {fn} unexpectedly exists")
+                    continue
+            for fn in g.get("files_absent", []):
+                if os.path.exists(os.path.join(td, fn)):
+                    failures.append(f"{g['name']}: file {fn} unexpectedly exists")
+                    continue
         finally:
             shutil.rmtree(td, ignore_errors=True)
             shutil.rmtree(home, ignore_errors=True)
@@ -496,6 +873,25 @@ def _run_agent_help_claims(bin_path):
         check("live agent label", "       agent: hermes-agent\n" in out(p), out(p)[-80:])
         p = run(["-no-agent", "-c", ".show"], env={"AI_AGENT": "hermes-agent"})
         check("plain agent label", "       agent: off\n" in out(p), out(p)[-80:])
+        p = run(["-agent", "-csv", "-c", "SELECT 1 AS a, 2 AS b"])
+        check("-agent -csv", p.returncode == 0 and out(p) == "a,b\n1,2\n", out(p)[:200])
+        p = run(["-csv", "-agent", "-c", "SELECT 1 AS a, 2 AS b"])
+        check("-csv -agent", p.returncode == 0 and out(p) == "a,b\n1,2\n", out(p)[:200])
+        p = run(["-agent", "-csv", "-c", ".show"], env={"AI_AGENT": "hermes-agent"})
+        check("-agent -csv keeps label", p.returncode == 0
+              and "        mode: csv\n" in out(p)
+              and "       agent: hermes-agent\n" in out(p), out(p)[-120:])
+        p = run(["-agent", "-json", "-c", "SELECT 1 AS a"])
+        check("-agent -json", p.returncode == 0 and out(p) == "[{\"a\":1}]\n", out(p)[:200])
+        p = run(["-agent", "-box", "-c", "SELECT 1 AS a"])
+        check("-agent -box", p.returncode == 0 and out(p).startswith("┌"), out(p)[:200])
+        p = run(["-agent", "-markdown", "-c", "SELECT 1 AS a"])
+        check("-agent -markdown",
+              p.returncode == 0 and out(p).startswith("| a:INTEGER |"), out(p)[:200])
+        p = run(["-agent"], stdin=".mode csv\n.show\n", env={"AI_AGENT": "hermes-agent"})
+        check(".mode csv keeps label", p.returncode == 0
+              and "        mode: csv\n" in out(p)
+              and "       agent: hermes-agent\n" in out(p), out(p)[-120:])
     finally:
         shutil.rmtree(td, ignore_errors=True)
         shutil.rmtree(home, ignore_errors=True)
