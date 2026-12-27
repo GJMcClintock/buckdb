@@ -1172,6 +1172,165 @@ ORDER BY tbl, k""",
 for _oname, _okind, _obase, _owal, _oprobe, _onotes in WAL_OVERLAY_FIXTURES:
     wal_overlay_generate(_oname, _obase, _owal, _oprobe, _onotes, _okind)
 
+# 11. SQL-residuals wave fixtures (views/types/comments/nested/WAL) ---------
+
+def sqlres_db_fixture(name, statements, probe_query, notes):
+    path = fixture_path(name)
+    con = connect(path)
+    for s in statements:
+        con.execute(s)
+    con.close()
+    opener = lambda n=name: connect(f"{REL}/{n}", read_only=True)
+    expected = probe_fresh(opener, probe_query)
+    readback = probe_fresh(opener, probe_query)
+    assert expected == readback, f"{name}: fresh probes disagree"
+    record(name, statements, probe_query, expected, readback, notes=notes)
+
+
+sqlres_db_fixture(
+    "types_comments.duckdb",
+    [
+        "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');",
+        "CREATE TYPE myint AS INTEGER;",
+        "CREATE TYPE pair AS STRUCT(a INTEGER, b VARCHAR);",
+        "CREATE TABLE empty_pair(p STRUCT(a INTEGER, b VARCHAR));",
+        "CREATE TABLE t(id INTEGER, note VARCHAR);",
+        "INSERT INTO t VALUES (1, 'x');",
+        "COMMENT ON TABLE t IS 'table comment';",
+        "COMMENT ON COLUMN t.note IS 'column comment';",
+        "COMMENT ON TYPE mood IS 'mood type';",
+    ],
+    """
+SELECT 'row' AS kind, CAST(id AS VARCHAR) AS k, note AS v, NULL AS x FROM t
+UNION ALL SELECT 'table', table_name, comment, NULL
+  FROM duckdb_tables() WHERE database_name = 'types_comments'
+    AND table_name IN ('empty_pair', 't')
+UNION ALL SELECT 'column', table_name || '.' || column_name, comment, data_type
+  FROM duckdb_columns() WHERE database_name = 'types_comments'
+    AND table_name IN ('empty_pair', 't')
+UNION ALL SELECT 'type', type_name, comment,
+                 logical_type || ':' || COALESCE(CAST(labels AS VARCHAR), '')
+  FROM duckdb_types() WHERE database_name = 'types_comments'
+    AND type_name IN ('mood', 'myint', 'pair')
+ORDER BY kind, k
+""".strip(),
+    "ENUM/STRUCT/alias user types, table/column/type comments and a STRUCT "
+    "column table with zero rows; file bytes vary only by randomized header.",
+)
+
+sqlres_db_fixture(
+    "view_cte_order.duckdb",
+    [
+        "CREATE TABLE t(id INTEGER, grp INTEGER);",
+        "INSERT INTO t VALUES (1, 1), (2, 1), (3, 2);",
+        "CREATE VIEW vcte AS WITH agg AS (SELECT grp, sum(id) AS s FROM t GROUP BY grp) SELECT grp, s FROM agg;",
+        "CREATE VIEW vord AS SELECT id, grp FROM t ORDER BY id DESC;",
+        "CREATE VIEW vboth AS WITH c AS (SELECT * FROM t WHERE id > 1) SELECT id FROM c ORDER BY grp DESC;",
+    ],
+    """
+SELECT 'vcte' AS v, CAST(grp AS VARCHAR) AS k, CAST(s AS VARCHAR) AS x FROM vcte
+UNION ALL SELECT 'vord', CAST(id AS VARCHAR), CAST(grp AS VARCHAR) FROM vord
+UNION ALL SELECT 'vboth', CAST(id AS VARCHAR), NULL FROM vboth
+ORDER BY v, k
+""".strip(),
+    "Views whose stored SelectStatement carries CTEs, ORDER BY and both; "
+    "file bytes vary only by randomized header.",
+)
+
+sqlres_db_fixture(
+    "sqlres_nested.duckdb",
+    [
+        "CREATE TABLE t_struct(id INTEGER, s STRUCT(a INTEGER, b VARCHAR));",
+        "INSERT INTO t_struct VALUES (1, {'a': 10, 'b': 'x'}), (2, NULL), (3, {'a': NULL, 'b': 'z'});",
+        "CREATE TABLE t_list(id INTEGER, l INTEGER[]);",
+        "INSERT INTO t_list VALUES (1, [1, 2, 3]), (2, []), (3, NULL);",
+        "CREATE TABLE t_array(id INTEGER, a INTEGER[3]);",
+        "INSERT INTO t_array VALUES (1, [4, 5, 6]), (2, NULL);",
+        "CREATE TABLE t_union(id INTEGER, u UNION(a INTEGER, b VARCHAR));",
+        "INSERT INTO t_union VALUES (1, union_value(a := 7)), (2, union_value(b := 'hi')), (3, NULL);",
+        "CREATE TABLE t_map(id INTEGER, m MAP(VARCHAR, INTEGER));",
+        "INSERT INTO t_map VALUES (1, MAP {'a': 1, 'b': 2}), (2, MAP {}), (3, NULL);",
+        "CREATE TABLE t_combo(id INTEGER, c STRUCT(x INTEGER[], m MAP(VARCHAR, INTEGER)));",
+        "INSERT INTO t_combo VALUES (1, {'x': [1, 2], 'm': MAP {'k': 9}}), (2, NULL);",
+    ],
+    """
+SELECT 't_struct' AS tbl, id, CAST(s AS VARCHAR) AS v FROM t_struct
+UNION ALL SELECT 't_list', id, CAST(l AS VARCHAR) FROM t_list
+UNION ALL SELECT 't_array', id, CAST(a AS VARCHAR) FROM t_array
+UNION ALL SELECT 't_union', id, CAST(u AS VARCHAR) FROM t_union
+UNION ALL SELECT 't_map', id, CAST(m AS VARCHAR) FROM t_map
+UNION ALL SELECT 't_combo', id, CAST(c AS VARCHAR) FROM t_combo
+ORDER BY tbl, id
+""".strip(),
+    "STRUCT/LIST/ARRAY/UNION/MAP columns with NULL and empty values plus a "
+    "STRUCT containing LIST and MAP; file bytes vary only by randomized header.",
+)
+
+_SQLRES_VIEW_DEFS = [
+    "CREATE VIEW v_agg AS SELECT b, count(*) AS n, sum(a) AS s FROM t1 GROUP BY b HAVING count(*) > 0 ORDER BY b LIMIT 10",
+    "CREATE VIEW v_between AS SELECT a, a BETWEEN 1 AND 2 AS btw, a + 1 AS ap, -a AS neg, coalesce(b, 'none') AS bb FROM t1",
+    "CREATE VIEW v_case AS SELECT a, CASE WHEN a = 1 THEN 'one' WHEN a = 2 THEN 'two' ELSE 'other' END AS w, CAST(a AS BIGINT) AS big, a IN (1,3) AS in13 FROM t1",
+    "CREATE VIEW v_cte_union AS WITH x AS (SELECT a FROM t1 WHERE a > 1) SELECT a FROM x UNION ALL SELECT a FROM t2",
+    "CREATE VIEW v_distinct AS SELECT DISTINCT a FROM t1 ORDER BY a",
+    "CREATE VIEW v_join_on AS SELECT t1.a AS a, t1.b AS b, t2.c AS c FROM t1 JOIN t2 ON t1.a = t2.a",
+    "CREATE VIEW v_join_using AS SELECT a, b, c FROM t1 LEFT JOIN t2 USING (a) ORDER BY a",
+    "CREATE VIEW v_range AS SELECT range AS r FROM range(5)",
+    "CREATE VIEW v_recursive AS WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 4) SELECT n FROM r",
+    "CREATE VIEW v_subquery AS SELECT s.a AS a, s.b AS b FROM (SELECT a, b FROM t1 WHERE a > 1) s",
+    "CREATE VIEW v_union AS SELECT a FROM t1 UNION SELECT a FROM t2",
+    "CREATE VIEW v_union_all AS SELECT a FROM t1 UNION ALL SELECT a FROM t2",
+    "CREATE VIEW v_values AS SELECT * FROM (VALUES (1,'a'),(2,'b')) AS v(x,y)",
+    "CREATE VIEW v_window AS SELECT a, b, row_number() OVER (PARTITION BY b ORDER BY a) AS rn, sum(a) OVER (ORDER BY a ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS s FROM t1",
+    "CREATE VIEW v_window_frame AS SELECT a, sum(a) OVER (ORDER BY a RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) AS w FROM t1",
+    "CREATE VIEW v_window_lag AS SELECT a, lag(a, 2, -1) OVER (ORDER BY a) AS prev, rank() OVER (ORDER BY a DESC) AS rnk FROM t1",
+    "CREATE VIEW v_zz_pivot AS SELECT * FROM t1 PIVOT (sum(a) FOR b IN ('one', 'two'))",
+    "CREATE VIEW v_zz_zzz AS SELECT a, b FROM t1 ORDER BY a",
+]
+sqlres_db_fixture(
+    "sqlres_views_v2.duckdb",
+    [
+        "CREATE TABLE t1(a INTEGER, b VARCHAR);",
+        "INSERT INTO t1 VALUES (1, 'one'), (2, 'two'), (3, 'three');",
+        "CREATE TABLE t2(a INTEGER, c VARCHAR);",
+        "INSERT INTO t2 VALUES (2, 'TWO'), (4, 'FOUR');",
+    ] + _SQLRES_VIEW_DEFS,
+    """
+SELECT view_name, column_count, sql FROM duckdb_views()
+WHERE database_name = 'sqlres_views_v2' AND NOT internal
+ORDER BY view_name
+""".strip(),
+    "Views covering aggregates/windows/set ops/joins/subqueries/values/CTE/"
+    "recursive; one unsupported PIVOT view is followed alphabetically by a "
+    "supported view so salvage must resume after the aborted view. File bytes "
+    "vary only by randomized header.",
+)
+
+wal_overlay_generate(
+    "wal_overlay_nested",
+    [
+        "CREATE TABLE base(a INTEGER)",
+        "INSERT INTO base VALUES (1),(2)",
+        "CHECKPOINT",
+    ],
+    [
+        "CREATE TABLE wn(id INTEGER, m MAP(VARCHAR, INTEGER), u UNION(a INTEGER, b VARCHAR))",
+        "CREATE TABLE ws(id INTEGER, s STRUCT(p INTEGER[], q MAP(VARCHAR, INTEGER)))",
+        "INSERT INTO base VALUES (3)",
+    ],
+    """
+SELECT 'base' AS k, CAST(a AS VARCHAR) AS v FROM base
+UNION ALL SELECT 'wn:' || column_name, data_type FROM duckdb_columns() WHERE table_name = 'wn'
+UNION ALL SELECT 'ws:' || column_name, data_type FROM duckdb_columns() WHERE table_name = 'ws'
+ORDER BY k, v
+""".strip(),
+    "Checkpointed base with row 1,2 plus a .wal captured with os._exit that "
+    "inserts row 3 and creates MAP/UNION and nested STRUCT/LIST/MAP tables. "
+    "With default_block_size 16384 the recipe reproduces this 45,056-byte base "
+    "layout, the probe rows and byte-identical WAL entry frames; only the "
+    "random DB/WAL header bytes (db_id, checksums, header length) vary per "
+    "generation.",
+)
+
 manifest = {
     "duckdb_version": VERSION,
     "generated_by": "tests/gen_fixtures_v20.py",

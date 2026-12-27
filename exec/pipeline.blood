@@ -78,7 +78,7 @@ priv fn pipe_flatten(rel: bd.plan.Rel, mut out: Vec<bd.plan.Rel>) -> bool {
         },
         .TableFunction { name, .. } => {
             let low = lower_ascii(name)
-            if low == "range" || low == "generate_series" {
+            if low == "range" || low == "generate_series" || low == "repeat" {
                 out.push(rel.clone())
                 true
             } else {
@@ -111,11 +111,11 @@ priv fn pipe_stage_from(cat: bd.types.Catalog, outer: [bd.types.Value], rel: bd.
             let lim: Option<u64> = .None
             match limit {
                 .Some(le) => {
-                    let v = eval(cat, outer, le, empty_ref, 0, seqs)?
+                    let v = eval(cat, outer, le.clone(), empty_ref, 0, seqs)?
                     if !(v is .Null) {
                         match v.as_i64() {
                             .Some(x) => {
-                                if x < 0 { fail bd.types.DbError.new(.Binder, "LIMIT/OFFSET cannot be negative") }
+                                if x < 0 { limit_negative_err(le.clone(), x)? }
                                 lim = .Some(x.to_u64())
                             },
                             .None => fail bd.types.DbError.new(.Binder, "LIMIT/OFFSET must be an integer")
@@ -127,11 +127,11 @@ priv fn pipe_stage_from(cat: bd.types.Catalog, outer: [bd.types.Value], rel: bd.
             let off: u64 = 0
             match offset {
                 .Some(oe) => {
-                    let v = eval(cat, outer, oe, empty_ref, 0, seqs)?
+                    let v = eval(cat, outer, oe.clone(), empty_ref, 0, seqs)?
                     if !(v is .Null) {
                         match v.as_i64() {
                             .Some(x) => {
-                                if x < 0 { fail bd.types.DbError.new(.Binder, "LIMIT/OFFSET cannot be negative") }
+                                if x < 0 { limit_negative_err(oe.clone(), x)? }
                                 off = x.to_u64()
                             },
                             .None => fail bd.types.DbError.new(.Binder, "LIMIT/OFFSET must be an integer")
@@ -368,6 +368,32 @@ priv fn pipe_deliver(cat: bd.types.Catalog, outer: [bd.types.Value], mut prefix:
     res.1
 }
 
+priv fn repeat_prefix_rejects(cat: bd.types.Catalog, outer: [bd.types.Value], prefix: [PipeStage], vals: Vec<bd.types.Value>, vty: bd.types.LogicalType, seqs: Vec<std.cell.Cell<i64>>) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let col = bd.types.Column.new(vty)
+    col.push_value(vals[0].clone())?
+    let cols: Vec<bd.types.Column> = Vec.new()
+    cols.push(move col)
+    let cref: [bd.types.Column] = cols.view_of()
+    for i in 0..prefix.len() {
+        let st = prefix[i]
+        if st.kind == 0 {
+            match st.pred.clone() {
+                .Some(pred) => {
+                    let pv = eval(cat, outer, pred, cref, 0, seqs)?
+                    let ok = match pv { .Bool(b) => b, _ => false }
+                    if !ok { return true }
+                },
+                .None => {}
+            }
+        } else if st.kind == 2 {
+            if st.limit is .Some(0) { return true }
+        } else {
+            break
+        }
+    }
+    false
+}
+
 // ---------------------------------------------------------------------------
 // Entry
 
@@ -401,8 +427,13 @@ pub fn try_stream(cat: bd.types.Catalog, rel: bd.plan.Rel, outer: [bd.types.Valu
             _ => return .None
         }
     }
-    // shortcut: P3-C intercepts Limit-bearing chains only; plain aggregates keep the P3-A fast path.
-    if !has_limit { return .None }
+    // shortcut: P3-C intercepts Limit-bearing chains (and filter-only repeat
+    // scans) only; plain aggregates keep the P3-A fast path.
+    let leaf_repeat = match nodes[0].node.clone() {
+        .TableFunction { name, .. } => lower_ascii(name.clone()) == "repeat",
+        _ => false
+    }
+    if !has_limit && !(leaf_repeat && !has_agg) { return .None }
 
     let prof_on = prof.is_enabled()
     let chain_ids: Vec<u64> = Vec.new()
@@ -554,6 +585,29 @@ pub fn try_stream(cat: bd.types.Catalog, rel: bd.plan.Rel, outer: [bd.types.Valu
             for i in 0..args.len() {
                 vals.push(eval(cat, outer, args[i], empty_ref, 0, seqs)?)
             }
+            if name == "repeat" && vals.len() == 2 {
+                let cnt: i64 = vals[1].as_i64() ?? 0
+                let val = vals[0].clone()
+                let vty = leaf.schema.fields[0].ty.clone()
+                let left: u64 = if cnt > 0 { cnt.to_u64() } else { 0 }
+                if repeat_prefix_rejects(cat, outer, prefix.view_of(), vals.clone(), vty.clone(), seqs)? {
+                    left = 0
+                }
+                while left > 0 {
+                    if pipe_started_stopped(prefix) { break }
+                    let n = if left > VECTOR_SIZE { VECTOR_SIZE } else { left }
+                    let col = bd.types.Column.new(vty.clone())
+                    for _ in 0..n { col.push_value(val.clone())? }
+                    left -= n
+                    leaf_rows += n
+                    let ccols: Vec<bd.types.Column> = Vec.new()
+                    ccols.push(move col)
+                    pipe_note_chunk(mut prof, n)
+                    let ch = Chunk.from_columns(ccols, n)
+                    let r = pipe_deliver(cat, outer, mut prefix, ch, mut agg, mut sink, mut prof, seqs)?
+                    if r { break }
+                }
+            } else {
             match bd.exec.range_spec(vals.view_of(), inclusive)? {
                 .Some(rs) => {
                     let row_idx: u64 = 0
@@ -587,6 +641,7 @@ pub fn try_stream(cat: bd.types.Catalog, rel: bd.plan.Rel, outer: [bd.types.Valu
                     }
                 },
                 .None => {}
+            }
             }
         },
         _ => return .None

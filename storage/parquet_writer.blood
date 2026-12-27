@@ -112,7 +112,91 @@ priv struct WCol {
     optional: bool
     offset: i64
     size: i64
+    uncomp_size: i64
     nvals: i64
+    codec: i64
+}
+
+/// COPY TO parquet options implemented by this writer.
+pub struct ParquetWriteOptions {
+    /// uncompressed | snappy | zstd | gzip | lz4/lz4_raw | brotli (not encodable here).
+    pub compression: str = "snappy"
+    /// Rows per row group (0 = one row group).
+    pub row_group_size: u64 = 0
+}
+
+pub fn ParquetWriteOptions.default() -> ParquetWriteOptions { ParquetWriteOptions {} }
+
+/// Parquet codec id for a COPY COMPRESSION name (oracle default is SNAPPY).
+pub fn pq_codec_of(compression: str) -> i64 fails { bd.types.DbError } {
+    let c = compression.lower()
+    if c.is_empty() || c == "snappy" { return 1 }
+    if c == "uncompressed" || c == "none" { return 0 }
+    if c == "gzip" { return 2 }
+    if c == "brotli" { return 4 }
+    if c == "lz4" || c == "lz4_raw" { return 7 }
+    if c == "zstd" { return 6 }
+    fail bd.types.DbError.new(.NotImplemented, "Attempting to open a compressed file, but the compression type is not supported (compression type \"${c}\")")
+}
+
+/// Literal-only Snappy block (valid Snappy raw block format; every byte emitted as a literal tag).
+priv fn snappy_compress_literals(src: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let n: u64 = src.len()
+    let len_v: u64 = n
+    loop {
+        let b: u8 = (len_v & 0x7f).to_u8()
+        len_v >>= 7
+        if len_v == 0 { out.push_byte(b); break }
+        out.push_byte(b | 0x80)
+    }
+    let i: u64 = 0
+    while i < n {
+        let chunk: u64 = if n - i > 65536 { 65536 } else { n - i }
+        if chunk <= 60 {
+            out.push_byte(((chunk - 1).to_u8()) << 2)
+        } else if chunk <= 256 {
+            out.push_byte(60u8 << 2)
+            out.push_byte((chunk - 1).to_u8())
+        } else {
+            out.push_byte(61u8 << 2)
+            out.push_byte(((chunk - 1) & 0xff).to_u8())
+            out.push_byte((((chunk - 1) >> 8) & 0xff).to_u8())
+        }
+        for j in 0..chunk { out.push_byte(src[i + j]) }
+        i += chunk
+    }
+    out.into_vec()
+}
+
+/// Literal-only raw LZ4 block (single sequence, no matches).
+priv fn lz4_compress_literals(src: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let n: u64 = src.len()
+    if n == 0 { return out.into_vec() }
+    let m: u64 = if n >= 15 { 15 } else { n }
+    out.push_byte((m << 4).to_u8())
+    if n >= 15 {
+        let k: u64 = n - 15
+        let kk: u64 = k
+        while kk >= 255 {
+            out.push_byte(255)
+            kk -= 255
+        }
+        out.push_byte(kk.to_u8())
+    }
+    for i in 0..n { out.push_byte(src[i]) }
+    out.into_vec()
+}
+
+priv fn w_compress(codec: i64, src: [u8]) -> Vec<u8> fails { bd.types.DbError } {
+    if codec == 0 { return src.to_vec() }
+    if codec == 1 { return snappy_compress_literals(src) }
+    if codec == 2 { return std.compress.gzip.compress(src) }
+    if codec == 6 { return std.compress.zstd.compress(src) }
+    if codec == 7 { return lz4_compress_literals(src) }
+    if codec == 4 { return brotli.compress_stored(src) }
+    fail bd.types.DbError.new(.NotImplemented, "write_parquet: compression codec ${codec} is not implemented yet")
 }
 
 priv fn put_schema_element(
@@ -366,15 +450,15 @@ priv fn build_page_body(col: bd.types.Column, ty: bd.types.LogicalType, phys: i6
     body
 }
 
-priv fn build_page_header(nrows: u64, body_len: u64) -> std.bytes.Bytes {
+priv fn build_page_header(nrows: u64, uncomp_len: u64, comp_len: u64) -> std.bytes.Bytes {
     let ph = std.bytes.Bytes.new()
     let lid: i16 = 0
     put_hdr(mut ph, 1, mut lid, CT_I32)
     put_i32(mut ph, 0)
     put_hdr(mut ph, 2, mut lid, CT_I32)
-    put_i32(mut ph, body_len.to_i64())
+    put_i32(mut ph, uncomp_len.to_i64())
     put_hdr(mut ph, 3, mut lid, CT_I32)
-    put_i32(mut ph, body_len.to_i64())
+    put_i32(mut ph, comp_len.to_i64())
     put_hdr(mut ph, 5, mut lid, CT_STRUCT)
     let dl: i16 = 0
     put_hdr(mut ph, 1, mut dl, CT_I32)
@@ -390,9 +474,18 @@ priv fn build_page_header(nrows: u64, body_len: u64) -> std.bytes.Bytes {
     ph
 }
 
+/// COPY TO parquet with explicit options (compression + row group size).
+pub fn write_parquet_opts(path: str, schema: bd.types.Schema, batch: bd.types.Batch, opts: ParquetWriteOptions) needs { std.sys.Fs } fails { bd.types.DbError } {
+    parquet_write_options(path, schema, batch, opts)?
+}
+
 priv fn parquet_write(path: str, schema: bd.types.Schema, batch: bd.types.Batch) needs { std.sys.Fs } fails { bd.types.DbError } {
+    parquet_write_options(path, schema, batch, ParquetWriteOptions {})?
+}
+
+priv fn parquet_write_options(path: str, schema: bd.types.Schema, batch: bd.types.Batch, opts: ParquetWriteOptions) needs { std.sys.Fs } fails { bd.types.DbError } {
     if schema_has_nested(schema) {
-        parquet_write_nested(path, schema, batch)?
+        parquet_write_nested_opts(path, schema, batch, opts.compression.clone(), opts.row_group_size)?
         return
     }
     let ncols: u64 = schema.fields.len()
@@ -404,49 +497,68 @@ priv fn parquet_write(path: str, schema: bd.types.Schema, batch: bd.types.Batch)
     for c in 0..ncols {
         cols.push(batch.column(c))
     }
-    let out = std.bytes.Bytes.new()
-    out.push_str("PAR1")
-    let metas: Vec<WCol> = Vec.new()
+    let codec: i64 = pq_codec_of(opts.compression.clone())?
+    // OPTIONAL is a schema-level property: every row group's page must carry def
+    // levels whenever the column has a NULL anywhere (else readers mis-decode it).
+    let col_opt: Vec<bool> = Vec.with_capacity(ncols)
     for c in 0..ncols {
-        let fld = schema.fields[c]
-        let info = writer_type(fld.ty)?
-        let phys: i64 = info.phys
-        let ct: Option<i64> = info.ct
-        let scale: Option<i64> = info.scale
-        let precision: Option<i64> = info.precision
-        let lcode: u16 = info.lcode
         let any_null = false
         for r in 0..nrows {
             if !cols[c].is_valid(r) { any_null = true }
         }
-        let optional: bool = any_null
-        let offset: i64 = 0
-        let size: i64 = 0
-        let nvals: i64 = 0
-        if nrows > 0 {
-            let body = build_page_body(cols[c], fld.ty, phys, optional, nrows)?
-            let hdr = build_page_header(nrows, body.len())
-            let hb = hdr.into_vec()
-            offset = out.len().to_i64()
-            let hlen: i64 = hb.len().to_i64()
-            let blen: i64 = body.len().to_i64()
-            out.push_bytes(hb.view_of())
-            out.push_bytes(body.view_of())
-            size = hlen + blen
-            nvals = nrows.to_i64()
+        col_opt.push(any_null)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("PAR1")
+    let groups: Vec<Vec<WCol>> = Vec.new()
+    let group_rows: Vec<u64> = Vec.new()
+    let rg_cap: u64 = if opts.row_group_size > 0 { opts.row_group_size } else { if nrows > 0 { nrows } else { 0 } }
+    if nrows > 0 {
+        let start: u64 = 0
+        while start < nrows {
+            let end: u64 = if start + rg_cap < nrows { start + rg_cap } else { nrows }
+            let ng: u64 = end - start
+            let gcols: Vec<WCol> = Vec.new()
+            for c in 0..ncols {
+                let fld = schema.fields[c]
+                let info = writer_type(fld.ty)?
+                let phys: i64 = info.phys
+                let ct: Option<i64> = info.ct
+                let scale: Option<i64> = info.scale
+                let precision: Option<i64> = info.precision
+                let lcode: u16 = info.lcode
+                let sub = cols[c].slice(start, end)
+                let optional: bool = col_opt[c]
+                let body0 = build_page_body(sub, fld.ty, phys, optional, ng)?
+                let comp = w_compress(codec, body0.view_of())?
+                let hdr = build_page_header(ng, body0.len(), comp.len())
+                let hb = hdr.into_vec()
+                let offset: i64 = out.len().to_i64()
+                out.push_bytes(hb.view_of())
+                out.push_bytes(comp.view_of())
+                let hlen: i64 = hb.len().to_i64()
+                let blen: i64 = comp.len().to_i64()
+                let size: i64 = hlen + blen
+                let usize_v: i64 = hlen + body0.len().to_i64()
+                gcols.push(WCol {
+                    name: fld.name.clone()
+                    phys: phys
+                    ct: ct
+                    scale: scale
+                    precision: precision
+                    lcode: lcode
+                    optional: optional
+                    offset: offset
+                    size: size
+                    uncomp_size: usize_v
+                    nvals: ng.to_i64()
+                    codec: codec
+                })
+            }
+            groups.push(move gcols)
+            group_rows.push(ng)
+            start = end
         }
-        metas.push(WCol {
-            name: fld.name.clone()
-            phys: phys
-            ct: ct
-            scale: scale
-            precision: precision
-            lcode: lcode
-            optional: optional
-            offset: offset
-            size: size
-            nvals: nvals
-        })
     }
     let footer_start: u64 = out.len()
     let flid: i16 = 0
@@ -459,28 +571,35 @@ priv fn parquet_write(path: str, schema: bd.types.Schema, batch: bd.types.Batch)
     let req_rep: Option<i64> = .Some(0)
     put_schema_element(mut out, "schema", nphys, nrep, .Some(ncols.to_i64()), nphys, nphys, nphys, nphys, 0)
     for c in 0..ncols {
-        let rep: Option<i64> = if metas[c].optional { .Some(1) } else { req_rep }
-        let tlen: Option<i64> = if metas[c].phys == 7 { .Some(16) } else { .None }
-        put_schema_element(mut out, metas[c].name, .Some(metas[c].phys), rep, nphys, metas[c].ct, metas[c].scale, metas[c].precision, tlen, metas[c].lcode)
+        let info = writer_type(schema.fields[c].ty)?
+        let rep: Option<i64> = if col_opt[c] { .Some(1) } else { req_rep }
+        let tlen: Option<i64> = if info.phys == 7 { .Some(16) } else { .None }
+        put_schema_element(mut out, schema.fields[c].name, .Some(info.phys), rep, nphys, info.ct, info.scale, info.precision, tlen, info.lcode)
     }
     put_hdr(mut out, 3, mut flid, CT_I64)
     put_i64(mut out, nrows.to_i64())
     put_hdr(mut out, 4, mut flid, CT_LIST)
-    if nrows > 0 {
-        put_list_hdr(mut out, CT_STRUCT, 1)
+    put_list_hdr(mut out, CT_STRUCT, groups.len())
+    for gi in 0..groups.len() {
+        let gcols = groups[gi].clone()
         let rgl: i16 = 0
         put_hdr(mut out, 1, mut rgl, CT_LIST)
         put_list_hdr(mut out, CT_STRUCT, ncols)
+        let total_size: i64 = 0
+        let total_usize: i64 = 0
         for c in 0..ncols {
+            let mc = gcols[c]
+            total_size += mc.size
+            total_usize += mc.uncomp_size
             let ccl: i16 = 0
             put_hdr(mut out, 2, mut ccl, CT_I64)
-            put_i64(mut out, metas[c].offset)
+            put_i64(mut out, mc.offset)
             put_hdr(mut out, 3, mut ccl, CT_STRUCT)
             let cml: i16 = 0
             put_hdr(mut out, 1, mut cml, CT_I32)
-            put_i32(mut out, metas[c].phys)
+            put_i32(mut out, mc.phys)
             put_hdr(mut out, 2, mut cml, CT_LIST)
-            if metas[c].optional {
+            if mc.optional {
                 put_list_hdr(mut out, CT_I32, 2)
                 put_i32(mut out, 0)
                 put_i32(mut out, 3)
@@ -490,33 +609,27 @@ priv fn parquet_write(path: str, schema: bd.types.Schema, batch: bd.types.Batch)
             }
             put_hdr(mut out, 3, mut cml, CT_LIST)
             put_list_hdr(mut out, CT_BINARY, 1)
-            put_str(mut out, metas[c].name)
+            put_str(mut out, mc.name)
             put_hdr(mut out, 4, mut cml, CT_I32)
-            put_i32(mut out, 0)
+            put_i32(mut out, mc.codec)
             put_hdr(mut out, 5, mut cml, CT_I64)
-            put_i64(mut out, metas[c].nvals)
+            put_i64(mut out, mc.nvals)
             put_hdr(mut out, 6, mut cml, CT_I64)
-            put_i64(mut out, metas[c].size)
+            put_i64(mut out, mc.uncomp_size)
             put_hdr(mut out, 7, mut cml, CT_I64)
-            put_i64(mut out, metas[c].size)
+            put_i64(mut out, mc.size)
             put_hdr(mut out, 9, mut cml, CT_I64)
-            put_i64(mut out, metas[c].offset)
+            put_i64(mut out, mc.offset)
             out.push_byte(CT_STOP.to_u8())
             out.push_byte(CT_STOP.to_u8())
-        }
-        let total_size: i64 = 0
-        for c in 0..ncols {
-            total_size += metas[c].size
         }
         put_hdr(mut out, 2, mut rgl, CT_I64)
-        put_i64(mut out, total_size)
+        put_i64(mut out, total_usize)
         put_hdr(mut out, 3, mut rgl, CT_I64)
-        put_i64(mut out, nrows.to_i64())
+        put_i64(mut out, group_rows[gi].to_i64())
         put_hdr(mut out, 6, mut rgl, CT_I64)
         put_i64(mut out, total_size)
         out.push_byte(CT_STOP.to_u8())
-    } else {
-        put_list_hdr(mut out, CT_STRUCT, 0)
     }
     put_geo_kv(mut out, mut flid, schema)
     put_hdr(mut out, 6, mut flid, CT_BINARY)
@@ -1009,6 +1122,7 @@ priv fn encode_writer_vals(mut body: std.bytes.Bytes, vals: Vec<bd.types.Value>,
 priv struct WColMeta {
     offset: i64
     size: i64
+    uncomp_size: i64
     nvals: i64
 }
 
@@ -1020,7 +1134,8 @@ priv fn w_collect_preorder(nodes: Vec<WNode>, idx: u64, mut order: Vec<u64>) {
     }
 }
 
-priv fn parquet_write_nested(path: str, schema: bd.types.Schema, batch: bd.types.Batch) needs { std.sys.Fs } fails { bd.types.DbError } {
+priv fn parquet_write_nested_opts(path: str, schema: bd.types.Schema, batch: bd.types.Batch, compression: str, row_group_size: u64) needs { std.sys.Fs } fails { bd.types.DbError } {
+    let codec: i64 = pq_codec_of(compression)?
     let ncols: u64 = schema.fields.len()
     let nrows: u64 = batch.len()
     if batch.width() < ncols { fail bd.types.DbError.new(.InvalidInput, "write_parquet: batch has fewer columns than schema") }
@@ -1037,57 +1152,71 @@ priv fn parquet_write_nested(path: str, schema: bd.types.Schema, batch: bd.types
     }
     let out = std.bytes.Bytes.new()
     out.push_str("PAR1")
-    let metas: Vec<WColMeta> = Vec.with_capacity(leaves.len())
-    for li in 0..leaves.len() {
-        metas.push(WColMeta { offset: 0, size: 0, nvals: 0 })
-    }
+    let grp_metas: Vec<Vec<WColMeta>> = Vec.new()
+    let grp_rows: Vec<u64> = Vec.new()
+    let rg_cap: u64 = if row_group_size > 0 { row_group_size } else { if nrows > 0 { nrows } else { 0 } }
     if nrows > 0 {
-        let streams: Vec<WLeafStream> = Vec.with_capacity(leaves.len())
-        for _ in 0..leaves.len() {
-            streams.push(WLeafStream { reps: Vec.new(), defs: Vec.new(), vals: Vec.new() })
-        }
-        let e = WEnc { nodes: nodes.clone(), streams: streams }
-        let mut_e = e
-        for ti in 0..ncols {
-            let col = batch.column(ti)
-            if col.len() != nrows {
-                fail bd.types.DbError.new(.InvalidInput, "write_parquet: column '${schema.fields[ti].name}' length mismatch")
+        let start: u64 = 0
+        while start < nrows {
+            let end: u64 = if start + rg_cap < nrows { start + rg_cap } else { nrows }
+            let ng: u64 = end - start
+            let metas: Vec<WColMeta> = Vec.with_capacity(leaves.len())
+            for li in 0..leaves.len() {
+                metas.push(WColMeta { offset: 0, size: 0, uncomp_size: 0, nvals: 0 })
             }
-            for r in 0..nrows {
-                w_encode_value(mut mut_e, tops[ti], col.get(r), 0, 0)?
+            let streams: Vec<WLeafStream> = Vec.with_capacity(leaves.len())
+            for _ in 0..leaves.len() {
+                streams.push(WLeafStream { reps: Vec.new(), defs: Vec.new(), vals: Vec.new() })
             }
-        }
-        for li in 0..leaves.len() {
-            let info = leaves[li]
-            let st = mut_e.streams[li]
-            let nvals: u64 = st.defs.len()
-            if st.reps.len() != nvals { fail bd.types.DbError.new(.Internal, "write_parquet: level stream mismatch") }
-            let present: u64 = 0
-            for i in 0..nvals {
-                if st.defs[i].to_u64() == info.max_def { present += 1 }
+            let e = WEnc { nodes: nodes.clone(), streams: streams }
+            let mut_e = e
+            for ti in 0..ncols {
+                let col = batch.column(ti)
+                if col.len() != nrows {
+                    fail bd.types.DbError.new(.InvalidInput, "write_parquet: column '${schema.fields[ti].name}' length mismatch")
+                }
+                for r in 0..ng {
+                    w_encode_value(mut mut_e, tops[ti], col.get(start + r), 0, 0)?
+                }
             }
-            if present != st.vals.len() { fail bd.types.DbError.new(.Internal, "write_parquet: value count mismatch") }
-            let body = std.bytes.Bytes.new()
-            if info.max_rep > 0 {
-                let rb = rle_encode_levels(st.reps, info.max_rep)
-                body.push_u32_le(rb.len().to_u32())
-                let rv: [u8] = rb.view_of()
-                body.push_bytes(rv)
+            for li in 0..leaves.len() {
+                let info = leaves[li]
+                let st = mut_e.streams[li]
+                let nvals: u64 = st.defs.len()
+                if st.reps.len() != nvals { fail bd.types.DbError.new(.Internal, "write_parquet: level stream mismatch") }
+                let present: u64 = 0
+                for i in 0..nvals {
+                    if st.defs[i].to_u64() == info.max_def { present += 1 }
+                }
+                if present != st.vals.len() { fail bd.types.DbError.new(.Internal, "write_parquet: value count mismatch") }
+                let body = std.bytes.Bytes.new()
+                if info.max_rep > 0 {
+                    let rb = rle_encode_levels(st.reps, info.max_rep)
+                    body.push_u32_le(rb.len().to_u32())
+                    let rv: [u8] = rb.view_of()
+                    body.push_bytes(rv)
+                }
+                if info.max_def > 0 {
+                    let db = rle_encode_levels(st.defs, info.max_def)
+                    body.push_u32_le(db.len().to_u32())
+                    let dv: [u8] = db.view_of()
+                    body.push_bytes(dv)
+                }
+                encode_writer_vals(mut body, st.vals, info)?
+                let body0 = body.into_vec()
+                let comp = w_compress(codec, body0.view_of())?
+                let hdr = build_page_header(nvals, body0.len(), comp.len())
+                let hb = hdr.into_vec()
+                let offset: i64 = out.len().to_i64()
+                out.push_bytes(hb.view_of())
+                out.push_bytes(comp.view_of())
+                let size: i64 = out.len().to_i64() - offset
+                let usize_v: i64 = hb.len().to_i64() + body0.len().to_i64()
+                metas[li] = WColMeta { offset: offset, size: size, uncomp_size: usize_v, nvals: nvals.to_i64() }
             }
-            if info.max_def > 0 {
-                let db = rle_encode_levels(st.defs, info.max_def)
-                body.push_u32_le(db.len().to_u32())
-                let dv: [u8] = db.view_of()
-                body.push_bytes(dv)
-            }
-            encode_writer_vals(mut body, st.vals, info)?
-            let body_len: u64 = body.len()
-            let hdr = build_page_header(nvals, body_len)
-            let offset: i64 = out.len().to_i64()
-            out.push_bytes(hdr.view_of())
-            out.push_bytes(body.view_of())
-            let size: i64 = out.len().to_i64() - offset
-            metas[li] = WColMeta { offset: offset, size: size, nvals: nvals.to_i64() }
+            grp_metas.push(move metas)
+            grp_rows.push(ng)
+            start = end
         }
     }
     let footer_start: u64 = out.len()
@@ -1109,16 +1238,19 @@ priv fn parquet_write_nested(path: str, schema: bd.types.Schema, batch: bd.types
     put_hdr(mut out, 3, mut flid, CT_I64)
     put_i64(mut out, nrows.to_i64())
     put_hdr(mut out, 4, mut flid, CT_LIST)
-    if nrows > 0 {
-        put_list_hdr(mut out, CT_STRUCT, 1)
+    put_list_hdr(mut out, CT_STRUCT, grp_metas.len())
+    for gi in 0..grp_metas.len() {
+        let metas = grp_metas[gi].clone()
         let rgl: i16 = 0
         put_hdr(mut out, 1, mut rgl, CT_LIST)
         put_list_hdr(mut out, CT_STRUCT, leaves.len())
         let total_size: i64 = 0
+        let total_usize: i64 = 0
         for li in 0..leaves.len() {
             let info = leaves[li]
             let m = metas[li]
             total_size += m.size
+            total_usize += m.uncomp_size
             let ccl: i16 = 0
             put_hdr(mut out, 2, mut ccl, CT_I64)
             put_i64(mut out, m.offset)
@@ -1141,11 +1273,11 @@ priv fn parquet_write_nested(path: str, schema: bd.types.Schema, batch: bd.types
                 put_str(mut out, info.path[pi])
             }
             put_hdr(mut out, 4, mut cml, CT_I32)
-            put_i32(mut out, 0)
+            put_i32(mut out, codec)
             put_hdr(mut out, 5, mut cml, CT_I64)
             put_i64(mut out, m.nvals)
             put_hdr(mut out, 6, mut cml, CT_I64)
-            put_i64(mut out, m.size)
+            put_i64(mut out, m.uncomp_size)
             put_hdr(mut out, 7, mut cml, CT_I64)
             put_i64(mut out, m.size)
             put_hdr(mut out, 9, mut cml, CT_I64)
@@ -1154,14 +1286,12 @@ priv fn parquet_write_nested(path: str, schema: bd.types.Schema, batch: bd.types
             out.push_byte(CT_STOP.to_u8())
         }
         put_hdr(mut out, 2, mut rgl, CT_I64)
-        put_i64(mut out, total_size)
+        put_i64(mut out, total_usize)
         put_hdr(mut out, 3, mut rgl, CT_I64)
-        put_i64(mut out, nrows.to_i64())
+        put_i64(mut out, grp_rows[gi].to_i64())
         put_hdr(mut out, 6, mut rgl, CT_I64)
         put_i64(mut out, total_size)
         out.push_byte(CT_STOP.to_u8())
-    } else {
-        put_list_hdr(mut out, CT_STRUCT, 0)
     }
     put_geo_kv(mut out, mut flid, schema)
     put_hdr(mut out, 6, mut flid, CT_BINARY)

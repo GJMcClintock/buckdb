@@ -274,6 +274,40 @@ priv fn compare_values(a: bd.types.Value, b: bd.types.Value) -> Option<Ordering>
     a.compare(b)
 }
 
+/// Case-folding / accent-strip key for a collated VARCHAR value.
+pub fn collation_fold(s: str, coll: str) -> str {
+    bd.functions.collation_fold(s, coll)
+}
+
+pub fn collate_operand(v: bd.types.Value, coll: str) -> bd.types.Value {
+    if coll.len() == 0 { return v.clone() }
+    match v {
+        .Text(s) => .Text(collation_fold(s.clone(), coll)),
+        _ => v.clone()
+    }
+}
+
+priv fn default_coll_name(cat: bd.types.Catalog) -> str {
+    let v: str = cat.settings.get_enum("default_collation".clone()) ?? "".clone()
+    if v.len() == 0 { return "".clone() }
+    let low = lower_ascii(v)
+    if bd.plan.coll_code(low.clone()) != 0 { return low }
+    "".clone()
+}
+
+priv fn expr_coll_name(cat: bd.types.Catalog, e: bd.plan.Expr) -> str {
+    if e.collation != 0 { return bd.plan.coll_name(e.collation) }
+    if e.ty is .Varchar { return default_coll_name(cat) }
+    "".clone()
+}
+
+priv fn pair_collation(cat: bd.types.Catalog, l: bd.plan.Expr, r: bd.plan.Expr) -> str {
+    if l.collation != 0 { return bd.plan.coll_name(l.collation) }
+    if r.collation != 0 { return bd.plan.coll_name(r.collation) }
+    if l.ty is .Varchar || r.ty is .Varchar { return default_coll_name(cat) }
+    "".clone()
+}
+
 priv fn sql_eq_values(a: bd.types.Value, b: bd.types.Value) -> Option<bool> {
     if a is .Null || b is .Null { return .None }
     if is_decimal_val(a) || is_decimal_val(b) {
@@ -614,6 +648,30 @@ priv fn is_interval_addable(t: bd.types.LogicalType) -> bool {
     is_any_ts(t.clone()) || t is .Time || t is .TimeTz
 }
 
+/// Cast a source union member into the first matching target member (DuckDB
+/// also matches nested target union members, wrapping the value on the path).
+priv fn cast_union_member(fields: Vec<bd.types.Field>, sname: str, sv: bd.types.Value, sty: bd.types.LogicalType, tz: str) -> Option<bd.types.Value> fails { bd.types.DbError } {
+    let slow = lower_ascii(sname.clone())
+    for i in 0..fields.len() {
+        if lower_ascii(fields[i].name.clone()) == slow {
+            let cv = cast_value_from(sv.clone(), sty.clone(), fields[i].ty.clone(), tz.clone())?
+            return .Some(.Union { tag: i.to_u32(), value: Box.new(cv) })
+        }
+    }
+    for i in 0..fields.len() {
+        match fields[i].ty.clone() {
+            .Union(inner) => {
+                match cast_union_member(inner, sname.clone(), sv.clone(), sty.clone(), tz.clone())? {
+                    .Some(nv) => return .Some(.Union { tag: i.to_u32(), value: Box.new(nv) }),
+                    .None => {}
+                }
+            },
+            _ => {}
+        }
+    }
+    .None
+}
+
 priv fn cast_value_from(v: bd.types.Value, from_ty: bd.types.LogicalType, ty: bd.types.LogicalType, tz: str) -> bd.types.Value fails { bd.types.DbError } {
     if v is .Null { return .Null }
     if from_ty == ty { return v.clone() }
@@ -665,6 +723,9 @@ priv fn cast_value_from(v: bd.types.Value, from_ty: bd.types.LogicalType, ty: bd
         }
         _ => {}
     }
+    if from_ty is .Union(_) && !(ty is .Union(_)) && !(ty is .Varchar) && !(ty is .Null) {
+        fail bd.types.DbError.new(.Conversion, "Unimplemented type for cast (${from_ty.name()} -> ${ty.name()})")
+    }
     if from_ty is .Union(_) && ty is .Union(_) {
         if v is .Union { tag, value } {
             let sfs: Vec<bd.types.Field> = match from_ty.clone() {
@@ -678,11 +739,9 @@ priv fn cast_value_from(v: bd.types.Value, from_ty: bd.types.LogicalType, ty: bd
             let si = tag.to_u64()
             if si < sfs.len() {
                 let sname = sfs[si].name.clone()
-                for j in 0..tfs.len() {
-                    if tfs[j].name == sname {
-                        let cv = cast_value_from(value.get().clone(), sfs[si].ty.clone(), tfs[j].ty.clone(), tz)?
-                        return .Union { tag: j.to_u32(), value: Box.new(cv) }
-                    }
+                match cast_union_member(tfs, sname.clone(), value.get().clone(), sfs[si].ty.clone(), tz.clone())? {
+                    .Some(nv) => return nv,
+                    .None => fail bd.types.DbError.new(.Conversion, "Type ${from_ty.name()} can't be cast as ${ty.name()}. The member \"${sname}\" is not present in target union")
                 }
             }
             fail bd.types.DbError.new(.Conversion, "Unimplemented type for cast (${from_ty.name()} -> ${ty.name()})")
@@ -786,6 +845,12 @@ priv fn eval_arith(op: bd.parser.BinaryOp, a: bd.types.Value, b: bd.types.Value,
                     if is_zero_val(b) { return .Null }
                     return bd.types.hugeint_div_checked(a, b)?
                 }
+                if res_ty.is_unsigned() {
+                    let ux: u64 = match a { .UInt(x) => x, .Int(x) => x.to_u64(), _ => 0 }
+                    let uy: u64 = match b { .UInt(x) => x, .Int(x) => x.to_u64(), _ => 0 }
+                    if uy == 0 { return .Null }
+                    return .UInt(ux / uy)
+                }
                 let x = a.as_i64() ?? 0
                 let y = b.as_i64() ?? 0
                 if y == 0 { return .Null }
@@ -835,6 +900,12 @@ priv fn eval_arith(op: bd.parser.BinaryOp, a: bd.types.Value, b: bd.types.Value,
             if a is .HugeInt || b is .HugeInt || res_ty is .HugeInt {
                 if is_zero_val(b) { return .Null }
                 return bd.types.hugeint_mod_checked(a, b)?
+            }
+            if res_ty.is_unsigned() && !is_float_val(a) && !is_float_val(b) && !is_decimal_val(a) && !is_decimal_val(b) {
+                let ux: u64 = match a { .UInt(x) => x, .Int(x) => x.to_u64(), _ => 0 }
+                let uy: u64 = match b { .UInt(x) => x, .Int(x) => x.to_u64(), _ => 0 }
+                if uy == 0 { return .Null }
+                return .UInt(ux % uy)
             }
             if !is_float_val(a) && !is_float_val(b) && !is_decimal_val(a) && !is_decimal_val(b) {
                 let x = a.as_i64() ?? 0
@@ -1054,12 +1125,12 @@ priv fn eval_hof(cat: bd.types.Catalog, outer: [bd.types.Value], name: str, args
         let marker = args[0].clone()
         let pvals: Vec<bd.types.Value> = Vec.with_capacity(args.len() - 1)
         for i in 1..args.len() {
-            pvals.push(eval(cat.clone(), outer, args[i].clone(), cols, row, seqs)?)
+            pvals.push(eval(cat, outer, args[i].clone(), cols, row, seqs)?)
         }
         let v = hof_eval_body(cat, outer, marker, pvals, cols, row, seqs)?
         return v
     }
-    let lav = eval(cat.clone(), outer, args[0].clone(), cols, row, seqs)?
+    let lav = eval(cat, outer, args[0].clone(), cols, row, seqs)?
     if lav is .Null { return .Null }
     let items: Vec<bd.types.Value> = match lav {
         .List(xs) => xs,
@@ -1080,7 +1151,7 @@ priv fn eval_hof(cat: bd.types.Catalog, outer: [bd.types.Value], name: str, args
             let pvals: Vec<bd.types.Value> = Vec.with_capacity(pc)
             pvals.push(items[i].clone())
             if pc >= 2 { pvals.push(.Int((i + 1).to_i64())) }
-            let v = hof_eval_body(cat.clone(), outer, marker.clone(), pvals, cols, row, seqs)?
+            let v = hof_eval_body(cat, outer, marker.clone(), pvals, cols, row, seqs)?
             out.push(hof_cast(v, bty.clone(), elem_ty.clone(), cat.timezone.clone())?)
         }
         return .List(out)
@@ -1091,7 +1162,7 @@ priv fn eval_hof(cat: bd.types.Catalog, outer: [bd.types.Value], name: str, args
             let pvals: Vec<bd.types.Value> = Vec.with_capacity(pc)
             pvals.push(items[i].clone())
             if pc >= 2 { pvals.push(.Int((i + 1).to_i64())) }
-            let v = hof_eval_body(cat.clone(), outer, marker.clone(), pvals, cols, row, seqs)?
+            let v = hof_eval_body(cat, outer, marker.clone(), pvals, cols, row, seqs)?
             let tv = hof_truth(v)?
             match tv { .Bool(true) => out.push(items[i].clone()), _ => {} }
         }
@@ -1102,7 +1173,7 @@ priv fn eval_hof(cat: bd.types.Catalog, outer: [bd.types.Value], name: str, args
     let mut_acc: bd.types.Value = .Null
     let start: u64 = 0
     if has_init {
-        mut_acc = eval(cat.clone(), outer, args[2].clone(), cols, row, seqs)?
+        mut_acc = eval(cat, outer, args[2].clone(), cols, row, seqs)?
         start = 0
     } else {
         if items.len() == 0 {
@@ -1116,7 +1187,7 @@ priv fn eval_hof(cat: bd.types.Catalog, outer: [bd.types.Value], name: str, args
         pvals.push(mut_acc.clone())
         pvals.push(items[j].clone())
         if pc >= 3 { pvals.push(.Int((j + 1).to_i64())) }
-        let v = hof_eval_body(cat.clone(), outer, marker.clone(), pvals, cols, row, seqs)?
+        let v = hof_eval_body(cat, outer, marker.clone(), pvals, cols, row, seqs)?
         mut_acc = hof_cast(v, bty.clone(), res_ty.clone(), cat.timezone.clone())?
     }
     hof_cast(mut_acc, if has_init { bty.clone() } else { bty.clone() }, res_ty, cat.timezone.clone())?
@@ -1189,7 +1260,7 @@ priv fn w7_pg_get_def(cat: bd.types.Catalog, nm: str, vals: Vec<bd.types.Value>)
         _ => return .Null
     }
     if nm == "pg_get_viewdef" {
-        let (cols, n) = bd.functions.w7_table_run(cat.clone(), "duckdb_views".clone(), Vec.new())?
+        let (cols, n) = bd.functions.w7_table_run(cat, "duckdb_views".clone(), Vec.new())?
         for r in 0..n {
             match cols[5].get(r) {
                 .Int(vo) => {
@@ -1205,7 +1276,7 @@ priv fn w7_pg_get_def(cat: bd.types.Catalog, nm: str, vals: Vec<bd.types.Value>)
         }
         return .Null
     }
-    let (cols, n) = bd.functions.w7_table_run(cat.clone(), "duckdb_constraints".clone(), Vec.new())?
+    let (cols, n) = bd.functions.w7_table_run(cat, "duckdb_constraints".clone(), Vec.new())?
     let want_t = oid / 1000000
     let want_c = oid % 1000000
     for r in 0..n {
@@ -1308,24 +1379,33 @@ priv fn eval(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Expr, co
                     .Text(out)
                 }
                 .Eq => {
-                    let a = eval(cat, outer, left.view(), cols, row, seqs)?
-                    let b = eval(cat, outer, right.view(), cols, row, seqs)?
+                    let a0 = eval(cat, outer, left.view(), cols, row, seqs)?
+                    let b0 = eval(cat, outer, right.view(), cols, row, seqs)?
+                    let coll = pair_collation(cat, left.view().to_owned(), right.view().to_owned())
+                    let a = collate_operand(a0, coll.clone())
+                    let b = collate_operand(b0, coll.clone())
                     match sql_eq_values(a, b) {
                         .Some(x) => .Bool(x),
                         .None => .Null
                     }
                 }
                 .NotEq => {
-                    let a = eval(cat, outer, left.view(), cols, row, seqs)?
-                    let b = eval(cat, outer, right.view(), cols, row, seqs)?
+                    let a0 = eval(cat, outer, left.view(), cols, row, seqs)?
+                    let b0 = eval(cat, outer, right.view(), cols, row, seqs)?
+                    let coll = pair_collation(cat, left.view().to_owned(), right.view().to_owned())
+                    let a = collate_operand(a0, coll.clone())
+                    let b = collate_operand(b0, coll.clone())
                     match sql_eq_values(a, b) {
                         .Some(x) => .Bool(!x),
                         .None => .Null
                     }
                 }
                 .Less | .LessEq | .Greater | .GreaterEq => {
-                    let a = eval(cat, outer, left.view(), cols, row, seqs)?
-                    let b = eval(cat, outer, right.view(), cols, row, seqs)?
+                    let a0 = eval(cat, outer, left.view(), cols, row, seqs)?
+                    let b0 = eval(cat, outer, right.view(), cols, row, seqs)?
+                    let coll = pair_collation(cat, left.view().to_owned(), right.view().to_owned())
+                    let a = collate_operand(a0, coll.clone())
+                    let b = collate_operand(b0, coll.clone())
                     match compare_values(a, b) {
                         .Some(o) => {
                             let r = match op {
@@ -1381,6 +1461,30 @@ priv fn eval(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Expr, co
             }
         }
         .Func { name, args } => {
+            if name == "__between" && args.len() == 3 {
+                let coll = pair_collation(cat, args[0].clone(), args[1].clone())
+                let va0 = eval(cat, outer, args[0].clone(), cols, row, seqs)?
+                if va0 is .Null { return .Null }
+                let va = collate_operand(va0, coll.clone())
+                let vl = collate_operand(eval(cat, outer, args[1].clone(), cols, row, seqs)?, coll.clone())
+                let vh = collate_operand(eval(cat, outer, args[2].clone(), cols, row, seqs)?, coll.clone())
+                let c1 = compare_values(va.clone(), vl)
+                let c2 = compare_values(va, vh)
+                match c1 {
+                    .Some(o1) => match c2 {
+                        .Some(o2) => {
+                            let ok = {
+                                let ge = o1 is .Equal || o1 is .Greater
+                                let le = o2 is .Equal || o2 is .Less
+                                ge && le
+                            }
+                            return .Bool(ok)
+                        },
+                        .None => { return .Null }
+                    },
+                    .None => { return .Null }
+                }
+            }
             if name == "list_transform" || name == "array_transform" || name == "apply" || name == "list_apply" || name == "array_apply"
                 || name == "list_filter" || name == "array_filter" || name == "filter"
                 || name == "list_reduce" || name == "array_reduce" || name == "reduce"
@@ -1410,6 +1514,26 @@ priv fn eval(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Expr, co
                     return .Text(cat.current_schema.clone())
                 }
                 return .Text(cat.current_db.clone())
+            }
+            if name == "current_schemas" {
+                let v = vals.get_cloned(0) ?? bd.types.Value.Null
+                match v {
+                    .Null => return .Null,
+                    .Bool(inc) => {
+                        let out: Vec<bd.types.Value> = Vec.new()
+                        if inc { out.push(.Text("main".clone())) }
+                        for i in 0..cat.search_path.len() {
+                            out.push(.Text(cat.search_path[i].1.clone()))
+                        }
+                        if inc {
+                            out.push(.Text("main".clone()))
+                            out.push(.Text("main".clone()))
+                            out.push(.Text("pg_catalog".clone()))
+                        }
+                        return .List(out)
+                    }
+                    _ => return .Null
+                }
             }
             if name == "bit_length" && vals.len() == 1 && arg_tys.get_cloned(0) is .Some(.Bit) {
                 match vals.get_cloned(0) {
@@ -1441,7 +1565,7 @@ priv fn eval(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Expr, co
                     _ => return .Null
                 }
                 let disp = exec_bare_name(sname.clone())
-                let si = match exec_find_seq(cat.clone(), sname.clone()) {
+                let si = match exec_find_seq(cat, sname.clone()) {
                     .Some(ix) => ix,
                     .None => fail bd.types.DbError.new(.Catalog, "Sequence with name ${disp} does not exist!")
                 }
@@ -1520,6 +1644,28 @@ priv fn eval(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Expr, co
                 }
                 return cat.settings.get_variable(vname)
             }
+            if name == "in_search_path" {
+                let db0: str = match vals.get_cloned(0) {
+                    .Some(.Text(s)) => lower_ascii(s.clone()),
+                    .Some(.Null) => return .Null,
+                    _ => return .Null
+                }
+                let sc0: str = match vals.get_cloned(1) {
+                    .Some(.Text(s)) => lower_ascii(s.clone()),
+                    .Some(.Null) => return .Null,
+                    _ => return .Null
+                }
+                if sc0 == "main" && (db0 == "temp" || db0 == lower_ascii(cat.current_db.clone()) || db0 == "system") {
+                    return .Bool(true)
+                }
+                if db0 == "system" && sc0 == "pg_catalog" { return .Bool(true) }
+                for sp in cat.search_path.clone() {
+                    if lower_ascii(sp.0.clone()) == db0 && lower_ascii(sp.1.clone()) == sc0 {
+                        return .Bool(true)
+                    }
+                }
+                return .Bool(false)
+            }
             if name == "pg_get_viewdef" || name == "pg_get_constraintdef" {
                 return w7_pg_get_def(cat, name.clone(), vals.clone())?
             }
@@ -1563,12 +1709,16 @@ priv fn eval(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Expr, co
             .Bool(r)
         }
         .InList { arg, list, negated } => {
-            let v = eval(cat, outer, arg.view(), cols, row, seqs)?
+            let v0 = eval(cat, outer, arg.view(), cols, row, seqs)?
+            let acv = arg.view()
+            let coll = expr_coll_name(cat, arg.view().to_owned())
+            let v = collate_operand(v0, coll.clone())
             if v is .Null { return .Null }
             let matched = false
             let saw_null = false
             for i in 0..list.len() {
-                let item = eval(cat, outer, list[i], cols, row, seqs)?
+                let item0 = eval(cat, outer, list[i], cols, row, seqs)?
+                let item = collate_operand(item0, coll.clone())
                 match sql_eq_values(v, item) {
                     .Some(true) => {
                         matched = true
@@ -1586,7 +1736,16 @@ priv fn eval(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Expr, co
             let av = eval(cat, outer, arg.view(), cols, row, seqs)?
             let pv = eval(cat, outer, pattern.view(), cols, row, seqs)?
             if av is .Null || pv is .Null { return .Null }
-            let m = bd.functions.like_match(value_text(av), value_text(pv), ilike)
+            let coll = pair_collation(cat, arg.view().to_owned(), pattern.view().to_owned())
+            let at = value_text(av)
+            let pt = value_text(pv)
+            // DuckDB's LIKE applies NOCASE and NOACCENT folding, but not NFC
+            // normalization or ICU_NOACCENT (probe-verified).
+            if coll == "nocase" || coll == "noaccent" {
+                at = bd.functions.collation_fold(at, coll.clone())
+                pt = bd.functions.collation_fold(pt, coll.clone())
+            }
+            let m = bd.functions.like_match(at, pt, ilike)
             .Bool(if negated { !m } else { m })
         }
         .OuterRef(i) => {
@@ -1608,7 +1767,9 @@ priv fn eval(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Expr, co
             rcols[0].get(0)
         }
         .InSubquery { arg, rel, negated } => {
-            let v = eval(cat, outer, arg.view(), cols, row, seqs)?
+            let v0 = eval(cat, outer, arg.view(), cols, row, seqs)?
+            let coll0 = expr_coll_name(cat, arg.view().to_owned())
+            let v = collate_operand(v0, coll0.clone())
             let cur = eval_outer_vals(cols, row, outer)
             let (rcols, rn) = run_rel_o(cat, rel.view(), cur.view_of(), seqs)?
             if rcols.len() != 1 {
@@ -1620,7 +1781,8 @@ priv fn eval(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Expr, co
             let matched = false
             let saw_null = false
             for i in 0..rn {
-                match sql_eq_values(v, rcols[0].get(i)) {
+                let item = collate_operand(rcols[0].get(i), coll0.clone())
+                match sql_eq_values(v, item) {
                     .Some(true) => {
                         matched = true
                         break
@@ -1640,7 +1802,9 @@ priv fn eval(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Expr, co
             .Bool(if negated { !exists } else { exists })
         }
         .AnyAll { op, quant, left, rel } => {
-            let v = eval(cat, outer, left.view(), cols, row)?
+            let v0 = eval(cat, outer, left.view(), cols, row)?
+            let acoll = expr_coll_name(cat, left.view().to_owned())
+            let v = collate_operand(v0, acoll.clone())
             let cur = eval_outer_vals(cols, row, outer)
             let (rcols, rn) = run_rel_o(cat, rel.view(), cur.view_of())?
             if rcols.len() != 1 {
@@ -1653,7 +1817,8 @@ priv fn eval(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Expr, co
             let saw_false = false
             let saw_null = false
             for i in 0..rn {
-                match cmp_tri(v.clone(), rcols[0].get(i), op) {
+                let item = collate_operand(rcols[0].get(i), acoll.clone())
+                match cmp_tri(v.clone(), item, op) {
                     2 => { saw_true = true },
                     1 => { saw_false = true },
                     _ => { saw_null = true }
@@ -1736,7 +1901,7 @@ priv fn make_batch(move cols: Vec<bd.types.Column>) -> bd.types.Batch {
 // ---------------------------------------------------------------------------
 // Ordering
 
-priv fn cmp_sort_value(x: bd.types.Value, y: bd.types.Value, desc: bool, nulls_first: bool) -> Ordering {
+priv fn cmp_sort_value(x: bd.types.Value, y: bd.types.Value, desc: bool, nulls_first: bool, coll: str) -> Ordering {
     let xn = x is .Null
     let yn = y is .Null
     if xn || yn {
@@ -1746,7 +1911,9 @@ priv fn cmp_sort_value(x: bd.types.Value, y: bd.types.Value, desc: bool, nulls_f
         }
         if nulls_first { return .Greater } else { return .Less }
     }
-    let o = match compare_values(x, y) {
+    let xc = collate_operand(x.clone(), coll.clone())
+    let yc = collate_operand(y.clone(), coll.clone())
+    let o = match compare_values(xc, yc) {
         .Some(v) => v,
         .None => Ordering.Equal
     }
@@ -1763,7 +1930,7 @@ priv fn cmp_sort_value(x: bd.types.Value, y: bd.types.Value, desc: bool, nulls_f
 
 priv fn cmp_order_row(kv: [Vec<bd.types.Value>], keys: [bd.plan.OrderKey], a: u64, b: u64) -> Ordering {
     for k in 0..keys.len() {
-        let o = cmp_sort_value(kv[k][a], kv[k][b], keys[k].desc, keys[k].nulls_first)
+        let o = cmp_sort_value(kv[k][a], kv[k][b], keys[k].desc, keys[k].nulls_first, bd.plan.coll_name(keys[k].expr.collation))
         if !(o is .Equal) { return o }
     }
     .Equal
@@ -2437,7 +2604,12 @@ priv fn new_agg_states(aggs: Vec<bd.plan.AggCall>) -> (Vec<bd.functions.AggState
     let seen: Vec<Set<str>> = Vec.new()
     for a in 0..aggs.len() {
         let ac = aggs[a]
-        states.push(bd.functions.AggState.new(ac.kind, agg_arg_ty(ac)))
+        let st = bd.functions.AggState.new(ac.kind, agg_arg_ty(ac))
+        match ac.arg {
+            .Some(ae) => if ae.collation != 0 { st.set_collation(bd.plan.coll_name(ae.collation)) },
+            .None => {}
+        }
+        states.push(move st)
         seen.push(Set.new())
     }
     (states, seen)
@@ -2466,14 +2638,19 @@ priv fn sort_rows_by_keys(cat: bd.types.Catalog, outer: [bd.types.Value], keys: 
 priv fn agg_feed(cat: bd.types.Catalog, outer: [bd.types.Value], groups: Vec<bd.plan.Expr>, aggs: Vec<bd.plan.AggCall>, icols_ref: [bd.types.Column], inrows: u64, mut gmap: Map<str, u64>, mut group_vals: Vec<Vec<bd.types.Value>>, mut states: Vec<Vec<bd.functions.AggState>>, mut seen: Vec<Vec<Set<str>>>, mut prof: Profile, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> () needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
     let gcount = groups.len()
     let acount = aggs.len()
+    let dcoll = default_coll_name(cat.clone())
     let row_group: Vec<u64> = Vec.with_capacity(inrows)
     for r in 0..inrows {
+        if (r & 4095u64) == 0u64 { exec_timeout_check(prof.deadline_ns)? }
         let g: u64 = 0
         if gcount > 0 {
             let key = ""
             for k in 0..gcount {
                 let gv = eval(cat, outer, groups[k], icols_ref, r, seqs)?
-                append_key(mut key, gv)
+                let gcoll0 = bd.plan.coll_name(groups[k].collation)
+                let gcoll = if gcoll0.len() > 0 { gcoll0 } else if groups[k].ty is .Varchar { dcoll.clone() } else { "".clone() }
+                let gvf = collate_operand(gv, gcoll)
+                append_key(mut key, gvf)
             }
             match gmap.lookup(key) {
                 .Some(idx) => g = idx,
@@ -2528,7 +2705,18 @@ priv fn agg_feed(cat: bd.types.Catalog, outer: [bd.types.Value], groups: Vec<bd.
             let has_arg2 = ac.arg2 is .Some(_)
             if ac.distinct {
                 let dk = ""
-                append_key(mut dk, argv.clone())
+                let acoll0 = match ac.arg {
+                    .Some(ae) => bd.plan.coll_name(ae.collation),
+                    .None => "".clone()
+                }
+                let acoll = if acoll0.len() > 0 { acoll0 } else {
+                    match ac.arg {
+                        .Some(ae) => if ae.ty is .Varchar { dcoll.clone() } else { "".clone() },
+                        .None => "".clone()
+                    }
+                }
+                let dv = if acoll.len() > 0 { collate_operand(argv.clone(), acoll) } else { argv.clone() }
+                append_key(mut dk, dv)
                 if seen[g][a].insert(move dk) {
                     if has_arg2 {
                         states[g][a].step_pair(argv, argv2)?
@@ -2673,6 +2861,155 @@ priv fn is_scan_validated_temporal(ty: bd.types.LogicalType) -> bool {
     ty is .TimestampNs || ty is .TimestampTzNs
 }
 
+priv fn repeat_sample_rel(cat: bd.types.Catalog, rel: bd.plan.Rel, outer: [bd.types.Value], seqs: Vec<std.cell.Cell<i64>>) -> Option<(Vec<bd.types.Column>, i64)> needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { bd.types.DbError } {
+    match rel.node.clone() {
+        .TableFunction { name, args, .. } => {
+            if lower_ascii(name.clone()) != "repeat" || args.len() != 2 { return Option.None }
+            let empty: Vec<bd.types.Column> = Vec.new()
+            let eref: [bd.types.Column] = empty.view_of()
+            let val = eval(cat, outer, args[0].clone(), eref, 0, seqs)?
+            let cv = eval(cat, outer, args[1].clone(), eref, 0, seqs)?
+            let cnt: i64 = cv.as_i64() ?? 0
+            let ty: bd.types.LogicalType = if rel.schema.fields.len() > 0 { rel.schema.fields[0].ty.clone() } else { .Null }
+            let col = bd.types.Column.new(ty)
+            col.push_value(val)?
+            let cols: Vec<bd.types.Column> = Vec.new()
+            cols.push(move col)
+            .Some((cols, if cnt > 0 { cnt } else { 0i64 }))
+        },
+        .Filter { input, predicate } => {
+            let pair = match repeat_sample_rel(cat, input.view().to_owned(), outer, seqs)? {
+                .Some(p) => p,
+                .None => return Option.None
+            }
+            let (cols, cnt) = pair
+            if cnt <= 0 { return .Some((cols, 0)) }
+            let cref: [bd.types.Column] = cols.view_of()
+            let pv = eval(cat, outer, predicate, cref, 0, seqs)?
+            let ok = match pv { .Bool(b) => b, _ => false }
+            .Some((cols, if ok { cnt } else { 0 }))
+        },
+        .Project { input, exprs } => {
+            let pair = match repeat_sample_rel(cat, input.view().to_owned(), outer, seqs)? {
+                .Some(p) => p,
+                .None => return Option.None
+            }
+            let (cols, cnt) = pair
+            if cnt <= 0 { return .Some((cols, 0)) }
+            let cref: [bd.types.Column] = cols.view_of()
+            let out: Vec<bd.types.Column> = Vec.with_capacity(exprs.len())
+            for i in 0..exprs.len() {
+                let v = eval(cat, outer, exprs[i].clone(), cref, 0, seqs)?
+                let ty: bd.types.LogicalType = if i < rel.schema.fields.len() { rel.schema.fields[i].ty.clone() } else { .Varchar }
+                let c = bd.types.Column.new(ty)
+                c.push_value(v)?
+                out.push(move c)
+            }
+            .Some((out, cnt))
+        },
+        .Limit { input, limit, offset, percent, sample_round } => {
+            if percent { return Option.None }
+            let pair = match repeat_sample_rel(cat, input.view().to_owned(), outer, seqs)? {
+                .Some(p) => p,
+                .None => return Option.None
+            }
+            let (cols, cnt) = pair
+            let empty: Vec<bd.types.Column> = Vec.new()
+            let eref: [bd.types.Column] = empty.view_of()
+            let off: i64 = match offset.clone() {
+                .Some(oe) => eval(cat, outer, oe, eref, 0, seqs)?.as_i64() ?? 0,
+                .None => 0
+            }
+            let off2: i64 = if off < 0 { 0 } else { off }
+            let after: i64 = if cnt > off2 { cnt - off2 } else { 0 }
+            let lim_opt: Option<i64> = match limit.clone() {
+                .Some(le) => match eval(cat, outer, le, eref, 0, seqs)? {
+                    .Null => .None,
+                    v => .Some(v.as_i64() ?? 0)
+                },
+                .None => .None
+            }
+            let finalc: i64 = match lim_opt {
+                .Some(l) => if l < 0 { 0 } else if l < after { l } else { after },
+                .None => after
+            }
+            .Some((cols, finalc))
+        },
+        _ => Option.None
+    }
+}
+
+priv fn repeat_empty_val(val_kind: i64) -> bd.types.Value {
+    if val_kind <= 3 { .Int(0) } else { .Null }
+}
+
+priv fn repeat_agg_val(cat: bd.types.Catalog, outer: [bd.types.Value], ac: bd.plan.AggCall, cols: [bd.types.Column], cnt: i64, seqs: Vec<std.cell.Cell<i64>>) -> Option<bd.types.Value> needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { bd.types.DbError } {
+    if ac.order_by.len() > 0 { return Option.None }
+    let val_kind: i64 = match ac.kind {
+        .CountStar => 1, .Count => 2, .CountIf => 3, .Sum => 4, .Avg => 5,
+        .Min => 6, .Max => 7, .First => 8, .BoolAnd => 9, .BoolOr => 10, _ => 0
+    }
+    if val_kind == 0 { return Option.None }
+    let empty_val = repeat_empty_val(val_kind)
+    if cnt <= 0 { return .Some(empty_val.clone()) }
+    if ac.filter is .Some(fe) {
+        let fv = eval(cat, outer, fe, cols, 0, seqs)?
+        let fok = match fv { .Bool(b) => b, _ => false }
+        if !fok { return .Some(empty_val) }
+    }
+    if val_kind == 1 { return .Some(.Int(cnt)) }
+    let arg = match ac.arg.clone() { .Some(ae) => ae, .None => return Option.None }
+    let v = eval(cat, outer, arg, cols, 0, seqs)?
+    match ac.kind {
+        .Count => {
+            if v is .Null { return .Some(.Int(0)) }
+            return .Some(.Int(cnt))
+        },
+        .CountIf => {
+            let b = match v { .Bool(x) => x, _ => false }
+            return .Some(.Int(if b { cnt } else { 0 }))
+        },
+        .Sum => {
+            if v is .Null { return .Some(.Null) }
+            let outv: Option<bd.types.Value> = match v {
+                .Bool(b) => .Some(.Int(if b { cnt } else { 0 })),
+                .Int(x) => match try std.i64.checked_mul(x, cnt) {
+                    .Ok(p) => .Some(.Int(p)),
+                    .Err(_) => .None
+                },
+                .UInt(x) => {
+                    if x > 9_223_372_036_854_775_807u64 { .None }
+                    else {
+                        match try std.i64.checked_mul(x.to_i64(), cnt) {
+                            .Ok(p) => .Some(.Int(p)),
+                            .Err(_) => .None
+                        }
+                    }
+                },
+                .Double(d) => .Some(.Double(d * cnt.to_f64())),
+                _ => .None
+            }
+            return outv
+        },
+        .Avg => {
+            if v is .Null { return .Some(.Null) }
+            return .Some(.Double(v.as_f64() ?? 0.0))
+        },
+        .Min | .Max | .First => {
+            if v is .Null { return .Some(.Null) }
+            return .Some(v)
+        },
+        .BoolAnd | .BoolOr => {
+            match v {
+                .Bool(b) => return .Some(.Bool(b)),
+                .Null => return .Some(.Null),
+                _ => return .Some(.Null)
+            }
+        },
+        _ => return Option.None
+    }
+}
+
 priv fn run_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd.plan.Rel>, groups: Vec<bd.plan.Expr>, aggs: Vec<bd.plan.AggCall>, outer: [bd.types.Value], smask: [bool], opts: ParallelOpts, mut prof: Profile, mut spill: SpillSession, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> (Vec<bd.types.Column>, u64) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { bd.types.DbError } {
     let gcount = groups.len()
     let prof_on = prof.is_enabled()
@@ -2688,7 +3025,22 @@ priv fn run_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box
     for a in 0..aggs.len() {
         if aggs[a].order_by.len() > 0 { has_order = true }
     }
-    let typed_ok = !has_order
+    let has_coll = false
+    let dcoll0 = default_coll_name(cat.clone())
+    for g in 0..groups.len() {
+        if groups[g].collation != 0 { has_coll = true }
+        if dcoll0.len() > 0 && groups[g].ty is .Varchar { has_coll = true }
+    }
+    for a in 0..aggs.len() {
+        match aggs[a].arg {
+            .Some(ae) => {
+                if ae.collation != 0 { has_coll = true }
+                if dcoll0.len() > 0 && ae.ty is .Varchar { has_coll = true }
+            },
+            .None => {}
+        }
+    }
+    let typed_ok = !has_order && !has_coll
     if typed_ok {
         match try_parallel_aggregate(cat, schema.clone(), input.view().to_owned(), groups.clone(), aggs.clone(), outer, smask, opts, mut prof)? {
             .Some(r) => return r,
@@ -2710,6 +3062,73 @@ priv fn run_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box
         states.push(move rs)
         seen.push(move rv)
         group_vals.push(Vec.new())
+    }
+    let sampled = repeat_sample_rel(cat, input.view().to_owned(), outer, seqs)?
+    if sampled is .Some(pair_s) {
+        let (rcols, rcnt) = pair_s
+        let rcref: [bd.types.Column] = rcols.view_of()
+        let ok = true
+        let agg_vals: Vec<bd.types.Value> = Vec.with_capacity(aggs.len())
+        for a in 0..aggs.len() {
+            match repeat_agg_val(cat, outer, aggs[a].clone(), rcref, rcnt, seqs)? {
+                .Some(v) => agg_vals.push(v),
+                .None => { ok = false; break }
+            }
+        }
+        if ok {
+            if gcount > 0 {
+                if rcnt <= 0 { return (out, 0) }
+                let grow: Vec<bd.types.Value> = Vec.with_capacity(gcount)
+                for g in 0..gcount {
+                    grow.push(eval(cat, outer, groups[g].clone(), rcref, 0, seqs)?)
+                }
+                for g in 0..gcount { out[g].push_value(grow[g].clone())? }
+                for a in 0..aggs.len() { out[gcount + a].push_value(agg_vals[a].clone())? }
+                return (out, 1)
+            }
+            for a in 0..aggs.len() { out[a].push_value(agg_vals[a].clone())? }
+            return (out, 1)
+        }
+    }
+    let is_repeat_leaf = match input.view().node.clone() {
+        .TableFunction { name, args, .. } => lower_ascii(name.clone()) == "repeat" && args.len() == 2,
+        _ => false
+    }
+    if is_repeat_leaf {
+        let empty: Vec<bd.types.Column> = Vec.new()
+        let empty_ref: [bd.types.Column] = empty.view_of()
+        let rargs: Vec<bd.plan.Expr> = match input.view().node.clone() {
+            .TableFunction { args, .. } => args,
+            _ => Vec.new()
+        }
+        let val = eval(cat, outer, rargs[0].clone(), empty_ref, 0, seqs)?
+        let cnt: i64 = eval(cat, outer, rargs[1].clone(), empty_ref, 0, seqs)?.as_i64() ?? 0
+        if gcount == 0 && aggs.len() == 1 && aggs[0].kind is .CountStar
+            && aggs[0].filter is .None && !aggs[0].distinct {
+            let oc = bd.types.Column.new(.BigInt)
+            oc.push_int(if cnt > 0 { cnt } else { 0 })
+            let ov: Vec<bd.types.Column> = Vec.new()
+            ov.push(move oc)
+            return (ov, 1)
+        }
+        let vty = input.view().schema.fields[0].ty.clone()
+        let left: u64 = if cnt > 0 { cnt.to_u64() } else { 0 }
+        while left > 0 {
+            let n = if left > VECTOR_SIZE { VECTOR_SIZE } else { left }
+            let col = bd.types.Column.new(vty.clone())
+            for _ in 0..n { col.push_value(val.clone())? }
+            left -= n
+            let cvec: Vec<bd.types.Column> = Vec.new()
+            cvec.push(move col)
+            let cref: [bd.types.Column] = cvec.view_of()
+            if typed_ok {
+                bd.exec.agg_feed_typed_spill(cat, outer, cref, n, mut rt, mut prof, mut spill, aggs.clone())?
+            } else {
+                agg_feed(cat, outer, groups.clone(), aggs.clone(), cref, n, mut gmap, mut group_vals, mut states, mut seen, mut prof, seqs)?
+            }
+        }
+        if typed_ok { return bd.exec.agg_finalize_spill(move rt, mut spill, mut prof)? }
+        return agg_result(schema, groups, aggs, group_vals, mut states)?
     }
     match chain_scan(input.view()) {
         .Some((path, cols, ncols)) => {
@@ -2925,27 +3344,31 @@ priv fn run_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box
 
 priv fn shift_expr_cols(e: bd.plan.Expr, sub: u64) -> bd.plan.Expr {
     let ty = e.ty.clone()
+    let coll = e.collation
     match e.kind {
-        .Column(i) => bd.plan.Expr { kind: .Column(if i >= sub { i - sub } else { i }), ty: ty },
-        .Literal(v) => bd.plan.Expr { kind: .Literal(v.clone()), ty: ty },
+        .Column(i) => bd.plan.Expr { kind: .Column(if i >= sub { i - sub } else { i }), ty: ty, collation: coll },
+        .Literal(v) => bd.plan.Expr { kind: .Literal(v.clone()), ty: ty, collation: coll },
         .Unary { op, arg } => bd.plan.Expr {
             kind: .Unary { op: op, arg: Box.new(shift_expr_cols(arg.view(), sub)) }
             ty: ty
+            collation: coll
         },
         .Binary { op, left, right } => bd.plan.Expr {
             kind: .Binary { op: op, left: Box.new(shift_expr_cols(left.view(), sub)), right: Box.new(shift_expr_cols(right.view(), sub)) }
             ty: ty
+            collation: coll
         },
         .Func { name, args } => {
             let out_args: Vec<bd.plan.Expr> = Vec.with_capacity(args.len())
             for i in 0..args.len() {
                 out_args.push(shift_expr_cols(args[i], sub))
             }
-            bd.plan.Expr { kind: .Func { name: name.clone(), args: move out_args }, ty: ty }
+            bd.plan.Expr { kind: .Func { name: name.clone(), args: move out_args }, ty: ty, collation: coll }
         },
         .Cast { arg, ty: cty, try_ } => bd.plan.Expr {
             kind: .Cast { arg: Box.new(shift_expr_cols(arg.view(), sub)), ty: cty.clone(), try_: try_ }
             ty: ty
+            collation: coll
         },
         .Case { whens, else_ } => {
             let out_w: Vec<(bd.plan.Expr, bd.plan.Expr)> = Vec.with_capacity(whens.len())
@@ -2956,11 +3379,12 @@ priv fn shift_expr_cols(e: bd.plan.Expr, sub: u64) -> bd.plan.Expr {
             if else_ is .Some(ee) {
                 out_e = .Some(Box.new(shift_expr_cols(ee.view(), sub)))
             }
-            bd.plan.Expr { kind: .Case { whens: move out_w, else_: move out_e }, ty: ty }
+            bd.plan.Expr { kind: .Case { whens: move out_w, else_: move out_e }, ty: ty, collation: coll }
         },
         .IsNull { arg, negated } => bd.plan.Expr {
             kind: .IsNull { arg: Box.new(shift_expr_cols(arg.view(), sub)), negated: negated }
             ty: ty
+            collation: coll
         },
         .InList { arg, list, negated } => {
             let out_l: Vec<bd.plan.Expr> = Vec.with_capacity(list.len())
@@ -2970,6 +3394,7 @@ priv fn shift_expr_cols(e: bd.plan.Expr, sub: u64) -> bd.plan.Expr {
             bd.plan.Expr {
                 kind: .InList { arg: Box.new(shift_expr_cols(arg.view(), sub)), list: move out_l, negated: negated }
                 ty: ty
+                collation: coll
             }
         },
         .Like { arg, pattern, negated, ilike } => bd.plan.Expr {
@@ -2980,19 +3405,22 @@ priv fn shift_expr_cols(e: bd.plan.Expr, sub: u64) -> bd.plan.Expr {
                 ilike: ilike
             }
             ty: ty
+            collation: coll
         },
         // Subquery rels are not shifted: expr_side classifies them as residual.
-        .OuterRef(i) => bd.plan.Expr { kind: .OuterRef(i), ty: ty },
-        .WindowRef(i) => bd.plan.Expr { kind: .WindowRef(i), ty: ty },
-        .ScalarSubquery { rel } => bd.plan.Expr { kind: .ScalarSubquery { rel: Box.new(rel.view().to_owned()) }, ty: ty },
+        .OuterRef(i) => bd.plan.Expr { kind: .OuterRef(i), ty: ty, collation: coll },
+        .WindowRef(i) => bd.plan.Expr { kind: .WindowRef(i), ty: ty, collation: coll },
+        .ScalarSubquery { rel } => bd.plan.Expr { kind: .ScalarSubquery { rel: Box.new(rel.view().to_owned()) }, ty: ty, collation: coll },
         .InSubquery { arg, rel, negated } => bd.plan.Expr {
             kind: .InSubquery { arg: Box.new(shift_expr_cols(arg.view(), sub)), rel: Box.new(rel.view().to_owned()), negated: negated }
             ty: ty
+            collation: coll
         },
-        .Exists { rel, negated } => bd.plan.Expr { kind: .Exists { rel: Box.new(rel.view().to_owned()), negated: negated }, ty: ty },
+        .Exists { rel, negated } => bd.plan.Expr { kind: .Exists { rel: Box.new(rel.view().to_owned()), negated: negated }, ty: ty, collation: coll },
         .AnyAll { op, quant, left, rel } => bd.plan.Expr {
             kind: .AnyAll { op: op, quant: quant, left: Box.new(shift_expr_cols(left.view(), sub)), rel: Box.new(rel.view().to_owned()) }
             ty: ty
+            collation: coll
         }
     }
 }
@@ -3166,25 +3594,33 @@ priv fn append_key_col(mut out: str, col: bd.types.Column, row: u64) {
     append_key(mut out, col.get(row))
 }
 
-priv fn build_hash(cat: bd.types.Catalog, outer: [bd.types.Value], keys: [bd.plan.Expr], cols: [bd.types.Column], n: u64, mut gmap: Map<str, u64>, mut buckets: Vec<Vec<u64>>, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+priv fn build_hash(cat: bd.types.Catalog, outer: [bd.types.Value], keys: [bd.plan.Expr], cols: [bd.types.Column], n: u64, mut gmap: Map<str, u64>, mut buckets: Vec<Vec<u64>>, seqs: Vec<std.cell.Cell<i64>> = Vec.new(), deadline_ns: u64 = 0u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
     let kfast: Vec<bool> = Vec.with_capacity(keys.len())
     let kidx: Vec<u64> = Vec.with_capacity(keys.len())
+    let kcoll: Vec<str> = Vec.with_capacity(keys.len())
+    let dcoll = default_coll_name(cat.clone())
     for k in 0..keys.len() {
+        let c0 = bd.plan.coll_name(keys[k].collation)
+        let c = if c0.len() > 0 { c0 } else if keys[k].ty is .Varchar { dcoll.clone() } else { "".clone() }
+        kcoll.push(c.clone())
         let ok = false
         let ci: u64 = 0
-        match keys[k].kind {
-            .Column(c) => {
-                if c < cols.len() && fast_key_col(cols[c]) {
-                    ok = true
-                    ci = c
-                }
-            },
-            _ => {}
+        if c.len() == 0 {
+            match keys[k].kind {
+                .Column(col) => {
+                    if col < cols.len() && fast_key_col(cols[col]) {
+                        ok = true
+                        ci = col
+                    }
+                },
+                _ => {}
+            }
         }
         kfast.push(ok)
         kidx.push(ci)
     }
     for j in 0..n {
+        if (j & 4095u64) == 0u64 { exec_timeout_check(deadline_ns)? }
         let key = ""
         let has_null = false
         for k in 0..keys.len() {
@@ -3195,7 +3631,8 @@ priv fn build_hash(cat: bd.types.Catalog, outer: [bd.types.Value], keys: [bd.pla
             } else {
                 let v = eval(cat, outer, keys[k], cols, j, seqs)?
                 if is_join_null_key(v.clone()) { has_null = true }
-                append_key(mut key, v)
+                let vf = if kcoll[k].len() > 0 { collate_operand(v, kcoll[k].clone()) } else { v }
+                append_key(mut key, vf)
             }
         }
         if has_null { continue }
@@ -3212,12 +3649,12 @@ priv fn build_hash(cat: bd.types.Catalog, outer: [bd.types.Value], keys: [bd.pla
     }
 }
 
-priv fn run_hash_join(cat: bd.types.Catalog, outer: [bd.types.Value], schema: bd.types.Schema, lref: [bd.types.Column], ln: u64, rref: [bd.types.Column], rn: u64, kind: bd.plan.JoinKind, lkeys: [bd.plan.Expr], rkeys: [bd.plan.Expr], residual: [bd.plan.Expr], seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> (Vec<bd.types.Column>, u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+priv fn run_hash_join(cat: bd.types.Catalog, outer: [bd.types.Value], schema: bd.types.Schema, lref: [bd.types.Column], ln: u64, rref: [bd.types.Column], rn: u64, kind: bd.plan.JoinKind, lkeys: [bd.plan.Expr], rkeys: [bd.plan.Expr], residual: [bd.plan.Expr], seqs: Vec<std.cell.Cell<i64>> = Vec.new(), deadline_ns: u64 = 0u64) -> (Vec<bd.types.Column>, u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
     let out = new_cols(schema)
     let lw = lref.len()
     let gmap: Map<str, u64> = Map.new()
     let buckets: Vec<Vec<u64>> = Vec.new()
-    build_hash(cat, outer, rkeys, rref, rn, mut gmap, mut buckets, seqs)?
+    build_hash(cat, outer, rkeys, rref, rn, mut gmap, mut buckets, seqs, deadline_ns)?
     let track_right = kind is .Right || kind is .Full
     let right_matched: Vec<bool> = Vec.new()
     if track_right {
@@ -3227,23 +3664,31 @@ priv fn run_hash_join(cat: bd.types.Catalog, outer: [bd.types.Value], schema: bd
     let is_anti = kind is .Anti
     let lkfast: Vec<bool> = Vec.with_capacity(lkeys.len())
     let lkidx: Vec<u64> = Vec.with_capacity(lkeys.len())
+    let lkcoll: Vec<str> = Vec.with_capacity(lkeys.len())
+    let dcoll = default_coll_name(cat.clone())
     for k in 0..lkeys.len() {
+        let c0 = bd.plan.coll_name(lkeys[k].collation)
+        let c = if c0.len() > 0 { c0 } else if lkeys[k].ty is .Varchar { dcoll.clone() } else { "".clone() }
+        lkcoll.push(c.clone())
         let ok = false
         let ci: u64 = 0
-        match lkeys[k].kind {
-            .Column(c) => {
-                if c < lref.len() && fast_key_col(lref[c]) {
-                    ok = true
-                    ci = c
-                }
-            },
-            _ => {}
+        if c.len() == 0 {
+            match lkeys[k].kind {
+                .Column(col) => {
+                    if col < lref.len() && fast_key_col(lref[col]) {
+                        ok = true
+                        ci = col
+                    }
+                },
+                _ => {}
+            }
         }
         lkfast.push(ok)
         lkidx.push(ci)
     }
     let count: u64 = 0
     for i in 0..ln {
+        if (i & 4095u64) == 0u64 { exec_timeout_check(deadline_ns)? }
         let key = ""
         let has_null = false
         for k in 0..lkeys.len() {
@@ -3254,7 +3699,8 @@ priv fn run_hash_join(cat: bd.types.Catalog, outer: [bd.types.Value], schema: bd
             } else {
                 let v = eval(cat, outer, lkeys[k], lref, i, seqs)?
                 if is_join_null_key(v.clone()) { has_null = true }
-                append_key(mut key, v)
+                let vf = if lkcoll[k].len() > 0 { collate_operand(v, lkcoll[k].clone()) } else { v }
+                append_key(mut key, vf)
             }
         }
         let left_matched = false
@@ -3488,11 +3934,28 @@ priv fn run_asof_join(cat: bd.types.Catalog, outer: [bd.types.Value], schema: bd
     (out, count)
 }
 
+pub fn exec_timeout_check(deadline_ns: u64) needs { std.sys.Clock } fails { bd.types.DbError } {
+    if deadline_ns != 0 && std.sys.Clock.now() >= deadline_ns {
+        fail bd.types.DbError.new(.Interrupt, "Query exceeded maximum execution time")
+    }
+}
+
+/// Statement deadline from max_execution_time (ms); saturates instead of overflowing.
+pub fn stmt_deadline_ns(settings: bd.types.Settings) -> u64 needs { std.sys.Clock } {
+    let mt_ms: i64 = match settings.get_i64("max_execution_time".clone()) {
+        .Some(v) => v,
+        .None => 0
+    }
+    if mt_ms <= 0 { return 0u64 }
+    std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(mt_ms.to_u64(), 1_000_000u64))
+}
+
 priv fn run_join(cat: bd.types.Catalog, schema: bd.types.Schema, left: Box<bd.plan.Rel>, right: Box<bd.plan.Rel>, kind: bd.plan.JoinKind, on: Option<bd.plan.Expr>, outer: [bd.types.Value], mut prof: Profile, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> (Vec<bd.types.Column>, u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
     let (lcols, ln) = run_rel_p(cat, left.view(), outer, mut prof, seqs)?
     let (rcols, rn) = run_rel_p(cat, right.view(), outer, mut prof, seqs)?
     let lref: [bd.types.Column] = lcols.view_of()
     let rref: [bd.types.Column] = rcols.view_of()
+    exec_timeout_check(prof.deadline_ns)?
     let lw = lref.len()
     let rw = rref.len()
     if kind is .Positional {
@@ -3516,7 +3979,7 @@ priv fn run_join(cat: bd.types.Catalog, schema: bd.types.Schema, left: Box<bd.pl
                     let lk_ref: [bd.plan.Expr] = lkeys.view_of()
                     let rk_ref: [bd.plan.Expr] = rkeys.view_of()
                     let res_ref: [bd.plan.Expr] = residual.view_of()
-                    return run_hash_join(cat, outer, schema, lref, ln, rref, rn, kind, lk_ref, rk_ref, res_ref, seqs)?
+                    return run_hash_join(cat, outer, schema, lref, ln, rref, rn, kind, lk_ref, rk_ref, res_ref, seqs, prof.deadline_ns)?
                 }
             }
             .None => {}
@@ -3530,6 +3993,7 @@ priv fn run_join(cat: bd.types.Catalog, schema: bd.types.Schema, left: Box<bd.pl
         for i in 0..ln {
             let matched = false
             for j in 0..rn {
+                if (j & 4095u64) == 0u64 { exec_timeout_check(prof.deadline_ns)? }
                 let ok = match on {
                     .Some(oe) => match value_truth(eval_join_cond(cat, outer, oe, lref, i, rref, j, seqs)?) {
                         .Some(true) => true,
@@ -3556,6 +4020,7 @@ priv fn run_join(cat: bd.types.Catalog, schema: bd.types.Schema, left: Box<bd.pl
     for i in 0..ln {
         let left_matched = false
         for j in 0..rn {
+            if (j & 4095u64) == 0u64 { exec_timeout_check(prof.deadline_ns)? }
             let ok = if kind is .Cross {
                 true
             } else {
@@ -4352,11 +4817,15 @@ priv fn compute_window_col(cat: bd.types.Catalog, cols: [bd.types.Column], inrow
     }
     let pmap: Map<str, u64> = Map.new()
     let parts: Vec<Vec<u64>> = Vec.new()
+    let dcoll = default_coll_name(cat.clone())
     for r in 0..inrows {
         let key = ""
         for i in 0..f.partition_by.len() {
             let pv = eval(cat, outer, f.partition_by[i].clone(), cols, r, seqs)?
-            append_key(mut key, pv)
+            let pc0 = bd.plan.coll_name(f.partition_by[i].collation)
+            let pc = if pc0.len() > 0 { pc0 } else if f.partition_by[i].ty is .Varchar { dcoll.clone() } else { "".clone() }
+            let pvf = collate_operand(pv, pc)
+            append_key(mut key, pvf)
         }
         match pmap.lookup(key.clone()) {
             .Some(id) => { parts[id].push(r) },
@@ -4397,8 +4866,11 @@ priv fn compute_window_col(cat: bd.types.Catalog, cols: [bd.types.Column], inrow
         let skv: Vec<Vec<bd.types.Value>> = Vec.with_capacity(nkeys)
         for k in 0..nkeys {
             let col: Vec<bd.types.Value> = Vec.with_capacity(plen)
+            let kc0 = bd.plan.coll_name(f.order_by[k].expr.collation)
+            let kc = if kc0.len() > 0 { kc0 } else if f.order_by[k].expr.ty is .Varchar { dcoll.clone() } else { "".clone() }
             for p in 0..plen {
-                col.push(kv[k][order_pos[p]].clone())
+                let vv = kv[k][order_pos[p]].clone()
+                col.push(if kc.len() > 0 { collate_operand(vv, kc.clone()) } else { vv })
             }
             skv.push(move col)
         }
@@ -4625,14 +5097,26 @@ priv fn compute_window_col(cat: bd.types.Catalog, cols: [bd.types.Column], inrow
             } else {
                 let kind = win_agg_kind(nm, f.star)
                 let arg_ty: bd.types.LogicalType = if f.args.len() > 0 { f.args[0].ty } else { .BigInt }
+                let wtfilt: Option<bd.plan.Expr> = f.filter.clone()
+                let wcoll0 = if f.args.len() > 0 { bd.plan.coll_name(f.args[0].collation) } else { "".clone() }
+                let wcoll = if wcoll0.len() > 0 { wcoll0 } else if f.args.len() > 0 && f.args[0].ty is .Varchar { default_coll_name(cat.clone()) } else { "".clone() }
                 for pos in 0..plen {
                     let st = bd.functions.AggState.new(kind, arg_ty)
+                    if wcoll.len() > 0 { st.set_collation(wcoll.clone()) }
                     let row = srow[pos]
                     if !fempty[pos] {
                         let positions = win_frame_positions(fstart[pos], fend[pos], pos, excl, peer_s_ref, peer_e_ref, argkv_ref, argkeys_ref)
                         for pi in 0..positions.len() {
                             let j = positions[pi]
                             let trow = srow[j]
+                            match wtfilt.clone() {
+                                .Some(fe) => {
+                                    let fv = eval(cat, outer, fe, cols, trow, seqs)?
+                                    let keep = match fv { .Bool(b) => b, _ => false }
+                                    if !keep { continue }
+                                },
+                                .None => {}
+                            }
                             let v: bd.types.Value = if f.args.len() > 0 {
                                 eval(cat, outer, f.args[0].clone(), cols, trow, seqs)?
                             } else {
@@ -4675,12 +5159,14 @@ priv fn run_window(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd
 
 priv fn run_order(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd.plan.Rel>, keys: Vec<bd.plan.OrderKey>, outer: [bd.types.Value], smask: [bool], opts: ParallelOpts, mut prof: Profile, mut spill: SpillSession, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> (Vec<bd.types.Column>, u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
     let (icols, inrows) = run_rel_m(cat, input.view(), outer, smask, opts, mut prof, mut spill, seqs)?
+    exec_timeout_check(prof.deadline_ns)?
     let icols_ref: [bd.types.Column] = icols.view_of()
     let kcount = keys.len()
     let kv: Vec<Vec<bd.types.Value>> = Vec.new()
     for k in 0..kcount {
         let col: Vec<bd.types.Value> = Vec.with_capacity(inrows)
         for r in 0..inrows {
+            if (r & 4095u64) == 0u64 { exec_timeout_check(prof.deadline_ns)? }
             let v = eval(cat, outer, keys[k].expr, icols_ref, r, seqs)?
             col.push(v)
         }
@@ -4743,12 +5229,35 @@ priv fn run_order(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd.
             if a < b { .Less } else if a > b { .Greater } else { .Equal }
         } else { o }
     }
+    exec_timeout_check(prof.deadline_ns)?
     let out = new_cols(schema)
     for i in 0..idx.len() {
+        if (i & 4095u64) == 0u64 { exec_timeout_check(prof.deadline_ns)? }
         copy_cols_to(mut out, 0, icols_ref, idx[i])?
     }
     let _ = prof.memory.free("order_by")
     (out, idx.len())
+}
+
+priv fn limit_negative_err(e: bd.plan.Expr, x: i64) fails { bd.types.DbError } {
+    match e.clone().kind {
+        .ScalarSubquery { .. } => {
+            let tn = match e.ty.clone() {
+                .TinyInt => "INT8".clone(),
+                .SmallInt => "INT16".clone(),
+                .Integer => "INT32".clone(),
+                .BigInt => "INT64".clone(),
+                .HugeInt => "INT128".clone(),
+                .UTinyInt => "UINT8".clone(),
+                .USmallInt => "UINT16".clone(),
+                .UInteger => "UINT32".clone(),
+                .UBigInt => "UINT64".clone(),
+                _ => e.ty.name()
+            }
+            fail bd.types.DbError.new(.InvalidInput, "Type ${tn} with value ${x} can't be cast because the value is out of range for the destination type UINT64")
+        },
+        _ => fail bd.types.DbError.new(.Binder, "LIMIT/OFFSET cannot be negative")
+    }
 }
 
 priv fn run_limit(cat: bd.types.Catalog, input: Box<bd.plan.Rel>, limit: Option<bd.plan.Expr>, offset: Option<bd.plan.Expr>, percent: bool, sample_round: bool, outer: [bd.types.Value], smask: [bool], opts: ParallelOpts, mut prof: Profile, mut spill: SpillSession, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> (Vec<bd.types.Column>, u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
@@ -4793,7 +5302,7 @@ priv fn run_limit(cat: bd.types.Catalog, input: Box<bd.plan.Rel>, limit: Option<
                 } else {
                     match v.as_i64() {
                         .Some(x) => {
-                            if x < 0 { fail bd.types.DbError.new(.Binder, "LIMIT/OFFSET cannot be negative") }
+                            if x < 0 { limit_negative_err(le.clone(), x)? }
                             lim = .Some(x.to_u64())
                         }
                         .None => fail bd.types.DbError.new(.Binder, "LIMIT/OFFSET must be an integer")
@@ -4810,7 +5319,7 @@ priv fn run_limit(cat: bd.types.Catalog, input: Box<bd.plan.Rel>, limit: Option<
             if !(v is .Null) {
                 match v.as_i64() {
                     .Some(x) => {
-                        if x < 0 { fail bd.types.DbError.new(.Binder, "LIMIT/OFFSET cannot be negative") }
+                        if x < 0 { limit_negative_err(oe.clone(), x)? }
                         off = x.to_u64()
                     }
                     .None => fail bd.types.DbError.new(.Binder, "LIMIT/OFFSET must be an integer")
@@ -4843,15 +5352,48 @@ priv fn make_row_key_cols(cols: [bd.types.Column], row: u64, keys: [u64]) -> str
     k
 }
 
+priv fn collated_col_val(cols: [bd.types.Column], row: u64, ci: u64, schema: bd.types.Schema, dcoll: str) -> bd.types.Value {
+    let v = cols[ci].get(row)
+    if ci < schema.fields.len() {
+        if schema.fields[ci].collation.len() > 0 {
+            return collate_operand(v, schema.fields[ci].collation.clone())
+        }
+        if dcoll.len() > 0 && schema.fields[ci].ty is .Varchar {
+            return collate_operand(v, dcoll.clone())
+        }
+    }
+    v
+}
+
+/// Row key folding each column's value through the schema field's collation.
+priv fn make_row_key_coll_all(cols: [bd.types.Column], row: u64, schema: bd.types.Schema, dcoll: str) -> str {
+    let k = ""
+    for j in 0..cols.len() {
+        append_key(mut k, collated_col_val(cols, row, j, schema.clone(), dcoll.clone()))
+    }
+    k
+}
+
+priv fn make_row_key_coll_keys(cols: [bd.types.Column], row: u64, keys: [u64], schema: bd.types.Schema, dcoll: str) -> str {
+    if keys.len() == 0 { return make_row_key_coll_all(cols, row, schema, dcoll.clone()) }
+    let k = ""
+    for j in 0..keys.len() {
+        let ci = keys[j]
+        append_key(mut k, collated_col_val(cols, row, ci, schema.clone(), dcoll.clone()))
+    }
+    k
+}
+
 priv fn run_distinct(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd.plan.Rel>, keys: Vec<u64>, outer: [bd.types.Value], smask: [bool], opts: ParallelOpts, mut prof: Profile, mut spill: SpillSession, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> (Vec<bd.types.Column>, u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
     let (icols, inrows) = run_rel_m(cat, input.view(), outer, smask, opts, mut prof, mut spill, seqs)?
     let icols_ref: [bd.types.Column] = icols.view_of()
     let kref: [u64] = keys.view_of()
     let seen: Set<str> = Set.new()
     let out = new_cols(schema)
+    let dcoll = default_coll_name(cat.clone())
     let count: u64 = 0
     for r in 0..inrows {
-        let k = make_row_key_cols(icols_ref, r, kref)
+        let k = make_row_key_coll_keys(icols_ref, r, kref, schema.clone(), dcoll.clone())
         if seen.insert(move k) {
             copy_cols_to(mut out, 0, icols_ref, r)?
             count += 1
@@ -4860,12 +5402,14 @@ priv fn run_distinct(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<
     (out, count)
 }
 
-priv fn run_setop(cat: bd.types.Catalog, schema: bd.types.Schema, left: Box<bd.plan.Rel>, right: Box<bd.plan.Rel>, kind: bd.plan.SetOpKind, outer: [bd.types.Value], mut prof: Profile, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> (Vec<bd.types.Column>, u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+priv fn run_setop(cat: bd.types.Catalog, schema: bd.types.Schema, left: Box<bd.plan.Rel>, right: Box<bd.plan.Rel>, kind: bd.plan.SetOpKind, keys: Vec<u64>, outer: [bd.types.Value], mut prof: Profile, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> (Vec<bd.types.Column>, u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
     let (lcols, ln) = run_rel_p(cat, left.view(), outer, mut prof, seqs)?
     let (rcols, rn) = run_rel_p(cat, right.view(), outer, mut prof, seqs)?
     let lref: [bd.types.Column] = lcols.view_of()
     let rref: [bd.types.Column] = rcols.view_of()
+    let kref: [u64] = keys.view_of()
     let out = new_cols(schema)
+    let dcoll = default_coll_name(cat.clone())
     let count: u64 = 0
     if kind is .UnionAll {
         for i in 0..ln {
@@ -4881,14 +5425,14 @@ priv fn run_setop(cat: bd.types.Catalog, schema: bd.types.Schema, left: Box<bd.p
     if kind is .Union {
         let seen: Set<str> = Set.new()
         for i in 0..ln {
-            let k = make_row_key(lref, i)
+            let k = make_row_key_coll_keys(lref, i, kref, schema.clone(), dcoll.clone())
             if seen.insert(move k) {
                 copy_cols_to(mut out, 0, lref, i)?
                 count += 1
             }
         }
         for j in 0..rn {
-            let k = make_row_key(rref, j)
+            let k = make_row_key_coll_keys(rref, j, kref, schema.clone(), dcoll.clone())
             if seen.insert(move k) {
                 copy_cols_to(mut out, 0, rref, j)?
                 count += 1
@@ -4896,14 +5440,62 @@ priv fn run_setop(cat: bd.types.Catalog, schema: bd.types.Schema, left: Box<bd.p
         }
         return (out, count)
     }
+    if kind is .IntersectAll {
+        let rcnt: Map<str, u64> = Map.new()
+        for j in 0..rn {
+            let rk = make_row_key_coll_keys(rref, j, kref, schema.clone(), dcoll.clone())
+            match rcnt.lookup(rk.clone()) {
+                .Some(c) => { rcnt.insert(rk, c + 1) },
+                .None => { rcnt.insert(rk, 1) }
+            }
+        }
+        for i in 0..ln {
+            let k = make_row_key_coll_keys(lref, i, kref, schema.clone(), dcoll.clone())
+            match rcnt.lookup(k.clone()) {
+                .Some(c) => if c > 0 {
+                    rcnt.insert(k, c - 1)
+                    copy_cols_to(mut out, 0, lref, i)?
+                    count += 1
+                },
+                .None => {}
+            }
+        }
+        return (out, count)
+    }
+    if kind is .ExceptAll {
+        let rcnt: Map<str, u64> = Map.new()
+        for j in 0..rn {
+            let rk = make_row_key_coll_keys(rref, j, kref, schema.clone(), dcoll.clone())
+            match rcnt.lookup(rk.clone()) {
+                .Some(c) => { rcnt.insert(rk, c + 1) },
+                .None => { rcnt.insert(rk, 1) }
+            }
+        }
+        for i in 0..ln {
+            let k = make_row_key_coll_keys(lref, i, kref, schema.clone(), dcoll.clone())
+            let skip = false
+            match rcnt.lookup(k.clone()) {
+                .Some(c) => if c > 0 {
+                    rcnt.insert(k, c - 1)
+                    skip = true
+                },
+                .None => {}
+            }
+            if !skip {
+                copy_cols_to(mut out, 0, lref, i)?
+                count += 1
+            }
+        }
+        return (out, count)
+    }
     let rset: Set<str> = Set.new()
     for j in 0..rn {
-        let rk = make_row_key(rref, j)
+        let rk = make_row_key_coll_keys(rref, j, kref, schema.clone(), dcoll.clone())
         rset.insert(move rk)
     }
     let seen: Set<str> = Set.new()
     for i in 0..ln {
-        let k = make_row_key(lref, i)
+        let k = make_row_key_coll_keys(lref, i, kref, schema.clone(), dcoll.clone())
         let inr = rset.contains(k)
         let take = if kind is .Intersect { inr } else { !inr }
         if take {
@@ -4974,7 +5566,7 @@ priv fn subst_work_expr(e: bd.plan.Expr, tag: str, rows: Vec<Vec<bd.plan.Expr>>)
         .OuterRef(i) => bd.plan.ExprKind.OuterRef(i),
         .WindowRef(i) => bd.plan.ExprKind.WindowRef(i)
     }
-    bd.plan.Expr { kind: kind, ty: out_ty }
+    bd.plan.Expr { kind: kind, ty: out_ty, collation: e.collation }
 }
 
 priv fn subst_work_order(move k: bd.plan.OrderKey, tag: str, rows: Vec<Vec<bd.plan.Expr>>) -> bd.plan.OrderKey {
@@ -5067,6 +5659,10 @@ priv fn subst_work_window(move wc: bd.plan.WindowCall, tag: str, rows: Vec<Vec<b
     let wstar = wc.star
     let wnull = wc.null_treatment
     let wty = wc.ty.clone()
+    let wfilt: Option<bd.plan.Expr> = match wc.filter.clone() {
+        .Some(fe) => .Some(subst_work_expr(fe, tag.clone(), rows.clone())),
+        .None => .None
+    }
     bd.plan.WindowCall {
         name: wname
         args: args
@@ -5077,6 +5673,7 @@ priv fn subst_work_window(move wc: bd.plan.WindowCall, tag: str, rows: Vec<Vec<b
         arg_order_by: aord
         null_treatment: wnull
         ty: wty
+        filter: wfilt
     }
 }
 
@@ -5189,10 +5786,11 @@ priv fn subst_work_rel(move rel: bd.plan.Rel, tag: str, rows: Vec<Vec<bd.plan.Ex
             bd.plan.Node.Limit { input: Box.new(subst_work_rel(input.view().to_owned(), tag, rows)), limit: olim, offset: ooff, percent: percent, sample_round: sample_round }
         },
         .Distinct { input, keys } => bd.plan.Node.Distinct { input: Box.new(subst_work_rel(input.view().to_owned(), tag, rows)), keys: keys.clone() },
-        .SetOp { left, right, kind } => bd.plan.Node.SetOp {
+        .SetOp { left, right, kind, keys } => bd.plan.Node.SetOp {
             left: Box.new(subst_work_rel(left.view().to_owned(), tag.clone(), rows.clone()))
             right: Box.new(subst_work_rel(right.view().to_owned(), tag, rows))
             kind: kind
+            keys: keys.clone()
         },
         .Window { input, funcs } => {
             let of: Vec<bd.plan.WindowCall> = Vec.with_capacity(funcs.len())
@@ -5439,12 +6037,13 @@ priv fn rel_scan_need(rel: bd.plan.Rel, need_out: Vec<bool>) -> Option<Vec<bool>
     }
 }
 
-priv fn run_rel(cat: bd.types.Catalog, rel: bd.plan.Rel, mem: MemoryManager, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> (Vec<bd.types.Column>, u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+priv fn run_rel(cat: bd.types.Catalog, rel: bd.plan.Rel, mem: MemoryManager, seqs: Vec<std.cell.Cell<i64>> = Vec.new(), deadline_ns: u64 = 0u64) -> (Vec<bd.types.Column>, u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
     let prof = Profile.disabled()
     // shortcut: nested statement relations get a copy of the query budget, so
     // each sub-relation starts at zero usage rather than sharing the parent's
     // live accounting; upgrade when statement-level memory tracking is shared.
     prof.memory = mem.clone()
+    prof.deadline_ns = deadline_ns
     let eo: Vec<bd.types.Value> = Vec.new()
     let nomask: Vec<bool> = Vec.new()
     let spill = SpillSession.ephemeral()
@@ -5567,6 +6166,19 @@ priv fn run_rel_m(cat: bd.types.Catalog, rel: bd.plan.Rel, outer: [bd.types.Valu
                 }
                 return bd.functions.w7_table_run(cat, name.clone(), vals)?
             }
+            if name == "repeat" && args.len() == 2 {
+                let empty: Vec<bd.types.Column> = Vec.new()
+                let empty_ref: [bd.types.Column] = empty.view_of()
+                let val = eval(cat, outer, args[0].clone(), empty_ref, 0, seqs)?
+                let cnt: i64 = eval(cat, outer, args[1].clone(), empty_ref, 0, seqs)?.as_i64() ?? 0
+                let out = bd.types.Column.new(schema.fields[0].ty.clone())
+                if cnt > 0 {
+                    for _ in 0..cnt.to_u64() { out.push_value(val.clone())? }
+                }
+                let rcols: Vec<bd.types.Column> = Vec.new()
+                rcols.push(move out)
+                return (rcols, if cnt > 0 { cnt.to_u64() } else { 0 })
+            }
             let out = bd.types.Column.new(.BigInt)
             let empty: Vec<bd.types.Column> = Vec.new()
             let empty_ref: [bd.types.Column] = empty.view_of()
@@ -5596,6 +6208,7 @@ priv fn run_rel_m(cat: bd.types.Catalog, rel: bd.plan.Rel, outer: [bd.types.Valu
                     let remaining = rs.count
                     let cur = rs.start
                     while remaining > 0 {
+                        exec_timeout_check(prof.deadline_ns)?
                         let n = if remaining > bd.exec.RANGE_MORSEL_ROWS { bd.exec.RANGE_MORSEL_ROWS } else { remaining }
                         col.begin_valid_rows(n)
                         let k: u64 = 0
@@ -5729,7 +6342,7 @@ priv fn run_rel_m(cat: bd.types.Catalog, rel: bd.plan.Rel, outer: [bd.types.Valu
         .Order { input, keys } => run_order(cat, schema, input, keys, outer, smask, opts, mut prof, mut spill, seqs)?,
         .Limit { input, limit, offset, percent, sample_round } => run_limit(cat, input, limit, offset, percent, sample_round, outer, smask, opts, mut prof, mut spill, seqs)?,
         .Distinct { input, keys } => run_distinct(cat, schema, input, keys, outer, smask, opts, mut prof, mut spill, seqs)?,
-        .SetOp { left, right, kind } => run_setop(cat, schema, left, right, kind, outer, mut prof, seqs)?,
+        .SetOp { left, right, kind, keys } => run_setop(cat, schema, left, right, kind, keys, outer, mut prof, seqs)?,
         .Window { input, funcs } => run_window(cat, schema, input, funcs, outer, mut prof, seqs)?,
         .RecursiveCte { name, anchor, recursive, union_all } => run_recursive_cte(cat, schema, name, anchor, recursive, union_all, outer, mut prof, seqs)?,
         .WorkTable { name } => {
@@ -6545,7 +7158,7 @@ priv fn merge_insert_vals_join(cat: bd.types.Catalog, outer: [bd.types.Value], e
 /// duplicate source matches for matched DELETE RETURNING. Final update state
 /// picks the highest-clause-index update (tie: first source match) and any
 /// DELETE removes the target row. Atomic: keys/RETURNING validate before commit.
-priv fn run_merge(mut cat: bd.types.Catalog, table: str, source: bd.plan.Rel, on: bd.plan.Expr, clauses: Vec<bd.plan.MergeClause>, returning: Vec<bd.plan.ReturnItem>, mem: MemoryManager, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> bd.types.Outcome needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+priv fn run_merge(mut cat: bd.types.Catalog, table: str, source: bd.plan.Rel, on: bd.plan.Expr, clauses: Vec<bd.plan.MergeClause>, returning: Vec<bd.plan.ReturnItem>, mem: MemoryManager, seqs: Vec<std.cell.Cell<i64>> = Vec.new(), deadline_ns: u64 = 0u64) -> bd.types.Outcome needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
     let nm = table.clone()
     let idx = match cat.find(nm) {
         .Some(i) => i,
@@ -6570,7 +7183,7 @@ priv fn run_merge(mut cat: bd.types.Catalog, table: str, source: bd.plan.Rel, on
     let inserted: Vec<Vec<bd.types.Value>> = []
     let ret_rows: Vec<Vec<bd.types.Value>> = []
     let action_n: u64 = 0
-    let (srccols, sn) = run_rel(cat, source, mem, seqs)?
+    let (srccols, sn) = run_rel(cat, source, mem, seqs, deadline_ns)?
     let srcref: [bd.types.Column] = srccols.view_of()
     let src_matched: Vec<bool> = []
     for _ in 0..sn { src_matched.push(false) }
@@ -6578,6 +7191,7 @@ priv fn run_merge(mut cat: bd.types.Catalog, table: str, source: bd.plan.Rel, on
     let eo_ref: [bd.types.Value] = eo.view_of()
     // Matched + BY SOURCE clauses over target rows.
     for i in 0..n {
+        if (i & 4095u64) == 0u64 { exec_timeout_check(deadline_ns)? }
         let nmatch: u64 = 0
         let has_delete = false
         let best_clause: i64 = -1
@@ -6586,6 +7200,7 @@ priv fn run_merge(mut cat: bd.types.Catalog, table: str, source: bd.plan.Rel, on
         let del_ret: Vec<bool> = []
         for _ in 0..clauses.len() { del_ret.push(false) }
         for s in 0..sn {
+            if (s & 4095u64) == 0u64 { exec_timeout_check(deadline_ns)? }
             let ok = match value_truth(eval_join_cond(cat, eo_ref, on.clone(), oldref, i, srcref, s, seqs)?) {
                 .Some(true) => true,
                 _ => false
@@ -6704,6 +7319,7 @@ priv fn run_merge(mut cat: bd.types.Catalog, table: str, source: bd.plan.Rel, on
     }
     // Source-only rows: NOT MATCHED (BY TARGET) clauses.
     for s in 0..sn {
+        if (s & 4095u64) == 0u64 { exec_timeout_check(deadline_ns)? }
         if src_matched[s] { continue }
         for ci in 0..clauses.len() {
             let cl = clauses[ci].clone()
@@ -6859,19 +7475,200 @@ pub fn p8_handle_rel(cat: bd.types.Catalog, rel: bd.plan.Rel, mut s: bd.types.Se
     }
 }
 
-priv fn exec_apply_schema_rel(mut catalog: bd.types.Catalog, rel: bd.plan.Rel) -> bool {
+priv fn sp_strip_quotes(s: str) -> str {
+    if s.len() >= 2 && s.byte(0) == '"' && s.byte(s.len() - 1) == '"' {
+        return s[1..s.len() - 1].clone()
+    }
+    s.clone()
+}
+
+/// Split a search_path setting on commas outside double-quoted identifiers.
+priv fn sp_split_tokens(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start = 0
+    let inq = false
+    let i = 0
+    let n = raw.len()
+    while i < n {
+        let b = raw.byte(i)
+        if b == '"' {
+            inq = !inq
+        } else if b == ',' && !inq {
+            out.push(raw[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(raw[start..n].clone())
+    out
+}
+
+/// Split one search_path entry into catalog/schema parts on dots outside
+/// quotes, trimming the identifier quotes from each part.
+priv fn sp_split_parts(tok: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start = 0
+    let inq = false
+    let i = 0
+    let n = tok.len()
+    while i < n {
+        let b = tok.byte(i)
+        if b == '"' {
+            inq = !inq
+        } else if b == '.' && !inq {
+            out.push(sp_strip_quotes(tok[start..i].clone()))
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(sp_strip_quotes(tok[start..n].clone()))
+    out
+}
+
+/// SET search_path: resolve entries (raw case preserved), update current db/schema,
+/// search_path/schema settings. Empty clears back to the memory/main default.
+priv fn apply_search_path(mut catalog: bd.types.Catalog, mut settings: bd.types.Settings, raw: str) -> () fails { bd.types.DbError } {
+    if raw.len() == 0 {
+        let empty: Vec<(str, str)> = Vec.new()
+        catalog.search_path = empty
+        catalog.current_db = "memory".clone()
+        catalog.current_schema = "main".clone()
+        catalog.search_path_explicit = false
+        settings.set("search_path".clone(), "".clone())?
+        settings.set("schema".clone(), "main".clone())?
+        return
+    }
+    let quotes: u64 = 0
+    for qi in 0..raw.len() {
+        if raw.byte(qi) == '"' { quotes += 1 }
+    }
+    if quotes % 2 != 0 { fail bd.types.DbError.new(.Parser, "Unterminated quote in qualified name!") }
+    let was_explicit = catalog.search_path_explicit
+    let tokens = sp_split_tokens(raw.clone())
+    let nt0 = tokens.len()
+    let nt = if nt0 > 0 && tokens[nt0 - 1].is_empty() { nt0 - 1 } else { nt0 }
+    if nt == 0 {
+        fail bd.types.DbError.new(.Parser, "Unexpected dot - empty CatalogSearchEntry")
+    }
+    let entries: Vec<(str, str)> = Vec.new()
+    let displays: Vec<str> = Vec.new()
+    let first_db = ""
+    let first_sc = ""
+    let first_qualified = false
+    for ti in 0..nt {
+        let parts = sp_split_parts(tokens[ti].clone())
+        let bad = parts.len() == 0
+        let joined = ""
+        for pi in 0..parts.len() {
+            if parts[pi].is_empty() { bad = true }
+            if pi > 0 { joined.push(".") }
+            joined.push(parts[pi].clone())
+        }
+        if bad {
+            fail bd.types.DbError.new(.Parser, "Unexpected dot - empty CatalogSearchEntry")
+        }
+        if parts.len() > 2 {
+            fail bd.types.DbError.new(.Catalog, "SET search_path: No catalog + schema named \"${joined}\" found.")
+        }
+        let dbn = ""
+        let scn = ""
+        let disp = ""
+        let qual = false
+        if parts.len() == 2 {
+            let a = parts[0].clone()
+            let b = parts[1].clone()
+            if !catalog.has_db(a.clone()) || !catalog.has_schema(catalog.db_name(a.clone()), b.clone()) {
+                fail bd.types.DbError.new(.Catalog, "SET search_path: No catalog + schema named \"${joined}\" found.")
+            }
+            dbn = a.clone()
+            scn = b.clone()
+            disp = "${a}.${b}"
+            qual = true
+        } else {
+            let sc = parts[0].clone()
+            let sys_schema = bd.types.cat_ident_eq(sc.clone(), "pg_catalog") || bd.types.cat_ident_eq(sc.clone(), "information_schema")
+            if catalog.has_schema(catalog.current_db.clone(), sc.clone()) || sys_schema {
+                let dbnorm = catalog.db_name(catalog.current_db.clone())
+                dbn = dbnorm.clone()
+                scn = sc.clone()
+                if dbnorm == "memory" && !was_explicit {
+                    disp = sc.clone()
+                } else {
+                    disp = "${dbnorm}.${sc}"
+                }
+            } else if catalog.has_db(sc.clone()) {
+                dbn = sc.clone()
+                scn = "main".clone()
+                disp = "${sc}.main"
+                qual = true
+            } else {
+                fail bd.types.DbError.new(.Catalog, "SET search_path: No catalog + schema named \"${joined}\" found.")
+            }
+        }
+        if ti == 0 {
+            first_db = dbn.clone()
+            first_sc = scn.clone()
+            first_qualified = qual
+        }
+        entries.push((dbn, scn))
+        displays.push(disp)
+    }
+    catalog.search_path = entries
+    catalog.current_db = first_db
+    catalog.current_schema = first_sc.clone()
+    catalog.search_path_explicit = was_explicit || first_qualified
+    let djoin = ""
+    for i in 0..displays.len() {
+        if i > 0 { djoin.push(",") }
+        djoin.push(displays[i].clone())
+    }
+    settings.set("search_path".clone(), djoin)?
+    settings.set("schema".clone(), first_sc)?
+}
+
+priv fn exec_apply_schema_rel(mut catalog: bd.types.Catalog, mut settings: bd.types.Settings, rel: bd.plan.Rel) -> bool fails { bd.types.DbError } {
     match rel.node {
         .TableFunction { name, args, .. } => {
-            if name == bd.exec.PROFILE_SET_REL && args.len() >= 6 {
-                if lower_ascii(p8_rel_text(args[0].clone())) == "schema" {
-                    catalog.current_db = p8_rel_text(args[4].clone())
-                    catalog.current_schema = p8_rel_text(args[5].clone())
+            if name == bd.exec.PROFILE_SET_REL && args.len() >= 2 {
+                let nm = lower_ascii(p8_rel_text(args[0].clone()))
+                if nm == "search_path" {
+                    let raw = p8_rel_text(args[1].clone())
+                    apply_search_path(mut catalog, mut settings, raw.clone())?
+                    return true
+                }
+                if args.len() >= 6 && nm == "schema" {
+                    let dbn = p8_rel_text(args[4].clone())
+                    let scn = p8_rel_text(args[5].clone())
+                    let disp = if args.len() >= 7 {
+                        p8_rel_text(args[6].clone())
+                    } else if bd.types.cat_ident_eq(dbn.clone(), "memory".clone()) {
+                        scn.clone()
+                    } else {
+                        "${dbn}.${scn}"
+                    }
+                    if args.len() >= 8 && p8_rel_text(args[7].clone()) == "1" {
+                        catalog.search_path_explicit = true
+                    }
+                    catalog.current_db = dbn.clone()
+                    catalog.current_schema = scn.clone()
+                    let entry: Vec<(str, str)> = Vec.new()
+                    entry.push((dbn.clone(), scn.clone()))
+                    catalog.search_path = entry
+                    settings.set("schema".clone(), scn.clone())?
+                    settings.set("search_path".clone(), disp)?
                     return true
                 }
             }
             if name == bd.exec.PROFILE_RESET_REL && args.len() >= 1 {
-                if lower_ascii(p8_rel_text(args[0].clone())) == "schema" {
+                let nm = lower_ascii(p8_rel_text(args[0].clone()))
+                if nm == "schema" || nm == "search_path" {
+                    catalog.current_db = "memory".clone()
                     catalog.current_schema = "main".clone()
+                    let empty: Vec<(str, str)> = Vec.new()
+                    catalog.search_path = empty
+                    catalog.search_path_explicit = false
+                    let _ = settings.reset("schema".clone())?
+                    let _ = settings.reset("search_path".clone())?
                     return true
                 }
             }
@@ -7034,7 +7831,7 @@ pub fn execute_with(mut catalog: bd.types.Catalog, mut settings: bd.types.Settin
         seqs.push(std.cell.Cell.new(if catalog.sequences[i].is_called { 1 } else { 0 }))
         seqs.push(std.cell.Cell.new(if catalog.sequences[i].last_value is .Some(_) { 1 } else { 0 }))
     }
-    let outcome = execute_stmt(mut catalog, mut settings, stmt, seqs)?
+    let outcome = execute_stmt(mut catalog, mut settings, stmt, mut seqs)?
     for i in 0..catalog.sequences.len() {
         if 3 * i + 2 >= seqs.len() { continue }
         let val = seqs[3 * i].get()
@@ -7056,7 +7853,7 @@ pub fn execute_with(mut catalog: bd.types.Catalog, mut settings: bd.types.Settin
 /// Persist committed changes for the statement's target database and record
 /// dirty databases for an explicit transaction (all other arms are handled in
 /// execute_stmt_inner, including early returns).
-priv fn execute_stmt(mut catalog: bd.types.Catalog, mut settings: bd.types.Settings, stmt: bd.plan.Statement, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> bd.types.Outcome needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+priv fn execute_stmt(mut catalog: bd.types.Catalog, mut settings: bd.types.Settings, stmt: bd.plan.Statement, mut seqs: Vec<std.cell.Cell<i64>>) -> bd.types.Outcome needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
     let mutates = stmt_mutates_data(stmt.clone())
     let db = stmt_target_db(catalog.clone(), stmt.clone())
     let committing = stmt_is_commit(stmt.clone())
@@ -7065,7 +7862,7 @@ priv fn execute_stmt(mut catalog: bd.types.Catalog, mut settings: bd.types.Setti
     let persist_mut = mutates && bd.storage.duckdb_v2_db_writable(catalog.clone(), db.clone())
     let persist_commit = committing && !was_aborted && pre_dirty.len() > 0
     let snap: Option<bd.types.Catalog> = if persist_mut || persist_commit { .Some(catalog.clone()) } else { .None }
-    let outcome = execute_stmt_inner(mut catalog, mut settings, stmt, seqs)?
+    let outcome = execute_stmt_inner(mut catalog, mut settings, stmt, mut seqs)?
     let pr: Result<(), bd.types.DbError> = try {
         if committing && !was_aborted {
             for d in pre_dirty {
@@ -7185,6 +7982,12 @@ priv fn exec_bare_name(name: str) -> str {
 
 priv fn exec_find_seq(catalog: bd.types.Catalog, name: str) -> Option<u64> {
     let parts = exec_name_parts(name.clone())
+    // Temp catalog is searched before the rest (bare, schema- and db-qualified names).
+    for i in 0..catalog.sequences.len() {
+        let s = catalog.sequences[i].clone()
+        if !bd.types.cat_ident_eq(s.database.clone(), "temp".clone()) { continue }
+        if exec_name_match(parts.clone(), s.database.clone(), s.schema.clone(), s.name.clone()) { return .Some(i) }
+    }
     for i in 0..catalog.sequences.len() {
         let s = catalog.sequences[i].clone()
         if exec_name_match(parts.clone(), s.database.clone(), s.schema.clone(), s.name.clone()) { return .Some(i) }
@@ -7287,9 +8090,9 @@ priv fn summary_quant_num(x: f64, ty: bd.types.LogicalType) -> bd.types.Value {
     }
 }
 
-priv fn summarize_outcome(catalog: bd.types.Catalog, query: bd.plan.Rel, mem: MemoryManager, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> bd.types.Outcome needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+priv fn summarize_outcome(catalog: bd.types.Catalog, query: bd.plan.Rel, mem: MemoryManager, seqs: Vec<std.cell.Cell<i64>> = Vec.new(), deadline_ns: u64 = 0u64) -> bd.types.Outcome needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
     let sc = query.schema.clone()
-    let (cols, n) = run_rel(catalog.clone(), query, mem, seqs)?
+    let (cols, n) = run_rel(catalog.clone(), query, mem, seqs, deadline_ns)?
     let out_schema = bd.types.Schema { fields: [
         bd.types.Field.new("column_name", .Varchar),
         bd.types.Field.new("column_type", .Varchar),
@@ -7418,12 +8221,13 @@ priv fn purge_table_objects(mut catalog: bd.types.Catalog, table: str) {
     catalog.triggers = keptt
 }
 
-priv fn execute_stmt_inner(mut catalog: bd.types.Catalog, mut settings: bd.types.Settings, stmt: bd.plan.Statement, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> bd.types.Outcome needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+priv fn execute_stmt_inner(mut catalog: bd.types.Catalog, mut settings: bd.types.Settings, stmt: bd.plan.Statement, mut seqs: Vec<std.cell.Cell<i64>>) -> bd.types.Outcome needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
     let mem = MemoryManager.from_settings(settings.clone())?
     let popts = parallel_opts(settings.clone())
     catalog.settings = settings.clone()
     let spill = SpillSession.from_settings(settings.clone())?
     defer spill.cleanup()
+    let deadline = stmt_deadline_ns(settings.clone())
     let outcome: bd.types.Outcome = try {
         if !exec_stmt_is_txn_control(stmt.clone()) {
             bd.storage.txn_check_read(catalog)?
@@ -7463,7 +8267,7 @@ priv fn execute_stmt_inner(mut catalog: bd.types.Catalog, mut settings: bd.types
             }
             let crel = bd.exec.profile_setting_rel_canonical(catalog.clone(), rel.clone())?
             if bd.exec.profile_handle_setting_rel(crel.clone(), mut settings)? {
-                let _ = exec_apply_schema_rel(mut catalog, crel.clone())
+                let _ = exec_apply_schema_rel(mut catalog, mut settings, crel.clone())?
                 if was_all && was_cap {
                     let setnode = bd.exec.profile_stmt_tree(.Query(rel.clone()), catalog.clone())
                     let p = Profile.attached()
@@ -7474,6 +8278,7 @@ priv fn execute_stmt_inner(mut catalog: bd.types.Catalog, mut settings: bd.types
             }
             let prof = bd.exec.profile_query_sink(settings.clone())
             prof.memory = mem
+            prof.deadline_ns = deadline
             let (cols, n) = run_query_planned(catalog, rel.clone(), popts, mut prof, mut spill, seqs)?
             prof.finish(n)
             if bd.exec.profile_capture_enabled(settings.clone()) {
@@ -7525,7 +8330,7 @@ priv fn execute_stmt_inner(mut catalog: bd.types.Catalog, mut settings: bd.types
             add_table_key_labels(mut catalog, name.clone(), keys)
             .Done
         }
-        .CreateTableAs { name, query, if_not_exists, or_replace } => {
+        .CreateTableAs { name, query, if_not_exists, or_replace, with_data } => {
             let nm = name.clone()
             let exists = catalog.find(nm) is .Some(_)
             if catalog.contains_view(nm) && !exists {
@@ -7544,7 +8349,11 @@ priv fn execute_stmt_inner(mut catalog: bd.types.Catalog, mut settings: bd.types
                 fail bd.types.DbError.new(.Catalog, "Table with name $nm already exists!")
             }
             let sc = query.schema.clone()
-            let (cols, n) = run_rel(catalog, query, mem.clone(), seqs)?
+            let (cols, n) = if with_data { run_rel(catalog, query, mem.clone(), seqs, deadline)? } else {
+                let no_cols: Vec<bd.types.Column> = Vec.new()
+                let n0: u64 = 0
+                (no_cols, n0)
+            }
             if exists {
                 let _ = catalog.remove_table(nm.clone())
                 remove_table_key_labels(mut catalog, name.clone())
@@ -7605,7 +8414,7 @@ priv fn execute_stmt_inner(mut catalog: bd.types.Catalog, mut settings: bd.types
             }
             let tsc = catalog.tables[idx].schema.clone()
             let tw = tsc.len()
-            let (scols, sn) = run_rel(catalog, source, mem.clone(), seqs)?
+            let (scols, sn) = run_rel(catalog, source, mem.clone(), seqs, deadline)?
             if scols.len() != tw {
                 fail bd.types.DbError.new(.Binder, "table \"$nm\" has $tw columns but ${scols.len()} values were supplied")
             }
@@ -7678,7 +8487,7 @@ priv fn execute_stmt_inner(mut catalog: bd.types.Catalog, mut settings: bd.types
             let has_src = false
             match from_ {
                 .Some(rel) => {
-                    let (sc, sm) = run_rel(catalog, rel, mem.clone(), seqs)?
+                    let (sc, sm) = run_rel(catalog, rel, mem.clone(), seqs, deadline)?
                     src_cols = sc
                     sn = sm
                     has_src = true
@@ -7688,9 +8497,11 @@ priv fn execute_stmt_inner(mut catalog: bd.types.Catalog, mut settings: bd.types
             let src_ref: [bd.types.Column] = src_cols.view_of()
             if has_src {
                 for r in 0..n {
+                    if (r & 4095u64) == 0u64 { exec_timeout_check(deadline)? }
                     let got_first = false
                     let first_vals: Vec<bd.types.Value> = Vec.new()
                     for s in 0..sn {
+                        if (s & 4095u64) == 0u64 { exec_timeout_check(deadline)? }
                         let ok = match where_ {
                             .Some(we) => match value_truth(eval_join_cond(catalog, eo_ref, we.clone(), oldref, r, src_ref, s, seqs)?) {
                                 .Some(true) => true,
@@ -7734,6 +8545,7 @@ priv fn execute_stmt_inner(mut catalog: bd.types.Catalog, mut settings: bd.types
                 }
             } else {
                 for r in 0..n {
+                    if (r & 4095u64) == 0u64 { exec_timeout_check(deadline)? }
                     let is_match = match where_ {
                         .Some(we) => match value_truth(eval(catalog, eo_ref, we, oldref, r, seqs)?) {
                             .Some(true) => true,
@@ -7811,7 +8623,7 @@ priv fn execute_stmt_inner(mut catalog: bd.types.Catalog, mut settings: bd.types
             let has_using = false
             match using_ {
                 .Some(rel) => {
-                    let (sc, sm) = run_rel(catalog, rel, mem.clone(), seqs)?
+                    let (sc, sm) = run_rel(catalog, rel, mem.clone(), seqs, deadline)?
                     src_cols = sc
                     sn = sm
                     has_using = true
@@ -7820,9 +8632,11 @@ priv fn execute_stmt_inner(mut catalog: bd.types.Catalog, mut settings: bd.types
             }
             let src_ref: [bd.types.Column] = src_cols.view_of()
             for r in 0..n {
+                if (r & 4095u64) == 0u64 { exec_timeout_check(deadline)? }
                 let del = false
                 if has_using {
                     for s in 0..sn {
+                        if (s & 4095u64) == 0u64 { exec_timeout_check(deadline)? }
                         let ok = match where_ {
                             .Some(we) => match value_truth(eval_join_cond(catalog, eo_ref, we.clone(), oldref, r, src_ref, s, seqs)?) {
                                 .Some(true) => true,
@@ -7864,7 +8678,7 @@ priv fn execute_stmt_inner(mut catalog: bd.types.Catalog, mut settings: bd.types
             if exec_table_has_trigger(catalog.clone(), table.clone()) {
                 fail bd.types.DbError.new(.NotImplemented, "MERGE INTO is not supported on tables with triggers")
             }
-            run_merge(mut catalog, table, source, on, clauses, returning, mem, seqs)?
+            run_merge(mut catalog, table, source, on, clauses, returning, mem, seqs, deadline)?
         }
         .Truncate { table } => {
             let nm = table.clone()
@@ -8407,7 +9221,7 @@ priv fn execute_stmt_inner(mut catalog: bd.types.Catalog, mut settings: bd.types
             let is_enum = kind == "enum" || kind == "enum_query"
             let final_labels: Vec<str> = if kind == "enum_query" {
                 let qrel = match query { .Some(r) => r, .None => fail bd.types.DbError.new(.Internal, "missing enum query") }
-                let (qcols, qn) = run_rel(catalog.clone(), qrel, mem.clone(), seqs)?
+                let (qcols, qn) = run_rel(catalog.clone(), qrel, mem.clone(), seqs, deadline)?
                 let ls: Vec<str> = Vec.new()
                 for r in 0..qn {
                     match qcols[0].get(r) {
@@ -8542,14 +9356,27 @@ priv fn execute_stmt_inner(mut catalog: bd.types.Catalog, mut settings: bd.types
             }
             .Done
         }
-        .CreateSequence { name, start, min, max, increment, cycle, temporary, if_not_exists, sql } => {
+        .CreateSequence { name, start, min, max, increment, cycle, temporary, if_not_exists, or_replace, sql } => {
             let nm = name.clone()
-            if exec_find_seq(catalog.clone(), nm.clone()) is .Some(_) {
-                if if_not_exists { return .Done }
-                let disp = bd.types.catalog_split_stored(nm.clone()).2
-                fail bd.types.DbError.new(.Catalog, "Sequence with name \"${disp}\" already exists!")
-            }
             let loc = bd.types.catalog_split_stored(nm.clone())
+            let found: Option<u64> = .None
+            for i in 0..catalog.sequences.len() {
+                let s = catalog.sequences[i]
+                if bd.types.cat_ident_eq(s.database.clone(), loc.0.clone()) && bd.types.cat_ident_eq(s.schema.clone(), loc.1.clone()) && bd.types.cat_ident_eq(s.name.clone(), loc.2.clone()) {
+                    found = .Some(i)
+                    break
+                }
+            }
+            let replace_idx: Option<u64> = .None
+            if found is .Some(fi) {
+                if or_replace {
+                    replace_idx = .Some(fi)
+                } else {
+                    if if_not_exists { return .Done }
+                    let disp = loc.2.clone()
+                    fail bd.types.DbError.new(.Catalog, "Sequence with name \"${disp}\" already exists!")
+                }
+            }
             let s = bd.types.SequenceDef.new(loc.0.clone(), loc.1.clone(), loc.2.clone(), 0)
             s.start = start
             s.min = min
@@ -8558,7 +9385,17 @@ priv fn execute_stmt_inner(mut catalog: bd.types.Catalog, mut settings: bd.types
             s.cycle = cycle
             s.temporary = temporary
             s.sql = sql.clone()
-            catalog.sequences.push(s)
+            match replace_idx {
+                .Some(ri) => {
+                    catalog.sequences[ri] = s
+                    if 3 * ri + 2 < seqs.len() {
+                        seqs[3 * ri].set(0)
+                        seqs[3 * ri + 1].set(0)
+                        seqs[3 * ri + 2].set(0)
+                    }
+                },
+                .None => { catalog.sequences.push(s) }
+            }
             .Done
         }
         .DropSequence { name, if_exists } => {
@@ -8576,6 +9413,9 @@ priv fn execute_stmt_inner(mut catalog: bd.types.Catalog, mut settings: bd.types
                 kept.push(catalog.sequences[i].clone())
             }
             catalog.sequences = kept
+            for _k in 0..3 {
+                if 3 * idx < seqs.len() { let _ = seqs.try_remove(3 * idx) }
+            }
             .Done
         }
         .CreateMacro { name, params, table, body_sql, if_not_exists, or_replace } => {
@@ -8818,14 +9658,14 @@ priv fn execute_stmt_inner(mut catalog: bd.types.Catalog, mut settings: bd.types
             catalog.views[vi].name = new.clone()
             .Done
         }
-        .Summarize { query } => summarize_outcome(catalog.clone(), query, mem.clone(), seqs)?,
+        .Summarize { query } => summarize_outcome(catalog.clone(), query, mem.clone(), seqs, deadline)?,
         .Copy { query, path, format, header, write_opts } => {
             let sc = query.schema.clone()
-            let (cols, _n) = run_rel(catalog, query, mem.clone(), seqs)?
+            let (cols, _n) = run_rel(catalog, query, mem.clone(), seqs, deadline)?
             let b = make_batch(cols)
             match format {
                 .Csv => bd.storage.write_csv_full(path, sc, b, write_opts.clone())?,
-                .Parquet => bd.storage.write_parquet(path, sc, b)?,
+                .Parquet => bd.storage.write_parquet_opts(path, sc, b, bd.storage.ParquetWriteOptions { compression: write_opts.compression.clone(), row_group_size: write_opts.row_group_size })?,
                 .Json | .JsonArray => {
                     let ncols = b.width()
                     let nrows = b.len()
@@ -8946,6 +9786,15 @@ priv fn execute_stmt_inner(mut catalog: bd.types.Catalog, mut settings: bd.types
                     vw.column_count = vdef.4
                     catalog.add_view(vw)
                 }
+                for u in bd.storage.duckdb_list_user_types(abs.clone())? {
+                    let ut = u.clone()
+                    ut.database = al.clone()
+                    match u.kind {
+                        .Enum(labels) => catalog.enums.push(bd.types.EnumType.new(u.name.clone(), labels.clone())),
+                        _ => {}
+                    }
+                    catalog.user_types.push(ut)
+                }
             } else if !readonly {
                 bd.storage.duckdb_v2_ensure_file(abs.clone())?
             }
@@ -8985,6 +9834,10 @@ priv fn execute_stmt_inner(mut catalog: bd.types.Catalog, mut settings: bd.types
             catalog.current_db = db.clone()
             catalog.current_schema = schema.clone()
             settings.set("schema".clone(), schema.clone())?
+            let sp = if bd.types.cat_ident_eq(db.clone(), "memory".clone()) { schema.clone() } else { "${db}.${schema}" }
+            settings.set("search_path".clone(), sp)?
+            let empty: Vec<(str, str)> = Vec.new()
+            catalog.search_path = empty
             catalog.settings = settings.clone()
             .Done
         }
@@ -9058,7 +9911,11 @@ priv fn execute_stmt_inner(mut catalog: bd.types.Catalog, mut settings: bd.types
             }
             if bd.types.cat_ident_eq(catalog.current_db.clone(), db.clone()) && bd.types.cat_ident_eq(catalog.current_schema.clone(), name.clone()) {
                 catalog.current_schema = "main".clone()
-                settings.set("schema".clone(), "main".clone())?
+                let empty: Vec<(str, str)> = Vec.new()
+                catalog.search_path = empty
+                catalog.search_path_explicit = false
+                let _ = settings.reset("schema".clone())?
+                let _ = settings.reset("search_path".clone())?
                 catalog.settings = settings.clone()
             }
             .Done

@@ -103,12 +103,26 @@ except ModuleNotFoundError as _exc:
 else:
     CASES_V02.extend(getattr(_mod9c, "CASES", []))
 try:
+    _modsqltail = importlib.import_module("cases_sqltail")
+except ModuleNotFoundError as _exc:
+    if _exc.name != "cases_sqltail":
+        raise
+else:
+    CASES_V02.extend(getattr(_modsqltail, "CASES", []))
+try:
     _modp6exp = importlib.import_module("cases_p6_export")
 except ModuleNotFoundError as _exc:
     if _exc.name != "cases_p6_export":
         raise
 else:
     CASES_V02.extend(getattr(_modp6exp, "CASES", []))
+try:
+    _modcsvopts = importlib.import_module("cases_csv_opts")
+except ModuleNotFoundError as _exc:
+    if _exc.name != "cases_csv_opts":
+        raise
+else:
+    CASES_V02.extend(getattr(_modcsvopts, "CASES", []))
 try:
     _modw7f = importlib.import_module("cases_w7_files")
 except ModuleNotFoundError as _exc:
@@ -146,6 +160,14 @@ except ModuleNotFoundError as _exc:
         raise
 else:
     CASES_V02.extend(getattr(_modp8, "CASES", []))
+try:
+    _modsqlres = importlib.import_module("cases_sqlres")
+except ModuleNotFoundError as _exc:
+    if _exc.name != "cases_sqlres":
+        raise
+else:
+    CASES_V02.extend(getattr(_modsqlres, "CASES", []))
+
 try:
     _modcli = importlib.import_module("cases_cli")
 except ModuleNotFoundError as _exc:

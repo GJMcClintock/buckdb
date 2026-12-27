@@ -25,6 +25,10 @@ pub struct Ctx {
     settings: bd.types.Settings
     /// Enclosing lambda parameters, flattened runtime locals order (innermost last).
     lambda_params: Vec<bd.types.Field> = []
+    /// Set when every SELECT item is a direct CAST(column AS VARCHAR) over a
+    /// CSV table function: DuckDB pushes that cast into the CSV scanner, which
+    /// returns the raw field text instead of a parsed value.
+    csv_varchar_pushdown: bool = false
 }
 
 pub fn Ctx.top() -> Ctx {
@@ -142,10 +146,10 @@ pub fn rewrite_unnest_expr(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Ca
             }
             (bd.parser.Expr.Func { name: name.clone(), args: move nargs, distinct: distinct, star: star, filter: nfilter, order_by: order_by.clone(), within_group: within_group.clone() }, any)
         }
-        .Binary { op, left, right } => {
+        .Binary { op, left, right, nd } => {
             let l = rewrite_unnest_expr(left.view().to_owned(), scope.clone(), catalog.clone(), ctx.clone(), groups.clone(), base_width, mut lists, mut elems, mut list_names)?
             let r = rewrite_unnest_expr(right.view().to_owned(), scope.clone(), catalog.clone(), ctx.clone(), groups.clone(), base_width, mut lists, mut elems, mut list_names)?
-            (bd.parser.Expr.Binary { op: op, left: Box.new(l.0), right: Box.new(r.0) }, l.1 || r.1)
+            (bd.parser.Expr.Binary { op: op, left: Box.new(l.0), right: Box.new(r.0), nd: nd }, l.1 || r.1)
         }
         .Unary { op, arg } => {
             let r = rewrite_unnest_expr(arg.view().to_owned(), scope.clone(), catalog.clone(), ctx.clone(), groups.clone(), base_width, mut lists, mut elems, mut list_names)?
@@ -586,6 +590,15 @@ priv fn validate_agg_args(nm: str, kind: bd.functions.AggKind, ast_args: Vec<bd.
                 agg_match_err(nm, bound_args)?
             }
         }
+        .Avg => {
+            let ok = a0null || a0ty.is_numeric()
+                || a0ty is .Interval || a0ty is .Date || a0ty is .Time || a0ty is .TimeNs || a0ty is .TimeTz
+                || a0ty is .Timestamp || a0ty is .TimestampS || a0ty is .TimestampMs || a0ty is .TimestampNs
+                || a0ty is .TimestampTz || a0ty is .TimestampTzNs
+            if !ok {
+                agg_match_err(nm, bound_args)?
+            }
+        }
         .QuantileCont => {
             if !(a0ty.is_numeric() || a0null) {
                 agg_match_err(nm, bound_args)?
@@ -726,6 +739,167 @@ priv fn ast_has_agg(e: bd.parser.Expr) -> bool {
             }
         }
         .Collate { arg, .. } => ast_has_agg(arg.view()),
+    }
+}
+
+/// True when an expression tree contains a window function call.
+priv fn ast_has_window(e: bd.parser.Expr) -> bool {
+    match e {
+        .Window { .. } => true,
+        .Column { .. } => false,
+        .Literal(_) => false,
+        .Param { .. } => false,
+        .Positional(_) => false,
+        .Default => false,
+        .Subquery(_) => false,
+        .Exists { .. } => false,
+        .Unary { arg, .. } => ast_has_window(arg.view()),
+        .Binary { left, right, .. } => ast_has_window(left.view()) || ast_has_window(right.view()),
+        .Func { args, filter, order_by, within_group, .. } => {
+            for a in args {
+                if ast_has_window(a) { return true }
+            }
+            if filter is .Some(f) {
+                if ast_has_window(f.view()) { return true }
+            }
+            for oi in order_by {
+                if ast_has_window(oi.expr) { return true }
+            }
+            for oi in within_group {
+                if ast_has_window(oi.expr) { return true }
+            }
+            false
+        }
+        .Cast { arg, .. } => ast_has_window(arg.view()),
+        .Case { operand, whens, else_ } => {
+            if operand is .Some(o) {
+                if ast_has_window(o.view()) { return true }
+            }
+            for pair in whens {
+                if ast_has_window(pair.0) || ast_has_window(pair.1) { return true }
+            }
+            if else_ is .Some(el) {
+                if ast_has_window(el.view()) { return true }
+            }
+            false
+        }
+        .IsNull { arg, .. } => ast_has_window(arg.view()),
+        .InList { arg, list, .. } => {
+            if ast_has_window(arg.view()) { return true }
+            for x in list {
+                if ast_has_window(x) { return true }
+            }
+            false
+        }
+        .InSubquery { arg, .. } => ast_has_window(arg.view()),
+        .Between { arg, low, high, .. } => {
+            ast_has_window(arg.view()) || ast_has_window(low.view()) || ast_has_window(high.view())
+        }
+        .Like { arg, pattern, .. } => ast_has_window(arg.view()) || ast_has_window(pattern.view()),
+        .Tuple(items) => {
+            for x in items {
+                if ast_has_window(x) { return true }
+            }
+            false
+        }
+        .List(items) => {
+            for x in items {
+                if ast_has_window(x) { return true }
+            }
+            false
+        }
+        .Index { base, index } => ast_has_window(base.view()) || ast_has_window(index.view()),
+        .NamedArg { value, .. } => ast_has_window(value.view()),
+        .Columns(args) => {
+            for a in args {
+                if ast_has_window(a) { return true }
+            }
+            false
+        }
+        .Lambda { body, .. } => ast_has_window(body.view()),
+        .Slice { base, .. } => ast_has_window(base.view()),
+        .ListComprehension { expr, list, .. } => ast_has_window(expr.view()) || ast_has_window(list.view()),
+        .AnyAll { left, rhs, .. } => {
+            if ast_has_window(left.view()) { return true }
+            match rhs {
+                .Subquery(_) => false
+                .List(list) => {
+                    for a in list {
+                        if ast_has_window(a) { return true }
+                    }
+                    false
+                }
+            }
+        }
+        .Collate { arg, .. } => ast_has_window(arg.view()),
+    }
+}
+
+/// Count aggregate function calls in an expression AST (PIVOT USING allows one).
+pub fn ast_count_aggs(e: bd.parser.Expr) -> u64 {
+    match e {
+        .Column { .. } | .Literal(_) | .Param { .. } | .Positional(_) | .Default | .Exists { .. } | .Subquery(_) => 0,
+        .Unary { arg, .. } => ast_count_aggs(arg.view()),
+        .Binary { left, right, .. } => ast_count_aggs(left.view()) + ast_count_aggs(right.view()),
+        .Func { name, args, filter, .. } => {
+            let total = if is_agg_name(name) || lower_ascii(name) == "grouping" || lower_ascii(name) == "variant_group_array" { 1 } else { 0 }
+            for a in args { total += ast_count_aggs(a) }
+            if filter is .Some(f) { total += ast_count_aggs(f.view()) }
+            total
+        }
+        .Window { args, partition_by, order_by, .. } => {
+            let total = 0
+            for a in args { total += ast_count_aggs(a) }
+            for p in partition_by { total += ast_count_aggs(p) }
+            for oi in order_by { total += ast_count_aggs(oi.expr) }
+            total
+        }
+        .Cast { arg, .. } => ast_count_aggs(arg.view()),
+        .Case { operand, whens, else_ } => {
+            let total = 0
+            if operand is .Some(o) { total += ast_count_aggs(o.view()) }
+            for w in whens {
+                total += ast_count_aggs(w.0)
+                total += ast_count_aggs(w.1)
+            }
+            if else_ is .Some(el) { total += ast_count_aggs(el.view()) }
+            total
+        }
+        .IsNull { arg, .. } => ast_count_aggs(arg.view()),
+        .InList { arg, list, .. } => {
+            let total = ast_count_aggs(arg.view())
+            for x in list { total += ast_count_aggs(x) }
+            total
+        }
+        .InSubquery { arg, .. } => ast_count_aggs(arg.view()),
+        .Between { arg, low, high, .. } => ast_count_aggs(arg.view()) + ast_count_aggs(low.view()) + ast_count_aggs(high.view()),
+        .Like { arg, pattern, .. } => ast_count_aggs(arg.view()) + ast_count_aggs(pattern.view()),
+        .Tuple(items) | .List(items) => {
+            let total = 0
+            for x in items { total += ast_count_aggs(x) }
+            total
+        }
+        .Index { base, index } => ast_count_aggs(base.view()) + ast_count_aggs(index.view()),
+        .NamedArg { value, .. } => ast_count_aggs(value.view()),
+        .Columns(args) => {
+            let total = 0
+            for a in args { total += ast_count_aggs(a) }
+            total
+        }
+        .Lambda { body, .. } => ast_count_aggs(body.view()),
+        .Slice { base, .. } => ast_count_aggs(base.view()),
+        .ListComprehension { expr, list, .. } => ast_count_aggs(expr.view()) + ast_count_aggs(list.view()),
+        .AnyAll { left, rhs, .. } => {
+            let total = ast_count_aggs(left.view())
+            match rhs {
+                .Subquery(_) => {}
+                .List(list) => {
+                    for a in list { total += ast_count_aggs(a) }
+                }
+            }
+            total
+        }
+        .Collate { arg, .. } => ast_count_aggs(arg.view()),
     }
 }
 
@@ -899,8 +1073,13 @@ priv fn ast_flags_merge(a: (bool, bool), b: (bool, bool)) -> (bool, bool) {
     (a.0 || b.0, a.1 || b.1)
 }
 
-/// Bind-time evaluation of constant expressions used as current_setting/getvariable names.
-priv fn const_eval(settings: bd.types.Settings, e: bd.plan.Expr) -> Option<bd.types.Value> needs { std.sys.Fs } fails { bd.types.DbError } {
+priv fn const_ovf_what(what: str, a: i64, b: i64, op: str) -> bd.types.DbError {
+    bd.types.DbError.new(.OutOfRange, "Overflow in ${what} of INT64 (${a} ${op} ${b})!")
+}
+
+/// Bind-time evaluation of constant expressions used as function/table-function
+/// arguments and current_setting/getvariable names.
+pub fn const_eval(settings: bd.types.Settings, e: bd.plan.Expr) -> Option<bd.types.Value> needs { std.sys.Fs } fails { bd.types.DbError } {
     let ety = e.ty.clone()
     match e.kind {
         .Literal(v) => .Some(v.clone()),
@@ -916,7 +1095,14 @@ priv fn const_eval(settings: bd.types.Settings, e: bd.plan.Expr) -> Option<bd.ty
                     _ => .None
                 },
                 .Neg => match av {
-                    .Int(x) => .Some(.Int(-x)),
+                    .Int(x) => {
+                        if x == std.i64.MIN {
+                            if ety is .HugeInt { return .None }
+                            fail bd.types.DbError.new(.OutOfRange, "Overflow in negation of INT64 (${x})!")
+                        }
+                        .Some(.Int(-x))
+                    },
+                    .Decimal(d) => .Some(.Decimal(bd.types.Decimal128.neg(d))),
                     .Double(x) => .Some(.Double(-x)),
                     .Null => .Some(.Null),
                     _ => .None
@@ -924,21 +1110,73 @@ priv fn const_eval(settings: bd.types.Settings, e: bd.plan.Expr) -> Option<bd.ty
             }
         },
         .Binary { op, left, right } => {
+            let l = match const_eval(settings.clone(), left.view().clone())? {
+                .Some(x) => x,
+                .None => return .None
+            }
+            let r = match const_eval(settings.clone(), right.view().clone())? {
+                .Some(x) => x,
+                .None => return .None
+            }
+            if l is .Null || r is .Null { return .Some(.Null) }
             if op is .Concat {
-                let l = match const_eval(settings.clone(), left.view().clone())? {
-                    .Some(x) => x,
-                    .None => return .None
-                }
-                let r = match const_eval(settings.clone(), right.view().clone())? {
-                    .Some(x) => x,
-                    .None => return .None
-                }
-                if l is .Null || r is .Null { return .Some(.Null) }
                 let out = const_text(l.clone())
                 out.push(const_text(r.clone()))
                 return .Some(.Text(out))
             }
-            .None
+            match (l, r) {
+                (.Int(a), .Int(b)) => match op {
+                    .Add => {
+                        if b > 0 && a > std.i64.MAX - b { fail const_ovf_what("addition", a, b, "+") }
+                        if b < 0 && a < std.i64.MIN - b { fail const_ovf_what("addition", a, b, "+") }
+                        .Some(.Int(a + b))
+                    },
+                    .Sub => {
+                        if b < 0 && a > std.i64.MAX + b { fail const_ovf_what("subtraction", a, b, "-") }
+                        if b > 0 && a < std.i64.MIN + b { fail const_ovf_what("subtraction", a, b, "-") }
+                        .Some(.Int(a - b))
+                    },
+                    .Mul => {
+                        if a == 0 || b == 0 { return .Some(.Int(0)) }
+                        let neg = (a < 0) != (b < 0)
+                        let ma: u64 = if a < 0 { (-(a + 1)).to_u64() + 1 } else { a.to_u64() }
+                        let mb: u64 = if b < 0 { (-(b + 1)).to_u64() + 1 } else { b.to_u64() }
+                        let lim: u64 = if neg { 9_223_372_036_854_775_808 } else { 9_223_372_036_854_775_807 }
+                        if ma > lim / mb { fail const_ovf_what("multiplication", a, b, "*") }
+                        let prod = ma * mb
+                        let out: i64 = if neg {
+                            if prod == 9_223_372_036_854_775_808 { std.i64.MIN } else { -prod.to_i64() }
+                        } else { prod.to_i64() }
+                        .Some(.Int(out))
+                    },
+                    .Div => if b != 0 { .Some(.Double(a.to_f64() / b.to_f64())) } else { .None },
+                    .IntDiv => {
+                        if b == 0 {
+                            fail bd.types.DbError.new(.InvalidInput, "Division by zero in expression (${a} // ${b}). Use TRY(...) to return NULL for this expression, or SET error_on_division_by_zero=false to return NULL for all divisions by zero.")
+                        }
+                        if a == std.i64.MIN && b == -1 {
+                            fail bd.types.DbError.new(.OutOfRange, "Overflow in division of ${a} / ${b}")
+                        }
+                        .Some(.Int(a / b))
+                    },
+                    .Mod => {
+                        if b == 0 {
+                            fail bd.types.DbError.new(.InvalidInput, "Division by zero in expression (${a} % ${b}). Use TRY(...) to return NULL for this expression, or SET error_on_division_by_zero=false to return NULL for all divisions by zero.")
+                        }
+                        if a == std.i64.MIN && b == -1 { return .Some(.Int(0)) }
+                        .Some(.Int(a % b))
+                    },
+                    _ => .None
+                },
+                (.Double(a), .Double(b)) => match op {
+                    .Add => .Some(.Double(a + b)),
+                    .Sub => .Some(.Double(a - b)),
+                    .Mul => .Some(.Double(a * b)),
+                    .Div => if b != 0.0 { .Some(.Double(a / b)) } else { .None },
+                    _ => .None
+                },
+                _ => .None
+            }
         },
         .Cast { arg, ty, .. } => {
             let av = match const_eval(settings.clone(), arg.view().clone())? {
@@ -949,6 +1187,21 @@ priv fn const_eval(settings: bd.types.Settings, e: bd.plan.Expr) -> Option<bd.ty
             let from = arg.view().ty.clone()
             if from == ty { return .Some(av) }
             if ty is .Varchar { return .Some(.Text(av.format(from))) }
+            if (ty is .Date || ty is .Time || ty is .Timestamp) && av is .Text(s) {
+                match bd.types.parse_plain_temporal(s.clone(), ty.clone()) {
+                    .Some(x) => return .Some(.Int(x)),
+                    .None => fail bd.types.DbError.new(.Conversion, "Could not convert string '${s.trim()}' to ${ty.name()}")
+                }
+            }
+            if ty is .Date || ty is .Time || ty is .Timestamp {
+                if av is .Int(_) || av is .UInt(_) { return .Some(av) }
+                return .None
+            }
+            let structured = ty is .List(_) || ty is .Struct(_) || ty is .Map(_, _)
+                || ty is .Array(_, _) || ty is .Tuple(_) || ty is .Union(_) || ty is .Variant
+            if !structured {
+                return .Some(av.into_column_value(ty)?)
+            }
             .None
         },
         .Func { name, args } => {
@@ -1076,8 +1329,22 @@ pub fn ast_render(e: bd.parser.Expr) -> str {
             let r = ast_render(right.view())
             "(${l} ${bin_op_text(op)} ${r})"
         }
-        .Func { name, args, distinct, star, filter, order_by, within_group } => {
+        .Func { name, args, distinct, star, filter, order_by, within_group, dot } => {
             let nm = lower_ascii(name)
+            if dot && nm == "struct_extract" && args.len() == 2 {
+                let fld = match args.get_view(1) {
+                    .Some(a) => match a { .Literal(.Text(s)) => s.clone(), _ => "" .clone() },
+                    .None => "".clone()
+                }
+                if fld.len() > 0 {
+                    let bv = match args.get_view(0) { .Some(b) => b.to_owned(), .None => bd.parser.Expr.Literal(.Null) }
+                    let bs = ast_render(bv.clone())
+                    match bv {
+                        .Column { .. } => return "${bs}.${meta_ident(fld.clone())}",
+                        _ => return "(${bs}).${meta_ident(fld.clone())}"
+                    }
+                }
+            }
             let out = "${nm}("
             if distinct { out.push("DISTINCT ") }
             if star { out.push("*") }
@@ -1174,7 +1441,10 @@ pub fn ast_render(e: bd.parser.Expr) -> str {
             let kw = if ilike { "ILIKE" } else { "LIKE" }
             "(${a}${nots} ${kw} ${p})"
         }
-        .Subquery(_) => "(subquery)"
+        .Subquery(q) => {
+            let rq = bd.plan.render_query(q.view().to_owned())
+            "(${rq.replace("\"", "")})"
+        }
         .Exists { negated, .. } => if negated { "NOT EXISTS" } else { "EXISTS" }
         .Tuple(_) => "(tuple)"
         .List(items) => {
@@ -1286,8 +1556,20 @@ priv fn opt_expr_same(a: Option<bd.plan.Expr>, b: Option<bd.plan.Expr>) -> bool 
     false
 }
 
+pub fn dquote_ident(s: str) -> str {
+    let out = "\"".clone()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '"' { out.push("\"") }
+        out.push_byte(c)
+    }
+    out.push("\"")
+    out
+}
+
 pub fn expr_same(a: bd.plan.Expr, b: bd.plan.Expr) -> bool {
     if a.ty != b.ty { return false }
+    if a.collation != b.collation { return false }
     match a.kind {
         .Column(i) => match b.kind {
             .Column(j) => i == j,
@@ -1452,6 +1734,7 @@ priv fn jw_similarity(a_in: str, b_in: str) -> f64 {
     let half = t / 2
     let m = matches.to_f64()
     let j = (m / l1.to_f64() + m / l2.to_f64() + (m - half.to_f64()) / m) / 3.0
+    if j <= 0.7 { return j }
     let p: u64 = 0
     let lim = if l1 < l2 { l1 } else { l2 }
     let idx: u64 = 0
@@ -1576,7 +1859,7 @@ priv fn resolve_type_go(name: str, catalog: bd.types.Catalog, has_cat: bool, dep
             let inner: str = orig[(lp + 1).to_u64()..orig.len() - 1].trim().clone()
             .List(Box.new(resolve_type_go(inner, catalog, has_cat, depth + 1)?))
         }
-        "struct" => {
+        "struct" | "row" => {
             if lp < 0 {
                 fail bd.types.DbError.new(.InvalidInput, "STRUCT type requires fields")
             }
@@ -1880,6 +2163,8 @@ priv fn decimal_arith_type(op: bd.parser.BinaryOp, a: bd.types.LogicalType, b: b
 pub fn unify_types(a: bd.types.LogicalType, b: bd.types.LogicalType) -> bd.types.LogicalType {
     if a is .Date && b is .Timestamp { return .Timestamp }
     if a is .Timestamp && b is .Date { return .Timestamp }
+    if a is .Boolean && b.is_integer() { return b.clone() }
+    if b is .Boolean && a.is_integer() { return a.clone() }
     match bd.types.temporal_unify(a.clone(), b.clone()) {
         .Some(t) => return t,
         .None => {}
@@ -2109,6 +2394,7 @@ pub fn to_cast(e: bd.plan.Expr, ty: bd.types.LogicalType) -> bd.plan.Expr {
     bd.plan.Expr {
         kind: .Cast { arg: Box.new(e.clone()), ty: ty.clone(), try_: false }
         ty: ty.clone()
+        collation: e.collation
     }
 }
 
@@ -2397,8 +2683,11 @@ pub fn make_binary(op: bd.parser.BinaryOp, l: bd.plan.Expr, r: bd.plan.Expr) -> 
             }
             let need_exact_uu = (l.ty is .UHugeInt && r.ty.is_integer() && !(r.ty is .UHugeInt)) || (r.ty is .UHugeInt && l.ty.is_integer() && !(l.ty is .UHugeInt))
             if need_exact_uu { ut = .Bignum }
+            let eff_coll = combine_explicit_coll(l.collation, r.collation, true)?
             let lc = to_cast(l, ut.clone())
             let rc = to_cast(r, ut)
+            lc.collation = eff_coll
+            rc.collation = eff_coll
             bd.plan.Expr {
                 kind: .Binary { op: op, left: Box.new(lc), right: Box.new(rc) }
                 ty: .Boolean
@@ -2669,7 +2958,7 @@ priv fn expr_cols_subset(e: bd.plan.Expr, allowed: Vec<u64>) -> bool {
 
 priv fn make_agg_call(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog, ctx: Ctx, alias: Option<str>) -> bd.plan.AggCall needs { std.sys.Fs } fails { bd.types.DbError } {
     match e {
-        .Func { name, args, distinct, star, filter, order_by, within_group } => {
+        .Func { name, args, distinct, star, filter, order_by, within_group, .. } => {
             let nm = lower_ascii(name)
             let is_star = star || ((nm == "count" || nm == "count_star") && args.len() == 0)
             if is_star {
@@ -2693,7 +2982,7 @@ priv fn make_agg_call(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog
                     let av = args.get_view(ai)
                     if av is .Some(a) {
                         let ab = bind_expr_in(a.clone(), scope.clone(), catalog.clone(), ctx.clone(), "NESTED", false, gs.clone(), mut sink, .None)?
-                        bound_args.push(move ab)
+                        bound_args.push(with_default_coll(ab, ctx.clone())?)
                     }
                 }
                 validate_agg_args(nm, kind, args.clone(), bound_args.clone())?
@@ -2703,8 +2992,9 @@ priv fn make_agg_call(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog
             for oi in ord_items {
                 let sink2: Vec<bd.plan.AggCall> = []
                 let gs2: Vec<Group> = []
-                let oe = bind_expr_in(oi.expr.clone(), scope.clone(), catalog.clone(), ctx.clone(), "NESTED", false, gs2, mut sink2, .None)?
-                let nf: bool = match oi.nulls_first { .Some(b) => b, .None => false }
+                let oe0 = bind_expr_in(oi.expr.clone(), scope.clone(), catalog.clone(), ctx.clone(), "NESTED", false, gs2, mut sink2, .None)?
+                let oe = with_default_coll(oe0, ctx.clone())?
+                let nf: bool = match oi.nulls_first { .Some(b) => b, .None => default_nulls_first(ctx.clone(), oi.desc) }
                 bound_order.push(bd.plan.OrderKey { expr: oe, desc: oi.desc, nulls_first: nf })
             }
             if distinct && bound_order.len() > 0 {
@@ -2744,6 +3034,80 @@ priv fn make_agg_call(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog
         }
         _ => fail bd.types.DbError.new(.Internal, "make_agg_call on non-Func")
     }
+}
+
+/// Collation of the source column bound at flat index `index`, else "".
+priv fn scope_collation(scope: Scope, index: u64) -> str {
+    for src in scope.sources {
+        for i in 0..src.indices.len() {
+            if src.indices[i] == index && i < src.schema.fields.len() {
+                return src.schema.fields[i].collation.clone()
+            }
+        }
+    }
+    ""
+}
+
+/// Collations whose semantics buckdb implements without ICU tables.
+pub fn collation_supported(c: str) -> bool {
+    c == "nocase" || c == "noaccent" || c == "icu_noaccent" || c == "nfc" || c == "c" || c == "posix"
+}
+
+/// Session default_collation as a collation code (0 when unset). Locale
+/// collations bundling no ICU tables fail honestly when a query needs them.
+pub fn default_coll_code(ctx: Ctx) -> u8 fails { bd.types.DbError } {
+    let v: str = ctx.settings.get_enum("default_collation".clone()) ?? "".clone()
+    if v.len() == 0 { return 0u8 }
+    let low = lower_ascii(v)
+    if low.len() == 0 { return 0u8 }
+    if !collation_supported(low.clone()) {
+        fail bd.types.DbError.new(.NotImplemented, "default_collation '${low}' requires ICU collation data (UCA weights and locale tailoring) not bundled in buckdb")
+    }
+    bd.plan.coll_code(low)
+}
+
+/// Combine explicit operand collations: equal or one empty -> that one;
+/// two distinct nonzero collations -> Binder error.
+pub fn combine_explicit_coll(a: u8, b: u8, bang: bool) -> u8 fails { bd.types.DbError } {
+    if a != 0 && b != 0 && a != b {
+        if bang {
+            fail bd.types.DbError.new(.Binder, "Cannot combine types with different collation!")
+        }
+        fail bd.types.DbError.new(.Binder, "Cannot combine types with different collation")
+    }
+    if a != 0 { return a }
+    if b != 0 { return b }
+    0u8
+}
+
+/// Effective collation of a binary operation: explicit operands first, then the
+/// session default_collation when neither side names one (DuckDB semantics).
+pub fn combine_collation(ctx: Ctx, a: u8, b: u8, bang: bool) -> u8 fails { bd.types.DbError } {
+    let e = combine_explicit_coll(a, b, bang)?
+    if e != 0 { return e }
+    default_coll_code(ctx)?
+}
+
+/// Attach the session default collation to a VARCHAR expression that has none
+/// (ORDER BY / GROUP BY / window keys / aggregate arguments).
+pub fn with_default_coll(e: bd.plan.Expr, ctx: Ctx) -> bd.plan.Expr fails { bd.types.DbError } {
+    if e.collation != 0 { return e.clone() }
+    if !(e.ty is .Varchar) { return e.clone() }
+    let c = default_coll_code(ctx)?
+    if c == 0 { return e.clone() }
+    let out = e.clone()
+    out.collation = c
+    out
+}
+
+/// Default NULL ordering for an omitted NULLS FIRST/LAST clause, from the session
+/// `default_null_order` setting.
+pub fn default_nulls_first(ctx: Ctx, desc: bool) -> bool {
+    let v: str = ctx.settings.get_enum("default_null_order".clone()) ?? "NULLS_LAST".clone()
+    if v == "NULLS_FIRST" { return true }
+    if v == "NULLS_FIRST_ON_ASC_LAST_ON_DESC" { return !desc }
+    if v == "NULLS_LAST_ON_ASC_FIRST_ON_DESC" { return desc }
+    false
 }
 
 pub fn bind_expr_in(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog, ctx: Ctx, clause: str, agg_mode: bool, groups: Vec<Group>, mut aggs: Vec<bd.plan.AggCall>, alias: Option<str>) -> bd.plan.Expr needs { std.sys.Fs } fails { bd.types.DbError } {
@@ -2821,25 +3185,70 @@ priv fn p8_bind_setting_like(nm: str, arg: bd.parser.Expr, scope: Scope, catalog
     }
 }
 
-priv fn bind_expr_go(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog, ctx: Ctx, clause: str, agg_mode: bool, groups: Vec<Group>, mut aggs: Vec<bd.plan.AggCall>, mut wins: Vec<bd.plan.WindowCall>, alias: Option<str>) -> bd.plan.Expr needs { std.sys.Fs } fails { bd.types.DbError } {
-    if agg_mode && !ast_has_agg(e) {
-        let sink: Vec<bd.plan.AggCall> = []
-        let raw_wins: Vec<bd.plan.WindowCall> = []
-        let raw = bind_expr_go(e, scope, catalog, ctx, clause, false, groups, mut sink, mut raw_wins, .None)?
-        let gi = find_group(groups, raw)
-        if gi is .Some(idx) {
-            let gty = groups[idx].expr.ty.clone()
-            return bd.plan.Expr { kind: .Column(idx), ty: gty }
-        }
-        match e {
-            .Column { name, .. } => {
-                fail bd.types.DbError.new(.Binder, "column \"${name}\" must appear in the GROUP BY clause or must be part of an aggregate function.")
-            }
-            _ => {}
-        }
+priv fn bind_local_row_alias(scope: Scope, name: str, catalog: bd.types.Catalog, ctx: Ctx, clause: str, agg_mode: bool, groups: Vec<Group>, mut aggs: Vec<bd.plan.AggCall>, mut wins: Vec<bd.plan.WindowCall>) -> Option<bd.plan.Expr> needs { std.sys.Fs } fails { bd.types.DbError } {
+    match row_struct_expr(scope.clone(), name.clone(), false, 0)? {
+        .Some(x) => return .Some(x),
+        .None => {}
     }
-    match e {
-        .Column { table, name } => {
+    match scope.find_alias(name.clone()) {
+        .Some(al) => match al.expr {
+            .Some(e) => return .Some(e),
+            .None => match al.ast {
+                .Some(a) => {
+                    let sc2 = scope.clone().without_alias(name.clone())
+                    return .Some(bind_expr_go(a, sc2, catalog, ctx, clause, agg_mode, groups, mut aggs, mut wins, .None)?)
+                },
+                .None => return .Some(bd.plan.Expr { kind: .Column(al.index), ty: al.ty.clone() })
+            }
+        },
+        .None => {}
+    }
+    .None
+}
+
+priv fn bind_outer_row_alias(os: Scope, name: str, off: u64, catalog: bd.types.Catalog, ctx: Ctx, clause: str, mut aggs: Vec<bd.plan.AggCall>, mut wins: Vec<bd.plan.WindowCall>) -> Option<bd.plan.Expr> needs { std.sys.Fs } fails { bd.types.DbError } {
+    match row_struct_expr(os.clone(), name.clone(), true, off)? {
+        .Some(x) => {
+            if ctx.corr_blocked {
+                fail bd.types.DbError.new(.NotImplemented, "correlated subqueries in aggregate context are not supported")
+            }
+            return .Some(x)
+        },
+        .None => {}
+    }
+    match os.find_alias(name.clone()) {
+        .Some(al) => match al.expr {
+            .Some(e) => return .Some(to_outer_ref(e, off)),
+            .None => match al.ast {
+                .Some(a) => {
+                    if ast_has_window(a.clone()) {
+                        fail bd.types.DbError.new(.Binder, "correlated columns in window functions not supported")
+                    }
+                    if ctx.corr_blocked {
+                        fail bd.types.DbError.new(.NotImplemented, "correlated subqueries in aggregate context are not supported")
+                    }
+                    let os2 = os.clone().without_alias(name.clone())
+                    let octx = ctx.clone()
+                    octx.outer = Vec.new()
+                    octx.outer_lat = Vec.new()
+                    octx.corr_blocked = false
+                    octx.flag_cols = 0
+                    let g2: Vec<Group> = []
+                    let a2: Vec<bd.plan.AggCall> = []
+                    let w2: Vec<bd.plan.WindowCall> = []
+                    let bound = bind_expr_go(a, os2, catalog, octx, clause, false, g2, mut a2, mut w2, .None)?
+                    return .Some(to_outer_ref(bound, off))
+                },
+                .None => return .Some(bd.plan.Expr { kind: .OuterRef(off + al.index), ty: al.ty.clone() })
+            }
+        },
+        .None => {}
+    }
+    .None
+}
+
+
+priv fn bind_column_go(table: Option<str>, name: str, scope: Scope, catalog: bd.types.Catalog, ctx: Ctx, clause: str, agg_mode: bool, groups: Vec<Group>, mut aggs: Vec<bd.plan.AggCall>, mut wins: Vec<bd.plan.WindowCall>) -> bd.plan.Expr needs { std.sys.Fs } fails { bd.types.DbError } {
             if table is .None {
                 let ln = lower_ascii(name.clone())
                 let k = ctx.lambda_params.len()
@@ -2856,8 +3265,18 @@ priv fn bind_expr_go(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog,
             let sc_hint = scope.clone()
             let lr = scope.resolve(table, name)
             match lr {
-                .Found { index, ty } => bd.plan.Expr { kind: .Column(index), ty: ty }
+                .Found { index, ty } => bd.plan.Expr { kind: .Column(index), ty: ty, collation: coll_code(scope_collation(scope.clone(), index)) },
                 .NoTable => {
+                    if table is .Some(_) {
+                        let tp: Vec<str> = match table.clone() {
+                            .Some(t) => [t, name.clone()],
+                            .None => [name.clone()]
+                        }
+                        match bind_dotted_parts(tp, scope.clone(), catalog.clone(), ctx.clone())? {
+                            .Some(x) => return x,
+                            .None => {}
+                        }
+                    }
                     // qualified name absent from the inner FROM: try the enclosing scopes
                     let tn: str = match table { .Some(t) => t.clone(), .None => "".clone() }
                     if table is .Some(_) {
@@ -2875,6 +3294,10 @@ priv fn bind_expr_go(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog,
                                     fail bd.types.DbError.new(.Binder, "Table \"${ta}\" does not have a column named \"${name}\"")
                                 },
                                 .Ambiguous => fail bd.types.DbError.new(.Binder, "Ambiguous reference to column name \"${name}\""),
+                                .AmbiguousTable(hint) => {
+                                    let ta: str = match table { .Some(t) => t, .None => "".clone() }
+                                    fail bd.types.DbError.new(.Binder, "Ambiguous reference to table \"${ta}\"${hint}")
+                                },
                                 .NoTable => {}
                             }
                             off += scope_width(os)
@@ -2883,7 +3306,22 @@ priv fn bind_expr_go(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog,
                     fail bd.types.DbError.new(.Binder, "Referenced table \"${tn}\" not found!")
                 }
                 .NoColumn => {
+                    if table is .Some(_) {
+                        let tp: Vec<str> = match table.clone() {
+                            .Some(t) => [t, name.clone()],
+                            .None => [name.clone()]
+                        }
+                        match bind_dotted_parts(tp, scope.clone(), catalog.clone(), ctx.clone())? {
+                            .Some(x) => return x,
+                            .None => {}
+                        }
+                    }
                     if table is .None {
+                        // whole-row reference to a unique matching source beats select aliases
+                        match bind_local_row_alias(scope.clone(), name.clone(), catalog.clone(), ctx.clone(), clause, agg_mode, groups.clone(), mut aggs, mut wins)? {
+                            .Some(x) => return x,
+                            .None => {}
+                        }
                         let off: u64 = ctx.lambda_params.len()
                         for os in ctx.outer {
                             match os.resolve(.None, name) {
@@ -2896,6 +3334,10 @@ priv fn bind_expr_go(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog,
                                 .Ambiguous => fail bd.types.DbError.new(.Binder, "Ambiguous reference to column name \"${name}\""),
                                 _ => {}
                             }
+                            match bind_outer_row_alias(os.clone(), name.clone(), off, catalog.clone(), ctx.clone(), clause, mut aggs, mut wins)? {
+                                .Some(x) => return x,
+                                .None => {}
+                            }
                             off += scope_width(os)
                         }
                         fail bd.types.DbError.new(.Binder, "Referenced column \"${name}\" not found in FROM clause!")
@@ -2907,46 +3349,41 @@ priv fn bind_expr_go(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog,
                     let hint = ambiguous_col_hint(sc_hint, name.clone())
                     fail bd.types.DbError.new(.Binder, "Ambiguous reference to column name \"${name}\"${hint}")
                 }
-            }
-        }
-        .Literal(l) => literal_expr(l)?,
-        .Unary { op, arg } => {
-            if op is .Neg {
-                match fold_neg_literal(arg.view(), 1) {
-                    .Some(e) => return e,
-                    .None => {}
+                .AmbiguousTable(hint) => {
+                    let tn: str = match table.clone() { .Some(t) => t, .None => name.clone() }
+                    fail bd.types.DbError.new(.Binder, "Ambiguous reference to table \"${tn}\"${hint}")
                 }
             }
-            let a = bind_expr_go(arg.view(), scope, catalog, ctx, clause, agg_mode, groups, mut aggs, mut wins, .None)?
-            match op {
-                .Neg => {
-                    if a.ty.is_text() {
-                        fail bd.types.DbError.new(.Binder, "Could not choose a best candidate function for the function call \"-(${a.ty.name()})\"")
-                    }
-                    let ty = a.ty.clone()
-                    bd.plan.Expr { kind: .Unary { op: .Neg, arg: Box.new(a) }, ty: ty }
-                }
-                .Not => {
-                    let ac = to_cast(a, .Boolean)
-                    bd.plan.Expr { kind: .Unary { op: .Not, arg: Box.new(ac) }, ty: .Boolean }
-                }
+}
+
+priv fn bind_between_go(arg: bd.parser.Expr, low: bd.parser.Expr, high: bd.parser.Expr, negated: bool, scope: Scope, catalog: bd.types.Catalog, ctx: Ctx, clause: str, agg_mode: bool, groups: Vec<Group>, mut aggs: Vec<bd.plan.AggCall>, mut wins: Vec<bd.plan.WindowCall>) -> bd.plan.Expr needs { std.sys.Fs } fails { bd.types.DbError } {
+            let ab = bind_expr_go(arg, scope, catalog, ctx, clause, agg_mode, groups, mut aggs, mut wins, .None)?
+            let lb = bind_expr_go(low, scope, catalog, ctx, clause, agg_mode, groups, mut aggs, mut wins, .None)?
+            let hb = bind_expr_go(high, scope, catalog, ctx, clause, agg_mode, groups, mut aggs, mut wins, .None)?
+            let bcoll = combine_explicit_coll(ab.collation, lb.collation, true)?
+            bcoll = combine_explicit_coll(bcoll, hb.collation, true)?
+            let eff = if bcoll != 0 { bcoll } else { default_coll_code(ctx.clone())? }
+            ab.collation = eff
+            lb.collation = eff
+            hb.collation = eff
+            // Bind as one __between call so the arg subplan is referenced once
+            // (desugaring to two comparisons duplicates it per nesting level).
+            let ut1 = cmp_unify_reg(.GreaterEq, ab.ty.clone(), lb.ty.clone())?
+            let ut2 = cmp_unify_reg(.LessEq, ab.ty.clone(), hb.ty.clone())?
+            let ut = coerce_unify(ut1, ut2)
+            let ac = to_cast(ab, ut.clone())
+            let lc = to_cast(lb, ut.clone())
+            let hc = to_cast(hb, ut)
+            let base = bd.plan.Expr { kind: .Func { name: "__between".clone(), args: [ac, lc, hc] }, ty: .Boolean, collation: eff }
+            if negated {
+                bd.plan.Expr { kind: .Unary { op: .Not, arg: Box.new(base) }, ty: .Boolean }
+            } else {
+                base
             }
-        }
-        .Binary { op, left, right } => {
-            let l = bind_expr_go(left.view(), scope, catalog, ctx, clause, agg_mode, groups, mut aggs, mut wins, .None)?
-            let r = bind_expr_go(right.view(), scope, catalog, ctx, clause, agg_mode, groups, mut aggs, mut wins, .None)?
-            if is_arith_op(op) && (l.ty.is_text() || r.ty.is_text())
-                && !(w9a_list_like(l.ty.clone()) || w9a_list_like(r.ty.clone())) {
-                fail bd.types.DbError.new(.Binder, "Could not choose a best candidate function for the function call \"${bin_op_text(op)}(${l.ty.name()}, ${r.ty.name()})\"")
-            }
-            if (op is .Eq || op is .NotEq || op is .Less || op is .LessEq || op is .Greater || op is .GreaterEq) && ((l.ty is .Time && r.ty is .Timestamp) || (l.ty is .Timestamp && r.ty is .Time)) {
-                fail bd.types.DbError.new(.Binder, "Cannot compare values of type ${l.ty.name()} and type ${r.ty.name()} - an explicit cast is required")
-            }
-            make_binary(op, l, r)?
-        }
-        .Func { name, args, distinct, star, filter, order_by, within_group } => bind_expr_func(e, name, args, distinct, star, filter, order_by, within_group, scope, catalog, ctx, clause, agg_mode, groups, mut aggs, mut wins, alias)?,
-        .Window { name, args, star, partition_by, order_by, frame, over_name, nulls, arg_order_by } => {
-            if over_name is .Some(w) { fail bd.types.DbError.new(.Parser, "window \"${w}\" does not exist") }
+}
+
+priv fn bind_window_go(name: str, args: Vec<bd.parser.Expr>, star: bool, partition_by: Vec<bd.parser.Expr>, order_by: Vec<bd.parser.OrderItem>, frame: Option<bd.parser.WindowFrame>, over_name: Option<str>, nulls: Option<bd.parser.NullTreatment>, arg_order_by: Vec<bd.parser.OrderItem>, filter: Option<Box<bd.parser.Expr>>, scope: Scope, catalog: bd.types.Catalog, ctx: Ctx, clause: str, agg_mode: bool, groups: Vec<Group>, mut aggs: Vec<bd.plan.AggCall>, mut wins: Vec<bd.plan.WindowCall>) -> bd.plan.Expr needs { std.sys.Fs } fails { bd.types.DbError } {
+            if over_name is .Some(w) { fail bd.types.DbError.new(.Parser, "window ${dquote_ident(w)} does not exist") }
             let nm = lower_ascii(name)
             if clause == "WINDOW" {
                 fail bd.types.DbError.new(.Binder, "window function calls cannot be nested")
@@ -3011,24 +3448,31 @@ priv fn bind_expr_go(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog,
                 let av = args.get_view(ai)
                 if av is .Some(a) {
                     let ba = bind_expr_go(a.clone(), scope.clone(), catalog.clone(), ctx.clone(), "WINDOW", agg_mode, groups.clone(), mut aggs, mut wins, .None)?
-                    bound_args.push(move ba)
+                    bound_args.push(with_default_coll(ba, ctx.clone())?)
                 }
             }
             let bound_parts: Vec<bd.plan.Expr> = []
             for e in partition_by {
                 let pb = bind_expr_go(e, scope.clone(), catalog.clone(), ctx.clone(), "WINDOW", agg_mode, groups.clone(), mut aggs, mut wins, .None)?
-                bound_parts.push(move pb)
+                bound_parts.push(with_default_coll(pb, ctx.clone())?)
             }
             let bound_order: Vec<bd.plan.OrderKey> = []
             for oi in order_by {
-                let oe = bind_expr_go(oi.expr.clone(), scope.clone(), catalog.clone(), ctx.clone(), "WINDOW", agg_mode, groups.clone(), mut aggs, mut wins, .None)?
-                let nf: bool = match oi.nulls_first { .Some(b) => b, .None => false }
+                let oe0 = bind_expr_go(oi.expr.clone(), scope.clone(), catalog.clone(), ctx.clone(), "WINDOW", agg_mode, groups.clone(), mut aggs, mut wins, .None)?
+                let oe = with_default_coll(oe0, ctx.clone())?
+                let nf: bool = match oi.nulls_first { .Some(b) => b, .None => default_nulls_first(ctx.clone(), oi.desc) }
                 bound_order.push(bd.plan.OrderKey { expr: oe, desc: oi.desc, nulls_first: nf })
+            }
+            let bound_filter: Option<bd.plan.Expr> = .None
+            if filter is .Some(fe) {
+                let fb = bind_expr_go(fe.view().to_owned(), scope.clone(), catalog.clone(), ctx.clone(), "WINDOW", agg_mode, groups.clone(), mut aggs, mut wins, .None)?
+                bound_filter = .Some(to_cast(fb, .Boolean))
             }
             let bound_arg_order: Vec<bd.plan.OrderKey> = Vec.with_capacity(arg_order_by.len())
             for oi in arg_order_by {
-                let oe = bind_expr_go(oi.expr.clone(), scope.clone(), catalog.clone(), ctx.clone(), "WINDOW", agg_mode, groups.clone(), mut aggs, mut wins, .None)?
-                let nf: bool = match oi.nulls_first { .Some(b) => b, .None => false }
+                let oe0 = bind_expr_go(oi.expr.clone(), scope.clone(), catalog.clone(), ctx.clone(), "WINDOW", agg_mode, groups.clone(), mut aggs, mut wins, .None)?
+                let oe = with_default_coll(oe0, ctx.clone())?
+                let nf: bool = match oi.nulls_first { .Some(b) => b, .None => default_nulls_first(ctx.clone(), oi.desc) }
                 bound_arg_order.push(bd.plan.OrderKey { expr: oe, desc: oi.desc, nulls_first: nf })
             }
             let bound_frame: Option<bd.plan.WindowFrame> = .None
@@ -3100,12 +3544,98 @@ priv fn bind_expr_go(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog,
                 arg_order_by: bound_arg_order
                 null_treatment: nt
                 ty: out_ty.clone()
+                filter: bound_filter
             })
             bd.plan.Expr { kind: .WindowRef(idx), ty: out_ty }
+}
+
+/// Union cast whose member names differ only by case is a no-op; keep the
+/// bound type. Out of line so bind_expr_go keeps no extra recursion-frame locals.
+priv fn cast_noop_union(expr_ty: bd.types.LogicalType, target: bd.types.LogicalType) -> bool {
+    if target is .Union(_) && expr_ty is .Union(_) {
+        return bd.types.LogicalType.eq_ci(expr_ty, target)
+    }
+    false
+}
+
+priv fn bind_expr_go(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog, ctx: Ctx, clause: str, agg_mode: bool, groups: Vec<Group>, mut aggs: Vec<bd.plan.AggCall>, mut wins: Vec<bd.plan.WindowCall>, alias: Option<str>) -> bd.plan.Expr needs { std.sys.Fs } fails { bd.types.DbError } {
+    if agg_mode && !ast_has_agg(e) {
+        let sink: Vec<bd.plan.AggCall> = []
+        let raw_wins: Vec<bd.plan.WindowCall> = []
+        let raw = bind_expr_go(e, scope, catalog, ctx, clause, false, groups, mut sink, mut raw_wins, .None)?
+        let gi = find_group(groups, raw)
+        if gi is .Some(idx) {
+            let gty = groups[idx].expr.ty.clone()
+            return bd.plan.Expr { kind: .Column(idx), ty: gty, collation: groups[idx].expr.collation }
         }
+        match e {
+            .Column { name, .. } => {
+                fail bd.types.DbError.new(.Binder, "column \"${name}\" must appear in the GROUP BY clause or must be part of an aggregate function.")
+            }
+            _ => {}
+        }
+    }
+    match e {
+        .Column { table, name } => bind_column_go(table, name, scope, catalog, ctx, clause, agg_mode, groups, mut aggs, mut wins)?,
+        .Literal(l) => literal_expr(l)?,
+        .Unary { op, arg } => {
+            if op is .Neg {
+                match fold_neg_literal(arg.view(), 1) {
+                    .Some(e) => return e,
+                    .None => {}
+                }
+            }
+            let a = bind_expr_go(arg.view(), scope, catalog, ctx, clause, agg_mode, groups, mut aggs, mut wins, .None)?
+            match op {
+                .Neg => {
+                    if a.ty.is_text() {
+                        fail bd.types.DbError.new(.Binder, "Could not choose a best candidate function for the function call \"-(${a.ty.name()})\"")
+                    }
+                    let ty = a.ty.clone()
+                    // Constant INT64_MIN negation promotes to HUGEINT (oracle folds
+                    // the literal; e.g. repeat(1, -(-9223372036854775807-1)) labels HUGEINT).
+                    if ty is .BigInt {
+                        let is_bin = match a.kind { .Binary { .. } => true, _ => false }
+                        let settings = bd.types.Settings.new()
+                        let is_min = if is_bin { try {
+                            match const_eval(settings, a.clone())? {
+                                .Some(.Int(x)) => x == std.i64.MIN,
+                                _ => false
+                            }
+                        } catch { _ => false } } else { false }
+                        if is_min { ty = .HugeInt }
+                    }
+                    bd.plan.Expr { kind: .Unary { op: .Neg, arg: Box.new(a) }, ty: ty }
+                }
+                .Not => {
+                    let ac = to_cast(a, .Boolean)
+                    bd.plan.Expr { kind: .Unary { op: .Not, arg: Box.new(ac) }, ty: .Boolean }
+                }
+            }
+        }
+        .Binary { op, left, right } => {
+            let l = bind_expr_go(left.view(), scope, catalog, ctx, clause, agg_mode, groups, mut aggs, mut wins, .None)?
+            let r = bind_expr_go(right.view(), scope, catalog, ctx, clause, agg_mode, groups, mut aggs, mut wins, .None)?
+            if is_arith_op(op) && (l.ty.is_text() || r.ty.is_text())
+                && !(w9a_list_like(l.ty.clone()) || w9a_list_like(r.ty.clone())) {
+                fail bd.types.DbError.new(.Binder, "Could not choose a best candidate function for the function call \"${bin_op_text(op)}(${l.ty.name()}, ${r.ty.name()})\"")
+            }
+            if (op is .Eq || op is .NotEq || op is .Less || op is .LessEq || op is .Greater || op is .GreaterEq) && ((l.ty is .Time && r.ty is .Timestamp) || (l.ty is .Timestamp && r.ty is .Time)) {
+                fail bd.types.DbError.new(.Binder, "Cannot compare values of type ${l.ty.name()} and type ${r.ty.name()} - an explicit cast is required")
+            }
+            if op is .Eq || op is .NotEq || op is .Less || op is .LessEq || op is .Greater || op is .GreaterEq {
+                let eff = combine_collation(ctx.clone(), l.collation, r.collation, true)?
+                l.collation = eff
+                r.collation = eff
+            }
+            make_binary(op, l, r)?
+        }
+        .Func { name, args, distinct, star, filter, order_by, within_group, .. } => bind_expr_func(e, name, args, distinct, star, filter, order_by, within_group, scope, catalog, ctx, clause, agg_mode, groups, mut aggs, mut wins, alias)?,
+        .Window { name, args, star, partition_by, order_by, frame, over_name, nulls, arg_order_by, filter, .. } => bind_window_go(name, args, star, partition_by, order_by, frame, over_name, nulls, arg_order_by, filter, scope, catalog, ctx, clause, agg_mode, groups, mut aggs, mut wins)?,
         .Cast { arg, type_name, try_ } => {
             let target = resolve_type_catalog(type_name, catalog)?
             let ab = bind_expr_go(arg.view(), scope, catalog, ctx, clause, agg_mode, groups, mut aggs, mut wins, .None)?
+            if cast_noop_union(ab.ty.clone(), target.clone()) { target = ab.ty.clone() }
             bd.plan.Expr {
                 kind: .Cast { arg: Box.new(ab), ty: target.clone(), try_: try_ }
                 ty: target
@@ -3126,7 +3656,14 @@ priv fn bind_expr_go(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog,
                 if pv is .Some(pair) {
                     let wb = bind_expr_go(pair.0, scope, catalog, ctx, clause, agg_mode, groups, mut aggs, mut wins, .None)?
                     let cond = match op_bound {
-                        .Some(ob) => make_binary(.Eq, ob.clone(), wb)?,
+                        .Some(ob) => {
+                            let obb = ob.clone()
+                            let wbb = wb.clone()
+                            let ieff = combine_collation(ctx.clone(), obb.collation, wbb.collation, true)?
+                            obb.collation = ieff
+                            wbb.collation = ieff
+                            make_binary(.Eq, obb, wbb)?
+                        },
                         .None => to_cast(wb, .Boolean)
                     }
                     conds.push(move cond)
@@ -3143,6 +3680,14 @@ priv fn bind_expr_go(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog,
                 else_raw = .Some(eb)
             }
             let cwhens: Vec<(bd.plan.Expr, bd.plan.Expr)> = []
+            let case_coll: u8 = 0
+            for i in 0..raws.len() {
+                if case_coll == 0 && raws[i].collation != 0 { case_coll = raws[i].collation }
+            }
+            match else_raw {
+                .Some(er) => if case_coll == 0 && er.collation != 0 { case_coll = er.collation },
+                .None => {}
+            }
             let j: u64 = 0
             while j < conds.len() {
                 let rc = to_cast(raws[j], rty)
@@ -3157,6 +3702,7 @@ priv fn bind_expr_go(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog,
             bd.plan.Expr {
                 kind: .Case { whens: move cwhens, else_: move else_final }
                 ty: rty
+                collation: case_coll
             }
         }
         .IsNull { arg, negated } => {
@@ -3170,12 +3716,16 @@ priv fn bind_expr_go(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog,
             let ab = bind_expr_go(arg.view(), scope, catalog, ctx, clause, agg_mode, groups, mut aggs, mut wins, .None)?
             let raws: Vec<bd.plan.Expr> = []
             let ut = ab.ty.clone()
+            let list_coll: u8 = ab.collation
             for x in list {
                 let xb = bind_expr_go(x, scope, catalog, ctx, clause, agg_mode, groups, mut aggs, mut wins, .None)?
+                list_coll = combine_explicit_coll(list_coll, xb.collation, true)?
                 ut = coerce_unify(ut, xb.ty)
                 raws.push(move xb)
             }
+            let eff_coll = if list_coll != 0 { list_coll } else { default_coll_code(ctx.clone())? }
             let ac = to_cast(ab, ut)
+            ac.collation = eff_coll
             let casted: Vec<bd.plan.Expr> = []
             for r in raws {
                 casted.push(to_cast(r, ut))
@@ -3185,24 +3735,15 @@ priv fn bind_expr_go(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog,
                 ty: .Boolean
             }
         }
-        .Between { arg, low, high, negated } => {
-            let ab = bind_expr_go(arg.view(), scope, catalog, ctx, clause, agg_mode, groups, mut aggs, mut wins, .None)?
-            let lb = bind_expr_go(low.view(), scope, catalog, ctx, clause, agg_mode, groups, mut aggs, mut wins, .None)?
-            let hb = bind_expr_go(high.view(), scope, catalog, ctx, clause, agg_mode, groups, mut aggs, mut wins, .None)?
-            let c1 = make_binary(.GreaterEq, ab.clone(), lb)?
-            let c2 = make_binary(.LessEq, ab, hb)?
-            let base = make_binary(.And, c1, c2)?
-            if negated {
-                bd.plan.Expr { kind: .Unary { op: .Not, arg: Box.new(base) }, ty: .Boolean }
-            } else {
-                base
-            }
-        }
+        .Between { arg, low, high, negated } => bind_between_go(arg.view().to_owned(), low.view().to_owned(), high.view().to_owned(), negated, scope, catalog, ctx, clause, agg_mode, groups, mut aggs, mut wins)?,
         .Like { arg, pattern, negated, ilike } => {
             let ab = bind_expr_go(arg.view(), scope, catalog, ctx, clause, agg_mode, groups, mut aggs, mut wins, .None)?
             let pb = bind_expr_go(pattern.view(), scope, catalog, ctx, clause, agg_mode, groups, mut aggs, mut wins, .None)?
+            let eff = combine_collation(ctx.clone(), ab.collation, pb.collation, false)?
             let ac = to_cast(ab, .Varchar)
             let pc = to_cast(pb, .Varchar)
+            ac.collation = eff
+            pc.collation = eff
             bd.plan.Expr {
                 kind: .Like { arg: Box.new(ac), pattern: Box.new(pc), negated: negated, ilike: ilike }
                 ty: .Boolean
@@ -3255,13 +3796,24 @@ priv fn bind_expr_go(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog,
                 fail bd.types.DbError.new(.Binder, "Subquery returns ${r.schema.len()} columns - expected 1")
             }
             let rty0 = r.schema.fields[0].ty.clone()
+            let rfield_coll = r.schema.fields[0].collation.clone()
             let ut = coerce_unify(ab.ty, rty0.clone())
+            let eff = if rfield_coll.len() > 0 {
+                bd.plan.coll_code(lower_ascii(rfield_coll.clone()))
+            } else if ab.collation != 0 {
+                ab.collation
+            } else {
+                default_coll_code(ctx.clone())?
+            }
             let ac = to_cast(ab, ut.clone())
+            ac.collation = eff
             let rel_c: Rel = if rty0 != ut {
                 let fname = r.schema.fields[0].name.clone()
                 let cexpr = to_cast(bd.plan.Expr { kind: .Column(0), ty: rty0.clone() }, ut.clone())
                 let flds: Vec<bd.types.Field> = []
-                flds.push(bd.types.Field.new(fname, ut))
+                let of = bd.types.Field.new(fname, ut)
+                of.collation = rfield_coll.clone()
+                flds.push(of)
                 Rel {
                     schema: bd.types.Schema { fields: flds }
                     node: Node.Project { input: Box.new(r), exprs: [cexpr] }
@@ -3322,7 +3874,16 @@ priv fn bind_expr_go(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog,
         }
         .NamedArg { .. } => fail bd.types.DbError.new(.NotImplemented, "named arguments are not implemented yet"),
         .Param { .. } => fail bd.types.DbError.new(.InvalidInput, "Prepared statement parameters cannot be used directly\nTo use prepared statement parameters, use PREPARE to prepare a statement, followed by EXECUTE"),
-        .Positional(_) => fail bd.types.DbError.new(.NotImplemented, "positional references (#n) are not implemented yet"),
+        .Positional(n) => {
+            let total = scope.pos_total()
+            match scope.positional_index(n) {
+                .Some(idx) => match scope.ty_at(idx) {
+                    .Some(ty) => bd.plan.Expr { kind: .Column(idx), ty: ty },
+                    .None => fail bd.types.DbError.new(.Binder, "Positional reference ${n} out of range (total ${total} columns)")
+                },
+                .None => fail bd.types.DbError.new(.Binder, "Positional reference ${n} out of range (total ${total} columns)")
+            }
+        }
         .Default => fail bd.types.DbError.new(.Binder, "DEFAULT can only appear in INSERT VALUES or UPDATE SET"),
         .Columns(_) => fail bd.types.DbError.new(.NotImplemented, "COLUMNS(*) is not implemented yet"),
         .Lambda { .. } => fail bd.types.DbError.new(.NotImplemented, "lambda expressions are not implemented yet"),
@@ -3341,13 +3902,24 @@ priv fn bind_expr_go(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog,
                         fail bd.types.DbError.new(.Binder, "Subquery returns ${r.schema.len()} columns - expected 1")
                     }
                     let rty0 = r.schema.fields[0].ty.clone()
+                    let rfield_coll = r.schema.fields[0].collation.clone()
                     let ut = coerce_unify(ab.ty, rty0.clone())
+                    let eff = if rfield_coll.len() > 0 {
+                        bd.plan.coll_code(lower_ascii(rfield_coll.clone()))
+                    } else if ab.collation != 0 {
+                        ab.collation
+                    } else {
+                        default_coll_code(ctx.clone())?
+                    }
                     let ac = to_cast(ab, ut.clone())
+                    ac.collation = eff
                     let rel_c: Rel = if rty0 != ut {
                         let fname = r.schema.fields[0].name.clone()
                         let cexpr = to_cast(bd.plan.Expr { kind: .Column(0), ty: rty0.clone() }, ut.clone())
                         let flds: Vec<bd.types.Field> = []
-                        flds.push(bd.types.Field.new(fname, ut))
+                        let of = bd.types.Field.new(fname, ut)
+                        of.collation = rfield_coll.clone()
+                        flds.push(of)
                         Rel {
                             schema: bd.types.Schema { fields: flds }
                             node: Node.Project { input: Box.new(r), exprs: [cexpr] }
@@ -3363,8 +3935,24 @@ priv fn bind_expr_go(e: bd.parser.Expr, scope: Scope, catalog: bd.types.Catalog,
                 bd.parser.AnyAllRhs.List(_) => fail bd.types.DbError.new(.NotImplemented, "ANY/ALL with a list literal is not implemented yet")
             }
         },
-        .Collate { .. } => fail bd.types.DbError.new(.NotImplemented, "COLLATE is not implemented yet"),
+        .Collate { arg, collation } => bind_collate_node(arg.view(), collation.clone(), scope, catalog, ctx, clause, agg_mode, groups, mut aggs, mut wins)?,
     }
+}
+
+priv fn bind_collate_node(arg: bd.parser.Expr, collation: str, scope: Scope, catalog: bd.types.Catalog, ctx: Ctx, clause: str, agg_mode: bool, groups: Vec<Group>, mut aggs: Vec<bd.plan.AggCall>, mut wins: Vec<bd.plan.WindowCall>) -> bd.plan.Expr needs { std.sys.Fs } fails { bd.types.DbError } {
+    let b = bind_expr_go(arg, scope.clone(), catalog.clone(), ctx.clone(), clause, agg_mode, groups.clone(), mut aggs, mut wins, .None)?
+    let canon = match bd.types.collation_canonical(collation.clone()) {
+        .Some(c) => c,
+        .None => fail bd.types.DbError.new(.Catalog, "Collation with name ${lower_ascii(collation.clone())} does not exist!")
+    }
+    if !collation_supported(canon.clone()) {
+        fail bd.types.DbError.new(.NotImplemented, "W9c: locale collation '${canon}' requires ICU collation data (UCA weights and locale tailoring) not bundled in buckdb")
+    }
+    if !(b.ty is .Varchar) {
+        fail bd.types.DbError.new(.Binder, "collations are only supported for type varchar")
+    }
+    b.collation = coll_code(canon)
+    b
 }
 
 priv fn hof_name(nm: str) -> bool {
@@ -3650,30 +4238,66 @@ priv fn field_expr_text(e: bd.parser.Expr) -> str {
     }
 }
 
-priv fn bind_expr_func(e: bd.parser.Expr, name: str, args: Vec<bd.parser.Expr>, distinct: bool, star: bool, filter: Option<Box<bd.parser.Expr>>, order_by: Vec<bd.parser.OrderItem>, within_group: Vec<bd.parser.OrderItem>, scope: Scope, catalog: bd.types.Catalog, ctx: Ctx, clause: str, agg_mode: bool, groups: Vec<Group>, mut aggs: Vec<bd.plan.AggCall>, mut wins: Vec<bd.plan.WindowCall>, alias: Option<str>) -> bd.plan.Expr needs { std.sys.Fs } fails { bd.types.DbError } {
-        let nm = lower_ascii(name)
-        // Duplicate named arguments are rejected case-insensitively for every
-        // function (raw spelling of the later argument is reported).
-        for di in 0..args.len() {
-            let da = args[di].clone()
-            match da {
-                .NamedArg { name: an, .. } => {
-                    let alow = lower_ascii(an.clone())
-                    for dj in 0..di {
-                        let db = args[dj].clone()
-                        match db {
-                            .NamedArg { name: bn, .. } => {
-                                if lower_ascii(bn.clone()) == alow {
-                                    fail bd.types.DbError.new(.Binder, "Duplicate named argument \"${an}\" in function call to \"${nm}\"")
-                                }
-                            },
-                            _ => {}
+/// DuckDB rejects duplicate named arguments to struct_pack/union_value at
+/// binding time (after argument values bind); check once values are bound.
+priv fn named_arg_dup_check(nm: str, args: Vec<bd.parser.Expr>) fails { bd.types.DbError } {
+    let struct_like = nm == "struct_pack" || nm == "__struct_pack"
+    let union_like = nm == "union_value" || nm == "__union_value"
+    if struct_like || union_like {
+        let all_named = true
+        for i in 0..args.len() {
+            let is_named = match args[i].clone() {
+                .NamedArg { .. } => true,
+                _ => false
+            }
+            if !is_named { all_named = false }
+        }
+        if all_named {
+            let seen: Vec<str> = Vec.new()
+            let fname = if struct_like { "struct_pack".clone() } else { "union_value".clone() }
+            for i in 0..args.len() {
+                match args[i].clone() {
+                    .NamedArg { name: oname, .. } => {
+                        let low = lower_ascii(oname.clone())
+                        for k in 0..seen.len() {
+                            if seen[k].clone() == low {
+                                fail bd.types.DbError.new(.Binder, "Duplicate named argument \"${oname}\" in function call to \"${fname}\"")
+                            }
                         }
+                        seen.push(low)
                     }
-                },
-                _ => {}
+                    _ => {}
+                }
+            }
+            if union_like && args.len() != 1 {
+                fail bd.types.DbError.new(.Binder, "union_value takes exactly one argument")
             }
         }
+    }
+}
+
+/// Generic duplicate-named-arg rejection for calls that bind without error:
+/// DuckDB reports the later argument's raw spelling, matched case-insensitively.
+priv fn named_arg_dup_generic(nm: str, args: Vec<bd.parser.Expr>) fails { bd.types.DbError } {
+    let seen: Vec<str> = Vec.new()
+    for i in 0..args.len() {
+        match args[i].clone() {
+            .NamedArg { name: oname, .. } => {
+                let low = lower_ascii(oname.clone())
+                for k in 0..seen.len() {
+                    if seen[k].clone() == low {
+                        fail bd.types.DbError.new(.Binder, "Duplicate named argument \"${oname}\" in function call to \"${nm}\"")
+                    }
+                }
+                seen.push(low)
+            },
+            _ => {}
+        }
+    }
+}
+
+priv fn bind_expr_func(e: bd.parser.Expr, name: str, args: Vec<bd.parser.Expr>, distinct: bool, star: bool, filter: Option<Box<bd.parser.Expr>>, order_by: Vec<bd.parser.OrderItem>, within_group: Vec<bd.parser.OrderItem>, scope: Scope, catalog: bd.types.Catalog, ctx: Ctx, clause: str, agg_mode: bool, groups: Vec<Group>, mut aggs: Vec<bd.plan.AggCall>, mut wins: Vec<bd.plan.WindowCall>, alias: Option<str>) -> bd.plan.Expr needs { std.sys.Fs } fails { bd.types.DbError } {
+        let nm = lower_ascii(name)
         if hof_name(nm.clone()) && !star && filter is .None && order_by.len() == 0 && !distinct && within_group.len() == 0 {
             return bind_hof_call(nm, args, scope, catalog, ctx, clause, agg_mode, groups, mut aggs, mut wins)?
         }
@@ -3736,6 +4360,37 @@ priv fn bind_expr_func(e: bd.parser.Expr, name: str, args: Vec<bd.parser.Expr>, 
                 fail bd.types.DbError.new(.Binder, "Macro ${meta_ident(name.clone())}() does not support the supplied arguments. You might need to add explicit type casts.\nCandidate macros:\n\t${cand}")
             }
         }
+        if nm == "struct_extract" && args.len() == 2 && !distinct && filter is .None
+            && order_by.len() == 0 && within_group.len() == 0 {
+            match dotted_parts(e.clone()) {
+                .Some(parts) => if parts.len() >= 2 {
+                    match bind_dotted_parts(parts, scope.clone(), catalog.clone(), ctx.clone())? {
+                        .Some(x) => return x,
+                        .None => {}
+                    }
+                },
+                .None => if ast_is_dot(e.clone()) {
+                    // dotted access on a non-column expression base: bind the base,
+                    // then extract through the same container dispatch (and Binder
+                    // error text) as a column chain.
+                    let ok_fld = match args.get_view(1) {
+                        .Some(k) => match k { .Literal(.Text(_)) => true, _ => false },
+                        .None => false
+                    }
+                    if ok_fld {
+                        let b_e = match args.get_view(0) { .Some(b) => b.to_owned(), .None => bd.parser.Expr.Literal(.Null) }
+                        let fld = match args.get_view(1) {
+                            .Some(k) => match k.clone() { .Literal(.Text(s)) => s.clone(), _ => "".clone() },
+                            .None => "".clone()
+                        }
+                        let b_ast = expand_macros_ast(b_e.clone(), catalog.clone(), 0)?
+                        let base = bind_expr_go(b_e, scope.clone(), catalog.clone(), ctx.clone(), clause, agg_mode, groups.clone(), mut aggs, mut wins, .None)?
+                        let btext = dot_text_ast(b_ast, base.clone(), scope.clone(), ctx.clone())
+                        return struct_extract_chain(base, btext, [fld])?
+                    }
+                }
+            }
+        }
         if nm == "grouping" {
             if !agg_mode {
                 fail bd.types.DbError.new(.Binder, "GROUPING is only allowed in aggregate queries")
@@ -3788,7 +4443,7 @@ priv fn bind_expr_func(e: bd.parser.Expr, name: str, args: Vec<bd.parser.Expr>, 
         if is_agg_name(nm) && !op_scalar {
             if !agg_mode {
                 if clause == "WHERE" {
-                    fail bd.types.DbError.new(.Binder, "aggregate functions are not allowed in WHERE")
+                    fail bd.types.DbError.new(.Binder, "WHERE clause cannot contain aggregates!")
                 } else if clause == "GROUP BY" {
                     fail bd.types.DbError.new(.Binder, "GROUP BY clause cannot contain aggregates!")
                 } else if clause == "NESTED" {
@@ -3816,7 +4471,7 @@ priv fn bind_expr_func(e: bd.parser.Expr, name: str, args: Vec<bd.parser.Expr>, 
             fail bd.types.DbError.new(.Parser, "Unknown ordered aggregate \"${name.clone()}\".")
         }
         if !bd.functions.scalar_exists(nm) && !bd.functions.w9a_scalar_exists(nm) && nm != "@" {
-            fail bd.types.DbError.new(.Catalog, "Scalar Function with name ${nm} does not exist")
+            fail bd.types.DbError.new(.Catalog, "Scalar Function with name ${nm} does not exist!")
         }
         if distinct || filter is .Some(_) || order_by.len() > 0 {
             if nm != "ifnull" {
@@ -3881,6 +4536,19 @@ priv fn bind_expr_func(e: bd.parser.Expr, name: str, args: Vec<bd.parser.Expr>, 
             arg_lits.push(move al)
             bound_args.push(move ba)
         }
+        // Explicit struct_extract only has STRUCT and TUPLE overloads: any other
+        // non-NULL base is a Binder no-match error (dotted calls were handled above).
+        if nm == "struct_extract" && arg_types.len() == 2 && !ast_is_dot(e.clone()) {
+            let t0 = arg_types[0].clone()
+            if !(t0 is .Struct(_) || t0 is .Tuple(_) || t0 is .Null) {
+                let e0 = match expanded.get_view(0) { .Some(x) => x.to_owned(), .None => bd.parser.Expr.Literal(.Null) }
+                let e1 = match expanded.get_view(1) { .Some(x) => x.to_owned(), .None => bd.parser.Expr.Literal(.Null) }
+                let n0 = struct_arg_ty_text(e0, arg_types[0].clone())
+                let n1 = struct_arg_ty_text(e1, arg_types[1].clone())
+                fail bd.types.DbError.new(.Binder, "No function matches the given name and argument types 'struct_extract(${n0}, ${n1})'. You might need to add explicit type casts.\n\tCandidate functions:\n\tstruct_extract(\"struct\" STRUCT, entry VARCHAR) -> ANY\n\tstruct_extract(\"tuple\" TUPLE, \"index\" BIGINT) -> ANY")
+            }
+        }
+        named_arg_dup_check(nm.clone(), args.clone())?
         // Field extraction only applies to struct/union/map/json/geometry; the
         // parser desugars dotted access to struct_extract, so reject the other
         // base types here (NULL bases stay NULL).
@@ -4022,6 +4690,7 @@ priv fn bind_expr_func(e: bd.parser.Expr, name: str, args: Vec<bd.parser.Expr>, 
                 .None => {}
             }
         }
+        named_arg_dup_generic(nm.clone(), args.clone())?
         if nm == "coalesce" || nm == "ifnull" || nm == "greatest" || nm == "least" || nm == "if" {
             let start: u64 = if nm == "if" { 1 } else { 0 }
             let ut = bd.types.LogicalType.Null
@@ -4035,9 +4704,46 @@ priv fn bind_expr_func(e: bd.parser.Expr, name: str, args: Vec<bd.parser.Expr>, 
                 rt = ut
             }
         }
+        let out_coll: u8 = 0
+        if nm == "coalesce" || nm == "ifnull" {
+            for i in 0..bound_args.len() {
+                if bound_args[i].collation != 0 { out_coll = bound_args[i].collation }
+            }
+        } else if nm == "if" {
+            for i in 1..bound_args.len() {
+                if out_coll == 0 && bound_args[i].collation != 0 { out_coll = bound_args[i].collation }
+            }
+        } else if nm == "nullif" {
+            if bound_args.len() >= 2 {
+                let e = combine_explicit_coll(bound_args[0].collation, bound_args[1].collation, true)?
+                let eff = if e != 0 { e } else if bound_args[0].ty is .Varchar || bound_args[1].ty is .Varchar { default_coll_code(ctx.clone())? } else { 0u8 }
+                let b0 = bound_args[0].clone()
+                b0.collation = eff
+                bound_args[0] = b0
+                let b1 = bound_args[1].clone()
+                b1.collation = eff
+                bound_args[1] = b1
+                out_coll = e
+            }
+        } else if nm == "greatest" || nm == "least" {
+            let e: u8 = 0
+            let any_txt = false
+            for i in 0..bound_args.len() {
+                e = combine_explicit_coll(e, bound_args[i].collation, true)?
+                if bound_args[i].ty is .Varchar { any_txt = true }
+            }
+            let eff = if e != 0 { e } else if any_txt { default_coll_code(ctx.clone())? } else { 0u8 }
+            for i in 0..bound_args.len() {
+                let bi = bound_args[i].clone()
+                bi.collation = eff
+                bound_args[i] = bi
+            }
+            out_coll = e
+        }
         bd.plan.Expr {
             kind: .Func { name: nm.clone(), args: move bound_args }
             ty: rt.clone()
+            collation: out_coll
         }
 }
 
@@ -4289,27 +4995,237 @@ pub fn macro_parse_expr(sql: str) -> bd.parser.Expr fails { bd.types.DbError } {
     }
 }
 
+/// Expand scalar macro calls in an AST so dotted-base rendering can use the
+/// original syntax of the macro body instead of the bound desugaring.
+priv fn expand_macros_ast(e: bd.parser.Expr, catalog: bd.types.Catalog, depth: u64) -> bd.parser.Expr fails { bd.types.DbError } {
+    if depth > 32 { return e.clone() }
+    match e {
+        .Param { index, name } => bd.parser.Expr.Param { index: index.clone(), name: name.clone() },
+        .Positional(n) => bd.parser.Expr.Positional(n.clone()),
+        .Default => bd.parser.Expr.Default,
+        .Column { table, name } => bd.parser.Expr.Column { table: table.clone(), name: name.clone() },
+        .Literal(l) => bd.parser.Expr.Literal(l.clone()),
+        .Unary { op, arg } => bd.parser.Expr.Unary { op: op, arg: Box.new(expand_macros_ast(arg.view(), catalog.clone(), depth)?) },
+        .Binary { op, left, right, nd } => bd.parser.Expr.Binary {
+            op: op
+            left: Box.new(expand_macros_ast(left.view(), catalog.clone(), depth)?)
+            right: Box.new(expand_macros_ast(right.view(), catalog.clone(), depth)?)
+            nd: nd
+        },
+        .Cast { arg, type_name, try_ } => bd.parser.Expr.Cast {
+            arg: Box.new(expand_macros_ast(arg.view(), catalog.clone(), depth)?)
+            type_name: type_name.clone()
+            try_: try_
+        },
+        .Func { name, args, distinct, star, filter, order_by, within_group, dot } => {
+            let nm = lower_ascii(name.clone())
+            if !dot && !distinct && !star && filter is .None && order_by.len() == 0 && within_group.len() == 0 {
+                match macro_find(catalog.clone(), nm.clone()) {
+                    .Some(mx) => {
+                        let m = catalog.macros[mx].clone()
+                        if !m.table {
+                            let mn = macro_min_args(m.params.clone())
+                            if args.len() >= mn && args.len() <= m.params.len() {
+                                let sub_sql = macro_expand_sql(m.body_sql.clone(), m.params.clone(), args.clone())
+                                let pe = macro_parse_expr(sub_sql)?
+                                return expand_macros_ast(pe, catalog.clone(), depth + 1)?
+                            }
+                        }
+                    },
+                    .None => {}
+                }
+            }
+            let nargs: Vec<bd.parser.Expr> = Vec.new()
+            for i in 0..args.len() {
+                let av = args.get_view(i)
+                if av is .Some(a) { nargs.push(expand_macros_ast(a, catalog.clone(), depth)?) }
+            }
+            let nf: Option<Box<bd.parser.Expr>> = .None
+            if filter is .Some(f) {
+                nf = .Some(Box.new(expand_macros_ast(f.view(), catalog.clone(), depth)?))
+            }
+            let norder: Vec<bd.parser.OrderItem> = Vec.new()
+            for oi in order_by {
+                norder.push(bd.parser.OrderItem { expr: expand_macros_ast(oi.expr.clone(), catalog.clone(), depth)?, desc: oi.desc, nulls_first: oi.nulls_first })
+            }
+            let nwithin: Vec<bd.parser.OrderItem> = Vec.new()
+            for oi in within_group {
+                nwithin.push(bd.parser.OrderItem { expr: expand_macros_ast(oi.expr.clone(), catalog.clone(), depth)?, desc: oi.desc, nulls_first: oi.nulls_first })
+            }
+            bd.parser.Expr.Func { name: name.clone(), args: nargs, distinct: distinct, star: star, filter: nf, order_by: norder, within_group: nwithin, dot: dot }
+        },
+        .Window { name, args, star, partition_by, order_by, frame, over_name, nulls, arg_order_by, filter, over_paren } => {
+            let nargs: Vec<bd.parser.Expr> = Vec.new()
+            for i in 0..args.len() {
+                let av = args.get_view(i)
+                if av is .Some(a) { nargs.push(expand_macros_ast(a, catalog.clone(), depth)?) }
+            }
+            let nfilt: Option<Box<bd.parser.Expr>> = .None
+            if filter is .Some(f) { nfilt = .Some(Box.new(expand_macros_ast(f.view().to_owned(), catalog.clone(), depth)?)) }
+            let nparts: Vec<bd.parser.Expr> = Vec.new()
+            for i in 0..partition_by.len() {
+                let pv = partition_by.get_view(i)
+                if pv is .Some(p) { nparts.push(expand_macros_ast(p, catalog.clone(), depth)?) }
+            }
+            let norder: Vec<bd.parser.OrderItem> = Vec.new()
+            for oi in order_by {
+                norder.push(bd.parser.OrderItem { expr: expand_macros_ast(oi.expr.clone(), catalog.clone(), depth)?, desc: oi.desc, nulls_first: oi.nulls_first })
+            }
+            let narg_order: Vec<bd.parser.OrderItem> = Vec.new()
+            for oi in arg_order_by {
+                narg_order.push(bd.parser.OrderItem { expr: expand_macros_ast(oi.expr.clone(), catalog.clone(), depth)?, desc: oi.desc, nulls_first: oi.nulls_first })
+            }
+            let nframe: Option<bd.parser.WindowFrame> = .None
+            if frame is .Some(fr) {
+                let ns = match fr.start.clone() {
+                    bd.parser.FrameBound.Preceding(x) => bd.parser.FrameBound.Preceding(expand_macros_ast(x, catalog.clone(), depth)?),
+                    bd.parser.FrameBound.Following(x) => bd.parser.FrameBound.Following(expand_macros_ast(x, catalog.clone(), depth)?),
+                    other => other
+                }
+                let ne = match fr.end.clone() {
+                    bd.parser.FrameBound.Preceding(x) => bd.parser.FrameBound.Preceding(expand_macros_ast(x, catalog.clone(), depth)?),
+                    bd.parser.FrameBound.Following(x) => bd.parser.FrameBound.Following(expand_macros_ast(x, catalog.clone(), depth)?),
+                    other => other
+                }
+                nframe = .Some(bd.parser.WindowFrame { mode: fr.mode, start: move ns, end: move ne, exclude: fr.exclude })
+            }
+            bd.parser.Expr.Window { name: name.clone(), args: nargs, star: star, partition_by: nparts, order_by: norder, frame: nframe, over_name: over_name.clone(), nulls: nulls, arg_order_by: narg_order, filter: nfilt, over_paren: over_paren }
+        },
+        .Case { operand, whens, else_ } => {
+            let nop: Option<Box<bd.parser.Expr>> = .None
+            if operand is .Some(o) { nop = .Some(Box.new(expand_macros_ast(o.view(), catalog.clone(), depth)?)) }
+            let nwhens: Vec<(bd.parser.Expr, bd.parser.Expr)> = Vec.new()
+            for i in 0..whens.len() {
+                let pv = whens.get_view(i)
+                if pv is .Some(pair) {
+                    nwhens.push((expand_macros_ast(pair.0, catalog.clone(), depth)?, expand_macros_ast(pair.1, catalog.clone(), depth)?))
+                }
+            }
+            let ne: Option<Box<bd.parser.Expr>> = .None
+            if else_ is .Some(el) { ne = .Some(Box.new(expand_macros_ast(el.view(), catalog.clone(), depth)?)) }
+            bd.parser.Expr.Case { operand: nop, whens: nwhens, else_: ne }
+        },
+        .IsNull { arg, negated } => bd.parser.Expr.IsNull { arg: Box.new(expand_macros_ast(arg.view(), catalog.clone(), depth)?), negated: negated },
+        .InList { arg, list, negated } => {
+            let nl: Vec<bd.parser.Expr> = Vec.new()
+            for i in 0..list.len() {
+                let xv = list.get_view(i)
+                if xv is .Some(x) { nl.push(expand_macros_ast(x, catalog.clone(), depth)?) }
+            }
+            bd.parser.Expr.InList { arg: Box.new(expand_macros_ast(arg.view(), catalog.clone(), depth)?), list: nl, negated: negated }
+        },
+        .InSubquery { arg, query, negated } => bd.parser.Expr.InSubquery {
+            arg: Box.new(expand_macros_ast(arg.view(), catalog.clone(), depth)?)
+            query: query.clone()
+            negated: negated
+        },
+        .Between { arg, low, high, negated } => bd.parser.Expr.Between {
+            arg: Box.new(expand_macros_ast(arg.view(), catalog.clone(), depth)?)
+            low: Box.new(expand_macros_ast(low.view(), catalog.clone(), depth)?)
+            high: Box.new(expand_macros_ast(high.view(), catalog.clone(), depth)?)
+            negated: negated
+        },
+        .Like { arg, pattern, negated, ilike } => bd.parser.Expr.Like {
+            arg: Box.new(expand_macros_ast(arg.view(), catalog.clone(), depth)?)
+            pattern: Box.new(expand_macros_ast(pattern.view(), catalog.clone(), depth)?)
+            negated: negated
+            ilike: ilike
+        },
+        .Subquery(q) => bd.parser.Expr.Subquery(q.clone()),
+        .Exists { query, negated } => bd.parser.Expr.Exists { query: query.clone(), negated: negated },
+        .Tuple(items) => {
+            let nt: Vec<bd.parser.Expr> = Vec.new()
+            for i in 0..items.len() {
+                let xv = items.get_view(i)
+                if xv is .Some(x) { nt.push(expand_macros_ast(x, catalog.clone(), depth)?) }
+            }
+            bd.parser.Expr.Tuple(nt)
+        },
+        .List(items) => {
+            let nt: Vec<bd.parser.Expr> = Vec.new()
+            for i in 0..items.len() {
+                let xv = items.get_view(i)
+                if xv is .Some(x) { nt.push(expand_macros_ast(x, catalog.clone(), depth)?) }
+            }
+            bd.parser.Expr.List(nt)
+        },
+        .Index { base, index } => bd.parser.Expr.Index {
+            base: Box.new(expand_macros_ast(base.view(), catalog.clone(), depth)?)
+            index: Box.new(expand_macros_ast(index.view(), catalog.clone(), depth)?)
+        },
+        .NamedArg { name, value } => bd.parser.Expr.NamedArg {
+            name: name.clone()
+            value: Box.new(expand_macros_ast(value.view(), catalog.clone(), depth)?)
+        },
+        .Columns(args) => {
+            let out: Vec<bd.parser.Expr> = Vec.new()
+            for i in 0..args.len() {
+                let av = args.get_view(i)
+                if av is .Some(a) { out.push(expand_macros_ast(a, catalog.clone(), depth)?) }
+            }
+            bd.parser.Expr.Columns(out)
+        },
+        .Lambda { params, body } => bd.parser.Expr.Lambda { params: params.clone(), body: Box.new(expand_macros_ast(body.view(), catalog.clone(), depth)?) },
+        .Slice { base, from, to, step } => {
+            let nb = Box.new(expand_macros_ast(base.view(), catalog.clone(), depth)?)
+            let nf: Option<Box<bd.parser.Expr>> = .None
+            if from is .Some(f) { nf = .Some(Box.new(expand_macros_ast(f.view(), catalog.clone(), depth)?)) }
+            let nt: Option<Box<bd.parser.Expr>> = .None
+            if to is .Some(t) { nt = .Some(Box.new(expand_macros_ast(t.view(), catalog.clone(), depth)?)) }
+            let ns: Option<Box<bd.parser.Expr>> = .None
+            if step is .Some(s) { ns = .Some(Box.new(expand_macros_ast(s.view(), catalog.clone(), depth)?)) }
+            bd.parser.Expr.Slice { base: nb, from: nf, to: nt, step: ns }
+        },
+        .ListComprehension { expr, vars, list, filter } => {
+            let ne = Box.new(expand_macros_ast(expr.view(), catalog.clone(), depth)?)
+            let nl = Box.new(expand_macros_ast(list.view(), catalog.clone(), depth)?)
+            let nfilter: Option<Box<bd.parser.Expr>> = .None
+            if filter is .Some(f) { nfilter = .Some(Box.new(expand_macros_ast(f.view(), catalog.clone(), depth)?)) }
+            bd.parser.Expr.ListComprehension { expr: ne, vars: vars.clone(), list: nl, filter: nfilter }
+        },
+        .AnyAll { left, op, quant, rhs } => {
+            let nl = Box.new(expand_macros_ast(left.view(), catalog.clone(), depth)?)
+            let nrhs: bd.parser.AnyAllRhs = match rhs {
+                .Subquery(q2) => bd.parser.AnyAllRhs.Subquery(q2.clone()),
+                .List(list) => {
+                    let out: Vec<bd.parser.Expr> = Vec.new()
+                    for i in 0..list.len() {
+                        let av = list.get_view(i)
+                        if av is .Some(a) { out.push(expand_macros_ast(a, catalog.clone(), depth)?) }
+                    }
+                    bd.parser.AnyAllRhs.List(out)
+                }
+            }
+            bd.parser.Expr.AnyAll { left: nl, op: op.clone(), quant: quant.clone(), rhs: nrhs }
+        },
+        .Collate { arg, collation } => bd.parser.Expr.Collate { arg: Box.new(expand_macros_ast(arg.view(), catalog.clone(), depth)?), collation: collation.clone() }
+    }
+}
+
 pub fn resolve_window_expr(e: bd.plan.Expr, base: u64) -> bd.plan.Expr {
     let ty = e.ty.clone()
+    let coll = e.collation
     match e.kind {
-        .WindowRef(i) => bd.plan.Expr { kind: .Column(base + i), ty: ty },
-        .Column(i) => bd.plan.Expr { kind: .Column(i), ty: ty },
-        .Literal(v) => bd.plan.Expr { kind: .Literal(v.clone()), ty: ty },
-        .Unary { op, arg } => bd.plan.Expr { kind: .Unary { op: op, arg: Box.new(resolve_window_expr(arg.view(), base)) }, ty: ty },
+        .WindowRef(i) => bd.plan.Expr { kind: .Column(base + i), ty: ty, collation: coll },
+        .Column(i) => bd.plan.Expr { kind: .Column(i), ty: ty, collation: coll },
+        .Literal(v) => bd.plan.Expr { kind: .Literal(v.clone()), ty: ty, collation: coll },
+        .Unary { op, arg } => bd.plan.Expr { kind: .Unary { op: op, arg: Box.new(resolve_window_expr(arg.view(), base)) }, ty: ty, collation: coll },
         .Binary { op, left, right } => bd.plan.Expr {
             kind: .Binary { op: op, left: Box.new(resolve_window_expr(left.view(), base)), right: Box.new(resolve_window_expr(right.view(), base)) }
             ty: ty
+            collation: coll
         },
         .Func { name, args } => {
             let out_args: Vec<bd.plan.Expr> = Vec.with_capacity(args.len())
             for i in 0..args.len() {
                 out_args.push(resolve_window_expr(args[i].clone(), base))
             }
-            bd.plan.Expr { kind: .Func { name: name.clone(), args: move out_args }, ty: ty }
+            bd.plan.Expr { kind: .Func { name: name.clone(), args: move out_args }, ty: ty, collation: coll }
         },
         .Cast { arg, ty: cty, try_ } => bd.plan.Expr {
             kind: .Cast { arg: Box.new(resolve_window_expr(arg.view(), base)), ty: cty.clone(), try_: try_ }
             ty: ty
+            collation: coll
         },
         .Case { whens, else_ } => {
             let out_w: Vec<(bd.plan.Expr, bd.plan.Expr)> = Vec.with_capacity(whens.len())
@@ -4320,11 +5236,12 @@ pub fn resolve_window_expr(e: bd.plan.Expr, base: u64) -> bd.plan.Expr {
             if else_ is .Some(ee) {
                 out_e = .Some(Box.new(resolve_window_expr(ee.view(), base)))
             }
-            bd.plan.Expr { kind: .Case { whens: move out_w, else_: move out_e }, ty: ty }
+            bd.plan.Expr { kind: .Case { whens: move out_w, else_: move out_e }, ty: ty, collation: coll }
         },
         .IsNull { arg, negated } => bd.plan.Expr {
             kind: .IsNull { arg: Box.new(resolve_window_expr(arg.view(), base)), negated: negated }
             ty: ty
+            collation: coll
         },
         .InList { arg, list, negated } => {
             let out_l: Vec<bd.plan.Expr> = Vec.with_capacity(list.len())
@@ -4334,6 +5251,7 @@ pub fn resolve_window_expr(e: bd.plan.Expr, base: u64) -> bd.plan.Expr {
             bd.plan.Expr {
                 kind: .InList { arg: Box.new(resolve_window_expr(arg.view(), base)), list: move out_l, negated: negated }
                 ty: ty
+                collation: coll
             }
         },
         .Like { arg, pattern, negated, ilike } => bd.plan.Expr {
@@ -4344,17 +5262,1344 @@ pub fn resolve_window_expr(e: bd.plan.Expr, base: u64) -> bd.plan.Expr {
                 ilike: ilike
             }
             ty: ty
+            collation: coll
         },
-        .OuterRef(i) => bd.plan.Expr { kind: .OuterRef(i), ty: ty },
-        .ScalarSubquery { rel } => bd.plan.Expr { kind: .ScalarSubquery { rel: Box.new(rel.view().to_owned()) }, ty: ty },
+        .OuterRef(i) => bd.plan.Expr { kind: .OuterRef(i), ty: ty, collation: coll },
+        .ScalarSubquery { rel } => bd.plan.Expr { kind: .ScalarSubquery { rel: Box.new(rel.view().to_owned()) }, ty: ty, collation: coll },
         .InSubquery { arg, rel, negated } => bd.plan.Expr {
             kind: .InSubquery { arg: Box.new(resolve_window_expr(arg.view(), base)), rel: Box.new(rel.view().to_owned()), negated: negated }
             ty: ty
+            collation: coll
         },
-        .Exists { rel, negated } => bd.plan.Expr { kind: .Exists { rel: Box.new(rel.view().to_owned()), negated: negated }, ty: ty },
+        .Exists { rel, negated } => bd.plan.Expr { kind: .Exists { rel: Box.new(rel.view().to_owned()), negated: negated }, ty: ty, collation: coll },
         .AnyAll { op, quant, left, rel } => bd.plan.Expr {
             kind: .AnyAll { op: op, quant: quant, left: Box.new(resolve_window_expr(left.view(), base)), rel: Box.new(rel.view().to_owned()) }
             ty: ty
+            collation: coll
         }
+    }
+}
+
+/// Whole-row reference: struct_pack of all columns of the unique source
+/// answering `name`. `outer` builds OuterRef over the enclosing row at `off`.
+priv fn row_struct_expr(scope: Scope, name: str, outer: bool, off: u64) -> Option<bd.plan.Expr> fails { bd.types.DbError } {
+    let hit: Option<u64> = .None
+    let cnt: u64 = 0
+    for si in 0..scope.sources.len() {
+        if scope.sources[si].answers_to(name.clone()) {
+            if cnt == 0 { hit = .Some(si) }
+            cnt += 1
+        }
+    }
+    if cnt != 1 { return .None }
+    let si = match hit { .Some(x) => x, .None => return .None }
+    let src = scope.sources[si]
+    if src.schema.fields.len() == 0 { return .None }
+    let args: Vec<bd.plan.Expr> = []
+    let ats: Vec<bd.types.LogicalType> = []
+    let als: Vec<Option<str>> = []
+    for i in 0..src.schema.fields.len() {
+        let fnm = src.schema.fields[i].name.clone()
+        let fty = src.schema.fields[i].ty.clone()
+        let lx = src.indices[i]
+        args.push(bd.plan.Expr { kind: .Literal(bd.types.Value.Text(fnm.clone())), ty: .Varchar })
+        if outer {
+            args.push(bd.plan.Expr { kind: .OuterRef(off + lx), ty: fty.clone() })
+        } else {
+            args.push(bd.plan.Expr { kind: .Column(lx), ty: fty.clone() })
+        }
+        ats.push(.Varchar)
+        ats.push(fty)
+        als.push(.Some(fnm))
+        als.push(.None)
+    }
+    let rt = bd.functions.scalar_return_type_lit("struct_pack".clone(), ats, als)?
+    .Some(bd.plan.Expr { kind: .Func { name: "struct_pack".clone(), args: args }, ty: rt })
+}
+
+/// Rewrite local Column(i) references of an outer alias expression into
+/// OuterRef(off + i).
+priv fn to_outer_ref(e: bd.plan.Expr, off: u64) -> bd.plan.Expr {
+    let ty = e.ty.clone()
+    match e.kind.clone() {
+        .Column(i) => bd.plan.Expr { kind: .OuterRef(off + i), ty: ty },
+        .OuterRef(i) => bd.plan.Expr { kind: .OuterRef(off + i), ty: ty },
+        .Literal(v) => bd.plan.Expr { kind: .Literal(v), ty: ty },
+        .Unary { op, arg } => bd.plan.Expr { kind: .Unary { op: op, arg: Box.new(to_outer_ref(arg.view().to_owned(), off)) }, ty: ty },
+        .Binary { op, left, right } => bd.plan.Expr {
+            kind: .Binary { op: op, left: Box.new(to_outer_ref(left.view().to_owned(), off)), right: Box.new(to_outer_ref(right.view().to_owned(), off)) }
+            ty: ty
+        },
+        .Func { name, args } => {
+            let na: Vec<bd.plan.Expr> = []
+            for i in 0..args.len() { na.push(to_outer_ref(args[i].clone(), off)) }
+            bd.plan.Expr { kind: .Func { name: name, args: na }, ty: ty }
+        },
+        .Cast { arg, ty: cty, try_ } => bd.plan.Expr { kind: .Cast { arg: Box.new(to_outer_ref(arg.view().to_owned(), off)), ty: cty, try_: try_ }, ty: ty },
+        .Case { whens, else_ } => {
+            let nw: Vec<(bd.plan.Expr, bd.plan.Expr)> = []
+            for i in 0..whens.len() {
+                let w = whens[i].clone()
+                nw.push((to_outer_ref(w.0, off), to_outer_ref(w.1, off)))
+            }
+            let ne: Option<Box<bd.plan.Expr>> = match else_ {
+                .Some(x) => .Some(Box.new(to_outer_ref(x.view().to_owned(), off))),
+                .None => .None
+            }
+            bd.plan.Expr { kind: .Case { whens: nw, else_: ne }, ty: ty }
+        },
+        .IsNull { arg, negated } => bd.plan.Expr { kind: .IsNull { arg: Box.new(to_outer_ref(arg.view().to_owned(), off)), negated: negated }, ty: ty },
+        .InList { arg, list, negated } => {
+            let na = to_outer_ref(arg.view().to_owned(), off)
+            let nl: Vec<bd.plan.Expr> = []
+            for i in 0..list.len() { nl.push(to_outer_ref(list[i].clone(), off)) }
+            bd.plan.Expr { kind: .InList { arg: Box.new(na), list: nl, negated: negated }, ty: ty }
+        },
+        .Like { arg, pattern, negated, ilike } => bd.plan.Expr {
+            kind: .Like { arg: Box.new(to_outer_ref(arg.view().to_owned(), off)), pattern: Box.new(to_outer_ref(pattern.view().to_owned(), off)), negated: negated, ilike: ilike }
+            ty: ty
+        },
+        other => bd.plan.Expr { kind: other, ty: ty }
+    }
+}
+
+/// True for the parser dot-call desugaring of `base.field`.
+priv fn ast_is_dot(e: bd.parser.Expr) -> bool {
+    match e {
+        .Func { dot, .. } => dot,
+        _ => false
+    }
+}
+
+/// Type name in DuckDB's "No function matches" list: integer and string
+/// literals keep their literal type name; NULL is quoted.
+priv fn struct_arg_ty_text(e: bd.parser.Expr, t: bd.types.LogicalType) -> str {
+    if t is .Null { return "\"NULL\"".clone() }
+    match e {
+        .Literal(.Int(_)) => return "INTEGER_LITERAL".clone(),
+        .Literal(.Text(_)) => return "STRING_LITERAL".clone(),
+        .Unary { op, arg } => if op is .Neg {
+            match arg.view() {
+                .Literal(.Int(_)) => return "INTEGER_LITERAL".clone(),
+                _ => {}
+            }
+        },
+        _ => {}
+    }
+    t.name()
+}
+
+priv fn dot_lit_text(v: bd.types.Value) -> str {
+    match v {
+        .Null => "NULL".clone(),
+        .Bool(b) => if b { "true".clone() } else { "false".clone() },
+        .Text(s) => "'${s.replace("'", "''")}'",
+        _ => v.format(.Varchar)
+    }
+}
+
+/// True for constants DuckDB stores as INTEGER_LITERAL / STRING_LITERAL, which
+/// render with a CAST once a concrete type is required.
+priv fn dot_bare_lit(e: bd.plan.Expr) -> bool {
+    match e.kind {
+        .Literal(v) => match v {
+            .Int(_) => true,
+            .Text(_) => true,
+            _ => false
+        },
+        _ => false
+    }
+}
+
+priv fn dot_outer_name(i: u64, ctx: Ctx) -> str {
+    let lpc = ctx.lambda_params.len()
+    if i < lpc {
+        return meta_ident(ctx.lambda_params[i].name.clone())
+    }
+    let off: u64 = lpc
+    for os in ctx.outer {
+        let w = scope_width(os)
+        if i < off + w {
+            match os.name_at(i - off) {
+                .Some(nm) => return meta_ident(nm),
+                .None => return "".clone()
+            }
+        }
+        off += w
+    }
+    "".clone()
+}
+
+priv fn dot_arg_text(e: bd.plan.Expr, scope: Scope, ctx: Ctx, lit_cast: bool) -> str {
+    if lit_cast && dot_bare_lit(e.clone()) {
+        let ety = e.ty.clone()
+        if !(ety is .Null) {
+            match e.kind {
+                .Literal(v) => return "CAST(${dot_lit_text(v)} AS ${ety.name()})",
+                _ => {}
+            }
+        }
+    }
+    bound_dot_text(e, scope, ctx)
+}
+
+/// Render a bound expression the way DuckDB's Binder error reports the base of
+/// a failed field extraction (cast types, CASE layout, SUBQUERY, ...).
+priv fn bound_dot_text(e: bd.plan.Expr, scope: Scope, ctx: Ctx) -> str {
+    let ety = e.ty.clone()
+    match e.kind {
+        .Column(i) => match scope.name_at(i) {
+            .Some(nm) => meta_ident(nm),
+            .None => "".clone()
+        },
+        .OuterRef(i) => dot_outer_name(i, ctx),
+        .Literal(v) => dot_lit_text(v),
+        .Unary { op, arg } => {
+            let av = arg.view().clone()
+            let inner = bound_dot_text(av.clone(), scope, ctx)
+            match op {
+                .Neg => match av.kind {
+                    .Literal(_) => "-${inner}",
+                    _ => "-(${inner})"
+                },
+                .Not => "(NOT ${inner})"
+            }
+        },
+        .Binary { op, left, right } => {
+            if op is .And || op is .Or {
+                let parts: Vec<str> = []
+                dot_bin_flat_bound(op, left.view().to_owned(), scope.clone(), ctx.clone(), mut parts)
+                dot_bin_flat_bound(op, right.view().to_owned(), scope.clone(), ctx.clone(), mut parts)
+                return dot_join_bin(op, parts)
+            }
+            let cmp = op is .Eq || op is .NotEq || op is .Less || op is .LessEq
+                || op is .Greater || op is .GreaterEq
+            let l = dot_arg_text(left.view().to_owned(), scope.clone(), ctx.clone(), cmp)
+            let r = dot_arg_text(right.view().to_owned(), scope.clone(), ctx.clone(), cmp)
+            "(${l} ${bin_op_text(op)} ${r})"
+        },
+        .Cast { arg, ty, try_ } => {
+            let av = arg.view().to_owned()
+            if !try_ && dot_cast_noop(av.clone(), ty.clone()) {
+                return bound_dot_text(av, scope, ctx)
+            }
+            let kw = if try_ { "TRY_CAST".clone() } else { "CAST".clone() }
+            "${kw}(${bound_dot_text(av, scope, ctx)} AS ${ty.name()})"
+        },
+        .Func { name, args } => {
+            let nm = lower_ascii(name)
+            if nm == "__tuple" || nm == "row" {
+                let out = "\"row\"("
+                for i in 0..args.len() {
+                    if i > 0 { out.push(", ") }
+                    out.push(bound_dot_text(args[i].clone(), scope.clone(), ctx.clone()))
+                }
+                out.push(")")
+                return out
+            }
+            if nm == "__list" {
+                let out = "list_value("
+                for i in 0..args.len() {
+                    if i > 0 { out.push(", ") }
+                    out.push(bound_dot_text(args[i].clone(), scope.clone(), ctx.clone()))
+                }
+                out.push(")")
+                return out
+            }
+            if nm == "struct_pack" || nm == "__struct_pack" || nm == "union_value" || nm == "__union_value" {
+                let disp = if nm == "union_value" || nm == "__union_value" { "union_value" } else { "struct_pack" }
+                let pairs = args.len() > 0 && args.len() % 2 == 0
+                let keys_ok = pairs
+                if keys_ok {
+                    let i: u64 = 0
+                    while i < args.len() {
+                        match args[i].clone().kind {
+                            .Literal(.Text(_)) => {}
+                            _ => keys_ok = false
+                        }
+                        i += 2
+                    }
+                }
+                let out = "${disp}("
+                if keys_ok {
+                    let j: u64 = 0
+                    while j * 2 + 1 < args.len() {
+                        if j > 0 { out.push(", ") }
+                        let ktxt = match args[j * 2].clone().kind {
+                            .Literal(.Text(s)) => s.clone(),
+                            _ => "".clone()
+                        }
+                        out.push(ktxt)
+                        out.push(" := ")
+                        out.push(bound_dot_text(args[j * 2 + 1].clone(), scope.clone(), ctx.clone()))
+                        j += 1
+                    }
+                } else {
+                    for i in 0..args.len() {
+                        if i > 0 { out.push(", ") }
+                        out.push(bound_dot_text(args[i].clone(), scope.clone(), ctx.clone()))
+                    }
+                }
+                out.push(")")
+                return out
+            }
+            if nm == "nullif" {
+                return dot_nullif_bound(args, ety, scope, ctx)
+            }
+            if nm == "if" {
+                return dot_if_bound(args, scope, ctx)
+            }
+            if nm == "not_like_escape" || nm == "not_ilike_escape" {
+                let base_nm = if nm == "not_ilike_escape" { "ilike_escape".clone() } else { "like_escape".clone() }
+                return "(NOT ${dot_escape_func_text(base_nm, args, scope, ctx)})"
+            }
+            if nm == "like_escape" || nm == "ilike_escape" {
+                return dot_escape_func_text(nm, args, scope, ctx)
+            }
+            if nm == "coalesce" || nm == "ifnull" {
+                let out = "COALESCE("
+                for i in 0..args.len() {
+                    if i > 0 { out.push(", ") }
+                    out.push(dot_arg_text(args[i].clone(), scope.clone(), ctx.clone(), true))
+                }
+                out.push(")")
+                return out
+            }
+            let out = "${nm}("
+            for i in 0..args.len() {
+                if i > 0 { out.push(", ") }
+                out.push(bound_dot_text(args[i].clone(), scope.clone(), ctx.clone()))
+            }
+            out.push(")")
+            out
+        }
+        .Case { whens, else_ } => {
+            let out = "CASE "
+            for i in 0..whens.len() {
+                let pr = whens[i].clone()
+                out.push(" WHEN (")
+                out.push(bound_dot_text(pr.0.clone(), scope.clone(), ctx.clone()))
+                out.push(") THEN (")
+                out.push(dot_arg_text(pr.1.clone(), scope.clone(), ctx.clone(), true))
+                out.push(")")
+            }
+            match else_ {
+                .Some(el) => {
+                    out.push(" ELSE ")
+                    out.push(dot_arg_text(el.view().to_owned(), scope.clone(), ctx.clone(), true))
+                },
+                .None => out.push(" ELSE CAST(NULL AS ${ety.name()})")
+            }
+            out.push(" END")
+            out
+        }
+        .IsNull { arg, negated } => {
+            let inner = bound_dot_text(arg.view().to_owned(), scope, ctx)
+            if negated { "(${inner} IS NOT NULL)" } else { "(${inner} IS NULL)" }
+        },
+        .InList { arg, list, negated } => {
+            let out = "("
+            out.push(dot_arg_text(arg.view().to_owned(), scope.clone(), ctx.clone(), true))
+            out.push(" IN (")
+            for i in 0..list.len() {
+                if i > 0 { out.push(", ") }
+                out.push(dot_arg_text(list[i].clone(), scope.clone(), ctx.clone(), true))
+            }
+            out.push("))")
+            if negated { "(NOT ${out})" } else { out }
+        },
+        .Like { arg, pattern, negated, ilike } => {
+            let ops = if ilike {
+                if negated { "!~~*".clone() } else { "~~*".clone() }
+            } else if negated { "!~~".clone() } else { "~~".clone() }
+            let l = dot_arg_text(arg.view().to_owned(), scope.clone(), ctx.clone(), true)
+            let r = dot_arg_text(pattern.view().to_owned(), scope.clone(), ctx.clone(), true)
+            "(${l} ${ops} ${r})"
+        },
+        .ScalarSubquery { .. } => "SUBQUERY".clone(),
+        .InSubquery { negated, .. } => if negated { "(NOT SUBQUERY)".clone() } else { "SUBQUERY".clone() },
+        .Exists { negated, .. } => if negated { "(NOT SUBQUERY)".clone() } else { "SUBQUERY".clone() },
+        .AnyAll { quant, .. } => if quant is .All { "(NOT SUBQUERY)".clone() } else { "SUBQUERY".clone() },
+        _ => "?".clone()
+    }
+}
+
+priv fn dot_escape_func_text(nm: str, args: Vec<bd.plan.Expr>, scope: Scope, ctx: Ctx) -> str {
+    let out = "${nm}("
+    for i in 0..args.len() {
+        if i > 0 { out.push(", ") }
+        out.push(dot_arg_text(args[i].clone(), scope.clone(), ctx.clone(), true))
+    }
+    out.push(")")
+    out
+}
+
+priv fn dot_nullif_bound(args: Vec<bd.plan.Expr>, ety: bd.types.LogicalType, scope: Scope, ctx: Ctx) -> str {
+    if args.len() != 2 { return "nullif(?)".clone() }
+    let a0 = args[0].clone()
+    let a1 = args[1].clone()
+    let ut = eq_unify(a0.ty.clone(), a1.ty.clone())
+    let l = dot_arg_text(to_cast(a0.clone(), ut.clone()), scope.clone(), ctx.clone(), true)
+    let r = dot_arg_text(to_cast(a1, ut), scope.clone(), ctx.clone(), true)
+    let el = dot_arg_text(a0, scope, ctx, true)
+    "CASE  WHEN ((${l} = ${r})) THEN (CAST(NULL AS ${ety.name()})) ELSE ${el} END"
+}
+
+priv fn dot_if_bound(args: Vec<bd.plan.Expr>, scope: Scope, ctx: Ctx) -> str {
+    if args.len() != 3 { return "if(?)".clone() }
+    let cond = bound_dot_text(args[0].clone(), scope.clone(), ctx.clone())
+    let th = dot_arg_text(args[1].clone(), scope.clone(), ctx.clone(), true)
+    let el = dot_arg_text(args[2].clone(), scope.clone(), ctx.clone(), true)
+    "CASE  WHEN (${cond}) THEN (${th}) ELSE ${el} END"
+}
+
+priv fn dot_bin_flat_bound(op: bd.parser.BinaryOp, e: bd.plan.Expr, scope: Scope, ctx: Ctx, mut out: Vec<str>) {
+    let split = false
+    match e.kind.clone() {
+        .Binary { op: op2, left, right } => {
+            if (op is .And && op2 is .And) || (op is .Or && op2 is .Or) {
+                dot_bin_flat_bound(op, left.view().to_owned(), scope.clone(), ctx.clone(), mut out)
+                dot_bin_flat_bound(op, right.view().to_owned(), scope.clone(), ctx.clone(), mut out)
+                split = true
+            }
+        },
+        _ => {}
+    }
+    if !split {
+        out.push(bound_dot_text(e, scope, ctx))
+    }
+}
+
+priv fn dot_join_bin(op: bd.parser.BinaryOp, parts: Vec<str>) -> str {
+    let out = "("
+    for i in 0..parts.len() {
+        if i > 0 {
+            out.push(" ")
+            out.push(bin_op_text(op))
+            out.push(" ")
+        }
+        out.push(parts[i].clone())
+    }
+    out.push(")")
+    out
+}
+
+priv fn ast_nd_kind(e: bd.parser.Expr) -> u8 {
+    match e {
+        .Binary { nd, .. } => if nd >= 1 && nd <= 3 { 1u8 } else { 0u8 },
+        .Unary { op, arg } => {
+            if op is .Not {
+                match arg.view().to_owned() {
+                    .Binary { nd, .. } => if nd >= 4 && nd <= 6 { 2u8 } else { 0u8 },
+                    _ => 0u8
+                }
+            } else { 0u8 }
+        },
+        _ => 0u8
+    }
+}
+
+priv fn ast_nd_rhs_bool(e: bd.parser.Expr) -> Option<bool> {
+    match e {
+        .Unary { arg, .. } => ast_nd_rhs_bool(arg.view().to_owned()),
+        .Binary { nd, .. } => match nd {
+            2u8 => .Some(true),
+            3u8 => .Some(false),
+            5u8 => .Some(true),
+            6u8 => .Some(false),
+            _ => .None
+        },
+        _ => .None
+    }
+}
+
+priv fn ast_nd_operands(e: bd.parser.Expr) -> Option<(bd.parser.Expr, bd.parser.Expr)> {
+    let core = match e {
+        .Unary { op, arg } => if op is .Not { arg.view().to_owned() } else { return .None },
+        other => other
+    }
+    match core {
+        .Binary { left, .. } => match left.view().to_owned() {
+            .Binary { op, left: ll, right: lr, .. } => {
+                if !(op is .And) { return .None }
+                match (ll.view().to_owned(), lr.view().to_owned()) {
+                    (.IsNull { arg: a, negated: na }, .IsNull { arg: b, negated: nb }) => {
+                        if !na && !nb {
+                            return .Some((a.view().to_owned(), b.view().to_owned()))
+                        }
+                        .None
+                    },
+                    _ => .None
+                }
+            },
+            _ => .None
+        },
+        _ => .None
+    }
+}
+
+priv fn plan_is_cast(e: bd.plan.Expr) -> bool {
+    match e.kind {
+        .Cast { .. } => true,
+        _ => false
+    }
+}
+
+/// DuckDB drops explicit casts whose bound input already has the target type,
+/// except INTEGER_LITERAL / STRING_LITERAL operands that still print a CAST.
+priv fn dot_cast_noop(arg: bd.plan.Expr, ty: bd.types.LogicalType) -> bool {
+    if !(arg.ty == ty) { return false }
+    match arg.kind {
+        .Literal(v) => match v {
+            .Int(_) => false,
+            .Text(_) => false,
+            _ => true
+        },
+        _ => true
+    }
+}
+
+priv fn ast_is_plain_col(e: bd.parser.Expr) -> bool {
+    match e {
+        .Column { .. } => true,
+        _ => false
+    }
+}
+
+priv fn ast_is_cast_node(e: bd.parser.Expr) -> bool {
+    match e {
+        .Cast { .. } => true,
+        _ => false
+    }
+}
+
+/// True when rendering needs the original parser AST (BETWEEN / IS DISTINCT shapes
+/// are desugared during binding).
+priv fn dot_ast_special(e: bd.parser.Expr) -> bool {
+    if ast_nd_kind(e.clone()) > 0 { return true }
+    match e {
+        .Column { .. } => false,
+        .Literal(_) => false,
+        .Unary { arg, .. } => dot_ast_special(arg.view()),
+        .Binary { left, right, .. } => dot_ast_special(left.view()) || dot_ast_special(right.view()),
+        .Func { args, filter, order_by, .. } => {
+            for a in args {
+                if dot_ast_special(a) { return true }
+            }
+            if filter is .Some(f) {
+                if dot_ast_special(f.view()) { return true }
+            }
+            for oi in order_by {
+                if dot_ast_special(oi.expr) { return true }
+            }
+            false
+        },
+        .Window { args, partition_by, order_by, .. } => {
+            for a in args {
+                if dot_ast_special(a) { return true }
+            }
+            for p in partition_by {
+                if dot_ast_special(p) { return true }
+            }
+            for oi in order_by {
+                if dot_ast_special(oi.expr) { return true }
+            }
+            false
+        },
+        .Cast { arg, .. } => dot_ast_special(arg.view()),
+        .Case { operand, whens, else_ } => {
+            if operand is .Some(o) {
+                if dot_ast_special(o.view()) { return true }
+            }
+            let i: u64 = 0
+            while i < whens.len() {
+                let pv = whens.get_view(i)
+                if pv is .Some(pair) {
+                    if dot_ast_special(pair.0) || dot_ast_special(pair.1) { return true }
+                }
+                i += 1
+            }
+            if else_ is .Some(el) {
+                if dot_ast_special(el.view()) { return true }
+            }
+            false
+        },
+        .IsNull { arg, .. } => dot_ast_special(arg.view()),
+        .InList { arg, list, .. } => {
+            if dot_ast_special(arg.view()) { return true }
+            for x in list {
+                if dot_ast_special(x) { return true }
+            }
+            false
+        },
+        .InSubquery { arg, .. } => dot_ast_special(arg.view()),
+        .Between { .. } => true,
+        .Like { arg, pattern, .. } => dot_ast_special(arg.view()) || dot_ast_special(pattern.view()),
+        .Subquery(_) => false,
+        .Exists { .. } => false,
+        .Tuple(items) => {
+            for x in items {
+                if dot_ast_special(x) { return true }
+            }
+            false
+        },
+        .List(items) => {
+            for x in items {
+                if dot_ast_special(x) { return true }
+            }
+            false
+        },
+        .Index { base, index } => dot_ast_special(base.view()) || dot_ast_special(index.view()),
+        .NamedArg { value, .. } => dot_ast_special(value.view()),
+        .Param { .. } => false,
+        .Positional(_) => false,
+        .Default => false,
+        .Columns(args) => {
+            for a in args {
+                if dot_ast_special(a) { return true }
+            }
+            false
+        },
+        .Lambda { body, .. } => dot_ast_special(body.view()),
+        .Slice { base, .. } => dot_ast_special(base.view()),
+        .ListComprehension { expr, list, .. } => dot_ast_special(expr.view()) || dot_ast_special(list.view()),
+        .AnyAll { left, rhs, .. } => {
+            if dot_ast_special(left.view()) { return true }
+            match rhs {
+                .Subquery(_) => false,
+                .List(list) => {
+                    for x in list {
+                        if dot_ast_special(x) { return true }
+                    }
+                    false
+                }
+            }
+        },
+        .Collate { arg, .. } => dot_ast_special(arg.view())
+    }
+}
+
+priv fn dot_ast_arg(ast: bd.parser.Expr, bound: bd.plan.Expr, scope: Scope, ctx: Ctx, lit_cast: bool) -> str {
+    if !dot_ast_special(ast.clone()) {
+        return dot_arg_text(bound, scope, ctx, lit_cast)
+    }
+    dot_text_ast(ast, bound, scope, ctx)
+}
+
+priv fn dot_bin_flat_pair(op: bd.parser.BinaryOp, ast: bd.parser.Expr, bound: bd.plan.Expr, scope: Scope, ctx: Ctx, mut out: Vec<str>) {
+    let split = false
+    match ast.clone() {
+        .Binary { op: aop, left: al, right: ar, nd } => {
+            match bound.kind.clone() {
+                .Binary { op: bop, left: bl, right: br } => {
+                    if nd == 0 && ((op is .And && aop is .And && bop is .And)
+                        || (op is .Or && aop is .Or && bop is .Or)) {
+                        dot_bin_flat_pair(op, al.view().to_owned(), bl.view().to_owned(), scope.clone(), ctx.clone(), mut out)
+                        dot_bin_flat_pair(op, ar.view().to_owned(), br.view().to_owned(), scope.clone(), ctx.clone(), mut out)
+                        split = true
+                    }
+                },
+                _ => {}
+            }
+        },
+        _ => {}
+    }
+    if !split {
+        out.push(dot_ast_arg(ast, bound, scope, ctx, false))
+    }
+}
+
+priv fn dot_binary_text_ast(op: bd.parser.BinaryOp, aleft: bd.parser.Expr, aright: bd.parser.Expr, bleft: bd.plan.Expr, bright: bd.plan.Expr, scope: Scope, ctx: Ctx) -> str {
+    if op is .And || op is .Or {
+        let parts: Vec<str> = []
+        dot_bin_flat_pair(op, aleft, bleft, scope.clone(), ctx.clone(), mut parts)
+        dot_bin_flat_pair(op, aright, bright, scope.clone(), ctx.clone(), mut parts)
+        return dot_join_bin(op, parts)
+    }
+    let cmp = op is .Eq || op is .NotEq || op is .Less || op is .LessEq
+        || op is .Greater || op is .GreaterEq
+    let l = dot_ast_arg(aleft, bleft, scope.clone(), ctx.clone(), cmp)
+    let r = dot_ast_arg(aright, bright, scope, ctx, cmp)
+    "(${l} ${bin_op_text(op)} ${r})"
+}
+
+priv fn dot_between_text(arg_ast: bd.parser.Expr, low_ast: bd.parser.Expr, high_ast: bd.parser.Expr, negated: bool, bound: bd.plan.Expr, scope: Scope, ctx: Ctx) -> str {
+    let core = bound.clone()
+    if negated {
+        match core.kind.clone() {
+            .Unary { op, arg } => {
+                if op is .Not { core = arg.view().to_owned() } else { return bound_dot_text(bound, scope, ctx) }
+            },
+            _ => return bound_dot_text(bound, scope, ctx)
+        }
+    }
+    let ab_v: Option<bd.plan.Expr> = .None
+    let lb_v: Option<bd.plan.Expr> = .None
+    let hb_v: Option<bd.plan.Expr> = .None
+    match core.kind.clone() {
+        .Func { name, args } => {
+            if name == "__between" && args.len() == 3 {
+                ab_v = .Some(args[0].clone())
+                lb_v = .Some(args[1].clone())
+                hb_v = .Some(args[2].clone())
+            }
+        },
+        .Binary { op, left, right } => {
+            if op is .And {
+                let c1 = left.view().to_owned()
+                let c2 = right.view().to_owned()
+                match (c1.kind.clone(), c2.kind.clone()) {
+                    (.Binary { op: op1, left: al, right: ll }, .Binary { op: op2, left: ar, right: hr }) => {
+                        if op1 is .GreaterEq && op2 is .LessEq {
+                            ab_v = .Some(al.view().to_owned())
+                            lb_v = .Some(ll.view().to_owned())
+                            hb_v = .Some(hr.view().to_owned())
+                        }
+                    },
+                    _ => {}
+                }
+            }
+        },
+        _ => {}
+    }
+    match (ab_v, lb_v, hb_v) {
+        (.Some(ab), .Some(lb), .Some(hb)) => {
+            let any_cast = plan_is_cast(ab.clone()) || plan_is_cast(lb.clone()) || plan_is_cast(hb.clone())
+            let keep = !ast_is_plain_col(arg_ast.clone()) || any_cast
+            let at = dot_ast_arg(arg_ast, ab, scope.clone(), ctx.clone(), true)
+            let lt = dot_ast_arg(low_ast, lb, scope.clone(), ctx.clone(), true)
+            let ht = dot_ast_arg(high_ast, hb, scope, ctx, true)
+            if keep {
+                let s = "(${at} BETWEEN ${lt} AND ${ht})"
+                if negated { "(NOT ${s})" } else { s }
+            } else {
+                let s = "((${at} >= ${lt}) AND (${at} <= ${ht}))"
+                if negated { "(NOT ${s})" } else { s }
+            }
+        },
+        _ => bound_dot_text(bound, scope, ctx)
+    }
+}
+
+priv fn dot_nd_parts(e: bd.plan.Expr) -> Option<(bd.plan.Expr, bd.plan.Expr, bd.plan.Expr)> {
+    match e.kind.clone() {
+        .Binary { op, left, right } => {
+            if !(op is .Or) { return .None }
+            let le = left.view().to_owned()
+            let re = right.view().to_owned()
+            let lraw: Option<bd.plan.Expr> = match le.kind.clone() {
+                .Binary { op: lo, left: ll, .. } => {
+                    if !(lo is .And) { .None } else {
+                        let lle = ll.view().to_owned()
+                        match lle.kind.clone() {
+                            .IsNull { arg, .. } => .Some(arg.view().to_owned()),
+                            _ => .None
+                        }
+                    }
+                },
+                _ => .None
+            }
+            match re.kind.clone() {
+                .Binary { op: ro, right: rr, .. } => {
+                    if !(ro is .And) { return .None }
+                    let rre = rr.view().to_owned()
+                    match rre.kind.clone() {
+                        .Binary { op: eo, left: el, right: er } => {
+                            if !(eo is .Eq) { return .None }
+                            match lraw {
+                                .Some(x) => .Some((el.view().to_owned(), er.view().to_owned(), x)),
+                                .None => .None
+                            }
+                        },
+                        _ => .None
+                    }
+                },
+                _ => .None
+            }
+        },
+        _ => .None
+    }
+}
+
+priv fn dot_nd_text(ast: bd.parser.Expr, bound: bd.plan.Expr, nk: u8, scope: Scope, ctx: Ctx) -> str {
+    let core = bound.clone()
+    if nk == 2 {
+        match core.kind.clone() {
+            .Unary { op, arg } => {
+                if op is .Not { core = arg.view().to_owned() } else { return bound_dot_text(bound, scope, ctx) }
+            },
+            _ => return bound_dot_text(bound, scope, ctx)
+        }
+    }
+    match dot_nd_parts(core) {
+        .Some(p) => {
+            let rhs = ast_nd_rhs_bool(ast.clone())
+            let ops = ast_nd_operands(ast.clone())
+            let (lt, rt) = match ops {
+                .Some(ao) => match rhs {
+                    .Some(b) => {
+                        let lc = to_cast(p.2.clone(), .Boolean)
+                        let ltxt = dot_ast_arg(ao.0, lc, scope.clone(), ctx.clone(), true)
+                        let rtxt = if b { "true".clone() } else { "false".clone() }
+                        (ltxt, rtxt)
+                    },
+                    .None => {
+                        let ltxt = dot_ast_arg(ao.0, p.0.clone(), scope.clone(), ctx.clone(), true)
+                        let rtxt = dot_ast_arg(ao.1, p.1.clone(), scope.clone(), ctx.clone(), true)
+                        (ltxt, rtxt)
+                    }
+                },
+                .None => match rhs {
+                    .Some(b) => {
+                        let lc = to_cast(p.2.clone(), .Boolean)
+                        let ltxt = dot_arg_text(lc, scope.clone(), ctx.clone(), true)
+                        let rtxt = if b { "true".clone() } else { "false".clone() }
+                        (ltxt, rtxt)
+                    },
+                    .None => {
+                        let ltxt = dot_arg_text(p.0.clone(), scope.clone(), ctx.clone(), true)
+                        let rtxt = dot_arg_text(p.1.clone(), scope.clone(), ctx.clone(), true)
+                        (ltxt, rtxt)
+                    }
+                }
+            }
+            let opw = if nk == 2 { "IS DISTINCT FROM" } else { "IS NOT DISTINCT FROM" }
+            "(${lt} ${opw} ${rt})"
+        },
+        .None => bound_dot_text(bound, scope, ctx)
+    }
+}
+
+priv fn dot_coalesce_ast(args: Vec<bd.parser.Expr>, bargs: Vec<bd.plan.Expr>, scope: Scope, ctx: Ctx) -> str {
+    let out = "COALESCE("
+    for i in 0..args.len() {
+        if i > 0 { out.push(", ") }
+        out.push(dot_ast_arg(args[i].clone(), bargs[i].clone(), scope.clone(), ctx.clone(), true))
+    }
+    out.push(")")
+    out
+}
+
+priv fn dot_nullif_ast(ast0: bd.parser.Expr, ast1: bd.parser.Expr, b0: bd.plan.Expr, b1: bd.plan.Expr, ety: bd.types.LogicalType, scope: Scope, ctx: Ctx) -> str {
+    let ut = eq_unify(b0.ty.clone(), b1.ty.clone())
+    let lc = to_cast(b0.clone(), ut.clone())
+    let rc = to_cast(b1, ut)
+    let l = dot_ast_arg(ast0.clone(), lc, scope.clone(), ctx.clone(), true)
+    let r = dot_ast_arg(ast1, rc, scope.clone(), ctx.clone(), true)
+    let el = dot_ast_arg(ast0, b0, scope, ctx, true)
+    "CASE  WHEN ((${l} = ${r})) THEN (CAST(NULL AS ${ety.name()})) ELSE ${el} END"
+}
+
+priv fn dot_if_ast(args: Vec<bd.parser.Expr>, bargs: Vec<bd.plan.Expr>, scope: Scope, ctx: Ctx) -> str {
+    let cond = dot_ast_arg(args[0].clone(), bargs[0].clone(), scope.clone(), ctx.clone(), false)
+    let th = dot_ast_arg(args[1].clone(), bargs[1].clone(), scope.clone(), ctx.clone(), true)
+    let el = dot_ast_arg(args[2].clone(), bargs[2].clone(), scope, ctx, true)
+    "CASE  WHEN (${cond}) THEN (${th}) ELSE ${el} END"
+}
+
+priv fn dot_escape_ast(pnm: str, args: Vec<bd.parser.Expr>, bargs: Vec<bd.plan.Expr>, scope: Scope, ctx: Ctx) -> str {
+    let base = if pnm == "not_like_escape" { "like_escape".clone() }
+        else if pnm == "not_ilike_escape" { "ilike_escape".clone() }
+        else { pnm.clone() }
+    let out = "${base}("
+    for i in 0..args.len() {
+        if i > 0 { out.push(", ") }
+        out.push(dot_ast_arg(args[i].clone(), bargs[i].clone(), scope.clone(), ctx.clone(), true))
+    }
+    out.push(")")
+    if pnm == "not_like_escape" || pnm == "not_ilike_escape" {
+        "(NOT ${out})"
+    } else {
+        out
+    }
+}
+
+priv fn dot_case_cond_pair(op_ast: bd.parser.Expr, when_ast: bd.parser.Expr, cond_bound: bd.plan.Expr, scope: Scope, ctx: Ctx) -> str {
+    match cond_bound.kind.clone() {
+        .Binary { op, left, right } => {
+            if op is .Eq {
+                let l = dot_ast_arg(op_ast, left.view().to_owned(), scope.clone(), ctx.clone(), true)
+                let r = dot_ast_arg(when_ast, right.view().to_owned(), scope, ctx, true)
+                "(${l} = ${r})"
+            } else {
+                bound_dot_text(cond_bound, scope, ctx)
+            }
+        },
+        _ => bound_dot_text(cond_bound, scope, ctx)
+    }
+}
+
+priv fn dot_case_text_ast(operand: Option<Box<bd.parser.Expr>>, whens: Vec<(bd.parser.Expr, bd.parser.Expr)>, else_ast: Option<Box<bd.parser.Expr>>, bound: bd.plan.Expr, scope: Scope, ctx: Ctx) -> str {
+    match bound.kind.clone() {
+        .Case { whens: bwhens, else_: belse } => {
+            if bwhens.len() != whens.len() { return bound_dot_text(bound, scope, ctx) }
+            let opa: Option<bd.parser.Expr> = match operand {
+                .Some(o) => .Some(o.view().to_owned()),
+                .None => .None
+            }
+            let out = "CASE "
+            for i in 0..whens.len() {
+                let wa = whens[i].clone()
+                let wcond = wa.0.clone()
+                let wres = wa.1.clone()
+                let bc = bwhens[i].0.clone()
+                let br = bwhens[i].1.clone()
+                let cond_txt = match opa.clone() {
+                    .Some(oa) => dot_case_cond_pair(oa, wcond, bc, scope.clone(), ctx.clone()),
+                    .None => dot_ast_arg(wcond, bc, scope.clone(), ctx.clone(), false)
+                }
+                out.push(" WHEN (")
+                out.push(cond_txt)
+                out.push(") THEN (")
+                out.push(dot_ast_arg(wres, br, scope.clone(), ctx.clone(), true))
+                out.push(")")
+            }
+            match else_ast {
+                .Some(el_ast) => match belse {
+                    .Some(be) => {
+                        out.push(" ELSE ")
+                        out.push(dot_ast_arg(el_ast.view().to_owned(), be.view().to_owned(), scope.clone(), ctx.clone(), true))
+                    },
+                    .None => out.push(" ELSE CAST(NULL AS ${bound.ty.name()})")
+                },
+                .None => out.push(" ELSE CAST(NULL AS ${bound.ty.name()})")
+            }
+            out.push(" END")
+            out
+        },
+        _ => bound_dot_text(bound, scope, ctx)
+    }
+}
+
+priv fn dot_func_text_ast(args: Vec<bd.parser.Expr>, bound: bd.plan.Expr, scope: Scope, ctx: Ctx) -> str {
+    match bound.kind.clone() {
+        .Func { name: pname, args: bargs } => {
+            let pnm = lower_ascii(pname.clone())
+            if args.len() != bargs.len() { return bound_dot_text(bound, scope, ctx) }
+            if pnm == "coalesce" || pnm == "ifnull" {
+                return dot_coalesce_ast(args, bargs, scope, ctx)
+            }
+            if pnm == "nullif" {
+                if args.len() != 2 { return bound_dot_text(bound, scope, ctx) }
+                return dot_nullif_ast(args[0].clone(), args[1].clone(), bargs[0].clone(), bargs[1].clone(), bound.ty.clone(), scope, ctx)
+            }
+            if pnm == "if" {
+                if args.len() != 3 { return bound_dot_text(bound, scope, ctx) }
+                return dot_if_ast(args, bargs, scope, ctx)
+            }
+            if pnm == "not_like_escape" || pnm == "not_ilike_escape" || pnm == "like_escape" || pnm == "ilike_escape" {
+                return dot_escape_ast(pnm, args, bargs, scope, ctx)
+            }
+            if pnm == "__tuple" || pnm == "row" {
+                let out = "\"row\"("
+                for i in 0..args.len() {
+                    if i > 0 { out.push(", ") }
+                    out.push(dot_ast_arg(args[i].clone(), bargs[i].clone(), scope.clone(), ctx.clone(), false))
+                }
+                out.push(")")
+                return out
+            }
+            if pnm == "__list" {
+                let out = "list_value("
+                for i in 0..args.len() {
+                    if i > 0 { out.push(", ") }
+                    out.push(dot_ast_arg(args[i].clone(), bargs[i].clone(), scope.clone(), ctx.clone(), false))
+                }
+                out.push(")")
+                return out
+            }
+            let out = "${pnm}("
+            for i in 0..args.len() {
+                if i > 0 { out.push(", ") }
+                out.push(dot_ast_arg(args[i].clone(), bargs[i].clone(), scope.clone(), ctx.clone(), false))
+            }
+            out.push(")")
+            out
+        },
+        _ => bound_dot_text(bound, scope, ctx)
+    }
+}
+
+/// Render a dotted base from both its bound expression and original AST so
+/// BETWEEN / IS [NOT] DISTINCT FROM keep DuckDB's textual shape.
+priv fn dot_text_ast(ast: bd.parser.Expr, bound: bd.plan.Expr, scope: Scope, ctx: Ctx) -> str {
+    if !dot_ast_special(ast.clone()) {
+        return bound_dot_text(bound, scope, ctx)
+    }
+    if !ast_is_cast_node(ast.clone()) {
+        match bound.kind.clone() {
+            .Cast { arg, ty, try_ } => {
+                let inner = dot_text_ast(ast, arg.view().to_owned(), scope.clone(), ctx.clone())
+                let kw = if try_ { "TRY_CAST".clone() } else { "CAST".clone() }
+                return "${kw}(${inner} AS ${ty.name()})"
+            },
+            _ => {}
+        }
+    }
+    let nk = ast_nd_kind(ast.clone())
+    if nk > 0 {
+        return dot_nd_text(ast, bound, nk, scope, ctx)
+    }
+    match ast {
+        .Between { arg, low, high, negated } => dot_between_text(arg.view().to_owned(), low.view().to_owned(), high.view().to_owned(), negated, bound, scope, ctx),
+        .Unary { op, arg } => {
+            let b_arg = match bound.kind.clone() {
+                .Unary { arg: ba, .. } => ba.view().to_owned(),
+                _ => bound.clone()
+            }
+            let inner = dot_ast_arg(arg.view().to_owned(), b_arg.clone(), scope, ctx, false)
+            match op {
+                .Neg => match b_arg.kind {
+                    .Literal(_) => "-${inner}",
+                    _ => "-(${inner})"
+                },
+                .Not => "(NOT ${inner})"
+            }
+        },
+        .Binary { op, left, right } => match bound.kind.clone() {
+            .Binary { left: bl, right: br, .. } => dot_binary_text_ast(op, left.view().to_owned(), right.view().to_owned(), bl.view().to_owned(), br.view().to_owned(), scope, ctx),
+            _ => bound_dot_text(bound, scope, ctx)
+        },
+        .Cast { arg, .. } => match bound.kind.clone() {
+            .Cast { arg: ba, ty, try_ } => {
+                let bav = ba.view().to_owned()
+                if !try_ && dot_cast_noop(bav.clone(), ty.clone()) {
+                    dot_ast_arg(arg.view().to_owned(), bav, scope, ctx, false)
+                } else {
+                    let inner = dot_ast_arg(arg.view().to_owned(), bav, scope.clone(), ctx.clone(), false)
+                    let kw = if try_ { "TRY_CAST".clone() } else { "CAST".clone() }
+                    "${kw}(${inner} AS ${ty.name()})"
+                }
+            },
+            _ => bound_dot_text(bound, scope, ctx)
+        },
+        .Func { name, args, .. } => dot_func_text_ast(args, bound, scope, ctx),
+        .Case { operand, whens, else_ } => dot_case_text_ast(operand, whens, else_, bound, scope, ctx),
+        .IsNull { arg, negated } => match bound.kind.clone() {
+            .IsNull { arg: ba, .. } => {
+                let inner = dot_ast_arg(arg.view().to_owned(), ba.view().to_owned(), scope, ctx, false)
+                if negated { "(${inner} IS NOT NULL)" } else { "(${inner} IS NULL)" }
+            },
+            _ => bound_dot_text(bound, scope, ctx)
+        },
+        .InList { arg, list, negated } => match bound.kind.clone() {
+            .InList { arg: ba, list: blist, .. } => {
+                if blist.len() != list.len() { return bound_dot_text(bound, scope, ctx) }
+                let out = "("
+                out.push(dot_ast_arg(arg.view().to_owned(), ba.view().to_owned(), scope.clone(), ctx.clone(), true))
+                out.push(" IN (")
+                for i in 0..list.len() {
+                    if i > 0 { out.push(", ") }
+                    out.push(dot_ast_arg(list[i].clone(), blist[i].clone(), scope.clone(), ctx.clone(), true))
+                }
+                out.push("))")
+                if negated { "(NOT ${out})" } else { out }
+            },
+            _ => bound_dot_text(bound, scope, ctx)
+        },
+        .Like { arg, pattern, negated, ilike } => match bound.kind.clone() {
+            .Like { arg: ba, pattern: bp, .. } => {
+                let ops = if ilike {
+                    if negated { "!~~*".clone() } else { "~~*".clone() }
+                } else if negated { "!~~".clone() } else { "~~".clone() }
+                let l = dot_ast_arg(arg.view().to_owned(), ba.view().to_owned(), scope.clone(), ctx.clone(), true)
+                let r = dot_ast_arg(pattern.view().to_owned(), bp.view().to_owned(), scope, ctx, true)
+                "(${l} ${ops} ${r})"
+            },
+            _ => bound_dot_text(bound, scope, ctx)
+        },
+        _ => bound_dot_text(bound, scope, ctx)
+    }
+}
+
+/// Flatten a parser-produced dotted column chain (Column + struct_extract wrappers).
+priv fn dotted_parts(e: bd.parser.Expr) -> Option<Vec<str>> {
+    match e {
+        .Column { table, name } => {
+            let parts: Vec<str> = []
+            match table {
+                .Some(t) => { parts.push(t.clone()); parts.push(name.clone()) }
+                .None => { parts.push(name.clone()) }
+            }
+            .Some(parts)
+        }
+        .Func { name, args, distinct, star, filter, order_by, within_group, dot } => {
+            if !dot || lower_ascii(name) != "struct_extract" || args.len() != 2 || distinct || star
+                || filter is .Some(_) || order_by.len() != 0 || within_group.len() != 0 { return .None }
+            let fld = match args.get_view(1) {
+                .Some(a) => match a {
+                    .Literal(.Text(s)) => s.clone(),
+                    _ => return .None
+                },
+                .None => return .None
+            }
+            let base = match args.get_view(0) { .Some(b) => b.clone(), .None => return .None }
+            match dotted_parts(base) {
+                .Some(parts) => {
+                    let out = parts
+                    out.push(fld)
+                    .Some(out)
+                }
+                .None => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn str_tail(parts: Vec<str>, from: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = from
+    while i < parts.len() { out.push(parts[i].clone()); i += 1 }
+    out
+}
+
+/// Apply nested field extraction across struct/union/map/json/geometry,
+/// using the DuckDB function for each container kind.
+priv fn struct_extract_chain(base_in: bd.plan.Expr, base_name: str, fields: Vec<str>) -> bd.plan.Expr fails { bd.types.DbError } {
+    let out = base_in.clone()
+    let btext = base_name.clone()
+    for i in 0..fields.len() {
+        let f = fields[i].clone()
+        let tycur = out.ty.clone()
+        // Null bases stay NULL; every other base must be a field container.
+        if !(tycur is .Null || tycur is .Struct(_) || tycur is .Union(_) || tycur is .Map(_, _)
+            || tycur is .Json || tycur is .Geometry || tycur is .GeometryCrs(_)) {
+            fail bd.types.DbError.new(.Binder, "Cannot extract field '${f}' from expression \"${btext}\" because it is not a struct, union, map, json or geometry")
+        }
+        // match the declared field name case-insensitively (DuckDB identifiers)
+        let fname = f.clone()
+        let fnname = "struct_extract"
+        match tycur.clone() {
+            .Struct(fs) => {
+                for j in 0..fs.len() {
+                    if lower_ascii(fs[j].name.clone()) == lower_ascii(f.clone()) { fname = fs[j].name.clone() }
+                }
+            },
+            .Union(fs) => {
+                fnname = "union_extract"
+                for j in 0..fs.len() {
+                    if lower_ascii(fs[j].name.clone()) == lower_ascii(f.clone()) { fname = fs[j].name.clone() }
+                }
+            },
+            .Map(_, _) => { fnname = "map_extract_value" },
+            .Json => { fnname = "json_extract" },
+            .Geometry | .GeometryCrs(_) => { fnname = "vertex_extract" },
+            _ => {}
+        }
+        let rt = if tycur is .Null { bd.types.LogicalType.Null } else {
+            let ats: Vec<bd.types.LogicalType> = [tycur.clone(), .Varchar]
+            let als: Vec<Option<str>> = [.None, .Some(fname.clone())]
+            bd.functions.scalar_return_type_lit(fnname.clone(), ats, als)?
+        }
+        let lit = bd.plan.Expr { kind: .Literal(bd.types.Value.Text(fname.clone())), ty: .Varchar }
+        let cur = out.clone()
+        let nx = bd.plan.Expr { kind: .Func { name: fnname.clone(), args: [cur, lit] }, ty: rt }
+        btext = "${fnname}(${btext}, '${fname}')"
+        out = nx
+    }
+    out.clone()
+}
+
+/// Resolve a table-qualified dotted reference; returns either the bound
+/// expression, a candidate error message (tried later interpretations still
+/// run), or neither when the qualifier matches no source.
+priv fn dotted_try_qual(parts: Vec<str>, qual: str, col_i: u64, scope: Scope) -> (Option<bd.plan.Expr>, Option<str>) fails { bd.types.DbError } {
+    let col = parts[col_i].clone()
+    match scope.resolve(.Some(qual.clone()), col.clone()) {
+        .Found { index, ty } => {
+            let base = bd.plan.Expr { kind: .Column(index), ty: ty }
+            let bn = match scope.name_at(index) { .Some(nm) => nm, .None => col.clone() }
+            let ex = struct_extract_chain(base, bn, str_tail(parts, col_i + 1))?
+            (.Some(ex), .None)
+        },
+        .AmbiguousTable(hint) => fail bd.types.DbError.new(.Binder, "Ambiguous reference to table \"${qual}\"${hint}"),
+        .Ambiguous => fail bd.types.DbError.new(.Binder, "Ambiguous reference to column name \"${col}\""),
+        .NoColumn => {
+            let ta = "".clone()
+            for src in scope.sources {
+                if src.answers_to(qual.clone()) { ta = src.alias.clone() }
+            }
+            (.None, .Some("Table \"${ta}\" does not have a column named \"${col}\""))
+        },
+        .NoTable => (.None, .Some("Referenced table \"${qual}\" not found!"))
+    }
+}
+
+/// True when `name` is a schema in any attached database.
+priv fn dotted_any_schema(catalog: bd.types.Catalog, name: str) -> bool {
+    for db in catalog.dbs {
+        if catalog.has_schema(db.name.clone(), name.clone()) { return true }
+    }
+    false
+}
+
+/// DuckDB dotted resolution: [db.]schema.table.column(.field...) ->
+/// table.column.fields -> column.fields, preferring the most top-level view
+/// that matches; a higher interpretation that cannot resolve is recorded and
+/// only reported if no lower interpretation succeeds.
+priv fn bind_dotted_parts(parts: Vec<str>, scope: Scope, catalog: bd.types.Catalog, ctx: Ctx) -> Option<bd.plan.Expr> fails { bd.types.DbError } {
+    let n = parts.len()
+    if n < 2 { return .None }
+    let rec: Option<str> = .None
+    if n >= 3 {
+        let p0 = parts[0].clone()
+        let p1 = parts[1].clone()
+        if catalog.has_db(p0.clone()) {
+            let p0db = catalog.db_name(p0.clone())
+            if catalog.has_schema(p0db.clone(), p1.clone()) && n >= 4 {
+                let qual = "${p0}.${p1}.${parts[2]}".clone()
+                let (r, e) = dotted_try_qual(parts.clone(), qual, 3, scope.clone())?
+                match r {
+                    .Some(x) => return .Some(x),
+                    .None => match e { .Some(m) => if rec is .None { rec = .Some(m) }, .None => {} }
+                }
+            }
+            if !catalog.has_schema(catalog.current_db.clone(), p0.clone()) {
+                let qual = "${p0}.${p1}".clone()
+                let (r, e) = dotted_try_qual(parts.clone(), qual, 2, scope.clone())?
+                match r {
+                    .Some(x) => return .Some(x),
+                    .None => match e {
+                        .Some(m) => if rec is .None { rec = .Some(m) },
+                        .None => {}
+                    }
+                }
+            }
+        }
+        if catalog.has_schema(catalog.current_db.clone(), p0.clone()) || dotted_any_schema(catalog.clone(), p0.clone()) {
+            let qual = "${p0}.${p1}".clone()
+            let (r, e) = dotted_try_qual(parts.clone(), qual, 2, scope.clone())?
+            match r {
+                .Some(x) => return .Some(x),
+                .None => match e {
+                    .Some(m) => if rec is .None && scope.find_source(p0.clone()) is .None { rec = .Some(m) },
+                    .None => {}
+                }
+            }
+        }
+    }
+    let (r1, e1) = dotted_try_qual(parts.clone(), parts[0].clone(), 1, scope.clone())?
+    match r1 {
+        .Some(x) => return .Some(x),
+        .None => match e1 { .Some(m) => if rec is .None { rec = .Some(m) }, .None => {} }
+    }
+    match scope.resolve(.None, parts[0].clone()) {
+        .Found { index, ty } => {
+            let base = bd.plan.Expr { kind: .Column(index), ty: ty }
+            let bn = match scope.name_at(index) { .Some(nm) => nm, .None => parts[0].clone() }
+            return .Some(struct_extract_chain(base, bn, str_tail(parts, 1))?)
+        }
+        .Ambiguous => return .None,
+        _ => {}
+    }
+    let off: u64 = ctx.lambda_params.len()
+    for os in ctx.outer {
+        match os.resolve(.None, parts[0].clone()) {
+            .Found { index, ty } => {
+                if ctx.corr_blocked { return .None }
+                let base = bd.plan.Expr { kind: .OuterRef(off + index), ty: ty }
+                let bn = match os.name_at(index) { .Some(nm) => nm, .None => parts[0].clone() }
+                return .Some(struct_extract_chain(base, bn, str_tail(parts, 1))?)
+            }
+            .Ambiguous => return .None,
+            _ => {}
+        }
+        // qualified source in an enclosing scope (correlated `t.col` / `s.t.col`)
+        let q1 = if n >= 3 { "schema" } else { "" }
+        if q1.len() > 0 {
+            match os.resolve(.Some("${parts[0]}.${parts[1]}".clone()), parts[2].clone()) {
+                .Found { index, ty } => {
+                    if ctx.corr_blocked {
+                        fail bd.types.DbError.new(.NotImplemented, "correlated subqueries in aggregate context are not supported")
+                    }
+                    let base = bd.plan.Expr { kind: .OuterRef(off + index), ty: ty }
+                    let bn = match os.name_at(index) { .Some(nm) => nm, .None => parts[2].clone() }
+                    return .Some(struct_extract_chain(base, bn, str_tail(parts, 3))?)
+                },
+                .NoColumn => {
+                    if n == 3 {
+                        let ta = os.source_alias("${parts[0]}.${parts[1]}".clone())
+                        fail bd.types.DbError.new(.Binder, "Table \"${ta}\" does not have a column named \"${parts[2]}\"")
+                    }
+                },
+                .Ambiguous => fail bd.types.DbError.new(.Binder, "Ambiguous reference to column name \"${parts[2]}\""),
+                .AmbiguousTable(hint) => fail bd.types.DbError.new(.Binder, "Ambiguous reference to table \"${parts[0]}.${parts[1]}\"${hint}"),
+                .NoTable => {}
+            }
+        }
+        match os.resolve(.Some(parts[0].clone()), parts[1].clone()) {
+            .Found { index, ty } => {
+                if ctx.corr_blocked {
+                    fail bd.types.DbError.new(.NotImplemented, "correlated subqueries in aggregate context are not supported")
+                }
+                let base = bd.plan.Expr { kind: .OuterRef(off + index), ty: ty }
+                let bn = match os.name_at(index) { .Some(nm) => nm, .None => parts[1].clone() }
+                return .Some(struct_extract_chain(base, bn, str_tail(parts, 2))?)
+            },
+            .Ambiguous => fail bd.types.DbError.new(.Binder, "Ambiguous reference to column name \"${parts[1]}\""),
+            .AmbiguousTable(hint) => fail bd.types.DbError.new(.Binder, "Ambiguous reference to table \"${parts[0]}\"${hint}"),
+            _ => {}
+        }
+        off += scope_width(os)
+    }
+    match rec {
+        .Some(m) => fail bd.types.DbError.new(.Binder, m),
+        .None => .None
+    }
+}
+
+/// Projection name for a dotted column chain: declared column name when the
+/// last part is a column, otherwise the written field name.
+pub fn dotted_column_name(e: bd.parser.Expr, scope0: Scope) -> Option<str> {
+    // (kept for compatibility: dotted_parts handles dot-marked chains)
+    let parts = match dotted_parts(e) { .Some(p) => p, .None => return .None }
+    let n = parts.len()
+    if n == 0 { return .None }
+    if n == 1 {
+        return match scope0.resolve(.None, parts[0].clone()) {
+            .Found { index, .. } => scope0.name_at_ref(index, parts[0].clone()),
+            _ => .None
+        }
+    }
+    if n >= 4 {
+        let q = "${parts[0]}.${parts[1]}.${parts[2]}".clone()
+        match scope0.find_source(q) {
+            .Some(si) => match scope0.resolve_in_source(si, parts[3].clone()) {
+                .Found { index, .. } => {
+                    if n == 4 { return scope0.name_at_ref(index, parts[3].clone()) }
+                    return .Some(parts[n - 1].clone())
+                },
+                _ => {}
+            },
+            .None => {}
+        }
+    }
+    if n >= 3 {
+        let q = "${parts[0]}.${parts[1]}".clone()
+        match scope0.find_source(q) {
+            .Some(si) => match scope0.resolve_in_source(si, parts[2].clone()) {
+                .Found { index, .. } => {
+                    if n == 3 { return scope0.name_at_ref(index, parts[2].clone()) }
+                    return .Some(parts[n - 1].clone())
+                },
+                _ => {}
+            },
+            .None => {}
+        }
+    }
+    match scope0.find_source(parts[0].clone()) {
+        .Some(si) => match scope0.resolve_in_source(si, parts[1].clone()) {
+            .Found { index, .. } => {
+                if n == 2 { return scope0.name_at_ref(index, parts[1].clone()) }
+                return .Some(parts[n - 1].clone())
+            },
+            _ => {}
+        },
+        .None => {}
+    }
+    match scope0.resolve(.None, parts[0].clone()) {
+        .Found { .. } => .Some(parts[n - 1].clone()),
+        _ => .None
     }
 }

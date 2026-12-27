@@ -1,12 +1,10 @@
 /// RFC 4180 CSV reader with a DuckDB 2.0.1 dialect options subset:
 /// delimiter/quote/escape/nullstr/header/columns/types/skip/dateformat/timestampformat/
 /// allow_quoted_nulls/ignore_errors/auto_detect. Probed against the 2.0.1 oracle
-/// (docs/p6-formats-design.md §2.1); SQL-level named args live in planner (not wired yet).
+/// (docs/p6-formats-design.md §2.1); SQL-level named args are wired in planner/bind.
 namespace bd.storage
 
 /// Read options mirroring DuckDB's read_csv dialect subset.
-/// Deliberate delta: `allow_quoted_nulls` defaults to false here (DuckDB's default is
-/// true) so the legacy quoted-empty-stays-text behavior of read_csv stays green.
 pub struct CsvReadOptions {
     pub delim: u8 = ','
     /// Quote char; 0 disables quoting entirely (DuckDB QUOTE '').
@@ -15,6 +13,8 @@ pub struct CsvReadOptions {
     pub escape: u8 = '"'
     /// Field value that reads as NULL (DuckDB nullstr; setting it replaces the default empty).
     pub nullstr: str = ""
+    /// NULLSTR list (read side); when non-empty it replaces `nullstr`.
+    pub nullstrs: Vec<str> = []
     /// Explicit header flag. `.None` follows DuckDB: true without `columns`,
     /// false when `columns` is given without an explicit header argument.
     pub header: Option<bool> = .None
@@ -24,13 +24,44 @@ pub struct CsvReadOptions {
     pub columns: Vec<(str, bd.types.LogicalType)> = []
     /// Positional type overrides applied to the detected header names (DuckDB types=[...]).
     pub types: Vec<bd.types.LogicalType> = []
-    pub allow_quoted_nulls: bool = false
+    /// Struct `types` keys parallel to `types` (empty for list form; matched by name).
+    pub type_names: Vec<str> = []
+    /// True once types/dtypes/column_types was supplied (DuckDB rejects duplicates).
+    pub u_types: bool = false
+    pub allow_quoted_nulls: bool = true
     /// Skip rows whose values fail conversion instead of failing the whole read.
     pub ignore_errors: bool = false
     /// false requires `columns` (DuckDB: "read_csv requires columns to be specified ...").
     pub auto_detect: bool = true
     pub dateformat: str = ""
     pub timestampformat: str = ""
+    /// Rename the leading columns (DuckDB `names`); later columns keep sniffed names.
+    pub names: Vec<str> = []
+    /// Normalize header names: non-alphanumeric bytes become '_' (p1 lane B).
+    pub normalize_names: bool = false
+    /// Comment byte; strips from it to EOL outside quoted fields (0 disables).
+    pub comment: u8 = 0
+    /// Force every non-explicit column to VARCHAR (explicit columns/types win).
+    pub all_varchar: bool = false
+    /// Read-side `force_not_null` column names: empty fields stay '' instead of NULL
+    /// (2.0.1: type inference still ignores them, so numeric columns fail to convert).
+    pub force_not_null: Vec<str> = []
+    /// "auto" detects gzip/zstd from the file extension; "" behaves like "auto".
+    pub compression: str = "auto"
+    /// Sniff sample row count (2.0.1 accepts 1..N or -1; no observed effect on types).
+    pub sample_size: i64 = 0
+    /// Which options were set explicitly (error suffix "(Set By User)"). Not read semantics.
+    pub u_delim: bool = false
+    pub u_quote: bool = false
+    pub u_escape: bool = false
+    pub u_header: bool = false
+    pub u_skip: bool = false
+    pub u_comment: bool = false
+    pub u_sample_size: bool = false
+    pub u_dateformat: bool = false
+    pub u_timestampformat: bool = false
+    pub u_ignore_errors: bool = false
+    pub u_all_varchar: bool = false
 }
 
 pub fn CsvReadOptions.rfc4180() -> CsvReadOptions { CsvReadOptions {} }
@@ -129,27 +160,16 @@ priv fn skip_lines(data: [u8], n: u64) -> u64 {
     at
 }
 
-/// Infer one column's type over all data rows (null fields are skipped).
-priv fn infer_col(rows: Vec<Vec<str>>, nulls: Vec<Vec<bool>>, c: u64, start: u64) -> bd.types.LogicalType {
-    let all_int = true
-    let all_float = true
-    let all_bool = true
-    let seen = false
-    for r in start..rows.len() {
-        if c >= rows[r].len() { continue }
-        if nulls[r][c] { continue }
-        let f = rows[r][c]
-        seen = true
-        if bd.types.parse_i64_text(f) is .None { all_int = false }
-        if bd.types.parse_f64_text(f) is .None { all_float = false }
-        let t = f.trim().lower()
-        if t != "true" && t != "false" { all_bool = false }
+/// Leading-zero digit strings ("007") stay VARCHAR so zeros survive (DuckDB sniff rule).
+priv fn has_leading_zero(f: str) -> bool {
+    let t = f.trim()
+    let i: u64 = 0
+    if t.len() > 0 && (t.byte(0) == '-' || t.byte(0) == '+') { i = 1 }
+    if t.len() > i + 1 && t.byte(i) == '0' {
+        let nx = t.byte(i + 1)
+        if nx >= '0' && nx <= '9' { return true }
     }
-    if !seen { return bd.types.LogicalType.Varchar }
-    if all_int { return bd.types.LogicalType.BigInt }
-    if all_float { return bd.types.LogicalType.Double }
-    if all_bool { return bd.types.LogicalType.Boolean }
-    bd.types.LogicalType.Varchar
+    false
 }
 
 /// Coerce one non-null CSV field to the column's inferred type. Quoted empty is Text("").
@@ -276,11 +296,32 @@ priv fn parse_strftime(s: str, fmt: str, want_time: bool) -> Option<i64> {
                     if sp < s.len() && s.byte(sp) == '%' { sp += 1 } else { return .None }
                 }
                 'Y' => { year = digits_u64(s, sp, 4)?; sp += 4 }
+                'y' => {
+                    let yy = two_digits(s, sp)?
+                    year = if yy >= 70 { 1900 + yy } else { 2000 + yy }
+                    sp += 2
+                }
                 'm' => { mon = two_digits(s, sp)?; sp += 2 }
                 'd' => { day = two_digits(s, sp)?; sp += 2 }
                 'H' => { hour = two_digits(s, sp)?; sp += 2 }
+                'I' => { hour = two_digits(s, sp)?; sp += 2 }
                 'M' => { minute = two_digits(s, sp)?; sp += 2 }
                 'S' => { sec = two_digits(s, sp)?; sp += 2 }
+                'p' => {
+                    if sp + 2 > s.len() { return .None }
+                    let a = s.byte(sp)
+                    let b = s.byte(sp + 1)
+                    let la = if a >= 'A' && a <= 'Z' { a + 32u8 } else { a }
+                    let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+                    if la == 'a' && lb == 'm' {
+                        if hour == 12 { hour = 0 }
+                    } else if la == 'p' && lb == 'm' {
+                        if hour < 12 { hour += 12 }
+                    } else {
+                        return .None
+                    }
+                    sp += 2
+                }
                 'f' => {
                     let fs = sp
                     let fe = fs
@@ -315,81 +356,373 @@ priv fn parse_strftime(s: str, fmt: str, want_time: bool) -> Option<i64> {
     .Some(days * 86_400_000_000 + tod)
 }
 
-/// Parse a DATE field: explicit dateformat, else ISO YYYY-MM-DD (must be the whole text).
+/// Default DATE parser: ISO YMD or DMY with '/', '-', '.' separators.
+pub fn parse_csv_date_plain(s: str) -> Option<i64> {
+    if s.len() != 10 { return .None }
+    let c0 = s.byte(4)
+    let c1 = s.byte(7)
+    if c0 == c1 && (c0 == '-' || c0 == '/' || c0 == '.') {
+        let y = digits_u64(s, 0, 4)?
+        let m = two_digits(s, 5)?
+        let d = two_digits(s, 8)?
+        if valid_ymd(y.to_i64(), m, d) { return .Some(bd.types.days_from_civil(y.to_i64(), m, d)) }
+        return .None
+    }
+    let s0 = s.byte(2)
+    let s1 = s.byte(5)
+    if s0 == s1 && (s0 == '-' || s0 == '/' || s0 == '.') {
+        let d = two_digits(s, 0)?
+        let m = two_digits(s, 3)?
+        let y = digits_u64(s, 6, 4)?
+        if valid_ymd(y.to_i64(), m, d) { return .Some(bd.types.days_from_civil(y.to_i64(), m, d)) }
+    }
+    .None
+}
+
+/// Parse a DATE field: explicit dateformat, else ISO/DMY (must be the whole text).
 priv fn parse_csv_date(s: str, dateformat: str) -> Option<i64> {
     if dateformat.is_empty() {
-        let days = parse_iso_ymd(s)?
-        if s.len() != 10 { return .None }
-        return .Some(days)
+        return parse_csv_date_plain(s)
     }
     let micros = parse_strftime(s, dateformat, false)?
     .Some(floor_div_i64(micros, 86_400_000_000))
 }
 
-/// Parse a TIMESTAMP field: explicit timestampformat, else ISO (date-only reads as
-/// midnight; otherwise space or T separator).
-priv fn parse_csv_timestamp(s: str, tsformat: str) -> Option<i64> {
-    if !tsformat.is_empty() { return parse_strftime(s, tsformat, true) }
-    if s.len() == 10 {
-        let days = parse_iso_ymd(s)?
-        return .Some(days * 86_400_000_000)
+/// Drop a trailing timezone offset from an HH:MM[:SS[.frac]] time, returning UTC micros.
+priv fn parse_tz_offset(t: str) -> Option<i64> {
+    if t == "Z" || t == "z" { return .Some(0) }
+    if t.len() < 3 { return .None }
+    let c0 = t.byte(0)
+    if c0 != '+' && c0 != '-' { return .None }
+    let sign: i64 = if c0 == '-' { -1 } else { 1 }
+    let hh = two_digits(t, 1)?;
+    let mm: u64 = if t.len() == 3 {
+        0
+    } else if t.len() == 5 {
+        two_digits(t, 3)?
+    } else if t.len() == 6 && t.byte(3) == ':' {
+        two_digits(t, 4)?
+    } else {
+        return .None
     }
-    if s.len() < 11 { return .None }
+    if hh > 23 || mm > 59 { return .None }
+    .Some(sign * ((hh * 60 + mm).to_i64() * 60 * 1_000_000))
+}
+
+/// Default TIMESTAMP/TIMESTAMPTZ parser: ISO date(-only or with time) and, for
+/// TIMESTAMP, day-first DMY without fractional seconds (matches DuckDB's cast).
+priv fn parse_timestamp_default(s: str, allow_tz: bool) -> Option<i64> {
+    if s.len() == 10 {
+        if s.byte(4) == '-' && s.byte(7) == '-' {
+            let days = parse_iso_ymd(s)?;
+            return .Some(days * 86_400_000_000)
+        }
+        return .None
+    }
+    if s.len() < 12 { return .None }
     let sep = s.byte(10)
     if sep != ' ' && sep != 'T' { return .None }
-    let days = parse_iso_ymd(s[0..10])?
-    let tod = parse_iso_hms(s[11..])?
+    let date_part = s[0..10]
+    let days: i64 = 0
+    let is_dmy = false
+    if date_part.byte(4) == '-' && date_part.byte(7) == '-' {
+        days = parse_iso_ymd(date_part)?
+    } else if !allow_tz && date_part.byte(2) == date_part.byte(5)
+        && (date_part.byte(2) == '/' || date_part.byte(2) == '-' || date_part.byte(2) == '.') {
+        let d = two_digits(date_part, 0)?
+        let m = two_digits(date_part, 3)?
+        let y = digits_u64(date_part, 6, 4)?
+        if !valid_ymd(y.to_i64(), m, d) { return .None }
+        days = bd.types.days_from_civil(y.to_i64(), m, d)
+        is_dmy = true
+    } else {
+        return .None
+    }
+    let hms = s[11..]
+    if allow_tz {
+        let tzi: u64 = hms.len()
+        for i in 0..hms.len() {
+            let c = hms.byte(i)
+            if c == '+' || c == '-' || c == 'Z' || c == 'z' { tzi = i; break }
+        }
+        let tod = parse_iso_hms(hms[0..tzi])?
+        if tzi < hms.len() {
+            let off = parse_tz_offset(hms[tzi..])?
+            tod -= off
+        }
+        return .Some(days * 86_400_000_000 + tod)
+    }
+    if is_dmy {
+        for i in 0..hms.len() {
+            if hms.byte(i) == '.' { return .None }
+        }
+    }
+    let tod = parse_iso_hms(hms)?
     .Some(days * 86_400_000_000 + tod)
 }
 
-/// Convert one non-null field to an explicitly declared column type.
-priv fn coerce_typed(f: str, ty: bd.types.LogicalType, opts: CsvReadOptions, line: u64) -> bd.types.Value fails { bd.types.DbError } {
+/// Parse a TIMESTAMP field: explicit timestampformat, else ISO/DMY (date-only reads
+/// as midnight; otherwise space or T separator).
+pub fn parse_csv_timestamp(s: str, tsformat: str) -> Option<i64> {
+    if !tsformat.is_empty() { return parse_strftime(s, tsformat, true) }
+    match parse_timestamp_default(s, false) {
+        .Some(x) => return .Some(x),
+        .None => {}
+    }
+    match parse_timestamp_default(s, true) {
+        .Some(x) => return .Some(x),
+        .None => {}
+    }
+    if parse_strftime(s, "%m/%d/%Y %I:%M:%S %p".clone(), true) is .Some(_) {
+        return parse_strftime(s, "%m/%d/%Y %I:%M:%S %p".clone(), true)
+    }
+    parse_strftime(s, "%d/%m/%Y %I:%M:%S %p".clone(), true)
+}
+
+/// Parse a TIMESTAMPTZ field (IANA/offset forms collapse to UTC micros).
+priv fn parse_csv_timestamp_tz(s: str) -> Option<i64> {
+    parse_timestamp_default(s, true)
+}
+
+// ---------------------------------------------------- date/timestamp inference
+
+/// Shared date/timestamp format state: the sniffer keeps one format per type across
+/// columns and tries format templates only until one value locks them.
+pub struct CsvDateTimeState {
+    pub date_fmt: str = ""
+    pub ts_fmt: str = ""
+    pub has_date: bool = false
+    pub has_ts: bool = false
+    pub date_user: bool = false
+    pub ts_user: bool = false
+}
+
+pub struct CsvInferResult {
+    pub types: Vec<bd.types.LogicalType> = []
+    pub date_format: str = ""
+    pub timestamp_format: str = ""
+}
+
+priv fn valid_csv_date_sep(sep: str) -> bool {
+    sep == "-" || sep == "." || sep == "/" || sep == " "
+}
+
+/// Three same-separated numeric fields (the sniffer's StartsWithNumericDate).
+priv fn starts_with_numeric_date(s: str) -> Option<str> {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1 }
+    if i >= n || !is_digit_byte(s.byte(i)) { return .None }
+    while i < n && is_digit_byte(s.byte(i)) { i += 1 }
+    if i >= n { return .None }
+    let l1s = i
+    while i < n && !is_digit_byte(s.byte(i)) { i += 1 }
+    if i >= n { return .None }
+    let l1 = s[l1s..i]
+    while i < n && is_digit_byte(s.byte(i)) { i += 1 }
+    if i >= n { return .None }
+    let l2s = i
+    while i < n && !is_digit_byte(s.byte(i)) { i += 1 }
+    if i >= n { return .None }
+    let l2 = s[l2s..i]
+    if l1 != l2 { return .None }
+    let d3s = i
+    while i < n && is_digit_byte(s.byte(i)) { i += 1 }
+    if i == d3s { return .None }
+    .Some(l1.clone())
+}
+
+priv fn gen_date_format(sep: str, template: str) -> str {
+    let out = ""
+    for i in 0..template.len() {
+        let c = template.byte(i)
+        if c == '-' { out.push(sep.clone()) } else { out.push(template[i..i + 1].clone()) }
+    }
+    out
+}
+
+priv fn try_date_format(s: str, sep: str) -> Option<str> {
+    let tmpls: [str] = ["%y-%m-%d".clone(), "%d-%m-%y".clone(), "%d-%m-%Y".clone(),
+        "%m-%d-%y".clone(), "%m-%d-%Y".clone()]
+    for i in 0..tmpls.len() {
+        let f = gen_date_format(sep.clone(), tmpls[i].clone())
+        if parse_strftime(s, f.clone(), false) is .Some(_) { return .Some(f) }
+    }
+    .None
+}
+
+priv fn try_ts_format(s: str, sep: str) -> Option<str> {
+    let tmpls: [str] = ["%y-%m-%d %H:%M:%S".clone(), "%d-%m-%y %H:%M:%S".clone(),
+        "%d-%m-%Y %H:%M:%S".clone(), "%m-%d-%y %I:%M:%S %p".clone(),
+        "%m-%d-%Y %I:%M:%S %p".clone()]
+    for i in 0..tmpls.len() {
+        let f = gen_date_format(sep.clone(), tmpls[i].clone())
+        if parse_strftime(s, f.clone(), true) is .Some(_) { return .Some(f) }
+    }
+    .None
+}
+
+priv fn detect_date_format(mut st: CsvDateTimeState, s: str, sep: str) {
+    if !valid_csv_date_sep(sep.clone()) { return }
+    if !st.date_fmt.is_empty() || st.date_user { return }
+    match try_date_format(s, sep) {
+        .Some(f) => { st.date_fmt = f },
+        .None => {}
+    }
+}
+
+priv fn detect_ts_format(mut st: CsvDateTimeState, s: str, sep: str) {
+    if !valid_csv_date_sep(sep.clone()) { return }
+    if !st.ts_fmt.is_empty() || st.ts_user { return }
+    match try_ts_format(s, sep) {
+        .Some(f) => { st.ts_fmt = f },
+        .None => {}
+    }
+}
+
+priv fn infer_date_ok(st: CsvDateTimeState, s: str) -> bool {
+    if !st.date_fmt.is_empty() {
+        return parse_strftime(s, st.date_fmt.clone(), false) is .Some(_)
+    }
+    parse_csv_date_plain(s) is .Some(_)
+}
+
+priv fn infer_ts_ok(st: CsvDateTimeState, s: str) -> bool {
+    if !st.ts_fmt.is_empty() {
+        return parse_strftime(s, st.ts_fmt.clone(), true) is .Some(_)
+    }
+    parse_timestamp_default(s, false) is .Some(_)
+}
+
+priv fn infer_bool_ok(s: str) -> bool {
+    let t = s.trim().lower()
+    t == "true" || t == "false"
+}
+
+priv fn infer_val_ok(st: CsvDateTimeState, ty: bd.types.LogicalType, s: str) -> bool {
     match ty {
-        .Varchar => return bd.types.Value.Text(f.clone())
+        .Boolean => infer_bool_ok(s),
+        .Date => infer_date_ok(st, s),
+        .Timestamp => infer_ts_ok(st, s),
+        .TimestampTz => parse_timestamp_default(s, true) is .Some(_),
+        .BigInt => !has_leading_zero(s.clone()) && bd.types.parse_i64_text(s) is .Some(_),
+        .Double => !has_leading_zero(s.clone()) && bd.types.parse_f64_text(s) is .Some(_),
+        .Varchar => true,
+        _ => false
+    }
+}
+
+/// Infer CSV column types with the oracle's format-family rules: one date and one
+/// timestamp format per scan, template order, and per-row candidate fallback.
+pub fn infer_csv_types(rows: Vec<Vec<str>>, nulls: Vec<Vec<bool>>, ncols: u64,
+    start: u64, dateformat: str, timestampformat: str) -> CsvInferResult {
+    let st = CsvDateTimeState {
+        date_fmt: dateformat.clone(),
+        ts_fmt: timestampformat.clone(),
+        date_user: !dateformat.is_empty(),
+        ts_user: !timestampformat.is_empty()
+    }
+    let out: Vec<bd.types.LogicalType> = Vec.with_capacity(ncols)
+    for c in 0..ncols {
+        let stack: Vec<bd.types.LogicalType> = [bd.types.LogicalType.Varchar,
+            bd.types.LogicalType.Double, bd.types.LogicalType.BigInt,
+            bd.types.LogicalType.TimestampTz, bd.types.LogicalType.Timestamp,
+            bd.types.LogicalType.Date, bd.types.LogicalType.Boolean,
+            bd.types.LogicalType.Null]
+        let saw = false
+        for r in start..rows.len() {
+            if c >= rows[r].len() { continue }
+            if c >= nulls[r].len() || nulls[r][c] { continue }
+            saw = true
+            let s = rows[r][c].trim()
+            if s.is_empty() { continue }
+            let start_top = stack[stack.len() - 1].clone()
+            loop {
+                if stack.len() <= 1 { break }
+                let top = stack[stack.len() - 1].clone()
+                if top is .Date && !st.has_date {
+                    match starts_with_numeric_date(s.clone()) {
+                        .Some(sep) => detect_date_format(mut st, s.clone(), sep),
+                        .None => {}
+                    }
+                } else if top is .Timestamp && !st.has_ts {
+                    match starts_with_numeric_date(s.clone()) {
+                        .Some(sep) => detect_ts_format(mut st, s.clone(), sep),
+                        .None => {}
+                    }
+                }
+                if infer_val_ok(st, top.clone(), s.clone()) { break }
+                if r != start && (start_top is .Boolean || start_top is .Date
+                    || (start_top is .Timestamp && !(stack[stack.len() - 2] is .TimestampTz))
+                    || start_top is .TimestampTz) {
+                    while !(stack[stack.len() - 1] is .Varchar) { let _ = stack.pop() ?? bd.types.LogicalType.Varchar }
+                    break
+                }
+                let _ = stack.pop() ?? bd.types.LogicalType.Varchar
+            }
+        }
+        let tynow = stack[stack.len() - 1].clone()
+        if tynow is .Null { tynow = bd.types.LogicalType.Varchar }
+        let ty = if !saw { bd.types.LogicalType.Varchar } else { tynow }
+        if ty is .Date { st.has_date = true }
+        if ty is .Timestamp { st.has_ts = true }
+        out.push(ty)
+    }
+    CsvInferResult { types: out, date_format: st.date_fmt.clone(), timestamp_format: st.ts_fmt.clone() }
+}
+
+/// Convert one non-null field to an explicitly declared column type.
+priv fn coerce_typed(f: str, ty: bd.types.LogicalType, opts: CsvReadOptions) -> Option<bd.types.Value> fails { bd.types.DbError } {
+    match ty {
+        .Varchar => return .Some(bd.types.Value.Text(f.clone()))
         .Date => match parse_csv_date(f.trim(), opts.dateformat) {
-            .Some(x) => return bd.types.Value.Int(x)
+            .Some(x) => return .Some(bd.types.Value.Int(x)),
             .None => {}
         }
         .Timestamp => match parse_csv_timestamp(f.trim(), opts.timestampformat) {
-            .Some(x) => return bd.types.Value.Int(x)
+            .Some(x) => return .Some(bd.types.Value.Int(x)),
+            .None => {}
+        }
+        .TimestampTz => match parse_csv_timestamp_tz(f.trim()) {
+            .Some(x) => return .Some(bd.types.Value.Int(x)),
             .None => {}
         }
         .Boolean => {
             let t = f.trim().lower()
             if t == "true" || t == "t" || t == "yes" || t == "y" || t == "1" {
-                return bd.types.Value.Bool(true)
+                return .Some(bd.types.Value.Bool(true))
             }
             if t == "false" || t == "f" || t == "no" || t == "n" || t == "0" {
-                return bd.types.Value.Bool(false)
+                return .Some(bd.types.Value.Bool(false))
             }
         }
         .BigInt => match bd.types.parse_i64_text(f) {
-            .Some(x) => return bd.types.Value.Int(x)
+            .Some(x) => return .Some(bd.types.Value.Int(x)),
             .None => {}
         }
         .Integer | .SmallInt | .TinyInt => match bd.types.parse_i64_text(f) {
             .Some(x) => {
-                if bd.types.int_range_ok(x, ty) { return bd.types.Value.Int(x) }
+                if bd.types.int_range_ok(x, ty) { return .Some(bd.types.Value.Int(x)) }
             }
             .None => {}
         }
         .UBigInt | .UInteger | .USmallInt | .UTinyInt => match bd.types.parse_u64_text(f) {
             .Some(x) => {
-                if bd.types.int_range_ok(x.to_i64(), ty) { return bd.types.Value.UInt(x) }
+                if bd.types.int_range_ok(x.to_i64(), ty) { return .Some(bd.types.Value.UInt(x)) }
             }
             .None => {}
         }
         .Decimal { width, scale } => match bd.types.Decimal128.parse(f.trim(), width, scale) {
-            .Some(d) => return bd.types.Value.Decimal(d),
+            .Some(d) => return .Some(bd.types.Value.Decimal(d)),
             .None => {}
         }
         .Double | .Float => match bd.types.parse_f64_text(f) {
-            .Some(x) => return bd.types.Value.Double(x)
+            .Some(x) => return .Some(bd.types.Value.Double(x)),
             .None => {}
         }
         _ => fail bd.types.DbError.new(.InvalidInput, "Unsupported CSV column type ${ty.name()} in columns/types option")
     }
-    fail bd.types.DbError.new(.Conversion, "Conversion Error: CSV Error on Line: ${line}: could not convert string '${f.trim()}' to ${ty.name()}")
+    .None
 }
 
 /// Zero-pad an integer to `w` digits (values are small calendar fields).
@@ -437,20 +770,265 @@ priv fn format_strftime(days: i64, tod_micros: i64, fmt: str) -> str {
     out.into_str_lossy()
 }
 
+priv fn csv_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32u8) } else { out.push_byte(c) }
+    }
+    out.into_str_lossy()
+}
+
+/// Resolve the reader compression codec: explicit name, else extension, else none.
+priv fn csv_codec(compression: str, path: str) -> str {
+    let c = csv_lower(compression.clone())
+    // Explicit compression='' (or NULL, mapped to none by bind) disables
+    // decompression; only 'auto' (or unset) inspects the extension.
+    if c == "auto" {
+        let p = csv_lower(path.clone())
+        if p.ends_with(".gz") || p.ends_with(".gzip") { return "gzip".clone() }
+        if p.ends_with(".zst") || p.ends_with(".zstd") { return "zstd".clone() }
+        return "none".clone()
+    }
+    if c.is_empty() { return "none".clone() }
+    c
+}
+
+/// Decompress CSV bytes per `compression`; auto detects gzip/zstd from the extension.
+pub fn csv_decompress(raw: [u8], path: str, compression: str) -> Vec<u8> fails { bd.types.DbError } {
+    let c = csv_codec(compression.clone(), path.clone())
+    if c == "gzip" {
+        let dec: Option<Vec<u8>> = try {
+            .Some(std.compress.gzip.decompress(raw, 1_000_000_000)?)
+        } catch { _ => .None }
+        match dec {
+            .Some(v) => return v,
+            .None => fail bd.types.DbError.new(.Io, "Input is not a GZIP stream: ${path}")
+        }
+    }
+    if c == "zstd" {
+        let dec: Option<Vec<u8>> = try {
+            .Some(std.compress.zstd.decompress(raw, 1_000_000_000)?)
+        } catch { _ => .None }
+        match dec {
+            .Some(v) => return v,
+            .None => fail bd.types.DbError.new(.Io, "Unknown frame descriptor")
+        }
+    }
+    if c == "none" { return raw.to_vec() }
+    fail bd.types.DbError.new(.NotImplemented, "Attempting to open a compressed file, but the compression type is not supported (compression type \"${c}\")")
+}
+
+/// Strip `comment` to end of line outside quoted fields (mid-line included).
+priv fn strip_comment_lines(data: [u8], comment: u8, quote: u8, delim: u8, mut out: Vec<u8>) {
+    let i: u64 = 0
+    let in_q = false
+    let fstart = true
+    let line_has = false
+    while i < data.len() {
+        let c = data[i]
+        if !in_q && c == comment {
+            while i < data.len() && data[i] != 10 { i += 1 }
+            // A whole comment line loses its newline; a mid-line comment keeps it.
+            if !line_has && i < data.len() { i += 1 }
+            fstart = true
+            line_has = false
+            continue
+        }
+        out.push(c)
+        if c != 10 { line_has = true }
+        if in_q {
+            if quote != 0 && c == quote {
+                if i + 1 < data.len() && data[i + 1] == quote {
+                    out.push(c)
+                    i += 2
+                    continue
+                }
+                in_q = false
+            }
+        } else if quote != 0 && c == quote && fstart {
+            in_q = true
+        }
+        if c == 10 || (delim != 0 && c == delim) { fstart = true } else { fstart = false }
+        if c == 10 { line_has = false }
+        i += 1
+    }
+}
+
+/// Whether a field's text is a NULL string under the active read options.
+priv fn csv_is_null(opts: CsvReadOptions, f: str) -> bool {
+    if opts.nullstrs.len() > 0 {
+        for i in 0..opts.nullstrs.len() {
+            if opts.nullstrs[i] == f { return true }
+        }
+        return false
+    }
+    f == opts.nullstr
+}
+
+priv fn byte_text_reader(b: u8) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte(b)
+    buf.into_str_lossy()
+}
+
+/// Original (pre comment-stripping) lines kept for CSV error `Original Line:` text.
+priv fn csv_orig_lines(body0: [u8], opts: CsvReadOptions) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0
+    let skipped: u64 = 0
+    while i < body0.len() {
+        let start = i
+        while i < body0.len() && body0[i] != 10 { i += 1 }
+        let end = if i > start && body0[i - 1] == 13 { i - 1 } else { i }
+        let line = std.text.from_utf8_lossy(body0[start..end])
+        if i < body0.len() { i += 1 }
+        if line.is_empty() { continue }
+        if opts.comment != 0 && line.byte(0) == opts.comment { continue }
+        if skipped < opts.skip { skipped += 1; continue }
+        out.push(line)
+    }
+    out
+}
+
+/// Settings block appended to CSV conversion errors (CSVReaderOptions::ToString).
+priv fn csv_opt_suffix(path: str, opts: CsvReadOptions, has_header: bool, extra: str) -> str {
+    let dsrc = if opts.u_delim { "Set By User".clone() } else { "Auto-Detected".clone() }
+    let qsrc = if opts.u_quote { "Set By User".clone() } else { "Auto-Detected".clone() }
+    let esrc = if opts.u_escape { "Set By User".clone() } else { "Auto-Detected".clone() }
+    let hsrc = if opts.u_header { "Set By User".clone() } else { "Auto-Detected".clone() }
+    let ssrc = if opts.u_skip { "Set By User".clone() } else { "Auto-Detected".clone() }
+    let csrc = if opts.u_comment { "Set By User".clone() } else { "Auto-Detected".clone() }
+    let dfsrc = if opts.u_dateformat { "Set By User".clone() } else { "Auto-Detected".clone() }
+    let tfsrc = if opts.u_timestampformat { "Set By User".clone() } else { "Auto-Detected".clone() }
+    let ddisp = if opts.delim == 0 { "(empty)".clone() } else { byte_text_reader(opts.delim) }
+    let qdisp = if opts.quote == 0 { "(empty)".clone() } else { byte_text_reader(opts.quote) }
+    let edisp = if opts.escape == 0 { "(empty)".clone() } else { byte_text_reader(opts.escape) }
+    let cdisp = if opts.comment == 0 { "(empty)".clone() } else { byte_text_reader(opts.comment) }
+    let hdisp = if has_header { "true".clone() } else { "false".clone() }
+    let ssize: i64 = if opts.sample_size == 0 { 20480 } else { opts.sample_size }
+    let avdisp = if opts.all_varchar { "1".clone() } else { "0".clone() }
+    let iedisp = if opts.ignore_errors { "true".clone() } else { "false".clone() }
+    "  file = ${path}\n  delimiter = ${ddisp} (${dsrc})\n  quote = ${qdisp} (${qsrc})\n  escape = ${edisp} (${esrc})\n  new_line = \\n (Auto-Detected)\n  header = ${hdisp} (${hsrc})\n  skip_rows = ${opts.skip} (${ssrc})\n  comment = ${cdisp} (${csrc})\n  strict_mode = true (Auto-Detected)\n  date_format = ${opts.dateformat} (${dfsrc})\n  timestamp_format = ${opts.timestampformat} (${tfsrc})\n  null_padding = 0\n  sample_size = ${ssize}\n  ignore_errors = ${iedisp}\n  all_varchar = ${avdisp}\n${extra}"
+}
+
+/// Build DuckDB's full cast-error text (line, original line, fixes, settings).
+priv fn csv_cast_error(path: str, opts: CsvReadOptions, header: Vec<str>,
+    cols: Vec<bd.types.LogicalType>, auto_col: Vec<bool>, sniffed: Vec<bd.types.LogicalType>,
+    c: u64, f: str, line: u64, orig_line: str) -> bd.types.DbError {
+    let tyname = cols[c].name()
+    let how = ""
+    how.push("Column ${header[c]} is being converted as type ${tyname}\n")
+    if auto_col[c] {
+        how.push("This type was auto-detected from the CSV file.\n")
+        how.push("Possible solutions:\n")
+        how.push("* Override the type for this column manually by setting the type explicitly, e.g., types={'${header[c]}': 'VARCHAR'}\n")
+        how.push("* Set the sample size to a larger value to enable the auto-detection to scan more values, e.g., sample_size=-1\n")
+        how.push("* Use a COPY statement to automatically derive types from an existing table.\n")
+    } else {
+        how.push("This type was either manually set or derived from an existing table. Select a different type to correctly parse this column.\n")
+    }
+    how.push("* Check whether the null string value is set correctly (e.g., nullstr = 'N/A')\n")
+    let mism = ""
+    if opts.columns.len() > 0 && opts.auto_detect {
+        for i in 0..cols.len() {
+            if i < sniffed.len() {
+                let setn = cols[i].name()
+                let snn = sniffed[i].name()
+                if setn != snn {
+                    if mism.is_empty() {
+                        mism.push("The Column types set by the user do not match the ones found by the sniffer. \n")
+                    }
+                    mism.push("Column at position: ${i} Set type: ${setn} Sniffed type: ${snn}\n")
+                }
+            }
+        }
+    }
+    let conv = ""
+    if !f.is_empty() {
+        conv = "Could not convert string \"${f}\" to '${tyname}'".clone()
+    }
+    let suffix = csv_opt_suffix(path, opts.clone(), opts.header is .Some(true) || (opts.header is .None && opts.columns.is_empty()), mism.clone())
+    bd.types.DbError.new(.Conversion, "CSV Error on Line: ${line}\nOriginal Line: ${orig_line}\nError when converting column \"${header[c]}\". ${conv}\n\n${how}\n${suffix}")
+}
+
+/// Header sniffing error when `names` has more columns than the file header.
+priv fn csv_header_error(path: str, opts: CsvReadOptions, rows: Vec<Vec<str>>, ncols: u64) -> bd.types.DbError {
+    let msg = ""
+    msg.push("Error when sniffing file \"${path}\".\n")
+    msg.push("It was not possible to detect the CSV Header, due to the header having less columns than expected\n")
+    msg.push("Number of expected columns: ${opts.names.len()}. Actual number of columns ${ncols}\n")
+    msg.push("Detected row as Header:\n")
+    if rows.len() > 0 {
+        for i in 0..rows[0].len() {
+            if i > 0 { msg.push("${byte_text_reader(opts.delim)} ") }
+            msg.push(rows[0][i].clone())
+        }
+    }
+    msg.push("\nPossible fixes:\n")
+    msg.push("* Disable the parser's strict mode (strict_mode=false) to allow reading rows that do not comply with the CSV standard.\n")
+    if !opts.u_header {
+        msg.push("* Set header (header = true) if your CSV has a header, or (header = false) if it doesn't\n")
+    } else {
+        let hv = if opts.header is .Some(true) { "1".clone() } else { "0".clone() }
+        msg.push("* Header is set to '${hv}'. Consider unsetting it.\n")
+    }
+    if !opts.u_skip {
+        msg.push("* Set skip (skip=")
+        msg.push(byte_text_reader(36u8))
+        msg.push("{n}) to skip ")
+        msg.push(byte_text_reader(36u8))
+        msg.push("{n} lines at the top of the file\n")
+    } else {
+        msg.push("* Skip is set to '${opts.skip}'. Consider unsetting it.\n")
+    }
+    msg.push("* Enable ignore errors (ignore_errors=true) to ignore potential errors\n")
+    msg.push("* Enable null padding (null_padding=true) to pad missing columns with NULL values")
+    bd.types.DbError.new(.InvalidInput, msg)
+}
+
 /// Public read entry with full options (SQL wiring lands in planner/bind).
+priv fn csv_chr(b: u8) -> str {
+    let v: Vec<u8> = Vec.new()
+    v.push(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+    std.text.from_utf8(v) ?? "".clone()
+}
+
 pub fn read_csv_options(path: str, opts: CsvReadOptions) -> bd.types.Table needs { std.sys.Fs } fails { bd.types.DbError } {
+    if opts.columns.len() > 0 && opts.types.len() > 0 {
+        if opts.columns.len() != opts.types.len() {
+            fail bd.types.DbError.new(.Binder, "read_csv: the 'columns' option specifies ${opts.columns.len()} column(s), but 'types'/'dtypes'/'column_types' specifies ${opts.types.len()} type(s). When both are provided they must agree. Consider removing the 'type' option.")
+        }
+        for i in 0..opts.columns.len() {
+            let cty = opts.columns[i].1.name()
+            let tty = opts.types[i].name()
+            if cty != tty {
+                fail bd.types.DbError.new(.Binder, "read_csv: column type mismatch at position ${i + 1}: 'columns' specifies '${cty}' but 'types'/'dtypes'/'column_types' specifies '${tty}'. When both are provided they must agree. Consider removing the 'type' option.")
+            }
+        }
+    }
     let raw: Vec<u8> = try {
         std.sys.Fs.read(path)?
     } catch { std.sys.IoError { .. } => Vec.new() }
     if raw.is_empty() {
         fail bd.types.DbError.new(.Io, "Cannot read file '$path'")
     }
-    let data: [u8] = raw.view_of()
+    let raw_dec = csv_decompress(raw.view_of(), path.clone(), opts.compression.clone())?
+    let data: [u8] = raw_dec.view_of()
     let bom: u64 = csv.bom_len(data)
     let body0: [u8] = data[bom..data.len()]
+    let orig_lines = csv_orig_lines(body0, opts.clone())
     let folded: Vec<u8> = Vec.new()
     let use_fold = opts.quote != 0 && opts.escape != 0 && opts.escape != opts.quote
-    let raw_body: [u8] = body0[skip_lines(body0, opts.skip)..]
+    // Comment stripping runs before skip_lines (2.0.1: skip counts kept lines).
+    let stripped: Vec<u8> = Vec.new()
+    let commented: [u8] = if opts.comment != 0 {
+        strip_comment_lines(body0, opts.comment, opts.quote, opts.delim, mut stripped)
+        stripped.view_of()
+    } else {
+        body0
+    }
+    let raw_body: [u8] = commented[skip_lines(commented, opts.skip)..]
     if use_fold {
         if !fold_escapes(raw_body, opts.escape, opts.quote, mut folded) {
             fail bd.types.DbError.new(.InvalidInput, "CSV parse error: doubled quote is invalid with a custom escape")
@@ -484,11 +1062,11 @@ pub fn read_csv_options(path: str, opts: CsvReadOptions) -> bd.types.Table needs
                         let sp = spans[i]
                         let f = decode_field(body, sp, opts, sopts, mut scratch)?
                         fields.push(f.clone())
-                        // NULL iff the text matches nullstr and quoting permits it:
+                        // NULL iff the text matches a nullstr and quoting permits it:
                         // bare empty is always NULL under the default nullstr, quoted
-                        // empties only with allow_quoted_nulls (DuckDB semantics).
+                        // empties only with allow_quoted_nulls (DuckDB default true).
                         let quoted = !(sp.quoting is .Plain)
-                        let is_n = f == opts.nullstr && (!quoted || opts.allow_quoted_nulls)
+                        let is_n = csv_is_null(opts.clone(), f.clone()) && (!quoted || opts.allow_quoted_nulls)
                         is_null.push(is_n)
                     }
                     rows.push(move fields)
@@ -503,18 +1081,25 @@ pub fn read_csv_options(path: str, opts: CsvReadOptions) -> bd.types.Table needs
     }
     // DuckDB treats columns without an explicit header arg as data rows.
     let has_header = match opts.header {
-        .Some(h) => h
+        .Some(h) => h,
         .None => opts.columns.is_empty()
     }
-    if rows.is_empty() && has_header && opts.columns.is_empty() {
-        fail bd.types.DbError.new(.InvalidInput, "CSV file '$path' has no header row")
+    if rows.is_empty() {
+        if opts.columns.len() > 0 {
+            let flds0: Vec<bd.types.Field> = Vec.new()
+            for c in 0..opts.columns.len() {
+                let (nm, ty) = opts.columns[c]
+                flds0.push(bd.types.Field.new(nm.clone(), ty.clone()))
+            }
+            return bd.types.Table.new(path.clone(), bd.types.Schema { fields: move flds0 })
+        }
+        let flds0: Vec<bd.types.Field> = [bd.types.Field.new("column0".clone(), .Varchar)]
+        return bd.types.Table.new(path.clone(), bd.types.Schema { fields: move flds0 })
     }
     let ncols: u64 = if opts.columns.len() > 0 {
         opts.columns.len()
-    } else if rows.len() > 0 {
-        rows[0].len()
     } else {
-        0
+        rows[0].len()
     }
     if ncols == 0 {
         fail bd.types.DbError.new(.InvalidInput, "CSV file '$path' has an empty header row")
@@ -528,6 +1113,11 @@ pub fn read_csv_options(path: str, opts: CsvReadOptions) -> bd.types.Table needs
             let (nm, _ty) = opts.columns[c]
             header.push(nm.clone())
         }
+    } else if opts.names.len() > 0 {
+        for c in 0..ncols {
+            if c < opts.names.len() { header.push(opts.names[c].clone()) }
+            else { header.push("column${c}".clone()) }
+        }
     } else if has_header {
         for c in 0..ncols {
             header.push(rows[0][c].trim().clone())
@@ -537,60 +1127,188 @@ pub fn read_csv_options(path: str, opts: CsvReadOptions) -> bd.types.Table needs
             header.push("column${c}".clone())
         }
     }
+    if opts.normalize_names {
+        for c in 0..ncols {
+            let h = header[c].clone()
+            let o = ""
+            for k in 0..h.len() {
+                let b = h.byte(k)
+                if b >= 'A' && b <= 'Z' { o.push(csv_chr(b)) } else if b >= 'a' && b <= 'z' { o.push(csv_chr(b)) } else if b >= '0' && b <= '9' { o.push(csv_chr(b)) } else { o.push("_") }
+            }
+            header[c] = o
+        }
+    }
+    if opts.names.len() > 0 {
+        if opts.names.len() > ncols {
+            fail csv_header_error(path.clone(), opts.clone(), rows.clone(), ncols)
+        }
+        for c in 0..opts.names.len() {
+            header[c] = opts.names[c].clone()
+        }
+    }
+    // Struct `types` keys match the final header names (case-insensitive);
+    // list forms stay positional. Names are ignored when columns is supplied.
+    let by_name = opts.type_names.len() > 0 && opts.columns.is_empty()
+    let tmap: Vec<bd.types.LogicalType> = Vec.with_capacity(ncols)
+    let tset: Vec<bool> = Vec.with_capacity(ncols)
+    for _ in 0..ncols {
+        tmap.push(bd.types.LogicalType.Varchar)
+        tset.push(false)
+    }
+    if by_name {
+        let missing: Vec<str> = Vec.new()
+        for i in 0..opts.type_names.len() {
+            let key = opts.type_names[i].clone()
+            let hit = false
+            for c in 0..ncols {
+                if !hit && csv_lower(header[c].clone()) == csv_lower(key.clone()) {
+                    tmap[c] = opts.types[i].clone()
+                    tset[c] = true
+                    hit = true
+                }
+            }
+            if !hit { missing.push(key) }
+        }
+        if missing.len() > 0 {
+            // DuckDB reports missing keys in reverse struct-field order.
+            let msg = "COLUMN_TYPES error: Columns with names: "
+            for i in 0..missing.len() {
+                if i > 0 { msg.push(",") }
+                msg.push("\"")
+                msg.push(missing[missing.len() - 1 - i].clone())
+                msg.push("\"")
+            }
+            msg.push(" do not exist in the CSV File")
+            fail bd.types.DbError.new(.Binder, msg)
+        }
+    }
+    // force_not_null: empty fields stay '' instead of NULL; names are validated
+    // against the final header. 2.0.1 type inference still ignores empties.
+    let fnot: Vec<bool> = Vec.with_capacity(ncols)
+    for _ in 0..ncols { fnot.push(false) }
+    for fi in 0..opts.force_not_null.len() {
+        let want = opts.force_not_null[fi].clone()
+        let found = false
+        for c in 0..ncols {
+            if csv_lower(header[c].clone()) == csv_lower(want.clone()) { found = true; fnot[c] = true }
+        }
+        if !found {
+            fail bd.types.DbError.new(.Binder, "\"force_not_null\" expected to find ${want}, but it was not found in the table")
+        }
+    }
+    let sniff_res = infer_csv_types(rows.clone(), nulls.clone(), ncols, first_data,
+        opts.dateformat.clone(), opts.timestampformat.clone())
+    let ro = opts.clone()
     let cols: Vec<bd.types.LogicalType> = Vec.new()
+    let auto_col: Vec<bool> = Vec.new()
     if opts.columns.len() > 0 {
         for c in 0..ncols {
             let (_nm, ty) = opts.columns[c]
             cols.push(ty.clone())
+            // Source marks a user type "manual" only when the sniffer ran and saw a different type.
+            auto_col.push(!(opts.auto_detect && sniff_res.types[c].name() != ty.name()))
         }
     } else if opts.types.len() > 0 {
-        if opts.types.len() > ncols {
-            fail bd.types.DbError.new(.InvalidInput, "types option has ${opts.types.len()} entries but the CSV file has $ncols columns")
-        }
-        for c in 0..ncols {
-            if c < opts.types.len() {
-                cols.push(opts.types[c].clone())
-            } else {
-                cols.push(infer_col(rows, nulls, c, first_data))
+        if by_name {
+            for c in 0..ncols {
+                if tset[c] {
+                    cols.push(tmap[c].clone())
+                } else if opts.all_varchar {
+                    cols.push(bd.types.LogicalType.Varchar)
+                } else {
+                    cols.push(sniff_res.types[c].clone())
+                }
+                auto_col.push(!tset[c])
             }
+        } else {
+            if opts.types.len() > ncols {
+                fail bd.types.DbError.new(.InvalidInput, "types option has ${opts.types.len()} entries but the CSV file has $ncols columns")
+            }
+            for c in 0..ncols {
+                if c < opts.types.len() {
+                    cols.push(opts.types[c].clone())
+                    auto_col.push(false)
+                } else {
+                    cols.push(sniff_res.types[c].clone())
+                    auto_col.push(true)
+                }
+            }
+        }
+    } else if opts.all_varchar {
+        for _c in 0..ncols {
+            cols.push(bd.types.LogicalType.Varchar)
+            auto_col.push(false)
         }
     } else {
         for c in 0..ncols {
-            cols.push(infer_col(rows, nulls, c, first_data))
+            cols.push(sniff_res.types[c].clone())
+            auto_col.push(true)
         }
+    }
+    let has_dcol = false
+    let has_tcol = false
+    for c in 0..cols.len() {
+        if cols[c] is .Date { has_dcol = true }
+        if cols[c] is .Timestamp { has_tcol = true }
+    }
+    if !opts.u_dateformat && has_dcol && !sniff_res.date_format.is_empty() {
+        ro.dateformat = sniff_res.date_format.clone()
+    }
+    if !opts.u_timestampformat && has_tcol && !sniff_res.timestamp_format.is_empty() {
+        ro.timestampformat = sniff_res.timestamp_format.clone()
     }
     let fields: Vec<bd.types.Field> = Vec.new()
     for c in 0..ncols {
-        fields.push(bd.types.Field.new(header[c].clone(), cols[c]))
+        fields.push(bd.types.Field.new(header[c].clone(), cols[c].clone()))
     }
     let table = bd.types.Table.new(path.clone(), bd.types.Schema { fields: move fields })
     let r = first_data
     while r < rows.len() {
+        let orig_line = ""
+        if r < orig_lines.len() { orig_line = orig_lines[r].clone() }
         if rows[r].len() != ncols {
             if opts.ignore_errors {
                 r += 1
                 continue
             }
-            fail bd.types.DbError.new(.InvalidInput, "CSV row ${r + 1} in '$path' has ${rows[r].len()} fields, expected $ncols")
+            let msg = ""
+            msg.push("CSV Error on Line: ${r + 1}\n")
+            msg.push("Original Line: ${orig_line}\n")
+            msg.push("Expected Number of Columns: ${ncols} Found: ${rows[r].len()}\n")
+            msg.push("Possible fixes:\n")
+            msg.push("* Disable the parser's strict mode (strict_mode=false) to allow reading rows that do not comply with the CSV standard.\n")
+            msg.push("* Enable null padding (null_padding=true) to replace missing values with NULL\n")
+            msg.push("* Enable ignore errors (ignore_errors=true) to skip this row\n\n")
+            msg.push(csv_opt_suffix(path.clone(), ro.clone(), has_header, "".clone()))
+            fail bd.types.DbError.new(.InvalidInput, msg)
         }
         let row: Vec<bd.types.Value> = Vec.new()
-        let typed = opts.columns.len() > 0 || opts.types.len() > 0
         let skip_row = false
         let line = r + 1
         for c in 0..ncols {
-            let f = rows[r][c].clone()
-            let is_n = nulls[r][c]
+            let f0 = rows[r][c].clone()
+            let was_n = nulls[r][c]
+            let f = if fnot[c] && was_n && !f0.is_empty() { "".clone() } else { f0.clone() }
+            let is_n = if fnot[c] { false } else { was_n }
             let v = if is_n {
                 bd.types.Value.Null
-            } else if typed {
-                let v = try {
-                    coerce_typed(f, cols[c], opts, line)?
-                } catch { e => {
-                    if opts.ignore_errors { skip_row = true; bd.types.Value.Null } else { fail e }
-                } }
-                v
+            } else if cols[c] is .Varchar {
+                bd.types.Value.Text(f.clone())
             } else {
-                csv_value(f, is_n, cols[c])
+                let cvopt = coerce_typed(f.clone(), cols[c].clone(), ro.clone())?
+                match cvopt {
+                    .Some(val) => val,
+                    .None => {
+                        if opts.ignore_errors {
+                            skip_row = true
+                            bd.types.Value.Null
+                        } else {
+                            fail csv_cast_error(path.clone(), ro.clone(), header.clone(),
+                                cols.clone(), auto_col.clone(), sniff_res.types.clone(),
+                                c, f.clone(), line, orig_line.clone())
+                        }
+                    }
+                }
             }
             row.push(v)
         }

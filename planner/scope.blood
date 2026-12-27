@@ -11,6 +11,11 @@ pub struct Source {
     /// alternate name for column 0 (DuckDB table function alias keeps the
     /// original function column name resolvable); empty when none
     alt: str
+    /// schema-qualified catalog name when the source was not given an explicit
+    /// alias (empty when aliased, so `schema.table.col` stops resolving)
+    qual: str
+    /// display name used in ambiguity hints (`schema.table` / `main.table`)
+    label: str = ""
 }
 
 pub struct UsingCol {
@@ -20,9 +25,25 @@ pub struct UsingCol {
     index: u64
 }
 
+/// SELECT-list alias usable as a correlated reference from subqueries
+/// (resolved only when no FROM column of that name exists).
+pub struct ScopeAlias {
+    name: str
+    index: u64
+    ty: bd.types.LogicalType
+    /// projection AST for expression aliases (None = direct FROM column alias)
+    ast: Option<bd.parser.Expr> = .None
+    /// bound projection expression over the enclosing row (aggregate output etc.)
+    expr: Option<bd.plan.Expr> = .None
+}
+
 pub struct Scope {
     sources: Vec<Source>
     using_cols: Vec<UsingCol>
+    aliases: Vec<ScopeAlias> = []
+    /// logical positional column order (flat indices of the FROM rel); empty
+    /// means identity over scope_width (USING/NATURAL joins remap it)
+    pos: Vec<u64> = []
 }
 
 pub enum LookupResult {
@@ -30,6 +51,9 @@ pub enum LookupResult {
     NoTable
     NoColumn
     Ambiguous
+    /// qualified reference matched several sources that all have the column;
+    /// payload is the parenthesised DuckDB hint (use list or duplicate alias)
+    AmbiguousTable(str)
 }
 
 pub fn Scope.empty() -> Scope {
@@ -37,7 +61,7 @@ pub fn Scope.empty() -> Scope {
 }
 
 /// Append a source after the existing ones; returns its base column offset.
-pub fn Scope.add(mut s: Scope, alias: str, schema: bd.types.Schema, alt: str) -> u64 {
+pub fn Scope.add(mut s: Scope, alias: str, schema: bd.types.Schema, alt: str, qual: str, label: str) -> u64 {
     let offset: u64 = 0
     for src in s.sources {
         for ix in src.indices {
@@ -56,7 +80,7 @@ pub fn Scope.add(mut s: Scope, alias: str, schema: bd.types.Schema, alt: str) ->
         indices.push(offset + j)
         star.push(offset + j)
     }
-    s.sources.push(Source { alias: alias.clone(), schema: schema.clone(), indices: indices, star: star, alt: alt.clone() })
+    s.sources.push(Source { alias: alias.clone(), schema: schema.clone(), indices: indices, star: star, alt: alt.clone(), qual: qual.clone(), label: label.clone() })
     offset
 }
 
@@ -70,6 +94,8 @@ pub fn combine_scopes(l: Scope, r: Scope, left_width: u64) -> Scope {
             indices: src.indices.clone()
             star: src.star.clone()
             alt: src.alt.clone()
+            qual: src.qual.clone()
+            label: src.label.clone()
         })
     }
     for src in r.sources {
@@ -77,13 +103,19 @@ pub fn combine_scopes(l: Scope, r: Scope, left_width: u64) -> Scope {
         for ix in src.indices { nind.push(ix + left_width) }
         let nstar: Vec<u64> = []
         for ix in src.star { nstar.push(ix + left_width) }
-        sc.sources.push(Source { alias: src.alias.clone(), schema: src.schema.clone(), indices: nind, star: nstar, alt: src.alt.clone() })
+        sc.sources.push(Source { alias: src.alias.clone(), schema: src.schema.clone(), indices: nind, star: nstar, alt: src.alt.clone(), qual: src.qual.clone(), label: src.label.clone() })
     }
     for u in l.using_cols {
         sc.using_cols.push(UsingCol { name: u.name.clone(), ty: u.ty.clone(), index: u.index })
     }
     for u in r.using_cols {
         sc.using_cols.push(UsingCol { name: u.name.clone(), ty: u.ty.clone(), index: u.index + left_width })
+    }
+    for ix in l.pos_list() {
+        sc.pos.push(ix)
+    }
+    for ix in r.pos_list() {
+        sc.pos.push(ix + left_width)
     }
     sc
 }
@@ -106,58 +138,115 @@ pub fn Scope.add_flat_source(s: Scope, alias: str, schema: bd.types.Schema, indi
             schema: src.schema.clone(),
             indices: src.indices.clone(),
             star: src.star.clone(),
-            alt: src.alt.clone()
+            alt: src.alt.clone(),
+            qual: src.qual.clone(),
+            label: src.label.clone()
         })
     }
-    sc.sources.push(Source { alias: alias.clone(), schema: schema.clone(), indices: indices.clone(), star: Vec.new(), alt: alt.clone() })
+    sc.sources.push(Source { alias: alias.clone(), schema: schema.clone(), indices: indices.clone(), star: Vec.new(), alt: alt.clone(), qual: "".clone(), label: "".clone() })
     sc
+}
+
+priv fn dot_parts_low(q: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in q.split(".") { out.push(lower_ascii(p.clone())) }
+    out
+}
+
+/// True when a stored canonical source qualifier answers the user spelling `q`
+/// (table, schema.table, main.table, db.table, db.schema.table).
+pub fn qual_matches(qual: str, q: str) -> bool {
+    let qp = dot_parts_low(q)
+    let loc = bd.types.catalog_split_stored(qual)
+    let db = lower_ascii(loc.0.clone())
+    let sc = lower_ascii(loc.1.clone())
+    let ob = lower_ascii(loc.2.clone())
+    let n = qp.len()
+    if n == 0 { return false }
+    if n == 1 { return qp[0] == ob }
+    if n == 2 {
+        if qp[0] == sc && qp[1] == ob && (db == "memory" || qp[0] != "main") { return true }
+        if qp[0] == db && qp[1] == ob && sc == "main" { return true }
+        return false
+    }
+    qp[0] == db && qp[1] == sc && qp[2] == ob
+}
+
+/// Source answers a table qualifier by canonical name or by its alias/basename.
+pub fn Source.answers_to(s: Source, q: str) -> bool {
+    if s.qual.len() > 0 && qual_matches(s.qual.clone(), q.clone()) { return true }
+    if s.alias.len() > 0 && lower_ascii(s.alias.clone()) == lower_ascii(q.clone()) { return true }
+    false
+}
+
+priv fn src_col_find(src: Source, name: str) -> Option<(u64, bd.types.LogicalType)> {
+    for i in 0..src.schema.fields.len() {
+        if src.schema.fields[i].name == name
+            || (i == 0 && src.alt.len() > 0 && src.alt == name) {
+            return .Some((src.indices[i], src.schema.fields[i].ty.clone()))
+        }
+    }
+    let low = lower_ascii(name)
+    for i in 0..src.schema.fields.len() {
+        if lower_ascii(src.schema.fields[i].name) == low
+            || (i == 0 && src.alt.len() > 0 && lower_ascii(src.alt) == low) {
+            return .Some((src.indices[i], src.schema.fields[i].ty.clone()))
+        }
+    }
+    .None
 }
 
 pub fn Scope.resolve(s: Scope, table: Option<str>, name: str) -> LookupResult {
     match table {
         .Some(t) => {
-            // exact alias first, then ASCII case-insensitive (DuckDB identifiers are case-insensitive)
-            for src in s.sources {
-                if src.alias == t {
-                    for i in 0..src.schema.fields.len() {
-                        if src.schema.fields[i].name == name
-                            || (i == 0 && src.alt.len() > 0 && src.alt == name) {
-                            return .Found { index: src.indices[i], ty: src.schema.fields[i].ty.clone() }
+            let m: Vec<u64> = Vec.new()
+            for si in 0..s.sources.len() {
+                if s.sources[si].answers_to(t.clone()) { m.push(si) }
+            }
+            if m.len() == 0 { return .NoTable }
+            let cnt: u64 = 0
+            let fi: u64 = 0
+            let fty = bd.types.LogicalType.Null
+            for si in m.clone() {
+                match src_col_find(s.sources[si], name.clone()) {
+                    .Some(p) => {
+                        if cnt == 0 {
+                            fi = p.0
+                            fty = p.1.clone()
                         }
-                    }
-                    let low = lower_ascii(name)
-                    for i in 0..src.schema.fields.len() {
-                        if lower_ascii(src.schema.fields[i].name) == low
-                            || (i == 0 && src.alt.len() > 0 && lower_ascii(src.alt) == low) {
-                            return .Found { index: src.indices[i], ty: src.schema.fields[i].ty.clone() }
-                        }
-                    }
-                    return .NoColumn
+                        cnt += 1
+                    },
+                    .None => {}
                 }
             }
-            let tlow = lower_ascii(t)
-            let matches: u64 = 0
-            for src in s.sources {
-                if lower_ascii(src.alias) == tlow {
-                    matches += 1
+            if cnt == 0 { return .NoColumn }
+            if cnt == 1 { return .Found { index: fi, ty: fty } }
+            let src0 = s.sources[m[0]]
+            let dup = true
+            if src0.qual.len() > 0 {
+                for si in m.clone() {
+                    if s.sources[si].qual != src0.qual { dup = false }
+                }
+            } else {
+                let a0 = lower_ascii(src0.alias.clone())
+                for si in m.clone() {
+                    if s.sources[si].qual.len() > 0 || lower_ascii(s.sources[si].alias.clone()) != a0 { dup = false }
                 }
             }
-            if matches > 1 { return .Ambiguous }
-            if matches == 1 {
-                for src in s.sources {
-                    if lower_ascii(src.alias) == tlow {
-                        let low = lower_ascii(name)
-                        for i in 0..src.schema.fields.len() {
-                            if lower_ascii(src.schema.fields[i].name) == low
-                                || (i == 0 && src.alt.len() > 0 && lower_ascii(src.alt) == low) {
-                                return .Found { index: src.indices[i], ty: src.schema.fields[i].ty.clone() }
-                            }
-                        }
-                        return .NoColumn
-                    }
-                }
+            if dup {
+                return .AmbiguousTable(" (duplicate alias \"${t}\", explicitly alias one of the tables using \"AS my_alias\")")
             }
-            .NoTable
+            let hint = " (use: "
+            let mlen = m.len()
+            for mi in 0..mlen {
+                if mi > 0 {
+                    if mi == mlen - 1 { hint.push(" or ") } else { hint.push(", ") }
+                }
+                let src = s.sources[m[mi]]
+                if src.label.len() > 0 { hint.push(src.label.clone()) } else { hint.push(src.alias.clone()) }
+            }
+            hint.push(")")
+            .AmbiguousTable(hint)
         }
         .None => {
             // coalesced USING keys win over every source column
@@ -241,12 +330,16 @@ pub fn ambiguous_col_hint(s: Scope, name: str) -> str {
     let aliases: Vec<str> = Vec.new()
     let unnamed: u64 = 0
     for src in s.sources {
-        let disp = if src.alias.len() > 0 {
+        let disp = if src.label.len() > 0 {
+            src.label.clone()
+        } else if src.alias.len() > 0 {
             src.alias.clone()
         } else {
             unnamed += 1
             if unnamed == 1 { "unnamed_subquery".clone() } else { "unnamed_subquery${unnamed}" }
         }
+        // column hints omit the implicit `main.` schema (table hints keep it)
+        if disp.starts_with("main.") { disp = disp[5..].clone() }
         for i in 0..src.schema.fields.len() {
             if lower_ascii(src.schema.fields[i].name.clone()) == low {
                 if !aliases.contains(disp.clone()) { aliases.push(disp.clone()) }
@@ -267,4 +360,162 @@ pub fn ambiguous_col_hint(s: Scope, name: str) -> str {
     }
     out.push(")")
     out
+}
+
+/// Number of columns a positional reference sees (logical join width).
+pub fn Scope.pos_total(s: Scope) -> u64 {
+    if s.pos.len() > 0 { s.pos.len() } else { scope_width(s) }
+}
+
+/// Flat index of 1-based positional reference `n`, if in range.
+pub fn Scope.positional_index(s: Scope, n: u64) -> Option<u64> {
+    let total = s.pos_total()
+    if n < 1 || n > total { return .None }
+    if s.pos.len() > 0 { return .Some(s.pos[n - 1]) }
+    .Some(n - 1)
+}
+
+/// Logical positional column list of a scope (identity when not remapped).
+pub fn Scope.pos_list(s: Scope) -> Vec<u64> {
+    if s.pos.len() > 0 { return s.pos.clone() }
+    let out: Vec<u64> = []
+    for i in 0..scope_width(s) { out.push(i) }
+    out
+}
+
+/// Type of the flat column at `idx` (positional references bind by flat index).
+pub fn Scope.ty_at(s: Scope, idx: u64) -> Option<bd.types.LogicalType> {
+    for src in s.sources {
+        for i in 0..src.indices.len() {
+            if src.indices[i] == idx { return .Some(src.schema.fields[i].ty.clone()) }
+        }
+    }
+    for u in s.using_cols {
+        if u.index == idx { return .Some(u.ty.clone()) }
+    }
+    .None
+}
+
+/// Declared name of the flat column at `idx` (projection names keep table case).
+pub fn Scope.name_at(s: Scope, idx: u64) -> Option<str> {
+    for src in s.sources {
+        for i in 0..src.indices.len() {
+            if src.indices[i] == idx { return .Some(src.schema.fields[i].name.clone()) }
+        }
+    }
+    for u in s.using_cols {
+        if u.index == idx { return .Some(u.name.clone()) }
+    }
+    .None
+}
+
+/// Number of sources a qualifier (`alias` or `schema.table`) resolves to.
+pub fn Scope.qual_count(s: Scope, q: str) -> u64 {
+    let n: u64 = 0
+    for src in s.sources {
+        if src.answers_to(q.clone()) { n += 1 }
+    }
+    n
+}
+
+/// True when source winning flat index `idx` answers to qualifier `q`.
+pub fn Scope.idx_qual_matches(s: Scope, idx: u64, q: str) -> bool {
+    for src in s.sources {
+        for ix in src.indices {
+            if ix == idx { return src.answers_to(q.clone()) }
+        }
+    }
+    false
+}
+
+/// Position of the unique source answering qualifier `q`, if exactly one.
+pub fn Scope.find_source(s: Scope, q: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let cnt: u64 = 0
+    for si in 0..s.sources.len() {
+        if s.sources[si].answers_to(q.clone()) {
+            if cnt == 0 { found = .Some(si) }
+            cnt += 1
+        }
+    }
+    if cnt == 1 { found } else { .None }
+}
+
+/// Resolve a column name within one specific source of the scope.
+pub fn Scope.resolve_in_source(s: Scope, si: u64, name: str) -> LookupResult {
+    if si >= s.sources.len() { return .NoTable }
+    let src = s.sources[si]
+    let low = lower_ascii(name.clone())
+    for i in 0..src.schema.fields.len() {
+        let fnm = src.schema.fields[i].name.clone()
+        if fnm == name || lower_ascii(fnm) == low
+            || (i == 0 && src.alt.len() > 0 && (src.alt == name || lower_ascii(src.alt.clone()) == low)) {
+            return .Found { index: src.indices[i], ty: src.schema.fields[i].ty.clone() }
+        }
+    }
+    .NoColumn
+}
+
+/// Copy the scope with one SELECT-list alias visible to subquery lookups.
+pub fn Scope.with_alias(s: Scope, name: str, index: u64, ty: bd.types.LogicalType) -> Scope {
+    let sc = s.clone()
+    sc.aliases.push(ScopeAlias { name: name.clone(), index: index, ty: ty.clone(), ast: .None, expr: .None })
+    sc
+}
+
+/// Copy the scope with an expression SELECT-list alias.
+pub fn Scope.with_alias_ast(s: Scope, name: str, ast: bd.parser.Expr) -> Scope {
+    let sc = s.clone()
+    sc.aliases.push(ScopeAlias { name: name.clone(), index: 0, ty: .Null, ast: .Some(ast.clone()), expr: .None })
+    sc
+}
+
+/// Copy the scope with a bound projection expression alias (over the query row).
+pub fn Scope.with_alias_expr(s: Scope, name: str, expr: bd.plan.Expr, ty: bd.types.LogicalType) -> Scope {
+    let sc = s.clone()
+    sc.aliases.push(ScopeAlias { name: name.clone(), index: 0, ty: ty.clone(), ast: .None, expr: .Some(expr.clone()) })
+    sc
+}
+
+/// Last SELECT-list alias with this name (DuckDB: last duplicate wins).
+pub fn Scope.find_alias(s: Scope, name: str) -> Option<ScopeAlias> {
+    let low = lower_ascii(name)
+    let n = s.aliases.len()
+    for k in 0..n {
+        let a = s.aliases[n - 1 - k]
+        if lower_ascii(a.name.clone()) == low { return .Some(a.clone()) }
+    }
+    .None
+}
+
+/// Copy of the scope without aliases named `name` (stops recursive alias lookup).
+pub fn Scope.without_alias(s: Scope, name: str) -> Scope {
+    let sc = s.clone()
+    let keep: Vec<ScopeAlias> = Vec.new()
+    let low = lower_ascii(name)
+    for a in sc.aliases {
+        if lower_ascii(a.name.clone()) != low { keep.push(a.clone()) }
+    }
+    sc.aliases = keep
+    sc
+}
+
+/// Declared name for flat index `idx`; a function-column alt (e.g. range's
+/// original `range` name) wins when the reference used that spelling.
+pub fn Scope.name_at_ref(s: Scope, idx: u64, requested: str) -> Option<str> {
+    let low = lower_ascii(requested.clone())
+    for src in s.sources {
+        for i in 0..src.indices.len() {
+            if src.indices[i] == idx {
+                if i == 0 && src.alt.len() > 0 && lower_ascii(src.alt.clone()) == low {
+                    return .Some(src.alt.clone())
+                }
+                return .Some(src.schema.fields[i].name.clone())
+            }
+        }
+    }
+    for u in s.using_cols {
+        if u.index == idx { return .Some(u.name.clone()) }
+    }
+    .None
 }

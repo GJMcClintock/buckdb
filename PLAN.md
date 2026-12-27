@@ -73,6 +73,25 @@ extensions only help once planner/exec know them; performance work after the par
   (`/home/garrett/workspace/goose/.venv-gt/bin/python`) and `bloodduck --csv`, compares values.
 - Benchmark: `tests/bench.py` (lineitem-like Parquet, filter+aggregate), reports wall time and
   peak RSS for duckdb vs bloodduck.
+- Microbench: `tests/perf_wave2.py` (six range() workloads: sum, count, GROUP BY, range join,
+  ORDER BY DESC LIMIT, UNNEST of 1M rows; threads=1/8, 3 interleaved reps, median wall, peak
+  RSS, data-row checksum; `--oracle` compares exact checksums against the DuckDB CLI).
+
+## Performance wave 2
+
+Prep landed (no engine edits): `tests/perf_wave2.py` + `docs/perf-wave2-plan.md`. Baseline at
+`921061e` (3 reps, median wall s, t1/t8): sum 0.15/0.05 (oracle 0.14/0.13), count 0.09/0.03
+(0.09/0.08), group_mod7 1.64/0.35 (0.23/0.25), range_join 1.89/1.86 (0.49/0.53),
+order_desc_limit 0.20/0.18 (0.29/0.27), unnest_1m 2.95/3.81 (0.63/0.45); checksums identical
+to oracle. Slices, file ownership and targets (docs/perf-wave2-plan.md): A parallel hash
+aggregate over morsels (exec/aggregate.blood, exec/pipeline.blood); B parallel sort + top-N
+(exec/exec.blood); C parallel partitioned hash join (exec/exec.blood, exec/parallel.blood);
+D vectorized/parallel UNNEST + per-row predicate eval (exec/vector.blood, exec/exec.blood);
+E in-memory table morsels (exec/pipeline.blood, exec/exec.blood); F streaming huge ranges +
+parallel range below 1 GiB + worker partial spill (exec/parallel.blood, exec/pipeline.blood).
+Order A → B → C → D → E → F; gate at each land: `tests/perf_wave2.py --oracle` exit 0
+(checksums/rows identical t1/t8 vs oracle), determinism with preserve_insertion_order, RSS
+≤ oracle at t8, `blood check` + parity/robustness/sqllogictest/bench unchanged.
 
 ## Status log
 

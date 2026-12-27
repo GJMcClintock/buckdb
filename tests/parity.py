@@ -230,6 +230,18 @@ def parse_last_csv_block(text):
 
 # ------------------------------------------------------------------ comparison
 
+def _fmt_array_cell(x):
+    """Fixed-size ARRAY cells arrive from duckdb-python as tuples; render them
+    with the same bracketed display bloodduck uses ([1, NULL])."""
+    if x is None:
+        return "NULL"
+    if isinstance(x, tuple):
+        return "[" + ", ".join(_fmt_array_cell(y) for y in x) + "]"
+    if isinstance(x, bool):
+        return "true" if x else "false"
+    return str(x)
+
+
 def norm_expected(rows):
     """duckdb rows -> cells of None | ('float', f) | str."""
     out = []
@@ -242,6 +254,8 @@ def norm_expected(rows):
                 nr.append("true" if v else "false")
             elif isinstance(v, float):
                 nr.append(("float", v))
+            elif isinstance(v, tuple):
+                nr.append(_fmt_array_cell(v))
             else:
                 nr.append(str(v))  # int -> str; Decimal/date/text -> str
         out.append(nr)
