@@ -579,3 +579,136 @@ priv fn pi_run_pio(sql: str, threads: str, pio: bool) -> bd.types.Batch needs { 
         .Done => fail bd.types.DbError.new(.Internal, "expected Rows")
     }
 }
+
+
+// ---------------------------------------------------------------------------
+// Wave 2 C: typed hash join + parallel probe
+
+priv fn w2c_run(mut cat: bd.types.Catalog, sql: str, threads: str) -> bd.types.Batch needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let stmts = bd.plan.plan_sql(sql, cat)?
+    assert stmts.len() == 1
+    let s = bd.types.Settings.new()
+    s.set("threads", threads)?
+    match execute_with(mut cat, mut s, stmts[0].clone())? {
+        .Rows(rs) => rs.batch,
+        .Done => bd.types.Batch.new()
+    }
+}
+
+test "w2c typed hash join parallel matches serial across kinds" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        // Dense (direct-addressed) range join, 100k rows > one morsel.
+        let q_in = "SELECT a.i, b.i AS j FROM range(100000) a(i) JOIN range(100000) b(i) ON a.i=b.i"
+        let i1 = pi_run(q_in, "1")?
+        pi_batch_eq(i1, pi_run(q_in, "8")?)
+        pi_batch_eq(i1, pi_run(q_in, "5000")?)
+        assert i1.len() == 100000
+        assert i1.columns[1].ints[99999] == 99999
+        // Left: unmatched left rows padded in left order.
+        let lq = "SELECT a.i, b.i AS j FROM range(100000) a(i) LEFT JOIN range(50000, 130000) b(i) ON a.i=b.i"
+        let l1 = pi_run(lq, "1")?
+        pi_batch_eq(l1, pi_run(lq, "8")?)
+        assert l1.len() == 100000
+        assert l1.columns[1].get(49999) is .Null
+        assert l1.columns[1].ints[50000] == 50000
+        // Right: unmatched right rows appended ascending at the end.
+        let rq = "SELECT a.i, b.i AS j FROM range(100000) a(i) RIGHT JOIN range(50000, 130000) b(i) ON a.i=b.i"
+        let r1 = pi_run(rq, "1")?
+        pi_batch_eq(r1, pi_run(rq, "8")?)
+        assert r1.len() == 80000
+        assert r1.columns[0].get(79999) is .Null
+        assert r1.columns[1].ints[79999] == 129999
+        // Full: unmatched both sides.
+        let fq = "SELECT a.i, b.i AS j FROM range(60000) a(i) FULL JOIN range(50000, 110000) b(i) ON a.i=b.i"
+        let f1 = pi_run(fq, "1")?
+        pi_batch_eq(f1, pi_run(fq, "8")?)
+        assert f1.len() == 110000
+        // Semi / anti emit left rows only.
+        let sq = "SELECT a.i FROM range(100000) a(i) SEMI JOIN range(50000, 130000) b(i) ON a.i=b.i"
+        let s1 = pi_run(sq, "1")?
+        pi_batch_eq(s1, pi_run(sq, "8")?)
+        assert s1.len() == 50000
+        let aq = "SELECT a.i FROM range(100000) a(i) ANTI JOIN range(50000, 130000) b(i) ON a.i=b.i"
+        let a1 = pi_run(aq, "1")?
+        pi_batch_eq(a1, pi_run(aq, "8")?)
+        assert a1.len() == 50000
+        assert a1.columns[0].ints[49999] == 49999
+        // Empty build side keeps outer rows: right join with empty right is empty,
+        // full join equals left padded.
+        let e1 = pi_run("SELECT a.i, b.i AS j FROM range(70000) a(i) LEFT JOIN range(0) b(i) ON a.i=b.i", "8")?
+        assert e1.len() == 70000
+        assert e1.columns[1].get(69999) is .Null
+        // Empty left side: right/full still emit every build row padded.
+        let er = pi_run("SELECT a.i, b.i AS j FROM range(0) a(i) RIGHT JOIN range(10) b(i) ON a.i=b.i", "8")?
+        assert er.len() == 10
+        assert er.columns[0].get(0) is .Null
+        assert er.columns[1].ints[9] == 9
+        let ef = pi_run("SELECT a.i, b.i AS j FROM range(0) a(i) FULL JOIN range(10) b(i) ON a.i=b.i", "1")?
+        assert ef.len() == 10
+        assert ef.columns[0].get(9) is .Null
+    }
+}
+
+test "w2c typed hash join duplicates nulls and fallbacks" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let _ = w2c_run(mut cat, "CREATE TABLE ld AS SELECT i % 17 AS k, i AS v FROM range(70000) t(i)", "1")?
+        let _ = w2c_run(mut cat, "CREATE TABLE rd AS SELECT i % 23 AS k, i * 2 AS w FROM range(69) t(i)", "1")?
+        let q = "SELECT a.k, a.v, b.w FROM ld a JOIN rd b ON a.k = b.k"
+        let b1 = w2c_run(mut cat, q, "1")?
+        pi_batch_eq(b1, w2c_run(mut cat, q, "8")?)
+        assert b1.len() == 210000
+        // NULL keys never match; left join still pads them.
+        let _ = w2c_run(mut cat, "CREATE TABLE ln AS SELECT CASE WHEN i % 5 = 0 THEN NULL ELSE i % 9 END AS k, i AS v FROM range(70000) t(i)", "1")?
+        let _ = w2c_run(mut cat, "CREATE TABLE rn AS SELECT CASE WHEN i % 7 = 0 THEN NULL ELSE i % 11 END AS k, i AS w FROM range(55) t(i)", "1")?
+        let qni = "SELECT a.v, b.w FROM ln a JOIN rn b ON a.k = b.k"
+        let ni1 = w2c_run(mut cat, qni, "1")?
+        pi_batch_eq(ni1, w2c_run(mut cat, qni, "8")?)
+        let qnl = "SELECT a.k, a.v, b.w FROM ln a LEFT JOIN rn b ON a.k = b.k"
+        let nl1 = w2c_run(mut cat, qnl, "1")?
+        pi_batch_eq(nl1, w2c_run(mut cat, qnl, "8")?)
+        assert nl1.columns[0].get(0) is .Null
+        assert nl1.columns[2].get(0) is .Null
+        // Unsupported shapes take the generic path and stay thread-invariant:
+        // residual, multi-key, non-int/cast key.
+        let qres = "SELECT count(*) FROM ld a JOIN rd b ON a.k = b.k AND a.v < 100"
+        pi_batch_eq(w2c_run(mut cat, qres, "1")?, w2c_run(mut cat, qres, "8")?)
+        let qmk = "SELECT count(*) FROM ld a JOIN rd b ON a.k = b.k AND a.v % 3 = b.w % 3"
+        pi_batch_eq(w2c_run(mut cat, qmk, "1")?, w2c_run(mut cat, qmk, "8")?)
+        let qt = "SELECT count(*) FROM ld a JOIN (SELECT cast(k AS VARCHAR) AS k, w FROM rd) b ON cast(a.k AS VARCHAR) = b.k"
+        pi_batch_eq(w2c_run(mut cat, qt, "1")?, w2c_run(mut cat, qt, "8")?)
+    }
+}
+
+test "w2c typed hash join threads cap and memory limit fallback" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let q = "SELECT a.i, b.i AS j FROM range(70000) a(i) JOIN range(70000) b(i) ON a.i=b.i"
+        let b1 = pi_run(q, "1")?
+        pi_batch_eq(b1, pi_run(q, "2")?)
+        pi_batch_eq(b1, pi_run(q, "8")?)
+        pi_batch_eq(b1, pi_run(q, "5000")?)
+        pi_batch_eq(b1, pi_run_pio(q, "8", false)?)
+        // Tight memory_limit falls back to the serial hash join.
+        let q2 = "SELECT a.i, b.i AS j FROM range(3000) a(i) JOIN range(3000) b(i) ON a.i=b.i"
+        let cat1 = bd.types.Catalog.new()
+        let stmts1 = bd.plan.plan_sql(q2, cat1)?
+        let sc1 = bd.types.Settings.new()
+        sc1.set("threads", "8")?
+        sc1.set("memory_limit", "16MB")?
+        let r1 = match execute_with(mut cat1, mut sc1, stmts1[0].clone())? {
+            .Rows(rs) => rs.batch,
+            .Done => assert false
+        }
+        let cat2 = bd.types.Catalog.new()
+        let stmts2 = bd.plan.plan_sql(q2, cat2)?
+        let sc2 = bd.types.Settings.new()
+        sc2.set("threads", "1")?
+        sc2.set("memory_limit", "16MB")?
+        let r2 = match execute_with(mut cat2, mut sc2, stmts2[0].clone())? {
+            .Rows(rs) => rs.batch,
+            .Done => assert false
+        }
+        pi_batch_eq(r1, r2)
+        assert r1.len() == 3000
+    }
+}
