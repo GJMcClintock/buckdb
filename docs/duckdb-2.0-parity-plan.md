@@ -200,6 +200,49 @@ Exit gate unchanged from P3: bench q6 and q6_group_by ≤ DuckDB 2.0.1 wall time
 2M-row lineitem suite; no >10% regression on prior benchmarks; parity, robustness, and
 reviewer gate green.
 
+### 3.2.1 P3 perf wave 2: ideas from ZeroDuck (not started)
+
+Source: kamikaz1k/zeroduck, a handwritten ARM64 Parquet reader in ZeroLang (2x DuckDB on
+ClickBench subsets, one Apple Silicon guest). Its numbers do not transfer to buckdb; the
+engine ideas and the measurement discipline do. Wave 1 (vectorized + parallel range, 921061e)
+is landed. Items below are ordered by expected value; measure each on the 2M-row lineitem
+suite before opening a builder lane.
+
+1. **Bench protocol first (`tests/bench.py`)**. Make the numbers trustworthy before any
+   engine change: paired alternating A/B trials with per-run medians and raw timings kept;
+   an identical-binary control to bound host noise (two byte-identical ZeroDuck copies
+   differed 2.6-9.7%); verify the result of every timed run (checksum vs DuckDB); report
+   summed medians and per-query geometric mean, plus the totals with the single biggest
+   saving query dropped (one query was 38% of ZeroDuck's total savings); label warm vs cold
+   cache. Add bench queries that exercise the levers below besides q6/q6_group_by: literal
+   `LIKE '%...%'`, grouped `count(distinct)`, a join, and a repetitive dictionary-encoded
+   column.
+2. **Writer-work fast paths in Parquet decode + aggregate**. The ZeroDuck author's main
+   lesson: look for work the writer already did. `decode_dict_text_into`
+   (`storage/parquet_page.blood`) expands every RLE dictionary run into `take` per-row
+   copies (`for _ in 0..take`). For filter + count/sum, evaluate the predicate once per
+   dictionary entry and add the run length; for group-by, aggregate per dictionary code
+   and combine across dictionaries by actual value. Guards: nullable pages, bit-packed
+   runs, and dictionary identity across pages (code 3 in one page need not mean the same
+   value in another). Extends the existing `exec/dict_keys.blood` path to runs; no new
+   grouping machinery.
+3. **Literal LIKE byte search**. Constant-pattern substring `LIKE '%foo%'` scans UTF-8
+   bytes with cheap first/last-byte tests and an exact verification, falling back to
+   `like_match` for `_`/`[`, escapes, ILIKE and collations. ZeroDuck's single largest win.
+4. **Partitioned grouped distinct (parallel)**. Route (key, distinct-value) pairs to
+   per-partition reducers, each owning an insert-only set; `aggs_parallel_ok` rejects
+   `.distinct` today so these aggregates run serial. Measure first: a wide composite key
+   lost to DuckDB in ZeroDuck's test.
+5. **Worker balance**. Weight morsel claims by row-group size instead of round-robin
+   (`schedule_morsels`). ZeroDuck measured 0-2% on a standard mix and up to ~8.6% on
+   uneven files; measure per-worker CPU time and only build after the bigger items.
+6. **Scalar micro paths** stay as item 6 above; check Snappy's profile share first
+   (ZeroDuck spent 86% of samples in Snappy decode on their large string query).
+
+Out of scope: handwritten machine code, instruction-level proofs, ELF size targets, and
+single-ISA specialization. ZeroDuck is a specialized reader over trusted Parquet with a
+small SQL subset; buckdb keeps the general path.
+
 ---
 
 ## 4. Function parity waves (complete 1,019 names)
