@@ -240,7 +240,7 @@ pub fn GroupKeyTable.from_exprs(cat: bd.types.Catalog, outer: [bd.types.Value], 
                 gather(cols[ci], sel, n)
             }
             _ => {
-                let cc = project_vec_cols(cat.clone(), outer, g, cols, n, seqs)?
+                let cc = key_expr_col(cat.clone(), outer, g, cols, n, seqs)?
                 let base = cc.to_column()
                 if sel.len() == 0 { base } else { gather(base, sel, n) }
             }
@@ -1001,6 +1001,16 @@ priv fn apply_agg(mut rt: AggRuntime, ai: u64, specs: [AggSpec], cols: [bd.types
 }
 
 priv fn run_update(mut rt: AggRuntime, move kv: KeyView, move ags: Vec<AggSpec>, cols: [bd.types.Column], inputs: [ChunkCol], sel: [u32], m: u64, deadline_ns: u64 = 0u64) needs { std.sys.Clock } fails { bd.types.DbError } {
+    let ks0 = kv.specs.view_of()
+    if rt.gcount == 1 && kv.typed && ks0.len() == 1 && ks0[0].kind == KK_INT {
+        match single_int_key_col(ks0[0], cols, m) {
+            .Some(kcol) => {
+                run_update_int_key(mut rt, kcol, move ags, cols, inputs, sel, m, deadline_ns)?
+                return
+            },
+            .None => {}
+        }
+    }
     if rt.gcount > 0 && rt.slots.len() == 0 { resize_slots(mut rt, 64u64) }
     let row_group: Vec<u64> = Vec.with_capacity(m)
     if rt.gcount == 0 {
@@ -1056,7 +1066,162 @@ priv fn make_input_src(e: bd.plan.Expr, cat: bd.types.Catalog, outer: [bd.types.
             }
             .Src(ci)
         },
-        _ => .Expr(project_vec_cols(cat, outer, e.clone(), cols, n, seqs)?)
+        _ => .Expr(key_expr_col(cat, outer, e.clone(), cols, n, seqs)?)
+    }
+}
+
+priv fn int_width(ty: bd.types.LogicalType) -> u8 {
+    if ty is .TinyInt { 1u8 }
+    else if ty is .SmallInt { 2u8 }
+    else if ty is .Integer { 4u8 }
+    else if ty is .BigInt { 8u8 }
+    else { 0u8 }
+}
+
+/// Integer constant of `e`: a literal or a widening signed-int cast of one.
+priv fn int_const_val(e: bd.plan.Expr) -> Option<i64> {
+    match e.kind {
+        .Literal(v) => match v {
+            .Int(x) => .Some(x),
+            _ => .None
+        },
+        .Cast { arg, ty, .. } => {
+            let inner = arg.view()
+            let iw = int_width(inner.ty.clone())
+            if iw == 0 || int_width(ty.clone()) < iw { return .None }
+            match inner.kind {
+                .Literal(v) => match v {
+                    .Int(x) => .Some(x),
+                    _ => .None
+                },
+                _ => .None
+            }
+        },
+        _ => .None
+    }
+}
+
+/// Typed key column for `int_col % c`; project_vec_cols sends `%` to boxed
+/// eval_arith per row (only +,-,* have typed kernels), which dominates
+/// GROUP BY i%7. `k == 0` (NULL rows) and `k == -1` (overflow check) keep the
+/// generic path so error text stays identical.
+priv fn typed_int_key_col(g: bd.plan.Expr, cols: [bd.types.Column], n: u64) -> Option<bd.types.Column> {
+    match g.kind {
+        .Binary { op, left, right } => {
+            if !(op is .Mod) { return .None }
+            let ci: u64 = match left.view().kind {
+                .Column(i) => i,
+                _ => return .None
+            }
+            if ci >= cols.len() { return .None }
+            let lty = cols[ci].ty()
+            if int_width(lty.clone()) == 0 || g.ty != lty { return .None }
+            if cols[ci].ints.len() < n { return .None }
+            let k: i64 = match int_const_val(right.view()) {
+                .Some(x) => x,
+                .None => return .None
+            }
+            if k == 0 || k == -1 { return .None }
+            let out = bd.types.Column.with_capacity(lty, n)
+            for r in 0..n {
+                if !cols[ci].is_valid(r) {
+                    out.push_null()
+                } else {
+                    out.push_int(cols[ci].ints[r] % k)
+                }
+            }
+            .Some(out)
+        },
+        _ => .None
+    }
+}
+
+priv fn key_expr_col(cat: bd.types.Catalog, outer: [bd.types.Value], g: bd.plan.Expr, cols: [bd.types.Column], n: u64, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> ChunkCol needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    match typed_int_key_col(g.clone(), cols, n) {
+        .Some(c) => .Plain(c),
+        .None => project_vec_cols(cat, outer, g, cols, n, seqs)?
+    }
+}
+
+/// Signed-int group key column for the single-key probe fast path (None when
+/// the key comes from an input column, a dict or a non-int type).
+priv fn single_int_key_col(spec: KeySpec, cols: [bd.types.Column], m: u64) -> Option<bd.types.Column> {
+    if spec.kind != KK_INT { return .None }
+    match spec.data {
+        .Src(ci) => {
+            if ci >= cols.len() || cols[ci].ty() != spec.ty || cols[ci].ints.len() < m { return .None }
+            .Some(cols[ci].clone())
+        },
+        .Expr(cc) => match cc {
+            .Plain(col) => if col.ty() != spec.ty || col.ints.len() < m { .None } else { .Some(col.clone()) },
+            .Dict(_) => .None
+        }
+    }
+}
+
+/// Single-int-key probe loop: same hash/tie-break as lookup_typed without the
+/// per-row KeySpec/ChunkCol dispatch. Merge/finalize read the same group state.
+priv fn run_update_int_key(mut rt: AggRuntime, kcol: bd.types.Column, move ags: Vec<AggSpec>, cols: [bd.types.Column], inputs: [ChunkCol], sel: [u32], m: u64, deadline_ns: u64 = 0u64) -> () needs { std.sys.Clock } fails { bd.types.DbError } {
+    if rt.slots.len() == 0 { resize_slots(mut rt, 64u64) }
+    let row_group: Vec<u64> = Vec.with_capacity(m)
+    for slot in 0..m {
+        if (slot & 4095u64) == 0u64 { exec_timeout_check(deadline_ns)? }
+        let sv = kcol.is_valid(slot)
+        let x: i64 = if sv { kcol.ints[slot] } else { 0 }
+        let h: u64 = hash_combine(AGG_HASH_SEED, if sv { agg_hash_i64(x) } else { AGG_NULL_KEY_HASH })
+        let mask = rt.slots.len() - 1u64
+        let i = h & mask
+        let done = false
+        let gid: u64 = 0
+        while !done {
+            let v = rt.slots[i]
+            if v == 0 {
+                if (rt.ghashes.len() + 1u64) * 10u64 >= rt.slots.len() * 7u64 {
+                    resize_slots(mut rt, rt.slots.len() * 2u64)
+                    mask = rt.slots.len() - 1u64
+                    i = h & mask
+                } else {
+                    gid = rt.ghashes.len()
+                    let rowvals: Vec<bd.types.Value> = Vec.with_capacity(1u64)
+                    if sv {
+                        rt.gcols[0].push_int(x)
+                        rowvals.push(.Int(x))
+                    } else {
+                        rt.gcols[0].push_null()
+                        rowvals.push(.Null)
+                    }
+                    let (rs, rv) = new_agg_states(rt.aggs.clone())
+                    rt.group_vals.push(move rowvals)
+                    rt.states.push(move rs)
+                    rt.seen.push(move rv)
+                    rt.ghashes.push(h)
+                    rt.slots[i] = gid + 1u64
+                    done = true
+                }
+            } else {
+                let g = v - 1u64
+                let eq = rt.ghashes[g] == h
+                if eq {
+                    let gv = rt.gcols[0].is_valid(g)
+                    if sv != gv { eq = false }
+                    else if sv && rt.gcols[0].ints[g] != x { eq = false }
+                }
+                if eq {
+                    gid = g
+                    done = true
+                } else {
+                    i = (i + 1u64) & mask
+                }
+            }
+        }
+        row_group.push(gid)
+    }
+    exec_timeout_check(deadline_ns)?
+    let rg_ref = row_group.view_of()
+    let ag_ref = ags.view_of()
+    for ai in 0..rt.aggs.len() {
+        apply_agg(mut rt, ai, ag_ref, cols, inputs, sel, rg_ref, m)?
+        exec_timeout_check(deadline_ns)?
     }
 }
 
@@ -1081,12 +1246,13 @@ pub fn AggRuntime.update_columns(mut rt: AggRuntime, cat: bd.types.Catalog, oute
                 }
                 .Src(ci)
             },
-            _ => .Expr(project_vec_cols(cat.clone(), outer, g, cols, n, seqs)?)
+            _ => .Expr(key_expr_col(cat.clone(), outer, g, cols, n, seqs)?)
         }
         kspecs.push(KeySpec { ty: g.ty.clone(), kind: kind, data: data })
     }
     let fallback: Vec<str> = Vec.new()
     let kspec_ref = kspecs.view_of()
+    let int_key = rt.gcount == 1 && typed && kspecs.len() == 1 && kspec_ref[0].kind == KK_INT && single_int_key_col(kspec_ref[0], cols, n) is .Some(_)
     let fast_text2 = false
     let ti0: u64 = 0
     let ti1: u64 = 0
@@ -1103,10 +1269,10 @@ pub fn AggRuntime.update_columns(mut rt: AggRuntime, cat: bd.types.Catalog, oute
             .None => {}
         }
     }
-    let hashes: Vec<u64> = if (typed && fast_text2) || rt.gcount == 0 { Vec.new() } else { Vec.with_capacity(n) }
+    let hashes: Vec<u64> = if (typed && fast_text2) || rt.gcount == 0 || int_key { Vec.new() } else { Vec.with_capacity(n) }
     if rt.gcount == 0 {
         // Ungrouped aggregates never consult key hashes.
-    } else if typed && fast_text2 {
+    } else if typed && (fast_text2 || int_key) {
         // hashes are computed fused with the lookup in run_update.
     } else if typed {
         for row in 0..n {

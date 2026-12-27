@@ -227,3 +227,199 @@ test "pipeline unsupported shapes fall back and streaming marker hook" {
         assert got is .None
     }
 }
+
+priv fn pc_values_rel(nrows: u64) -> bd.plan.Rel {
+    let sc = bd.types.Schema { fields: [bd.types.Field.new("x", .BigInt)] }
+    let rows: Vec<Vec<bd.plan.Expr>> = Vec.with_capacity(nrows)
+    let i: u64 = 0
+    while i < nrows {
+        let row: Vec<bd.plan.Expr> = [pc_lit_i(i.to_i64())]
+        rows.push(move row)
+        i += 1
+    }
+    bd.plan.Rel { schema: sc, node: .Values { rows: rows } }
+}
+
+priv fn pc_val_eq(a: bd.types.Value, b: bd.types.Value) -> bool {
+    if a is .Null { return b is .Null }
+    if b is .Null { return false }
+    match a.compare(b) {
+        .Some(o) => o is .Equal,
+        .None => false
+    }
+}
+
+test "wave2 parallel values aggregate matches serial" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let nrows: u64 = RANGE_MORSEL_ROWS * 2u64 + 3u64
+        let vals = pc_values_rel(nrows)
+        let out_sc = bd.types.Schema { fields: [
+            bd.types.Field.new("m", .BigInt),
+            bd.types.Field.new("c", .BigInt),
+            bd.types.Field.new("s", .HugeInt)
+        ] }
+        let groups: Vec<bd.plan.Expr> = [pc_bin(.Mod, pc_col(0, .BigInt), pc_lit_i(7), .BigInt)]
+        let aggs: Vec<bd.plan.AggCall> = [
+            bd.plan.AggCall { kind: .CountStar, arg: Option.None, arg2: Option.None, distinct: false, filter: Option.None, order_by: [], ty: .BigInt, name: "c" },
+            bd.plan.AggCall { kind: .Sum, arg: Option.Some(pc_col(0, .BigInt)), arg2: Option.None, distinct: false, filter: Option.None, order_by: [], ty: .HugeInt, name: "s" }
+        ]
+        let rel = bd.plan.Rel { schema: out_sc.clone(), node: .Aggregate { input: Box.new(vals), groups: groups.clone(), aggs: aggs.clone() } }
+        let outer: Vec<bd.types.Value> = Vec.new()
+        let s1 = bd.types.Settings.new()
+        s1.set("threads", "1")?
+        let cat1 = bd.types.Catalog.new()
+        cat1.settings = s1
+        let p1 = Profile.disabled()
+        let r1 = parallel_values_agg(cat1, rel.clone(), outer.view_of(), mut p1)?
+        assert r1 is .None
+        let s2 = bd.types.Settings.new()
+        s2.set("threads", "2")?
+        let cat2 = bd.types.Catalog.new()
+        cat2.settings = s2
+        let p2 = Profile.attached()
+        let par = match parallel_values_agg(cat2.clone(), rel.clone(), outer.view_of(), mut p2)? {
+            .Some(x) => x,
+            .None => {
+                assert false
+                let none_cols: Vec<bd.types.Column> = Vec.new()
+                let none_pair: (Vec<bd.types.Column>, u64) = (none_cols, 0u64)
+                none_pair
+            }
+        }
+        let xc = bd.types.Column.with_capacity(.BigInt, nrows)
+        for r in 0..nrows { xc.push_int(r.to_i64()) }
+        let cols: Vec<bd.types.Column> = [xc]
+        let rt = AggRuntime.new(out_sc, groups, aggs)
+        rt.update_columns(cat2, outer.view_of(), cols.view_of(), nrows)?
+        let (ser, sern) = rt.finalize()?
+        assert par.1 == sern
+        assert par.0.len() == ser.len()
+        for c in 0..par.0.len() {
+            for r in 0..par.1 {
+                assert pc_val_eq(par.0[c].get(r), ser[c].get(r))
+            }
+        }
+        assert p2.counters.rows == nrows
+    }
+}
+
+priv fn pc_values_text_rel(nrows: u64, s0: str, s1: str) -> bd.plan.Rel {
+    let sc = bd.types.Schema { fields: [bd.types.Field.new("x", .Varchar)] }
+    let rows: Vec<Vec<bd.plan.Expr>> = Vec.with_capacity(nrows)
+    let i: u64 = 0
+    while i < nrows {
+        let s = if (i & 1u64) == 0u64 { s0.clone() } else { s1.clone() }
+        let row: Vec<bd.plan.Expr> = [bd.plan.Expr { kind: .Literal(bd.types.Value.Text(s)), ty: .Varchar }]
+        rows.push(move row)
+        i += 1
+    }
+    bd.plan.Rel { schema: sc, node: .Values { rows: rows } }
+}
+
+priv fn pc_text_v(v: bd.types.Value) -> str {
+    match v {
+        .Text(s) => s.clone(),
+        _ => {
+            assert false
+            "".clone()
+        }
+    }
+}
+
+priv fn pc_agg_cat(nt: str, dcoll: str) -> bd.types.Catalog fails { bd.types.DbError } {
+    let s = bd.types.Settings.new()
+    s.set("threads", nt.clone())?
+    if dcoll.len() > 0 { s.set("default_collation", dcoll.clone())? }
+    let cat = bd.types.Catalog.new()
+    cat.settings = s
+    cat
+}
+
+priv fn pc_agg_out(cat: bd.types.Catalog, rel: bd.plan.Rel) -> (Vec<bd.types.Column>, u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let opts = parallel_opts(cat.settings.clone())
+    let prof = Profile.disabled()
+    let spill = SpillSession.ephemeral()
+    run_query_planned(cat, rel, opts, mut prof, mut spill)?
+}
+
+test "wave2 parallel values aggregate skips collated group and arg" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let nrows: u64 = 70000u64
+        let count_agg = bd.plan.AggCall { kind: .CountStar, arg: Option.None, arg2: Option.None, distinct: false, filter: Option.None, order_by: [], ty: .BigInt, name: "c" }
+        let coll = bd.plan.coll_code("nocase")
+        let out_g = bd.types.Schema { fields: [
+            bd.types.Field.new("x", .Varchar),
+            bd.types.Field.new("c", .BigInt)
+        ] }
+        // which == 0: COLLATE NOCASE on the key; which == 1: session default_collation
+        for which in 0..2 {
+            let gcoll = if which == 0 { coll } else { 0u8 }
+            let g = bd.plan.Expr { kind: .Column(0), ty: .Varchar, collation: gcoll }
+            let groups: Vec<bd.plan.Expr> = [g]
+            let aggs: Vec<bd.plan.AggCall> = [count_agg.clone()]
+            let rel = bd.plan.Rel { schema: out_g.clone(), node: .Aggregate { input: Box.new(pc_values_text_rel(nrows, "a", "A")), groups: groups, aggs: aggs } }
+            let dcoll = if which == 0 { "" } else { "nocase" }
+            let c1 = pc_agg_cat("1", dcoll.clone())?
+            let (o1, n1) = pc_agg_out(c1, rel.clone())?
+            assert n1 == 1
+            assert pc_text_v(o1[0].get(0)) == "a"
+            assert pc_i64(o1[1].get(0)) == 70000
+            let c8 = pc_agg_cat("8", dcoll.clone())?
+            let outer: Vec<bd.types.Value> = Vec.new()
+            let p = Profile.disabled()
+            let par = parallel_values_agg(c8.clone(), rel.clone(), outer.view_of(), mut p)?
+            assert par is .None
+            let (o8, n8) = pc_agg_out(c8, rel.clone())?
+            assert n8 == 1
+            assert pc_text_v(o8[0].get(0)) == "a"
+            assert pc_i64(o8[1].get(0)) == 70000
+        }
+        let out_m = bd.types.Schema { fields: [
+            bd.types.Field.new("mn", .Varchar),
+            bd.types.Field.new("mx", .Varchar),
+            bd.types.Field.new("c", .BigInt)
+        ] }
+        for which in 0..2 {
+            // Aggregate arguments get the final collation code from the binder:
+            // COLLATE NOCASE directly, or default_collation via with_default_coll.
+            let arg = bd.plan.Expr { kind: .Column(0), ty: .Varchar, collation: coll }
+            let aggs: Vec<bd.plan.AggCall> = [
+                bd.plan.AggCall { kind: .Min, arg: Option.Some(arg.clone()), arg2: Option.None, distinct: false, filter: Option.None, order_by: [], ty: .Varchar, name: "mn" },
+                bd.plan.AggCall { kind: .Max, arg: Option.Some(arg.clone()), arg2: Option.None, distinct: false, filter: Option.None, order_by: [], ty: .Varchar, name: "mx" },
+                count_agg.clone()
+            ]
+            let groups: Vec<bd.plan.Expr> = []
+            let rel = bd.plan.Rel { schema: out_m.clone(), node: .Aggregate { input: Box.new(pc_values_text_rel(nrows, "a", "B")), groups: groups, aggs: aggs } }
+            let dcoll = if which == 0 { "" } else { "nocase" }
+            let c1 = pc_agg_cat("1", dcoll.clone())?
+            let (o1, n1) = pc_agg_out(c1, rel.clone())?
+            assert n1 == 1
+            assert pc_text_v(o1[0].get(0)) == "a"
+            assert pc_text_v(o1[1].get(0)) == "B"
+            assert pc_i64(o1[2].get(0)) == 70000
+            let c8 = pc_agg_cat("8", dcoll.clone())?
+            let outer: Vec<bd.types.Value> = Vec.new()
+            let p = Profile.disabled()
+            let par = parallel_values_agg(c8.clone(), rel.clone(), outer.view_of(), mut p)?
+            assert par is .None
+            let (o8, n8) = pc_agg_out(c8, rel.clone())?
+            assert n8 == 1
+            assert pc_text_v(o8[0].get(0)) == "a"
+            assert pc_text_v(o8[1].get(0)) == "B"
+            assert pc_i64(o8[2].get(0)) == 70000
+        }
+        // default_collation on a VARCHAR argument with no explicit code is rejected too.
+        let arg_plain = bd.plan.Expr { kind: .Column(0), ty: .Varchar }
+        let aggs_plain: Vec<bd.plan.AggCall> = [
+            bd.plan.AggCall { kind: .Min, arg: Option.Some(arg_plain.clone()), arg2: Option.None, distinct: false, filter: Option.None, order_by: [], ty: .Varchar, name: "mn" }
+        ]
+        let plain_sc = bd.types.Schema { fields: [bd.types.Field.new("mn", .Varchar)] }
+        let no_groups: Vec<bd.plan.Expr> = []
+        let rel_plain = bd.plan.Rel { schema: plain_sc, node: .Aggregate { input: Box.new(pc_values_text_rel(nrows, "a", "B")), groups: no_groups, aggs: aggs_plain } }
+        let c8p = pc_agg_cat("8", "nocase")?
+        let outer_p: Vec<bd.types.Value> = Vec.new()
+        let pp = Profile.disabled()
+        let par_p = parallel_values_agg(c8p, rel_plain, outer_p.view_of(), mut pp)?
+        assert par_p is .None
+    }
+}
