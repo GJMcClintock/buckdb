@@ -4388,3 +4388,315 @@ test "p7 unique expression index dml enforcement" {
         assert !idx_bad
     }
 }
+
+// ---------------------------------------------------------------------------
+// Wave 2 B: top-N heap and parallel sort tests
+
+priv fn pb_eqv(a: bd.types.Value, b: bd.types.Value) -> bool {
+    if a is .Null { return b is .Null }
+    if b is .Null { return false }
+    match a.compare(b) {
+        .Some(o) => o is .Equal,
+        .None => false
+    }
+}
+
+priv fn pb_batch_eq(a: bd.types.Batch, b: bd.types.Batch) {
+    assert a.columns.len() == b.columns.len()
+    assert a.len() == b.len()
+    for c in 0..a.columns.len() {
+        for r in 0..a.len() {
+            assert pb_eqv(a.columns[c].get(r), b.columns[c].get(r))
+        }
+    }
+}
+
+priv fn pb_run(sql: str, threads: str) -> bd.types.Batch needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    pb_run_set(sql, threads, "")?
+}
+
+priv fn pb_run_set(sql: str, threads: str, mem: str) -> bd.types.Batch needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let cat = bd.types.Catalog.new()
+    let stmts = bd.plan.plan_sql(sql, cat)?
+    assert stmts.len() == 1
+    let st = stmts[0].clone()
+    let s = bd.types.Settings.new()
+    s.set("threads", threads)?
+    if mem.len() > 0 { s.set("memory_limit", mem)? }
+    match execute_with(mut cat, mut s, st)? {
+        .Rows(rs) => rs.batch,
+        .Done => fail bd.types.DbError.new(.Internal, "expected Rows")
+    }
+}
+
+/// LIMIT/OFFSET (heap top-N) result must equal the matching slice of the full sort.
+priv fn pb_topn_cmp(mut cat: bd.types.Catalog, full: str, lim: u64, off: u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let f = sql_batch(mut cat, full)?
+    let g = sql_batch(mut cat, "${full} LIMIT ${lim} OFFSET ${off}")?
+    let start = if off > f.len() { f.len() } else { off }
+    let e0 = std.u64.saturating_add(start, lim)
+    let end = if e0 > f.len() { f.len() } else { e0 }
+    assert g.len() == end - start
+    assert g.columns.len() == f.columns.len()
+    for r in 0..g.len() {
+        for c in 0..g.columns.len() {
+            assert pb_eqv(g.columns[c].get(r), f.columns[c].get(start + r))
+        }
+    }
+}
+
+test "wave2 B top-N heap matches full sort on ties, nulls, collate, multikey and expressions" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let rows = "(VALUES (1,'a'),(1,'b'),(2,'c'),(2,'d'),(3,'e'),(NULL,'f'),(1,'A'),(2,'B')) t(a, s)"
+        let ords: [str] = [
+            "a", "a DESC", "a NULLS FIRST", "a DESC NULLS LAST",
+            "s COLLATE NOCASE", "s COLLATE NOCASE DESC",
+            "a ASC, s DESC", "a DESC, s ASC", "-a", "length(s), a"
+        ]
+        let lims: [u64] = [1u64, 2u64, 3u64, 5u64, 9u64]
+        let offs: [u64] = [0u64, 0u64, 2u64, 4u64, 7u64]
+        for oi in 0..ords.len() {
+            let q = "SELECT a, s FROM ${rows} ORDER BY ${ords[oi]}"
+            for i in 0..lims.len() {
+                pb_topn_cmp(mut cat, q, lims[i], offs[i])?
+            }
+        }
+        // ties keep input order (VALUES insertion order)
+        let t1 = sql_batch(mut cat, "SELECT a, s FROM (VALUES (1,'x'),(1,'y'),(1,'z'),(2,'p')) t(a,s) ORDER BY a LIMIT 3")?
+        assert t1.len() == 3
+        assert_text_v(cell(t1, 0, 1), "x")
+        assert_text_v(cell(t1, 1, 1), "y")
+        assert_text_v(cell(t1, 2, 1), "z")
+        let t2 = sql_batch(mut cat, "SELECT a, s FROM (VALUES (1,'x'),(1,'y'),(1,'z'),(2,'p')) t(a,s) ORDER BY a DESC LIMIT 3")?
+        assert_text_v(cell(t2, 0, 1), "p")
+        assert_text_v(cell(t2, 1, 1), "x")
+        assert_text_v(cell(t2, 2, 1), "y")
+        // NULLS FIRST / LAST endpoints
+        let nf = sql_batch(mut cat, "SELECT a FROM (VALUES (2),(NULL),(1),(NULL)) t(a) ORDER BY a NULLS FIRST LIMIT 3")?
+        assert nf.len() == 3
+        assert nf.columns[0].get(0) is .Null
+        assert nf.columns[0].get(1) is .Null
+        assert_int_v(cell(nf, 2, 0), 1)
+        let nl = sql_batch(mut cat, "SELECT a FROM (VALUES (2),(NULL),(1),(NULL)) t(a) ORDER BY a NULLS LAST LIMIT 3")?
+        assert_int_v(cell(nl, 0, 0), 1)
+        assert_int_v(cell(nl, 1, 0), 2)
+        assert nl.columns[0].get(2) is .Null
+        // GROUP BY + ORDER BY, DISTINCT, UNION ALL, ORDER BY inside aggregate
+        pb_topn_cmp(mut cat, "SELECT i%3 AS m, count(*) AS c FROM range(100) t(i) GROUP BY 1 ORDER BY 2 DESC, 1", 4u64, 1u64)?
+        pb_topn_cmp(mut cat, "SELECT DISTINCT i%4 AS k FROM range(40) t(i) ORDER BY k", 3u64, 1u64)?
+        pb_topn_cmp(mut cat, "SELECT x FROM (SELECT 1 AS x UNION ALL SELECT 2 UNION ALL SELECT 1 UNION ALL SELECT 3) u ORDER BY x DESC", 3u64, 1u64)?
+        let ag = sql_batch(mut cat, "SELECT list(i ORDER BY i DESC) FROM range(10) t(i)")?
+        assert ag.len() == 1
+    }
+}
+
+test "wave2 B top-N over range chains streams without full sort" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        pb_topn_cmp(mut cat, "SELECT i, i%5 AS k FROM range(300000) t(i) ORDER BY k", 12u64, 0u64)?
+        pb_topn_cmp(mut cat, "SELECT i, i%5 AS k FROM range(300000) t(i) ORDER BY k", 12u64, 7u64)?
+        pb_topn_cmp(mut cat, "SELECT i, i%5 AS k FROM range(300000) t(i) ORDER BY k DESC", 9u64, 3u64)?
+        pb_topn_cmp(mut cat, "SELECT i FROM range(200000) t(i) WHERE i%3=0 ORDER BY i DESC", 7u64, 2u64)?
+        let st = sql_batch(mut cat, "SELECT i FROM range(300) t(i) ORDER BY i%5 LIMIT 5")?
+        assert st.len() == 5
+        assert_int_v(cell(st, 0, 0), 0)
+        assert_int_v(cell(st, 1, 0), 5)
+        assert_int_v(cell(st, 4, 0), 20)
+        let big = sql_batch(mut cat, "SELECT i FROM range(1000000) t(i) ORDER BY i DESC LIMIT 5")?
+        assert big.len() == 5
+        assert_int_v(cell(big, 0, 0), 999999)
+        assert_int_v(cell(big, 4, 0), 999995)
+        let offb = sql_batch(mut cat, "SELECT i FROM range(1000000) t(i) ORDER BY i DESC LIMIT 3 OFFSET 2")?
+        assert_int_v(cell(offb, 0, 0), 999997)
+        assert_int_v(cell(offb, 2, 0), 999995)
+    }
+}
+
+test "wave2 B parallel sort equals serial at threads 2 and 8" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let qs: [str] = [
+            "SELECT i FROM range(100000) t(i) ORDER BY i",
+            "SELECT i FROM range(100000) t(i) ORDER BY i DESC",
+            "SELECT i%97 AS k, i FROM range(100000) t(i) ORDER BY k",
+            "SELECT i%97 AS k, i FROM range(100000) t(i) ORDER BY k DESC, i",
+            "SELECT i, i%13 AS m FROM range(100000) t(i) WHERE i%3=0 ORDER BY m, i DESC",
+            "SELECT CASE WHEN i%11=0 THEN NULL ELSE i%5 END AS k, i FROM range(80000) t(i) ORDER BY k NULLS FIRST, i DESC",
+            "SELECT CAST(i%13 AS VARCHAR) AS s, i FROM range(80000) t(i) ORDER BY s COLLATE NOCASE, i",
+            "SELECT i FROM range(100) t(i) ORDER BY i DESC"
+        ]
+        for qi in 0..qs.len() {
+            let b1 = pb_run(qs[qi], "1")?
+            let b2 = pb_run(qs[qi], "2")?
+            let b8 = pb_run(qs[qi], "8")?
+            pb_batch_eq(b1, b2)
+            pb_batch_eq(b1, b8)
+        }
+        // threads cap: threads=1 never enters the parallel path
+        let s1 = pb_run("SELECT i, i%5 AS k FROM range(80000) t(i) ORDER BY k, i DESC", "1")?
+        assert s1.len() == 80000
+        // limited memory keeps the serial spill path and matches
+        let qm = "SELECT i FROM range(60000) t(i) ORDER BY i DESC"
+        let bm1 = pb_run(qm, "1")?
+        let bm8 = pb_run_set(qm, "8", "8MB")?
+        pb_batch_eq(bm1, bm8)
+        let ql = "SELECT i FROM range(60000) t(i) ORDER BY i DESC LIMIT 10"
+        let bl1 = pb_run(ql, "1")?
+        let bl8 = pb_run_set(ql, "8", "8MB")?
+        pb_batch_eq(bl1, bl8)
+    }
+}
+
+priv fn pb_cfg_batch(mut cat: bd.types.Catalog, sql: str, threads: str, mem: str, prof: str) -> bd.types.Batch needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let stmts = bd.plan.plan_sql(sql, cat)?
+    assert stmts.len() == 1
+    let s = bd.types.Settings.new()
+    if threads.len() > 0 { s.set("threads", threads)? }
+    if mem.len() > 0 { s.set("memory_limit", mem)? }
+    if prof.len() > 0 { s.set("enable_profiling", prof)? }
+    match execute_with(mut cat, mut s, stmts[0].clone())? {
+        .Rows(rs) => rs.batch,
+        .Done => fail bd.types.DbError.new(.Internal, "expected Rows")
+    }
+}
+
+priv fn pb_deadline_interrupts(sql: str, threads: str) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let cat = bd.types.Catalog.new()
+    let stmts = bd.plan.plan_sql(sql, cat)?
+    assert stmts.len() == 1
+    let s = bd.types.Settings.new()
+    s.set("threads", threads)?
+    s.set("max_execution_time", "1")?
+    try {
+        let _ = execute_with(mut cat, mut s, stmts[0].clone())?
+        false
+    } catch { bd.types.DbError { kind: k, message: m } => (k is .Interrupt) && m == "Query exceeded maximum execution time" }
+}
+
+test "wave2 B limit/offset expressions evaluate once on top-N fallback" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        // cap=0 fallback (LIMIT 0 from nextval side effect)
+        let _ = exec_sql(mut cat, "CREATE SEQUENCE s")?
+        let b0 = sql_batch(mut cat, "SELECT i FROM range(10) t(i) ORDER BY i DESC LIMIT (nextval('s') - 1)")?
+        assert b0.len() == 0
+        let sn = sql_batch(mut cat, "SELECT nextval('s') AS n")?
+        assert_int_v(cell(sn, 0, 0), 2)
+        // large-cap fallback (> 262144)
+        let _ = exec_sql(mut cat, "CREATE SEQUENCE s2")?
+        let b1 = sql_batch(mut cat, "SELECT i FROM range(300000) t(i) ORDER BY i DESC LIMIT (nextval('s2') + 299998)")?
+        assert b1.len() == 299999
+        let sn1 = sql_batch(mut cat, "SELECT nextval('s2') AS n")?
+        assert_int_v(cell(sn1, 0, 0), 2)
+        // large-cap OFFSET fallback
+        let _ = exec_sql(mut cat, "CREATE SEQUENCE s3")?
+        let b2 = sql_batch(mut cat, "SELECT i FROM range(300000) t(i) ORDER BY i DESC LIMIT 1 OFFSET (nextval('s3') + 299998)")?
+        assert b2.len() == 1
+        assert_int_v(cell(b2, 0, 0), 0)
+        let sn2 = sql_batch(mut cat, "SELECT nextval('s3') AS n")?
+        assert_int_v(cell(sn2, 0, 0), 2)
+        // limited-memory fallback
+        let _ = exec_sql(mut cat, "CREATE SEQUENCE sm")?
+        let bm = pb_cfg_batch(mut cat, "SELECT i FROM range(10) t(i) ORDER BY i DESC LIMIT nextval('sm')", "", "8MB", "")?
+        assert bm.len() == 1
+        assert_int_v(cell(bm, 0, 0), 9)
+        let snm = sql_batch(mut cat, "SELECT nextval('sm') AS n")?
+        assert_int_v(cell(snm, 0, 0), 2)
+        // profiler fallback
+        let _ = exec_sql(mut cat, "CREATE SEQUENCE sp")?
+        let bp = pb_cfg_batch(mut cat, "SELECT i FROM range(10) t(i) ORDER BY i DESC LIMIT nextval('sp')", "", "", "json")?
+        assert bp.len() == 1
+        assert_int_v(cell(bp, 0, 0), 9)
+        let snp = sql_batch(mut cat, "SELECT nextval('sp') AS n")?
+        assert_int_v(cell(snp, 0, 0), 2)
+    }
+}
+
+test "wave2 B max_execution_time interrupts parallel sort and top-N" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let full = "SELECT i FROM range(2000000) t(i) ORDER BY i OFFSET 1999995"
+        assert pb_deadline_interrupts(full, "1")?
+        assert pb_deadline_interrupts(full, "8")?
+        let sub = "SELECT i FROM (SELECT i FROM range(2000000) t(i) ORDER BY i) u LIMIT 5"
+        assert pb_deadline_interrupts(sub, "1")?
+        assert pb_deadline_interrupts(sub, "8")?
+        let topn = "SELECT i FROM range(2000000) t(i) ORDER BY i DESC LIMIT 5"
+        assert pb_deadline_interrupts(topn, "1")?
+        assert pb_deadline_interrupts(topn, "8")?
+    }
+}
+
+// Wave 2 E: table morsels parallel aggregate and top-N
+
+test "wave2 E table morsels parallel agg and topn" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let _ = exec_sql(mut cat, "CREATE TABLE tm AS SELECT i AS k, (i % 5) AS m, CAST(i % 3 AS VARCHAR) AS s, CASE WHEN i % 7 = 0 THEN NULL ELSE i / 2.0 END AS d FROM range(200000) t(i)")?
+        let _ = exec_sql(mut cat, "CREATE TABLE tn AS SELECT CASE WHEN i % 4 = 0 THEN NULL ELSE i END AS x FROM range(150000) t(i)")?
+        let _ = exec_sql(mut cat, "SET threads=1")?
+        let s1 = sql_batch(mut cat, "SELECT sum(k), count(*), count(d) FROM tm")?
+        let g1 = sql_batch(mut cat, "SELECT m, count(*) FROM tm GROUP BY m ORDER BY m")?
+        let f1 = sql_batch(mut cat, "SELECT sum(k), count(*) FROM tm WHERE m = 0")?
+        let o1 = sql_batch(mut cat, "SELECT k FROM tm ORDER BY k DESC LIMIT 5")?
+        let o2 = sql_batch(mut cat, "SELECT k FROM tm ORDER BY k DESC LIMIT 3 OFFSET 2")?
+        let o3 = sql_batch(mut cat, "SELECT k FROM tm WHERE k >= 100 ORDER BY k DESC LIMIT 5")?
+        let n1 = sql_batch(mut cat, "SELECT x FROM tn ORDER BY x ASC NULLS FIRST LIMIT 3")?
+        let n2 = sql_batch(mut cat, "SELECT x FROM tn ORDER BY x DESC LIMIT 3")?
+        let n3 = sql_batch(mut cat, "SELECT x FROM tn ORDER BY x ASC LIMIT 260")?
+        let _ = exec_sql(mut cat, "SET threads=8")?
+        let s8 = sql_batch(mut cat, "SELECT sum(k), count(*), count(d) FROM tm")?
+        let g8 = sql_batch(mut cat, "SELECT m, count(*) FROM tm GROUP BY m ORDER BY m")?
+        let f8 = sql_batch(mut cat, "SELECT sum(k), count(*) FROM tm WHERE m = 0")?
+        let o8 = sql_batch(mut cat, "SELECT k FROM tm ORDER BY k DESC LIMIT 5")?
+        let p2 = sql_batch(mut cat, "SELECT k FROM tm ORDER BY k DESC LIMIT 3 OFFSET 2")?
+        let p3 = sql_batch(mut cat, "SELECT k FROM tm WHERE k >= 100 ORDER BY k DESC LIMIT 5")?
+        let q1 = sql_batch(mut cat, "SELECT x FROM tn ORDER BY x ASC NULLS FIRST LIMIT 3")?
+        let q2 = sql_batch(mut cat, "SELECT x FROM tn ORDER BY x DESC LIMIT 3")?
+        // t8 == t1
+        assert_int_v(cell(s1, 0, 0), cell(s8, 0, 0).as_i64() ?? -1)
+        assert_int_v(cell(s1, 0, 0), 19999900000)
+        assert_int_v(cell(s8, 0, 1), 200000)
+        assert_int_v(cell(s8, 0, 2), cell(s1, 0, 2).as_i64() ?? -1)
+        assert g1.len() == g8.len()
+        assert g8.len() == 5
+        for r in 0..g1.len() {
+            assert_int_v(cell(g8, r, 0), cell(g1, r, 0).as_i64() ?? -1)
+            assert_int_v(cell(g8, r, 1), cell(g1, r, 1).as_i64() ?? -1)
+        }
+        assert_int_v(cell(f8, 0, 0), cell(f1, 0, 0).as_i64() ?? -1)
+        assert_int_v(cell(f8, 0, 1), cell(f1, 0, 1).as_i64() ?? -1)
+        assert f8.columns[0].len() == 1
+        assert o8.len() == 5
+        assert_int_v(cell(o8, 0, 0), 199999)
+        assert_int_v(cell(o8, 4, 0), 199995)
+        assert_int_v(cell(p2, 0, 0), 199997)
+        assert_int_v(cell(p2, 2, 0), 199995)
+        assert_int_v(cell(p3, 0, 0), 199999)
+        assert_int_v(cell(p3, 4, 0), 199995)
+        assert_int_v(cell(o1, 0, 0), cell(o8, 0, 0).as_i64() ?? -1)
+        assert q1.len() == 3
+        assert_null_v(cell(q1, 0, 0))
+        assert_null_v(cell(q1, 2, 0))
+        assert_int_v(cell(q2, 0, 0), 149999)
+        assert_int_v(cell(q2, 2, 0), 149997)
+        // NULLs unordered by default: ASC puts nulls last (matches serial n3 head via topn for limit 3)
+        let n3t = sql_batch(mut cat, "SELECT x FROM tn ORDER BY x ASC LIMIT 3")?
+        assert_int_v(cell(n3t, 0, 0), cell(n3, 0, 0).as_i64() ?? -1)
+        assert_int_v(cell(n3t, 2, 0), cell(n3, 2, 0).as_i64() ?? -1)
+        // mutations keep chunked reads exact
+        let _ = exec_sql(mut cat, "INSERT INTO tm VALUES (7, 2, '2', 3.5)")?
+        let _ = exec_sql(mut cat, "DELETE FROM tm WHERE k = 0")?
+        let _ = exec_sql(mut cat, "UPDATE tm SET m = 9 WHERE k = 1")?
+        let _ = exec_sql(mut cat, "SET threads=1")?
+        let m1 = sql_batch(mut cat, "SELECT sum(k), count(*), count(*) FILTER (WHERE m = 9) FROM tm")?
+        let _ = exec_sql(mut cat, "SET threads=8")?
+        let m8 = sql_batch(mut cat, "SELECT sum(k), count(*), count(*) FILTER (WHERE m = 9) FROM tm")?
+        assert_int_v(cell(m8, 0, 0), cell(m1, 0, 0).as_i64() ?? -1)
+        assert_int_v(cell(m8, 0, 1), 200000)
+        assert_int_v(cell(m8, 0, 2), 1)
+        let g9 = sql_batch(mut cat, "SELECT m, count(*) FROM tm GROUP BY m ORDER BY m")?
+        let g9b = sql_batch(mut cat, "SELECT m, count(*) FROM tm GROUP BY m ORDER BY m")?
+        assert g9.len() == g9b.len()
+        assert_int_v(cell(g9, 0, 1), cell(g9b, 0, 1).as_i64() ?? -1)
+    }
+}

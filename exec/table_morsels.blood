@@ -1,0 +1,351 @@
+/// Wave 2 E: in-memory catalog table morsels for parallel scan/agg and top-N.
+///
+/// Table contents stay in the catalog's Batch (one column per field); scans
+/// slice that batch into RANGE_MORSEL_ROWS morsels on demand so parallel
+/// aggregate workers never materialise a second full copy, and ORDER BY LIMIT
+/// over a table keeps only top-N rows instead of sorting the whole table.
+/// shortcut: table storage itself is still one Batch per table (types owns the
+/// Table struct); upgrade to persisted chunks when types.Table gains morsels.
+namespace bd.exec
+
+// ---------------------------------------------------------------------------
+// Table scan chain (Scan -> optional Filter*)
+
+/// Flatten a Scan/Filter chain to (table name, predicates inner-to-outer).
+priv fn table_scan_chain(rel: bd.plan.Rel) -> Option<(str, Vec<bd.plan.Expr>)> {
+    match rel.node.clone() {
+        .Scan { table } => {
+            let preds: Vec<bd.plan.Expr> = Vec.new()
+            return .Some((table, preds))
+        },
+        .Filter { input, predicate } => {
+            match table_scan_chain(input.view().to_owned()) {
+                .Some((t, ps)) => {
+                    let preds = ps
+                    preds.push(predicate)
+                    return .Some((t, preds))
+                },
+                .None => return .None
+            }
+        },
+        _ => return .None
+    }
+}
+
+priv fn table_col_all_valid(c: bd.types.Column) -> bool {
+    let n = c.len()
+    if n == 0 { return true }
+    let words = c.validity
+    let full = n / 64
+    let i: u64 = 0
+    while i < full {
+        if words[i] != std.u64.MAX { return false }
+        i += 1
+    }
+    let rem = n % 64
+    if rem > 0 {
+        let mask = (1u64 << rem) - 1
+        if (words[full] & mask) != mask { return false }
+    }
+    true
+}
+
+/// Copy rows [start, end) of a column without boxing every value through
+/// Value (Column.slice does per-row push_value). Nullable columns fall back to
+/// the generic slice.
+priv fn table_slice_col(c: bd.types.Column, start: u64, end: u64) -> bd.types.Column {
+    let n = end - start
+    let out = bd.types.Column.with_capacity(c.ty(), n)
+    if n == 0 { return out }
+    if !table_col_all_valid(c) { return c.slice(start, end) }
+    let ty = c.ty()
+    out.begin_valid_rows(n)
+    let i = start
+    if ty is .Boolean {
+        while i < end { out.push_prevalid_bool(c.bools[i]); i += 1 }
+    } else if ty.is_unsigned() && !(ty is .UHugeInt) {
+        while i < end { out.push_prevalid_uint(c.uints[i]); i += 1 }
+    } else if ty.is_float() {
+        while i < end { out.push_prevalid_double(c.doubles[i]); i += 1 }
+    } else if ty.is_blob() {
+        while i < end { out.blobs.push(c.blobs[i].clone()); i += 1 }
+    } else if ty.uses_nested_storage() {
+        while i < end { out.vals.push(c.vals[i].clone()); i += 1 }
+    } else if ty.uses_int_storage() {
+        while i < end { out.push_prevalid_int(c.ints[i]); i += 1 }
+    } else {
+        while i < end { out.push_prevalid_text(c.texts[i].clone()); i += 1 }
+    }
+    out.finish_prevalid_rows(n)
+    out
+}
+
+/// Slice rows [start, end) of all table columns, then apply predicates.
+/// Returns (columns, row count).
+priv fn table_chunk_cols(cat: bd.types.Catalog, tcols: [bd.types.Column], preds: [bd.plan.Expr], outer: [bd.types.Value], start: u64, end: u64) -> (Vec<bd.types.Column>, u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let ncols = tcols.len()
+    let cols: Vec<bd.types.Column> = Vec.with_capacity(ncols)
+    for k in 0..ncols { cols.push(table_slice_col(tcols[k], start, end)) }
+    let n: u64 = end - start
+    let ncur = n
+    let pi: u64 = 0
+    while pi < preds.len() && ncur > 0 {
+        let cols_ref: [bd.types.Column] = cols.view_of()
+        let mask = pred_mask(cat.clone(), outer, preds[pi].clone(), cols_ref, ncur)?
+        let mask_ref: [u8] = mask.view_of()
+        let selvec = mask_to_sel(mask_ref, [])
+        if selvec.len() == 0 {
+            let empty: Vec<bd.types.Column> = Vec.with_capacity(ncols)
+            for k in 0..ncols { empty.push(bd.types.Column.new(tcols[k].ty())) }
+            return (empty, 0)
+        }
+        let selref: [u32] = selvec.view_of()
+        let gathered: Vec<bd.types.Column> = Vec.with_capacity(ncols)
+        for k in 0..ncols { gathered.push(gather(cols[k].clone(), selref, 0)) }
+        cols = gathered
+        ncur = selvec.len()
+        pi += 1
+    }
+    (cols, ncur)
+}
+
+// ---------------------------------------------------------------------------
+// Parallel hash aggregate over table morsels
+
+/// Parallel Scan/Filter -> Aggregate over a catalog table. Morsels are
+/// RANGE_MORSEL_ROWS slices of the catalog columns; each worker fills its own
+/// partial AggRuntime and merge_partials combines them in morsel order so
+/// group order and integer results match the serial path. Returns None for
+/// threads<=1, small tables, limited memory, profiling and exotic aggregates.
+pub fn try_table_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, input: bd.plan.Rel, groups: Vec<bd.plan.Expr>, aggs: Vec<bd.plan.AggCall>, outer: [bd.types.Value], opts: ParallelOpts, mut prof: Profile) -> Option<(Vec<bd.types.Column>, u64)> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { bd.types.DbError } {
+    if opts.threads <= 1 { return .None }
+    if prof.memory.is_limited() || prof.is_enabled() { return .None }
+    if !aggs_parallel_ok(aggs.clone()) { return .None }
+    let chain: (str, Vec<bd.plan.Expr>) = match table_scan_chain(input.clone()) {
+        .Some(x) => x,
+        .None => return .None
+    }
+    let tname = chain.0
+    let preds = chain.1
+    let idx = match cat.find(tname) {
+        .Some(i) => i,
+        .None => return .None
+    }
+    let total = cat.tables[idx].batch.len()
+    if total < RANGE_MORSEL_ROWS { return .None }
+    let tcols: Vec<bd.types.Column> = cat.tables[idx].batch.columns.clone()
+    let ncols = tcols.len()
+    if input.schema.len() != ncols { return .None }
+    let nmors = range_morsel_count(total)
+    let nworkers = if opts.threads > nmors { nmors } else { opts.threads }
+    let slots: Vec<u64> = Vec.with_capacity(nworkers)
+    for s in 0..nworkers { slots.push(s) }
+    let outer_v: Vec<bd.types.Value> = Vec.with_capacity(outer.len())
+    for i in 0..outer.len() { outer_v.push(outer[i].clone()) }
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let results = std.tasks.par_map(slots.view_of(), |_slot| {
+        let wp = Profile.disabled()
+        let r: Result<Vec<(u64, AggPartials)>, bd.types.DbError> = try {
+            let out: Vec<(u64, AggPartials)> = Vec.with_capacity(nmors)
+            loop {
+                let mi = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                if mi >= nmors { break }
+                let start = mi * RANGE_MORSEL_ROWS
+                let end = if total - start > RANGE_MORSEL_ROWS { start + RANGE_MORSEL_ROWS } else { total }
+                let rt = AggRuntime.new(schema.clone(), groups.clone(), aggs.clone())
+                let chunk = table_chunk_cols(cat.clone(), tcols.view_of(), preds.view_of(), outer_v.view_of(), start, end)?
+                let ccols = chunk.0
+                let got = chunk.1
+                if got > 0 {
+                    let ccols_ref: [bd.types.Column] = ccols.view_of()
+                    agg_feed_typed_noreserve(cat.clone(), outer_v.view_of(), ccols_ref, got, mut rt, mut wp)?
+                }
+                out.push((mi, rt.partials()))
+            }
+            .Ok(out)
+        } catch { e => .Err(e) }
+        (r, wp.counters)
+    })
+    let parts: Vec<AggPartials> = Vec.with_capacity(nmors)
+    let positions: Vec<u64> = Vec.with_capacity(nmors)
+    for _ in 0..nmors { positions.push(0u64) }
+    let idxp: u64 = 0
+    for (r, c) in move results {
+        match r {
+            .Ok(ps) => {
+                for pair in move ps {
+                    positions[pair.0] = idxp
+                    idxp += 1
+                    parts.push(move pair.1)
+                }
+            },
+            .Err(e) => fail e
+        }
+    }
+    if idxp != nmors {
+        fail bd.types.DbError.new(.Internal, "parallel table workers returned ${idxp} partials for ${nmors} morsels")
+    }
+    let order: Vec<u64> = Vec.with_capacity(nmors)
+    for i in 0..nmors { order.push(positions[i]) }
+    let rt = merge_partials(schema, groups, aggs, parts, order)?
+    let (ocols, on) = rt.finalize()?
+    .Some((ocols, on))
+}
+
+// ---------------------------------------------------------------------------
+// Top-N over a table for ORDER BY <int col> LIMIT n
+
+struct TableTopRow {
+    key: i64
+    valid: bool
+    seq: u64
+    vals: Vec<bd.types.Value>
+}
+
+priv fn table_top_less(a: TableTopRow, b: TableTopRow, desc: bool, nulls_first: bool) -> bool {
+    if !a.valid || !b.valid {
+        if a.valid == b.valid { return a.seq < b.seq }
+        if nulls_first { return !a.valid }
+        return a.valid
+    }
+    if a.key != b.key {
+        if desc { return a.key > b.key }
+        return a.key < b.key
+    }
+    a.seq < b.seq
+}
+
+priv fn table_top_worst(rows: Vec<TableTopRow>, desc: bool, nulls_first: bool) -> u64 {
+    let wi: u64 = 0
+    for j in 1..rows.len() {
+        if table_top_less(rows[wi], rows[j], desc, nulls_first) { wi = j }
+    }
+    wi
+}
+
+/// ORDER BY single int column ... LIMIT n over a Scan/Filter chain on a table:
+/// keep only offset+limit rows in a bounded list and emit them sorted. Returns
+/// None for other shapes (multi-key, expressions, VARCHAR, large caps) so the
+/// serial materialise + sort/spill path stays.
+/// shortcut: cap<=256 and single int column; upgrade to a heap/multi-key top-N
+/// if wider table sort limits show up.
+pub fn try_table_order_topn(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd.plan.Rel>, limit: Option<bd.plan.Expr>, offset: Option<bd.plan.Expr>, percent: bool, sample_round: bool, outer: [bd.types.Value], prof: Profile, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> Option<(Vec<bd.types.Column>, u64)> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { bd.types.DbError } {
+    if percent || sample_round { return .None }
+    if prof.memory.is_limited() || prof.is_enabled() { return .None }
+    let le: bd.plan.Expr = match limit {
+        .Some(x) => x,
+        .None => return .None
+    }
+    let empty: Vec<bd.types.Column> = Vec.new()
+    let empty_ref: [bd.types.Column] = empty.view_of()
+    let lv = eval(cat.clone(), outer, le, empty_ref, 0, seqs)?
+    if lv is .Null { return .None }
+    let lim_i: i64 = match lv.as_i64() {
+        .Some(x) => x,
+        .None => return .None
+    }
+    if lim_i <= 0 { return .None }
+    let lim = lim_i.to_u64()
+    let off: u64 = 0
+    match offset {
+        .Some(oe) => {
+            let ov = eval(cat.clone(), outer, oe, empty_ref, 0, seqs)?
+            if !(ov is .Null) {
+                match ov.as_i64() {
+                    .Some(x) => {
+                        if x < 0 { return .None }
+                        off = x.to_u64()
+                    },
+                    .None => return .None
+                }
+            }
+        },
+        .None => {}
+    }
+    let cap = std.u64.saturating_add(lim, off)
+    if cap > 256u64 { return .None }
+    let onode = match input.view().node.clone() {
+        .Order { input: oin, keys } => (oin, keys),
+        _ => return .None
+    }
+    let oin = onode.0
+    let keys = onode.1
+    if keys.len() != 1 { return .None }
+    if bd.plan.coll_name(keys[0].expr.collation).len() > 0 { return .None }
+    let key_col: u64 = match keys[0].expr.kind {
+        .Column(ci) => ci,
+        _ => return .None
+    }
+    let chain: (str, Vec<bd.plan.Expr>) = match table_scan_chain(oin.view().to_owned()) {
+        .Some(x) => x,
+        .None => return .None
+    }
+    let tname = chain.0
+    let preds = chain.1
+    let idx = match cat.find(tname) {
+        .Some(i) => i,
+        .None => return .None
+    }
+    let total = cat.tables[idx].batch.len()
+    let tcols: Vec<bd.types.Column> = cat.tables[idx].batch.columns.clone()
+    let ncols = tcols.len()
+    if key_col >= ncols || schema.len() != ncols { return .None }
+    let kty = tcols[key_col].ty()
+    if !(kty.is_integer() && !kty.is_unsigned()) { return .None }
+    let desc = keys[0].desc
+    let nf = keys[0].nulls_first
+    let kept: Vec<TableTopRow> = Vec.new()
+    let worst: u64 = 0
+    let start: u64 = 0
+    while start < total {
+        let end = if total - start > RANGE_MORSEL_ROWS { start + RANGE_MORSEL_ROWS } else { total }
+        let chunk = table_chunk_cols(cat.clone(), tcols.view_of(), preds.view_of(), outer, start, end)?
+        let ccols = chunk.0
+        let cn = chunk.1
+        if cn > 0 {
+            let ccols_ref: [bd.types.Column] = ccols.view_of()
+            let kc = ccols[key_col]
+            let r: u64 = 0
+            while r < cn {
+                if (r & 4095u64) == 0u64 { exec_timeout_check(prof.deadline_ns)? }
+                let valid = kc.is_valid(r)
+                let key: i64 = if valid { kc.get(r).as_i64() ?? 0 } else { 0 }
+                let seq = start + r
+                let take = if kept.len() < cap {
+                    true
+                } else {
+                    let cand = TableTopRow { key: key, valid: valid, seq: seq, vals: Vec.new() }
+                    table_top_less(cand, kept[worst], desc, nf)
+                }
+                if take {
+                    let vals: Vec<bd.types.Value> = Vec.with_capacity(ncols)
+                    for c in 0..ncols { vals.push(ccols_ref[c].get(r)) }
+                    let row = TableTopRow { key: key, valid: valid, seq: seq, vals: vals }
+                    if kept.len() < cap {
+                        kept.push(row)
+                    } else {
+                        kept[worst] = row
+                    }
+                    worst = table_top_worst(kept, desc, nf)
+                }
+                r += 1
+            }
+        }
+        start = end
+    }
+    kept.sort_by { a, b =>
+        if table_top_less(a, b, desc, nf) { .Less } else { .Greater }
+    }
+    let out = new_cols(schema.clone())
+    let i = off
+    let end_i = if off + lim > kept.len() { kept.len() } else { off + lim }
+    let emitted: u64 = 0
+    while i < end_i {
+        for c in 0..ncols {
+            push_typed(mut out[c], kept[i].vals[c].clone())?
+        }
+        emitted += 1
+        i += 1
+    }
+    .Some((out, emitted))
+}

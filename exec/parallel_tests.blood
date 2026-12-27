@@ -539,11 +539,11 @@ test "parallel range aggregate deterministic threads 1/2/8 and tight memory seri
             .Done => assert false
         }
         pi_batch_eq(r1, r2)
-        // < 1 GiB memory_limit keeps a u64::MAX range on the serial fallback
+        // Tight memory_limit streams range aggregate and spills worker partials.
         let rsch = bd.types.Schema { fields: [bd.types.Field.new("i", .BigInt)] }
         let rargs: Vec<bd.plan.Expr> = [
-            bd.plan.Expr { kind: .Literal(bd.types.Value.Int(std.i64.MIN)), ty: .BigInt },
-            bd.plan.Expr { kind: .Literal(bd.types.Value.Int(std.i64.MAX)), ty: .BigInt }
+            bd.plan.Expr { kind: .Literal(bd.types.Value.Int(0i64)), ty: .BigInt },
+            bd.plan.Expr { kind: .Literal(bd.types.Value.Int(300000i64)), ty: .BigInt }
         ]
         let rrel = bd.plan.Rel { schema: rsch, node: .TableFunction { name: "range", args: rargs, inclusive: false } }
         let osch: bd.types.Schema = bd.types.Schema { fields: [bd.types.Field.new("c", .BigInt)] }
@@ -557,7 +557,10 @@ test "parallel range aggregate deterministic threads 1/2/8 and tight memory seri
             profm.memory = MemoryManager.with_limit(100_000_000u64)
             let spillm = SpillSession.ephemeral()
             let resm = try_range_aggregate(rcat.clone(), osch.clone(), rrel.clone(), rgroups.clone(), rag.clone(), router.view_of(), ParallelOpts { threads: pargs[ti], preserve_order: true }, mut profm, mut spillm)?
-            assert resm is .None
+            assert resm is .Some(_)
+            let gotm = match resm { .Some(x) => x, .None => assert false }
+            assert gotm.1 == 1u64
+            assert gotm.0[0].ints[0] == 300000
         }
     }
 }
@@ -710,5 +713,140 @@ test "w2c typed hash join threads cap and memory limit fallback" {
         }
         pi_batch_eq(r1, r2)
         assert r1.len() == 3000
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Wave 2 F: huge-range streaming, parallel non-aggregate range, worker spill
+
+priv fn w2f_run_mem(sql: str, threads: str, mem: str) -> bd.types.Batch needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let cat = bd.types.Catalog.new()
+    let stmts = bd.plan.plan_sql(sql, cat)?;
+    assert stmts.len() == 1
+    let s = bd.types.Settings.new()
+    s.set("threads", threads)?
+    s.set("memory_limit", mem)?
+    match execute_with(mut cat, mut s, stmts[0].clone())? {
+        .Rows(rs) => rs.batch,
+        .Done => fail bd.types.DbError.new(.Internal, "expected Rows")
+    }
+}
+
+test "w2f huge range streams limit edges and deadline" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let q = "SELECT i FROM range(-9223372036854775808, 9223372036854775807) t(i) LIMIT 5"
+        let b1 = pi_run(q, "1")?
+        assert b1.len() == 5
+        assert b1.columns[0].ints[0] == std.i64.MIN
+        assert b1.columns[0].ints[4] == std.i64.MIN + 4i64
+        pi_batch_eq(b1, pi_run(q, "8")?)
+        // huge range with filtered project and LIMIT
+        let qlim = "SELECT i FROM range(9223372036854775807) t(i) WHERE i % 3 = 0 LIMIT 4"
+        let bl = pi_run(qlim, "1")?
+        assert bl.len() == 4
+        assert bl.columns[0].ints[0] == 0 && bl.columns[0].ints[3] == 9
+        pi_batch_eq(bl, pi_run(qlim, "8")?)
+        // filtered aggregate matches serial and analytical edges
+        let qa = "SELECT sum(i), count(*) FROM range(-10, 10) t(i) WHERE i % 2 = 0"
+        let ba = pi_run(qa, "1")?
+        // sum(bigint) is HUGEINT, stored in `vals`; only count(*) lives in `ints`.
+        match ba.columns[0].get(0) {
+            .HugeInt { hi, lo } => assert hi == -1 && lo == std.u64.MAX - 9u64,
+            .Int(x) => assert x == -10,
+            _ => assert false
+        }
+        assert ba.columns[1].ints[0] == 10
+        pi_batch_eq(ba, pi_run(qa, "8")?)
+        // huge range count with deadline errors instead of hanging/OOMing
+        let cat = bd.types.Catalog.new()
+        let stmts = bd.plan.plan_sql("SELECT count(*) FROM range(9223372036854775807)", cat)?;
+        let s = bd.types.Settings.new()
+        s.set("threads", "8")?
+        s.set("max_execution_time", "50")?
+        let msg = match try execute_with(mut cat, mut s, stmts[0].clone()) {
+            .Ok(_) => "".clone(),
+            .Err(e) => e.message.clone()
+        }
+        assert msg.contains("maximum execution time")
+        // huge OFFSET/LIMIT stays streamed too
+        let qo = "SELECT i FROM range(9223372036854775807) t(i) LIMIT 3 OFFSET 5"
+        let bo = pi_run(qo, "1")?
+        assert bo.len() == 3 && bo.columns[0].ints[0] == 5
+        pi_batch_eq(bo, pi_run(qo, "8")?)
+    }
+}
+
+test "w2f parallel range filter and top-n order match serial" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let q = "SELECT i FROM range(300000) t(i) WHERE i % 1000 = 0"
+        let b1 = pi_run(q, "1")?
+        let b8 = pi_run(q, "8")?
+        pi_batch_eq(b1, b8)
+        assert b1.len() == 300 && b1.columns[0].ints[299] == 299000
+        pi_batch_eq(b1, pi_run_pio(q, "4", false)?)
+        // ORDER BY + LIMIT top-N with offset
+        let qo = "SELECT i FROM range(250000) t(i) ORDER BY i DESC LIMIT 5 OFFSET 3"
+        let o1 = pi_run(qo, "1")?
+        pi_batch_eq(o1, pi_run(qo, "8")?)
+        assert o1.len() == 5 && o1.columns[0].ints[0] == 249996 && o1.columns[0].ints[4] == 249992
+        // expression keys with ties, filter prefix, asc/desc
+        let qt = "SELECT i FROM range(100000) t(i) WHERE i % 2 = 0 ORDER BY i % 5 DESC, i ASC LIMIT 7 OFFSET 2"
+        let t1 = pi_run(qt, "1")?
+        pi_batch_eq(t1, pi_run(qt, "8")?)
+        assert t1.len() == 7
+        // LIMIT 0 short-circuits to empty
+        assert pi_run("SELECT i FROM range(100000) t(i) ORDER BY i LIMIT 0", "8")?.len() == 0
+        // small range still goes through serial streaming path
+        let qs = "SELECT i FROM range(20) t(i) ORDER BY i DESC LIMIT 3"
+        let s1 = pi_run(qs, "1")?
+        assert s1.len() == 3 && s1.columns[0].ints[0] == 19
+        pi_batch_eq(s1, pi_run(qs, "8")?)
+    }
+}
+
+test "w2f unnest streams range chunks with limit" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let qu = "SELECT unnest([i, i + 1]) FROM range(9223372036854775800) t(i) LIMIT 5"
+        let b1 = pi_run(qu, "1")?
+        assert b1.len() == 5
+        assert b1.columns[0].ints[0] == 0 && b1.columns[0].ints[4] == 2
+        pi_batch_eq(b1, pi_run(qu, "8")?)
+        let qu2 = "SELECT unnest(l) FROM (SELECT [2 * i, 2 * i + 1] l FROM range(100000) t(i)) LIMIT 6"
+        let c1 = pi_run(qu2, "1")?
+        assert c1.len() == 6 && c1.columns[0].ints[5] == 5
+        pi_batch_eq(c1, pi_run(qu2, "8")?)
+        // unnest with outer filter/project/offset
+        let qu3 = "SELECT x + 1 AS y FROM (SELECT unnest([i, i + 10]) AS x FROM range(1000) t(i)) WHERE x % 3 = 0 LIMIT 4 OFFSET 1"
+        let d1 = pi_run(qu3, "1")?
+        pi_batch_eq(d1, pi_run(qu3, "8")?)
+        assert d1.len() == 4
+    }
+}
+
+test "w2f parallel range worker partial spill honors memory limits" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let q = "SELECT i % 100 AS m, count(*), sum(i) FROM range(200000) t(i) GROUP BY 1 ORDER BY 1"
+        let base = pi_run(q, "1")?
+        assert base.len() == 100
+        pi_batch_eq(base, w2f_run_mem(q, "8", "8MB")?)
+        pi_batch_eq(base, w2f_run_mem(q, "8", "1MB")?)
+        pi_batch_eq(base, w2f_run_mem(q, "8", "64KB")?)
+        // filtered range aggregate under tight memory matches unlimited
+        let qf = "SELECT i % 37 AS m, count(*), sum(i) FROM range(150000) t(i) WHERE i % 2 = 0 GROUP BY 1 ORDER BY 1"
+        let fb = pi_run(qf, "1")?
+        pi_batch_eq(fb, w2f_run_mem(qf, "8", "1MB")?)
+        // huge-range count still streams under a memory_limit
+        let cat = bd.types.Catalog.new()
+        let stmts = bd.plan.plan_sql("SELECT count(*) FROM range(9223372036854775807)", cat)?;
+        let s = bd.types.Settings.new()
+        s.set("threads", "8")?
+        s.set("memory_limit", "64KB")?
+        s.set("max_execution_time", "50")?
+        let msg = match try execute_with(mut cat, mut s, stmts[0].clone()) {
+            .Ok(_) => "".clone(),
+            .Err(e) => e.message.clone()
+        }
+        assert msg.contains("maximum execution time")
     }
 }

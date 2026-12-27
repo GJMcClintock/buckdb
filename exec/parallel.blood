@@ -339,14 +339,345 @@ pub fn range_chunk_col(rs: RangeSpec, row_idx: u64, n: u64) -> bd.types.Column f
     col
 }
 
+/// Flatten a range()/generate_series() chain bottom-up. Returns false when the
+/// leaf is not a range or a node is outside Filter/Project/Limit/Order/Unnest/
+/// Aggregate (the shapes slice F streams).
+priv fn range_stream_nodes(rel: bd.plan.Rel, mut out: Vec<bd.plan.Rel>) -> bool {
+    match rel.node.clone() {
+        .TableFunction { name, .. } => {
+            let low = lower_ascii(name)
+            if low == "range" || low == "generate_series" {
+                out.push(rel.clone())
+                true
+            } else {
+                false
+            }
+        },
+        .Filter { input, .. } => {
+            if !range_stream_nodes(input.view().to_owned(), mut out) { return false }
+            out.push(rel.clone())
+            true
+        },
+        .Project { input, .. } => {
+            if !range_stream_nodes(input.view().to_owned(), mut out) { return false }
+            out.push(rel.clone())
+            true
+        },
+        .Limit { input, .. } => {
+            if !range_stream_nodes(input.view().to_owned(), mut out) { return false }
+            out.push(rel.clone())
+            true
+        },
+        .Order { input, .. } => {
+            if !range_stream_nodes(input.view().to_owned(), mut out) { return false }
+            out.push(rel.clone())
+            true
+        },
+        .Unnest { input, .. } => {
+            if !range_stream_nodes(input.view().to_owned(), mut out) { return false }
+            out.push(rel.clone())
+            true
+        },
+        .Aggregate { input, .. } => {
+            if !range_stream_nodes(input.view().to_owned(), mut out) { return false }
+            out.push(rel.clone())
+            true
+        },
+        _ => false
+    }
+}
+
+priv fn range_leaf_spec(cat: bd.types.Catalog, outer: [bd.types.Value], leaf: bd.plan.Rel, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> Option<RangeSpec> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let targs: Vec<bd.plan.Expr> = match leaf.node.clone() {
+        .TableFunction { name, args, .. } => {
+            let low = lower_ascii(name)
+            if !(low == "range" || low == "generate_series") { return .None }
+            args
+        },
+        _ => return .None
+    }
+    let inc = match leaf.node.clone() {
+        .TableFunction { inclusive, .. } => inclusive,
+        _ => false
+    }
+    let empty: Vec<bd.types.Column> = Vec.new()
+    let empty_ref: [bd.types.Column] = empty.view_of()
+    let vals: Vec<bd.types.Value> = Vec.new()
+    for i in 0..targs.len() {
+        vals.push(eval(cat.clone(), outer, targs[i].clone(), empty_ref, 0, seqs)?)
+    }
+    range_spec(vals.view_of(), inc)?
+}
+
+/// Apply a run of Filter/Project nodes to a chunk of plain columns.
+priv fn stream_apply_filter_project(cat: bd.types.Catalog, outer: [bd.types.Value], nodes: [bd.plan.Rel], from: u64, to: u64, move cols_in: Vec<bd.types.Column>, n_in: u64, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> (Vec<bd.types.Column>, u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let cols = cols_in
+    let cnt = n_in
+    for i in from..to {
+        match nodes[i].node.clone() {
+            .Filter { predicate, .. } => {
+                if cnt > 0 {
+                    let mask = pred_mask(cat.clone(), outer, predicate, cols.view_of(), cnt, seqs)?
+                    let sel = mask_to_sel(mask.view_of(), [])
+                    let kept = sel.len()
+                    if kept != cnt {
+                        let sel_ref: [u32] = sel.view_of()
+                        let nxt: Vec<bd.types.Column> = Vec.with_capacity(cols.len())
+                        for k in 0..cols.len() {
+                            if cols[k].len() == 0 {
+                                nxt.push(bd.types.Column.new(cols[k].ty()))
+                            } else if kept == 0 {
+                                nxt.push(cols[k].slice(0u64, 0u64))
+                            } else {
+                                nxt.push(gather(cols[k], sel_ref, 0))
+                            }
+                        }
+                        cols = nxt
+                    }
+                    cnt = kept
+                }
+            },
+            .Project { exprs, .. } => {
+                let nxt: Vec<bd.types.Column> = Vec.with_capacity(exprs.len())
+                for j in 0..exprs.len() {
+                    let cc = project_vec_cols(cat.clone(), outer, exprs[j].clone(), cols.view_of(), cnt, seqs)?
+                    nxt.push(chunkcol_plain(cc))
+                }
+                cols = nxt
+            },
+            _ => {}
+        }
+    }
+    (cols, cnt)
+}
+
+/// Append row `r` of `cols` into `out` (out schema types win).
+priv fn stream_push_row(mut out: Vec<bd.types.Column>, cols: [bd.types.Column], r: u64) fails { bd.types.DbError } {
+    for k in 0..out.len() {
+        if k < cols.len() && r < cols[k].len() {
+            if out[k].ty() == cols[k].ty() {
+                push_row_typed(mut out[k], cols[k], r)
+            } else {
+                push_typed(mut out[k], cols[k].get(r))?
+            }
+        } else {
+            out[k].push_null()
+        }
+    }
+}
+
+/// Append every row of `src` into `out` columns.
+priv fn stream_append_cols(mut out: Vec<bd.types.Column>, src: [bd.types.Column], n: u64) fails { bd.types.DbError } {
+    for r in 0..n {
+        stream_push_row(mut out, src, r)?
+    }
+}
+
+priv fn stream_limit_bounds(cat: bd.types.Catalog, outer: [bd.types.Value], limit: Option<bd.plan.Expr>, offset: Option<bd.plan.Expr>, percent: bool, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> Option<(u64, u64)> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    if percent { return .None }
+    let empty: Vec<bd.types.Column> = Vec.new()
+    let empty_ref: [bd.types.Column] = empty.view_of()
+    let lim: u64 = 0
+    let has_lim = false
+    match limit {
+        .Some(le) => {
+            let v = eval(cat.clone(), outer, le.clone(), empty_ref, 0, seqs)?
+            if !(v is .Null) {
+                match v.as_i64() {
+                    .Some(x) => {
+                        if x < 0 { limit_negative_err(le.clone(), x)? }
+                        lim = x.to_u64()
+                        has_lim = true
+                    },
+                    .None => fail bd.types.DbError.new(.Binder, "LIMIT/OFFSET must be an integer")
+                }
+            }
+        },
+        .None => {}
+    }
+    let off: u64 = 0
+    match offset {
+        .Some(oe) => {
+            let v = eval(cat.clone(), outer, oe.clone(), empty_ref, 0, seqs)?
+            if !(v is .Null) {
+                match v.as_i64() {
+                    .Some(x) => {
+                        if x < 0 { limit_negative_err(oe.clone(), x)? }
+                        off = x.to_u64()
+                    },
+                    .None => fail bd.types.DbError.new(.Binder, "LIMIT/OFFSET must be an integer")
+                }
+            }
+        },
+        .None => {}
+    }
+    if !has_lim { return .None }
+    .Some((lim, off))
+}
+
+struct TopEntry {
+    keys: Vec<bd.types.Value>
+    vals: Vec<bd.types.Value>
+    seq: u64
+}
+
+priv fn top_key_cmp(x: bd.types.Value, y: bd.types.Value, key: bd.plan.OrderKey) -> Ordering {
+    match (x, y) {
+        (.Int(a), .Int(b)) => {
+            let o: Ordering = if a < b { .Less } else if a > b { .Greater } else { .Equal }
+            if key.desc {
+                if o is .Less { return .Greater }
+                if o is .Greater { return .Less }
+                return .Equal
+            }
+            return o
+        },
+        _ => {}
+    }
+    cmp_sort_value(x.clone(), y.clone(), key.desc, key.nulls_first, bd.plan.coll_name(key.expr.collation))
+}
+
+priv fn top_entry_cmp(a: TopEntry, b: TopEntry, keys: [bd.plan.OrderKey]) -> Ordering {
+    for k in 0..keys.len() {
+        let o = top_key_cmp(a.keys[k].clone(), b.keys[k].clone(), keys[k])
+        if o is .Less { return .Less }
+        if o is .Greater { return .Greater }
+    }
+    if a.seq < b.seq { .Less } else if a.seq > b.seq { .Greater } else { .Equal }
+}
+
+priv fn top_sift_down(mut heap: Vec<u64>, entries: [TopEntry], pos0: u64, keys: [bd.plan.OrderKey]) {
+    let n = heap.len()
+    let pos = pos0
+    loop {
+        let l = pos * 2u64 + 1u64
+        if l >= n { break }
+        let r = l + 1u64
+        let worst = pos
+        if top_entry_cmp(entries[heap[l]], entries[heap[worst]], keys) is .Greater { worst = l }
+        if r < n && top_entry_cmp(entries[heap[r]], entries[heap[worst]], keys) is .Greater { worst = r }
+        if worst == pos { break }
+        let tmp = heap[pos]
+        heap[pos] = heap[worst]
+        heap[worst] = tmp
+        pos = worst
+    }
+}
+
+priv fn top_sift_up(mut heap: Vec<u64>, entries: [TopEntry], pos0: u64, keys: [bd.plan.OrderKey]) {
+    let p = pos0
+    while p > 0u64 {
+        let parent = (p - 1u64) / 2u64
+        if top_entry_cmp(entries[heap[p]], entries[heap[parent]], keys) is .Greater {
+            let tmp = heap[p]
+            heap[p] = heap[parent]
+            heap[parent] = tmp
+            p = parent
+        } else {
+            break
+        }
+    }
+}
+
+/// Offer one row to the top-K max-heap (root is the worst retained row).
+priv fn top_offer(mut entries: Vec<TopEntry>, mut heap: Vec<u64>, move e: TopEntry, k: u64, keys: [bd.plan.OrderKey]) {
+    if k == 0u64 { return }
+    if heap.len() < k {
+        let idx = entries.len()
+        entries.push(move e)
+        heap.push(idx)
+        let hn = heap.len()
+        top_sift_up(mut heap, entries.view_of(), hn - 1u64, keys)
+        return
+    }
+    let root = heap[0]
+    if top_entry_cmp(e, entries[root], keys) is .Less {
+        std.mem.replace(mut entries[root], move e)
+        top_sift_down(mut heap, entries.view_of(), 0u64, keys)
+    }
+}
+
+/// Feed one chunk through the prefix and offer its rows to the top-N heap.
+priv fn top_offer_chunk(cat: bd.types.Catalog, outer: [bd.types.Value], nodes: [bd.plan.Rel], prefix_end: u64, order_keys: Vec<bd.plan.OrderKey>, k: u64, mut entries: Vec<TopEntry>, mut heap: Vec<u64>, move cols_in: Vec<bd.types.Column>, n_in: u64, seq_base: u64, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> () needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let pre = stream_apply_filter_project(cat.clone(), outer, nodes, 1u64, prefix_end, cols_in, n_in, seqs)?
+    let cols = pre.0
+    let cnt = pre.1
+    if cnt == 0 { return }
+    let cols_ref: [bd.types.Column] = cols.view_of()
+    let oref: [bd.plan.OrderKey] = order_keys.view_of()
+    let kcols: Vec<bd.types.Column> = Vec.with_capacity(order_keys.len())
+    for kk in 0..order_keys.len() {
+        let cc = project_vec_cols(cat.clone(), outer, order_keys[kk].expr, cols_ref, cnt, seqs)?
+        kcols.push(chunkcol_plain(cc))
+    }
+    let kcref: [bd.types.Column] = kcols.view_of()
+    let kty = kcols[0].ty()
+    let fast_int = order_keys.len() == 1u64 && kty.uses_int_storage() && !(kty is .Decimal)
+        && !kty.is_unsigned() && kcols[0].len() >= cnt && kcols[0].ints.len() >= cnt
+        && join_col_all_valid(kcols[0], cnt)
+    if fast_int {
+        let desc = order_keys[0].desc
+        for r in 0..cnt {
+            let kv = kcols[0].ints[r]
+            let seqv = std.u64.saturating_add(seq_base, r)
+            if heap.len() < k {
+                let idx = entries.len()
+                let e = TopEntry { keys: Vec.with_capacity(1u64), vals: Vec.with_capacity(cols_ref.len()), seq: seqv }
+                e.keys.push(.Int(kv))
+                for c in 0..cols_ref.len() { e.vals.push(cols_ref[c].get(r)) }
+                entries.push(move e)
+                heap.push(idx)
+                let hn = heap.len()
+                top_sift_up(mut heap, entries.view_of(), hn - 1u64, oref)
+            } else if k > 0u64 {
+                let root = heap[0]
+                let rootv: i64 = match entries[root].keys[0] {
+                    .Int(x) => x,
+                    _ => std.i64.MIN
+                }
+                let root_int = match entries[root].keys[0] {
+                    .Int(_) => true,
+                    _ => false
+                }
+                if root_int {
+                    let better = if desc { kv > rootv } else { kv < rootv }
+                    if better {
+                        entries[root].keys.clear()
+                        entries[root].keys.push(.Int(kv))
+                        entries[root].vals.clear()
+                        for c in 0..cols_ref.len() { entries[root].vals.push(cols_ref[c].get(r)) }
+                        entries[root].seq = seqv
+                        top_sift_down(mut heap, entries.view_of(), 0u64, oref)
+                    }
+                }
+            }
+        }
+        return
+    }
+    for r in 0..cnt {
+        let e = TopEntry { keys: Vec.with_capacity(order_keys.len()), vals: Vec.new(), seq: std.u64.saturating_add(seq_base, r) }
+        for kk in 0..order_keys.len() {
+            e.keys.push(kcref[kk].get(r))
+        }
+        let accept = heap.len() < k || (k > 0u64 && top_entry_cmp(e, entries[heap[0]], oref) is .Less)
+        if accept {
+            for c in 0..cols_ref.len() {
+                e.vals.push(cols_ref[c].get(r))
+            }
+            top_offer(mut entries, mut heap, move e, k, oref)
+        }
+    }
+}
+
 /// Streaming aggregate over range()/generate_series(): feeds 2048-row chunks
 /// without materialising the whole range, splitting morsels across threads when
 /// threads > 1 (combinable aggregates). Morsel ids fix merge order so group
-/// order and integer results match the serial path.
-/// shortcut: budgets below 1 GiB use the legacy spill path; parallel morsels
-/// bypass per-worker spill accounting, upgrade by spilling worker partials.
-pub const RANGE_PARALLEL_MIN_MEM: u64 = 1_000_000_000u64;
-pub const RANGE_MORSEL_ROWS: u64 = 65536;
+/// order and integer results match the serial path. Tight memory_limit uses
+/// per-worker partial spill files merged through the query SpillSession.
+pub const RANGE_MORSEL_ROWS: u64 = 65536u64;
+/// Cap metadata (positions/order vectors) for huge ranges; past this the
+/// serial streaming path runs with bounded RSS.
+pub const RANGE_PARALLEL_MAX_MORSELS: u64 = 65536u64;
 
 /// Ceiling morsel count without overflowing on near-u64::MAX ranges.
 pub fn range_morsel_count(count: u64) -> u64 {
@@ -360,52 +691,63 @@ pub fn range_reserve_cap(count: u64) -> u64 {
 }
 
 pub fn try_range_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, input: bd.plan.Rel, groups: Vec<bd.plan.Expr>, aggs: Vec<bd.plan.AggCall>, outer: [bd.types.Value], opts: ParallelOpts, mut prof: Profile, mut spill: SpillSession, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> Option<(Vec<bd.types.Column>, u64)> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { bd.types.DbError } {
-    let (targs, inclusive): (Vec<bd.plan.Expr>, bool) = match input.clone().node {
-        .TableFunction { name, args, inclusive } => {
-            let low = lower_ascii(name)
-            if !(low == "range" || low == "generate_series") { return .None }
-            (args, inclusive)
-        },
-        _ => return .None
+    let nodes: Vec<bd.plan.Rel> = Vec.new()
+    if !range_stream_nodes(input.clone(), mut nodes) { return .None }
+    if nodes.len() == 0 { return .None }
+    for i in 1..nodes.len() {
+        match nodes[i].node.clone() {
+            .Filter { .. } => {},
+            .Project { .. } => {},
+            _ => return .None
+        }
     }
-    let empty: Vec<bd.types.Column> = Vec.new()
-    let empty_ref: [bd.types.Column] = empty.view_of()
-    let vals: Vec<bd.types.Value> = Vec.new()
-    for i in 0..targs.len() {
-        vals.push(eval(cat.clone(), outer, targs[i].clone(), empty_ref, 0, seqs)?)
-    }
-    let rs = match range_spec(vals.view_of(), inclusive)? {
+    let leaf = nodes[0].clone()
+    let rs = match range_leaf_spec(cat.clone(), outer, leaf, seqs)? {
         .Some(x) => x,
         .None => return .None
     }
-    // Shortcut: tight budgets stay on the legacy materialise + single-feed
-    // path so existing spill flush cadence is unchanged; parallel range
-    // morsels also bypass per-worker spill accounting, so only >= 1 GiB
-    // budgets take the streaming/parallel path (upgrade by spilling worker
-    // partials).
-    if prof.memory.is_limited() && prof.memory.limit() < RANGE_PARALLEL_MIN_MEM { return .None }
     let prof_on = prof.is_enabled()
     let ev_scan = if prof_on { prof.enter(op_name(input.clone()), op_type(input.clone())) } else { PROFILE_NO_PARENT }
+    let deadline_ns = prof.deadline_ns
+    let limited = prof.memory.is_limited()
+    let mrows: u64 = if limited {
+        let lim = prof.memory.limit()
+        if lim <= 262_144u64 { 2048u64 }
+        else if lim <= 2_000_000u64 { 8192u64 }
+        else if lim <= 16_000_000u64 { 32768u64 }
+        else { RANGE_MORSEL_ROWS }
+    } else { RANGE_MORSEL_ROWS }
+    let nmors: u64 = if rs.count == 0u64 { 0u64 } else {
+        let q = rs.count / mrows
+        if rs.count % mrows != 0u64 { q + 1u64 } else { q }
+    }
+    let spill_shape = spill.spill_ok(aggs.clone())
+    let use_parallel = opts.threads > 1u64 && rs.count >= mrows && aggs_parallel_ok(aggs.clone())
+        && nmors > 0u64 && nmors <= RANGE_PARALLEL_MAX_MORSELS && (!limited || spill_shape)
 
-    if opts.threads <= 1 || rs.count < RANGE_MORSEL_ROWS || !aggs_parallel_ok(aggs.clone()) {
+    if !use_parallel {
         let rt = AggRuntime.new(schema.clone(), groups.clone(), aggs.clone())
         let row_idx: u64 = 0
         while row_idx < rs.count {
+            exec_timeout_check(deadline_ns)?
             let n = if rs.count - row_idx > VECTOR_SIZE { VECTOR_SIZE } else { rs.count - row_idx }
-            let col = range_chunk_col(rs, row_idx, n)?
-            let got = col.len()
-            let cols: Vec<bd.types.Column> = Vec.with_capacity(1)
-            cols.push(move col)
-            let cols_ref: [bd.types.Column] = cols.view_of()
+            let rcol = range_chunk_col(rs, row_idx, n)?
+            let range_got = rcol.len()
+            let rcols: Vec<bd.types.Column> = Vec.with_capacity(1)
+            rcols.push(move rcol)
+            let pre = stream_apply_filter_project(cat.clone(), outer, nodes.view_of(), 1u64, nodes.len(), rcols, range_got, seqs)?
+            let pcols = pre.0
+            let got = pre.1
+            let pcols_ref: [bd.types.Column] = pcols.view_of()
             if got > 0 {
-                agg_feed_typed_spill(cat.clone(), outer, cols_ref, got, mut rt, mut prof, mut spill, aggs.clone())?
+                agg_feed_typed_spill(cat.clone(), outer, pcols_ref, got, mut rt, mut prof, mut spill, aggs.clone())?
                 if prof_on {
                     prof.note_scan_chunk()
                     prof.counters.rows += got
                 }
             }
             row_idx += n
-            if got < n { break }
+            if range_got < n { break }
         }
         if prof_on {
             prof.leave(ev_scan, rs.count, 0)
@@ -416,16 +758,127 @@ pub fn try_range_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, input
         return .Some((ocols, on))
     }
 
-    let nmors = range_morsel_count(rs.count)
-    // shortcut: cap eager per-worker/main metadata for huge ranges (>268M rows);
-    // vectors grow on demand, upgrade to streaming morsel results if needed.
     let meta_cap = if nmors > 4096u64 { 4096u64 } else { nmors }
     let nworkers = if opts.threads > nmors { nmors } else { opts.threads }
     let slots: Vec<u64> = Vec.with_capacity(nworkers)
     for s in 0..nworkers { slots.push(s) }
     let outer_v: Vec<bd.types.Value> = Vec.with_capacity(outer.len())
     for i in 0..outer.len() { outer_v.push(outer[i].clone()) }
+    let outer_ref: [bd.types.Value] = outer_v.view_of()
+    let nodes_ref: [bd.plan.Rel] = nodes.view_of()
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+
+    if limited {
+        prof.memory.reserve("agg_chunk", SPILL_AGG_CHUNK_RESERVE)?
+        spill.ctx.ensure()?
+        let root_dir = spill.ctx.root_dir.clone()
+        let lim_dir = spill.ctx.limit_temp_dir
+        let max_dir = spill.ctx.max_temp_dir_size
+        let tmp_bytes: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        let results = std.tasks.par_map(slots.view_of(), |_slot| {
+            let wp = if prof_on { Profile.attached() } else { Profile.disabled() }
+            let r: Result<Vec<(u64, str, u64, u64)>, bd.types.DbError> = try {
+                let out: Vec<(u64, str, u64, u64)> = Vec.with_capacity(meta_cap)
+                loop {
+                    let mi = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                    if mi >= nmors { break }
+                    exec_timeout_check(deadline_ns)?
+                    let row_idx = mi * mrows
+                    let mcount = if rs.count - row_idx > mrows { mrows } else { rs.count - row_idx }
+                    let rt = AggRuntime.new(schema.clone(), groups.clone(), aggs.clone())
+                    let off: u64 = 0
+                    while off < mcount {
+                        let n = if mcount - off > VECTOR_SIZE { VECTOR_SIZE } else { mcount - off }
+                        let rcol = range_chunk_col(rs, row_idx + off, n)?
+                        let rcols: Vec<bd.types.Column> = Vec.with_capacity(1)
+                        rcols.push(move rcol)
+                        let pre = stream_apply_filter_project(cat.clone(), outer_ref, nodes_ref, 1u64, nodes.len(), rcols, n)?
+                        let pcols = pre.0
+                        let got = pre.1
+                        let pcols_ref: [bd.types.Column] = pcols.view_of()
+                        if got > 0 {
+                            agg_feed_typed_noreserve(cat.clone(), outer_ref, pcols_ref, got, mut rt, mut wp)?
+                            if prof_on {
+                                wp.note_scan_chunk()
+                                wp.counters.rows += got
+                            }
+                        }
+                        off += n
+                    }
+                    let part = rt.partials()
+                    let recs: Vec<SpillRecord> = Vec.with_capacity(part.keys.len())
+                    for gi in 0..part.keys.len() {
+                        recs.push(SpillRecord { keys: part.keys[gi].clone(), states: part.states[gi].clone() })
+                    }
+                    let bytes = spill_encode_block(recs.view_of())
+                    let blen = bytes.len()
+                    if lim_dir {
+                        let used_prev = tmp_bytes.fetch_add(blen, std.sync.Ordering.Relaxed)
+                        if std.u64.saturating_add(used_prev, blen) > max_dir {
+                            fail spill_offload_error(blen, used_prev, max_dir)
+                        }
+                    }
+                    let path = std.path.join(root_dir.clone(), "rangepart_${mi}.tmp")
+                    let wr = try std.sys.Fs.write(path.clone(), bytes)
+                    match wr {
+                        .Ok(_) => {},
+                        .Err(e) => fail bd.types.DbError.new(.Io, "Failed to write temporary file \"${path}\": ${std.text.show(e)}")
+                    }
+                    out.push((mi, path, blen, recs.len()))
+                }
+                .Ok(out)
+            } catch { e => .Err(e) }
+            (r, wp.counters)
+        })
+        let pairs: Vec<(u64, str, u64, u64)> = Vec.new()
+        for (r, c) in move results {
+            if prof_on {
+                prof.counters.pred_decode_ns += c.pred_decode_ns
+                prof.counters.filter_ns += c.filter_ns
+                prof.counters.other_decode_ns += c.other_decode_ns
+                prof.counters.copy_ns += c.copy_ns
+                prof.counters.agg_ns += c.agg_ns
+                prof.counters.rgs += c.rgs
+                prof.counters.rows += c.rows
+                prof.counters.sel += c.sel
+                prof.counters.scan_chunks += c.scan_chunks
+                prof.counters.group_lookups += c.group_lookups
+            }
+            match r {
+                .Ok(ps) => { for p in move ps { pairs.push(p) } },
+                .Err(e) => fail e
+            }
+        }
+        let got_parts = pairs.len()
+        if got_parts != nmors {
+            fail bd.types.DbError.new(.Internal, "parallel range workers returned ${got_parts} partials for ${nmors} morsels")
+        }
+        pairs.sort_by { a, b =>
+            if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+        }
+        for i in 0..pairs.len() {
+            let fpath = pairs[i].1.clone()
+            let blen = pairs[i].2
+            let nrec = pairs[i].3
+            let fseq = spill.ctx.next_file_seq
+            spill.ctx.next_file_seq += 1u64
+            spill.ctx.files.push(SpillFile { path: fpath, bucket: 0u64, seq: fseq, bytes: blen, records: nrec, kind: 0u8 })
+            spill.ctx.metrics.total_bytes_spilled = std.u64.saturating_add(spill.ctx.metrics.total_bytes_spilled, blen)
+            spill.ctx.metrics.bytes_written = std.u64.saturating_add(spill.ctx.metrics.bytes_written, blen)
+            spill.ctx.metrics.spill_files += 1u64
+            spill.ctx.metrics.spilled_records = std.u64.saturating_add(spill.ctx.metrics.spilled_records, nrec)
+            let sz = spill.ctx.temp_dir_size()
+            if sz > spill.ctx.metrics.peak_temp_dir_size { spill.ctx.metrics.peak_temp_dir_size = sz }
+        }
+        let rt = AggRuntime.new(schema, groups, aggs)
+        let (ocols, on) = agg_finalize_spill(move rt, mut spill, mut prof)?
+        if prof_on {
+            prof.leave(ev_scan, rs.count, 0)
+            prof.note_group_lookups(rs.count)
+        }
+        return .Some((ocols, on))
+    }
+
     let results = std.tasks.par_map(slots.view_of(), |_slot| {
         let wp = if prof_on { Profile.attached() } else { Profile.disabled() }
         let r: Result<Vec<(u64, AggPartials)>, bd.types.DbError> = try {
@@ -433,26 +886,28 @@ pub fn try_range_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, input
             loop {
                 let mi = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
                 if mi >= nmors { break }
-                let row_idx = mi * RANGE_MORSEL_ROWS
-                let mcount = if rs.count - row_idx > RANGE_MORSEL_ROWS { RANGE_MORSEL_ROWS } else { rs.count - row_idx }
+                exec_timeout_check(deadline_ns)?
+                let row_idx = mi * mrows
+                let mcount = if rs.count - row_idx > mrows { mrows } else { rs.count - row_idx }
                 let rt = AggRuntime.new(schema.clone(), groups.clone(), aggs.clone())
                 let off: u64 = 0
                 while off < mcount {
                     let n = if mcount - off > VECTOR_SIZE { VECTOR_SIZE } else { mcount - off }
-                    let col = range_chunk_col(rs, row_idx + off, n)?
-                    let got = col.len()
-                    let cols: Vec<bd.types.Column> = Vec.with_capacity(1)
-                    cols.push(move col)
-                    let cols_ref: [bd.types.Column] = cols.view_of()
+                    let rcol = range_chunk_col(rs, row_idx + off, n)?
+                    let rcols: Vec<bd.types.Column> = Vec.with_capacity(1)
+                    rcols.push(move rcol)
+                    let pre = stream_apply_filter_project(cat.clone(), outer_ref, nodes_ref, 1u64, nodes.len(), rcols, n)?
+                    let pcols = pre.0
+                    let got = pre.1
+                    let pcols_ref: [bd.types.Column] = pcols.view_of()
                     if got > 0 {
-                        agg_feed_typed_noreserve(cat.clone(), outer_v.view_of(), cols_ref, got, mut rt, mut wp)?
+                        agg_feed_typed_noreserve(cat.clone(), outer_ref, pcols_ref, got, mut rt, mut wp)?
                         if prof_on {
                             wp.note_scan_chunk()
                             wp.counters.rows += got
                         }
                     }
                     off += n
-                    if got < n { break }
                 }
                 out.push((mi, rt.partials()))
             }
@@ -502,6 +957,561 @@ pub fn try_range_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, input
         if ngroups > 0 { prof.set_groups(ngroups) }
     }
     .Some((ocols, on))
+}
+/// True when a range chain is a non-aggregate Limit pipeline that the streaming
+/// pipeline may run even under memory_limit (bounded chunks, no buffering).
+pub fn range_limit_stream_ok(rel: bd.plan.Rel) -> bool {
+    let nodes: Vec<bd.plan.Rel> = Vec.new()
+    if !range_stream_nodes(rel, mut nodes) { return false }
+    if nodes.len() < 2 { return false }
+    let has_limit = false
+    for i in 1..nodes.len() {
+        match nodes[i].node.clone() {
+            .Filter { .. } => {},
+            .Project { .. } => {},
+            .Limit { .. } => has_limit = true,
+            _ => return false
+        }
+    }
+    has_limit
+}
+
+priv fn try_range_filter_chain(cat: bd.types.Catalog, outer: [bd.types.Value], rel: bd.plan.Rel, nodes: Vec<bd.plan.Rel>, rs: RangeSpec, mut prof: Profile, seqs: Vec<std.cell.Cell<i64>>) -> Option<(Vec<bd.types.Column>, u64)> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { bd.types.DbError } {
+    let schema = rel.schema.clone()
+    let prof_on = prof.is_enabled()
+    let chain_ids: Vec<u64> = Vec.new()
+    if prof_on {
+        let ci = nodes.len()
+        while ci > 1u64 {
+            ci -= 1u64
+            let nrel = nodes[ci].clone()
+            chain_ids.push(prof.enter(op_name(nrel.clone()), op_type(nrel)))
+        }
+    }
+    let deadline_ns = prof.deadline_ns
+    let opts = parallel_opts(cat.settings.clone())
+    let mrows = RANGE_MORSEL_ROWS
+    let nmors = range_morsel_count(rs.count)
+    let parallel = opts.threads > 1u64 && rs.count >= mrows && nmors > 0u64 && nmors <= RANGE_PARALLEL_MAX_MORSELS
+    let out = new_cols(schema.clone())
+    let rows: u64 = 0
+    let scanned: u64 = 0
+    let nodes_ref: [bd.plan.Rel] = nodes.view_of()
+    if parallel {
+        let nworkers = if opts.threads > nmors { nmors } else { opts.threads }
+        let slots: Vec<u64> = Vec.with_capacity(nworkers)
+        for s in 0..nworkers { slots.push(s) }
+        let outer_v: Vec<bd.types.Value> = Vec.with_capacity(outer.len())
+        for i in 0..outer.len() { outer_v.push(outer[i].clone()) }
+        let outer_ref: [bd.types.Value] = outer_v.view_of()
+        let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        let meta_cap = if nmors > 4096u64 { 4096u64 } else { nmors }
+        let results = std.tasks.par_map(slots.view_of(), |_slot| {
+            let r: Result<Vec<(u64, Vec<bd.types.Column>, u64)>, bd.types.DbError> = try {
+                let parts: Vec<(u64, Vec<bd.types.Column>, u64)> = Vec.with_capacity(meta_cap)
+                loop {
+                    let mi = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                    if mi >= nmors { break }
+                    exec_timeout_check(deadline_ns)?
+                    let row_start = mi * mrows
+                    let mcount = if rs.count - row_start > mrows { mrows } else { rs.count - row_start }
+                    let pcols = new_cols(schema.clone())
+                    let mrows_out: u64 = 0
+                    let off: u64 = 0
+                    while off < mcount {
+                        exec_timeout_check(deadline_ns)?
+                        let n = if mcount - off > VECTOR_SIZE { VECTOR_SIZE } else { mcount - off }
+                        let rcol = range_chunk_col(rs, row_start + off, n)?
+                        let rg = rcol.len()
+                        let rcols: Vec<bd.types.Column> = Vec.with_capacity(1)
+                        rcols.push(move rcol)
+                        let pre = stream_apply_filter_project(cat.clone(), outer_ref, nodes_ref, 1u64, nodes.len(), rcols, rg)?
+                        let p = pre.0
+                        let cnt = pre.1
+                        if cnt > 0 {
+                            stream_append_cols(mut pcols, p.view_of(), cnt)?
+                            mrows_out += cnt
+                        }
+                        off += n
+                        if rg < n { break }
+                    }
+                    parts.push((mi, pcols, mrows_out))
+                }
+                .Ok(parts)
+            } catch { e => .Err(e) }
+            r
+        })
+        let pairs: Vec<(u64, Vec<bd.types.Column>, u64)> = Vec.new()
+        for r in move results {
+            match r {
+                .Ok(ps) => { for p in move ps { pairs.push(p) } },
+                .Err(e) => fail e
+            }
+        }
+        pairs.sort_by { a, b =>
+            if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+        }
+        for i in 0..pairs.len() {
+            let pc = pairs[i].1
+            let pr = pairs[i].2
+            if pr > 0 {
+                stream_append_cols(mut out, pc.view_of(), pr)?
+                rows += pr
+            }
+            scanned = std.u64.saturating_add(scanned, mrows)
+        }
+    } else {
+        let row_idx: u64 = 0
+        while row_idx < rs.count {
+            exec_timeout_check(deadline_ns)?
+            let n = if rs.count - row_idx > VECTOR_SIZE { VECTOR_SIZE } else { rs.count - row_idx }
+            let rcol = range_chunk_col(rs, row_idx, n)?
+            let rg = rcol.len()
+            let rcols: Vec<bd.types.Column> = Vec.with_capacity(1)
+            rcols.push(move rcol)
+            let pre = stream_apply_filter_project(cat.clone(), outer, nodes_ref, 1u64, nodes.len(), rcols, rg, seqs)?
+            let p = pre.0
+            let cnt = pre.1
+            if cnt > 0 {
+                stream_append_cols(mut out, p.view_of(), cnt)?
+                rows += cnt
+            }
+            scanned += n
+            row_idx += n
+            if rg < n { break }
+        }
+    }
+    if prof_on {
+        for i in 0..chain_ids.len() {
+            let rr = if i == chain_ids.len() - 1u64 { scanned } else { rows }
+            prof.leave(chain_ids[i], rr, 0)
+        }
+        prof.counters.rows += scanned
+        prof.counters.sel += rows
+    }
+    .Some((out, rows))
+}
+
+priv fn try_range_order_limit(cat: bd.types.Catalog, outer: [bd.types.Value], rel: bd.plan.Rel, nodes: Vec<bd.plan.Rel>, rs: RangeSpec, mut prof: Profile, seqs: Vec<std.cell.Cell<i64>>) -> Option<(Vec<bd.types.Column>, u64)> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { bd.types.DbError } {
+    let last = nodes.len() - 1u64
+    if last < 2u64 { return .None }
+    let bounds = match nodes[last].node.clone() {
+        .Limit { limit, offset, percent, .. } => {
+            if percent { return .None }
+            match stream_limit_bounds(cat.clone(), outer, limit, offset, false, seqs)? {
+                .Some(b) => b,
+                .None => return .None
+            }
+        },
+        _ => return .None
+    }
+    let lim = bounds.0
+    let off = bounds.1
+    let order_i = last - 1u64
+    let order_keys: Vec<bd.plan.OrderKey> = match nodes[order_i].node.clone() {
+        .Order { keys, .. } => keys,
+        _ => return .None
+    }
+    for i in 1..order_i {
+        match nodes[i].node.clone() {
+            .Filter { .. } => {},
+            .Project { .. } => {},
+            _ => return .None
+        }
+    }
+    let schema = rel.schema.clone()
+    if lim == 0u64 {
+        return .Some((new_cols(schema), 0u64))
+    }
+    let k = std.u64.saturating_add(lim, off)
+    let prof_on = prof.is_enabled()
+    let chain_ids: Vec<u64> = Vec.new()
+    if prof_on {
+        let ci = nodes.len()
+        while ci > 1u64 {
+            ci -= 1u64
+            let nrel = nodes[ci].clone()
+            chain_ids.push(prof.enter(op_name(nrel.clone()), op_type(nrel)))
+        }
+    }
+    let deadline_ns = prof.deadline_ns
+    let opts = parallel_opts(cat.settings.clone())
+    let mrows = RANGE_MORSEL_ROWS
+    let nmors = range_morsel_count(rs.count)
+    let parallel = opts.threads > 1u64 && rs.count >= mrows && nmors > 0u64 && nmors <= RANGE_PARALLEL_MAX_MORSELS
+    let nodes_ref: [bd.plan.Rel] = nodes.view_of()
+    let oref: [bd.plan.OrderKey] = order_keys.view_of()
+    let entries: Vec<TopEntry> = Vec.new()
+    let heap: Vec<u64> = Vec.new()
+    if parallel {
+        let nworkers = if opts.threads > nmors { nmors } else { opts.threads }
+        let slots: Vec<u64> = Vec.with_capacity(nworkers)
+        for s in 0..nworkers { slots.push(s) }
+        let outer_v: Vec<bd.types.Value> = Vec.with_capacity(outer.len())
+        for i in 0..outer.len() { outer_v.push(outer[i].clone()) }
+        let outer_ref: [bd.types.Value] = outer_v.view_of()
+        let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        let orders_w = order_keys.clone()
+        let results = std.tasks.par_map(slots.view_of(), |_slot| {
+            let r: Result<Vec<TopEntry>, bd.types.DbError> = try {
+                let hentries: Vec<TopEntry> = Vec.new()
+                let hheap: Vec<u64> = Vec.new()
+                loop {
+                    let mi = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                    if mi >= nmors { break }
+                    exec_timeout_check(deadline_ns)?
+                    let row_start = mi * mrows
+                    let mcount = if rs.count - row_start > mrows { mrows } else { rs.count - row_start }
+                    let coff: u64 = 0
+                    while coff < mcount {
+                        exec_timeout_check(deadline_ns)?
+                        let n = if mcount - coff > VECTOR_SIZE { VECTOR_SIZE } else { mcount - coff }
+                        let rcol = range_chunk_col(rs, row_start + coff, n)?
+                        let rg = rcol.len()
+                        let rcols: Vec<bd.types.Column> = Vec.with_capacity(1)
+                        rcols.push(move rcol)
+                        top_offer_chunk(cat.clone(), outer_ref, nodes_ref, order_i, orders_w.clone(), k, mut hentries, mut hheap, move rcols, rg, row_start + coff)?
+                        coff += n
+                        if rg < n { break }
+                    }
+                }
+                .Ok(hentries)
+            } catch { e => .Err(e) }
+            r
+        })
+        for r in move results {
+            match r {
+                .Ok(es) => {
+                    for e in move es {
+                        top_offer(mut entries, mut heap, move e, k, oref)
+                    }
+                },
+                .Err(e) => fail e
+            }
+        }
+    } else {
+        let row_idx: u64 = 0
+        while row_idx < rs.count {
+            exec_timeout_check(deadline_ns)?
+            let n = if rs.count - row_idx > VECTOR_SIZE { VECTOR_SIZE } else { rs.count - row_idx }
+            let rcol = range_chunk_col(rs, row_idx, n)?
+            let rg = rcol.len()
+            let rcols: Vec<bd.types.Column> = Vec.with_capacity(1)
+            rcols.push(move rcol)
+            top_offer_chunk(cat.clone(), outer, nodes_ref, order_i, order_keys.clone(), k, mut entries, mut heap, move rcols, rg, row_idx, seqs)?
+            row_idx += n
+            if rg < n { break }
+        }
+    }
+    let eidx: Vec<u64> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() { eidx.push(i) }
+    eidx.sort_by { a, b => top_entry_cmp(entries[a], entries[b], oref) }
+    let out = new_cols(schema)
+    let start = if off > eidx.len() { eidx.len() } else { off }
+    let end = if lim > eidx.len() - start { eidx.len() } else { start + lim }
+    for ei in start..end {
+        let e = entries[eidx[ei]]
+        for c in 0..out.len() {
+            if c < e.vals.len() {
+                push_typed(mut out[c], e.vals[c].clone())?
+            } else {
+                out[c].push_null()
+            }
+        }
+    }
+    if prof_on {
+        for i in 0..chain_ids.len() { prof.leave(chain_ids[i], end - start, 0) }
+    }
+    .Some((out, end - start))
+}
+
+const UNNEST_STREAM_MIN_ROWS: u64 = 5_000_000u64;
+
+priv fn try_range_unnest(cat: bd.types.Catalog, outer: [bd.types.Value], rel: bd.plan.Rel, nodes: Vec<bd.plan.Rel>, rs: RangeSpec, mut prof: Profile, seqs: Vec<std.cell.Cell<i64>>) -> Option<(Vec<bd.types.Column>, u64)> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { bd.types.DbError } {
+    let un_i: u64 = 0
+    let has_un = false
+    for i in 1..nodes.len() {
+        match nodes[i].node.clone() {
+            .Unnest { .. } => {
+                if has_un { return .None }
+                has_un = true
+                un_i = i
+            },
+            .Filter { .. } => {},
+            .Project { .. } => {},
+            .Limit { .. } => {},
+            _ => return .None
+        }
+    }
+    if !has_un { return .None }
+    let lists: Vec<bd.plan.Expr> = match nodes[un_i].node.clone() {
+        .Unnest { lists, .. } => lists,
+        _ => return .None
+    }
+    let n_in: u64 = match nodes[un_i].node.clone() {
+        .Unnest { input, .. } => input.view().schema.len(),
+        _ => 0u64
+    }
+    let un_schema = nodes[un_i].schema.clone()
+    let has_lim = false
+    for i in un_i + 1..nodes.len() {
+        match nodes[i].node.clone() {
+            .Limit { .. } => has_lim = true,
+            .Filter { .. } => {},
+            .Project { .. } => {},
+            _ => return .None
+        }
+    }
+    if !(has_lim || prof.memory.is_limited() || rs.count > UNNEST_STREAM_MIN_ROWS) { return .None }
+
+    let scount = nodes.len() - un_i - 1u64
+    let lims: Vec<Option<u64>> = Vec.with_capacity(scount)
+    let offs: Vec<u64> = Vec.with_capacity(scount)
+    let skips: Vec<u64> = Vec.with_capacity(scount)
+    let emits: Vec<u64> = Vec.with_capacity(scount)
+    let dones: Vec<bool> = Vec.with_capacity(scount)
+    for j in 0..scount {
+        match nodes[un_i + 1u64 + j].node.clone() {
+            .Limit { limit, offset, percent, .. } => {
+                if percent { return .None }
+                let b = stream_limit_bounds(cat.clone(), outer, limit, offset, false, seqs)?
+                match b {
+                    .Some(x) => {
+                        lims.push(.Some(x.0))
+                        offs.push(x.1)
+                        skips.push(x.1)
+                        emits.push(0u64)
+                        dones.push(x.0 == 0u64)
+                    },
+                    .None => {
+                        lims.push(.None)
+                        offs.push(0u64)
+                        skips.push(0u64)
+                        emits.push(0u64)
+                        dones.push(false)
+                    }
+                }
+            },
+            _ => {
+                lims.push(.None)
+                offs.push(0u64)
+                skips.push(0u64)
+                emits.push(0u64)
+                dones.push(false)
+            }
+        }
+    }
+    let prof_on = prof.is_enabled()
+    let chain_ids: Vec<u64> = Vec.new()
+    if prof_on {
+        let ci = nodes.len()
+        while ci > 1u64 {
+            ci -= 1u64
+            let nrel = nodes[ci].clone()
+            chain_ids.push(prof.enter(op_name(nrel.clone()), op_type(nrel)))
+        }
+    }
+    let deadline_ns = prof.deadline_ns
+    let nodes_ref: [bd.plan.Rel] = nodes.view_of()
+    let out = new_cols(rel.schema.clone())
+    let total: u64 = 0
+    let scanned: u64 = 0
+    let row_idx: u64 = 0
+    let stop = false
+    while row_idx < rs.count && !stop {
+        exec_timeout_check(deadline_ns)?
+        let n = if rs.count - row_idx > VECTOR_SIZE { VECTOR_SIZE } else { rs.count - row_idx }
+        let rcol = range_chunk_col(rs, row_idx, n)?
+        let rg = rcol.len()
+        let rcols: Vec<bd.types.Column> = Vec.with_capacity(1)
+        rcols.push(move rcol)
+        let pre = stream_apply_filter_project(cat.clone(), outer, nodes_ref, 1u64, un_i, rcols, rg, seqs)?
+        let icols = pre.0
+        let inrows = pre.1
+        let icol_ref: [bd.types.Column] = icols.view_of()
+        let ucols = new_cols(un_schema.clone())
+        let ucount: u64 = 0
+        if inrows > 0 {
+            for r in 0..inrows {
+                let dirs: Vec<i64> = Vec.with_capacity(lists.len())
+                let lens: Vec<u64> = Vec.with_capacity(lists.len())
+                let evals: Vec<Vec<bd.types.Value>> = Vec.with_capacity(lists.len())
+                let max_len: u64 = 0
+                for li in 0..lists.len() {
+                    let d: i64 = -1
+                    let l: u64 = 0
+                    let items: Vec<bd.types.Value> = Vec.new()
+                    match lists[li].kind {
+                        .Column(ci) => {
+                            if ci < icol_ref.len() && list_col_direct(icol_ref[ci]) {
+                                d = ci.to_i64()
+                                l = list_len_at(icol_ref[ci], r)
+                            } else {
+                                let lv = eval(cat, outer, lists[li].clone(), icol_ref, r, seqs)?
+                                match lv {
+                                    .List(x) => { items = x; l = items.len() },
+                                    .Null => {},
+                                    _ => fail bd.types.DbError.new(.Binder, "UNNEST requires a list argument")
+                                }
+                            }
+                        },
+                        _ => {
+                            let lv = eval(cat, outer, lists[li].clone(), icol_ref, r, seqs)?
+                            match lv {
+                                .List(x) => { items = x; l = items.len() },
+                                .Null => {},
+                                _ => fail bd.types.DbError.new(.Binder, "UNNEST requires a list argument")
+                            }
+                        }
+                    }
+                    if l > max_len { max_len = l }
+                    dirs.push(d)
+                    lens.push(l)
+                    evals.push(move items)
+                }
+                for k in 0..max_len {
+                    for p in 0..n_in {
+                        if p >= ucols.len() { break }
+                        if icol_ref[p].len() > r {
+                            if ucols[p].ty() == icol_ref[p].ty() {
+                                push_row_typed(mut ucols[p], icol_ref[p], r)
+                            } else {
+                                push_typed(mut ucols[p], icol_ref[p].get(r))?
+                            }
+                        } else {
+                            ucols[p].push_null()
+                        }
+                    }
+                    for li in 0..lists.len() {
+                        let pos = n_in + li
+                        if pos >= ucols.len() { break }
+                        if k < lens[li] {
+                            if dirs[li] >= 0 {
+                                push_elem_typed(mut ucols[pos], list_item_at(icol_ref[dirs[li].to_u64()], r, k))?
+                            } else {
+                                push_elem_typed(mut ucols[pos], evals[li][k].clone())?
+                            }
+                        } else {
+                            ucols[pos].push_null()
+                        }
+                    }
+                    ucount += 1u64
+                }
+            }
+        }
+        let cur = ucols
+        let cnt = ucount
+        for j in 0..scount {
+            let ni = un_i + 1u64 + j
+            match nodes[ni].node.clone() {
+                .Filter { .. } => {
+                    let st = stream_apply_filter_project(cat.clone(), outer, nodes_ref, ni, ni + 1u64, cur, cnt, seqs)?
+                    cur = st.0
+                    cnt = st.1
+                },
+                .Project { .. } => {
+                    let st = stream_apply_filter_project(cat.clone(), outer, nodes_ref, ni, ni + 1u64, cur, cnt, seqs)?
+                    cur = st.0
+                    cnt = st.1
+                },
+                .Limit { .. } => {
+                    if dones[j] {
+                        cnt = 0u64
+                    } else {
+                        let skip_n = if skips[j] > cnt { cnt } else { skips[j] }
+                        skips[j] -= skip_n
+                        let avail = cnt - skip_n
+                        let take_n = match lims[j] {
+                            .Some(lim) => {
+                                let left = if lim > emits[j] { lim - emits[j] } else { 0u64 }
+                                if avail > left { left } else { avail }
+                            },
+                            .None => avail
+                        }
+                        if skip_n > 0u64 || take_n < cnt {
+                            let nxt: Vec<bd.types.Column> = Vec.with_capacity(cur.len())
+                            for ci in 0..cur.len() {
+                                let a = if skip_n < cur[ci].len() { skip_n } else { cur[ci].len() }
+                                let b = if a + take_n < cur[ci].len() { a + take_n } else { cur[ci].len() }
+                                nxt.push(cur[ci].slice(a, b))
+                            }
+                            cur = nxt
+                        }
+                        cnt = take_n
+                        emits[j] += take_n
+                        match lims[j] {
+                            .Some(lim) => if emits[j] >= lim { dones[j] = true },
+                            .None => {}
+                        }
+                    }
+                },
+                _ => {}
+            }
+        }
+        if cnt > 0 {
+            stream_append_cols(mut out, cur.view_of(), cnt)?
+            total += cnt
+        }
+        for j in 0..dones.len() {
+            if dones[j] { stop = true }
+        }
+        scanned += n
+        row_idx += n
+        if rg < n { break }
+    }
+    if prof_on {
+        for i in 0..chain_ids.len() {
+            let rr = if i == chain_ids.len() - 1u64 { scanned } else { total }
+            prof.leave(chain_ids[i], rr, 0)
+        }
+        prof.counters.rows += scanned
+    }
+    .Some((out, total))
+}
+
+/// Slice F range streaming hook: parallel Filter/Project pipelines without a
+/// Limit, top-N ORDER BY + LIMIT over a range stream, and UNNEST over streamed
+/// range chunks. Returns None for shapes owned by the legacy paths.
+pub fn try_range_stream(cat: bd.types.Catalog, rel: bd.plan.Rel, outer: [bd.types.Value], mut prof: Profile, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> Option<(Vec<bd.types.Column>, u64)> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { bd.types.DbError } {
+    let nodes: Vec<bd.plan.Rel> = Vec.new()
+    if !range_stream_nodes(rel.clone(), mut nodes) { return .None }
+    if nodes.len() < 2u64 { return .None }
+    let has_order = false
+    let has_unnest = false
+    let has_limit = false
+    let has_agg = false
+    for i in 1..nodes.len() {
+        match nodes[i].node.clone() {
+            .Filter { .. } => {},
+            .Project { .. } => {},
+            .Limit { .. } => has_limit = true,
+            .Order { .. } => has_order = true,
+            .Unnest { .. } => has_unnest = true,
+            .Aggregate { .. } => has_agg = true,
+            _ => return .None
+        }
+    }
+    let need_range = has_order || has_unnest || (!has_limit && !has_agg)
+    if !need_range { return .None }
+    let leaf = nodes[0].clone()
+    let rs = match range_leaf_spec(cat.clone(), outer, leaf, seqs)? {
+        .Some(x) => x,
+        .None => return .None
+    }
+    if has_order {
+        if has_limit && !has_agg && !has_unnest {
+            return try_range_order_limit(cat.clone(), outer, rel.clone(), nodes, rs, mut prof, seqs)?
+        }
+        return .None
+    }
+    if has_unnest {
+        if !has_agg && !has_order {
+            return try_range_unnest(cat.clone(), outer, rel.clone(), nodes, rs, mut prof, seqs)?
+        }
+        return .None
+    }
+    if has_agg || has_limit { return .None }
+    try_range_filter_chain(cat.clone(), outer, rel.clone(), nodes, rs, mut prof, seqs)?
 }
 
 /// Parallel Parquet scan -> Filter/Project -> partial aggregate -> merge.

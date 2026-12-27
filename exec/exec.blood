@@ -1328,6 +1328,7 @@ priv fn eval(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Expr, co
         .Unary { op, arg } => {
             let v = eval(cat, outer, arg.view(), cols, row, seqs)?
             match op {
+                .Pos => v.clone(),
                 .Not => match value_truth(v) {
                     .Some(b) => .Bool(!b),
                     .None => .Null
@@ -2083,6 +2084,7 @@ priv fn try_const(e: bd.plan.Expr) -> Option<bd.types.Value> {
     match e.kind {
         .Literal(v) => .Some(v.clone()),
         .Unary { op, arg } => {
+            if op is .Pos { return try_const(arg.view()) }
             if op is .Neg {
                 match try_const(arg.view()) {
                     .Some(v) => match v {
@@ -5246,6 +5248,802 @@ priv fn run_window(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd
     (out, inrows)
 }
 
+// ---------------------------------------------------------------------------
+// Wave 2 B: top-N heap and parallel range sort.
+// shortcut: streamable sort inputs are Filter/Project chains over range()/generate_series();
+// every other shape keeps the serial materialise + sort/spill path.
+
+struct OrderStage {
+    kind: u64 // 0 Filter, 1 Project
+    pred: Option<bd.plan.Expr> = .None
+    exprs: Vec<bd.plan.Expr> = []
+    schema: bd.types.Schema
+}
+
+struct OrderRangeChain {
+    rs: RangeSpec
+    stages: Vec<OrderStage>
+    schema: bd.types.Schema
+}
+
+struct TopRow {
+    seq: u64
+    keys: Vec<bd.types.Value>
+    row: Vec<bd.types.Value>
+}
+
+// Bounded top-N heap state; columnar slot arrays so accepted rows reuse slots.
+struct TopN {
+    cap: u64
+    w: u64
+    keys: Vec<Vec<bd.types.Value>>
+    rows: Vec<Vec<bd.types.Value>>
+    seqs: Vec<u64>
+    heap: Vec<u64>
+}
+
+struct OrderRun {
+    mi: u64
+    fint: bool
+    keys: Vec<Vec<bd.types.Value>>
+    ik: Vec<i64>
+    cols: Vec<bd.types.Column>
+    order: Vec<u64>
+}
+
+priv fn ord_flatten(rel: bd.plan.Rel, mut out: Vec<bd.plan.Rel>) -> bool {
+    match rel.node.clone() {
+        .Filter { input, .. } => {
+            if !ord_flatten(input.view().to_owned(), mut out) { return false }
+            out.push(rel.clone())
+            true
+        },
+        .Project { input, .. } => {
+            if !ord_flatten(input.view().to_owned(), mut out) { return false }
+            out.push(rel.clone())
+            true
+        },
+        .TableFunction { name, .. } => {
+            let low = lower_ascii(name)
+            if low == "range" || low == "generate_series" {
+                out.push(rel.clone())
+                true
+            } else { false }
+        },
+        _ => false
+    }
+}
+
+priv fn ord_range_chain(cat: bd.types.Catalog, rel: bd.plan.Rel, outer: [bd.types.Value], seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> Option<OrderRangeChain> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let flat: Vec<bd.plan.Rel> = Vec.new()
+    if !ord_flatten(rel.clone(), mut flat) { return .None }
+    let targs: Vec<bd.plan.Expr> = match flat[0].node.clone() {
+        .TableFunction { args, .. } => args,
+        _ => return .None
+    }
+    let inc: bool = match flat[0].node.clone() {
+        .TableFunction { inclusive, .. } => inclusive,
+        _ => false
+    }
+    let empty: Vec<bd.types.Column> = Vec.new()
+    let empty_ref: [bd.types.Column] = empty.view_of()
+    let vals: Vec<bd.types.Value> = Vec.with_capacity(targs.len())
+    for i in 0..targs.len() {
+        vals.push(eval(cat.clone(), outer, targs[i].clone(), empty_ref, 0, seqs)?)
+    }
+    let rs = match range_spec(vals.view_of(), inc)? {
+        .Some(x) => x,
+        .None => return .None
+    }
+    let stages: Vec<OrderStage> = Vec.with_capacity(flat.len())
+    for i in 1..flat.len() {
+        let n = flat[i].clone()
+        let prev_w = flat[i - 1].schema.fields.len()
+        match n.node.clone() {
+            .Filter { predicate, .. } => stages.push(OrderStage { kind: 0u64, pred: .Some(predicate), exprs: [], schema: n.schema.clone() }),
+            .Project { exprs, .. } => {
+                // Identity projections (alias renames) are skipped so chunk
+                // streaming evaluates the leaf columns directly.
+                let ident = exprs.len() == prev_w
+                if ident {
+                    for j in 0..exprs.len() {
+                        match exprs[j].kind.clone() {
+                            .Column(ci) => if ci != j { ident = false },
+                            _ => ident = false
+                        }
+                    }
+                }
+                if !ident {
+                    stages.push(OrderStage { kind: 1u64, pred: .None, exprs: exprs, schema: n.schema.clone() })
+                }
+            },
+            _ => return .None
+        }
+    }
+    .Some(OrderRangeChain { rs: rs, stages: stages, schema: rel.schema.clone() })
+}
+
+priv fn ord_apply_stage(cat: bd.types.Catalog, outer: [bd.types.Value], stages: [OrderStage], si: u64, move cols: Vec<bd.types.Column>, rows: u64, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> (Vec<bd.types.Column>, u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    if si >= stages.len() || rows == 0u64 { return (cols, rows) }
+    let st = stages[si]
+    let cref: [bd.types.Column] = cols.view_of()
+    if st.kind == 0u64 {
+        let pred = match st.pred.clone() {
+            .Some(p) => p,
+            .None => return (cols, rows)
+        }
+        let r = filter_cols(cat, outer, pred, cref, rows, st.schema.clone(), seqs)?
+        ord_apply_stage(cat, outer, stages, si + 1u64, move r.0, r.1, seqs)?
+    } else {
+        let r = project_cols(cat, outer, st.exprs.clone(), cref, rows, st.schema.clone(), seqs)?
+        ord_apply_stage(cat, outer, stages, si + 1u64, move r.0, r.1, seqs)?
+    }
+}
+
+priv fn top_cmp_value(a: bd.types.Value, b: bd.types.Value, desc: bool, nulls_first: bool, coll: str) -> Ordering {
+    if coll.len() > 0 { return cmp_sort_value(a, b, desc, nulls_first, coll) }
+    let xn = a is .Null
+    let yn = b is .Null
+    if xn || yn {
+        if xn && yn { return .Equal }
+        if xn {
+            if nulls_first { return .Less } else { return .Greater }
+        }
+        if nulls_first { return .Greater } else { return .Less }
+    }
+    let o: Ordering = match a {
+        .Int(x) => match b {
+            .Int(y) => if x < y { .Less } else if x > y { .Greater } else { .Equal },
+            _ => match compare_values(a, b) {
+                .Some(v) => v,
+                .None => Ordering.Equal
+            }
+        },
+        _ => match compare_values(a, b) {
+            .Some(v) => v,
+            .None => Ordering.Equal
+        }
+    }
+    if desc {
+        match o {
+            .Less => .Greater,
+            .Greater => .Less,
+            .Equal => .Equal
+        }
+    } else { o }
+}
+
+priv fn top_less_vals(keys: [bd.plan.OrderKey], ak: [bd.types.Value], aseq: u64, bk: [bd.types.Value], bseq: u64) -> bool {
+    if keys.len() == 1u64 {
+        match ak[0] {
+            .Int(x) => match bk[0] {
+                .Int(y) => {
+                    if top_int_lt(x, y, keys[0].desc) { return true }
+                    if top_int_lt(y, x, keys[0].desc) { return false }
+                    return aseq < bseq
+                },
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    for k in 0..keys.len() {
+        let o = top_cmp_value(ak[k].clone(), bk[k].clone(), keys[k].desc, keys[k].nulls_first, bd.plan.coll_name(keys[k].expr.collation))
+        if o is .Less { return true }
+        if o is .Greater { return false }
+    }
+    aseq < bseq
+}
+
+priv fn top_int_lt(x: i64, y: i64, desc: bool) -> bool {
+    if desc { x > y } else { x < y }
+}
+
+/// Single-key int comparison fast path shared by heap, merge and local sorts.
+priv fn top_row_cmp_row(kv: [Vec<bd.types.Value>], keys: [bd.plan.OrderKey], a: u64, b: u64) -> Ordering {
+    if keys.len() == 1u64 && keys[0].expr.collation == 0u8 {
+        match kv[0][a] {
+            .Int(x) => match kv[0][b] {
+                .Int(y) => {
+                    if top_int_lt(x, y, keys[0].desc) { return .Less }
+                    if top_int_lt(y, x, keys[0].desc) { return .Greater }
+                    return .Equal
+                },
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    for k in 0..keys.len() {
+        let o = top_cmp_value(kv[k][a].clone(), kv[k][b].clone(), keys[k].desc, keys[k].nulls_first, bd.plan.coll_name(keys[k].expr.collation))
+        if !(o is .Equal) { return o }
+    }
+    Ordering.Equal
+}
+
+priv fn topn_new(kc: u64, w: u64, cap: u64) -> TopN {
+    let ks: Vec<Vec<bd.types.Value>> = Vec.with_capacity(kc)
+    for _ in 0..kc { ks.push(Vec.new()) }
+    let rs: Vec<Vec<bd.types.Value>> = Vec.with_capacity(w)
+    for _ in 0..w { rs.push(Vec.new()) }
+    TopN { cap: cap, w: w, keys: ks, rows: rs, seqs: Vec.new(), heap: Vec.new() }
+}
+
+priv fn topn_less(keys: [bd.plan.OrderKey], kk: [Vec<bd.types.Value>], seqs: [u64], ia: u64, ib: u64) -> bool {
+    if keys.len() == 1u64 && keys[0].expr.collation == 0u8 {
+        match kk[0][ia] {
+            .Int(x) => match kk[0][ib] {
+                .Int(y) => {
+                    if top_int_lt(x, y, keys[0].desc) { return true }
+                    if top_int_lt(y, x, keys[0].desc) { return false }
+                    return seqs[ia] < seqs[ib]
+                },
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    for k in 0..keys.len() {
+        let o = top_cmp_value(kk[k][ia].clone(), kk[k][ib].clone(), keys[k].desc, keys[k].nulls_first, bd.plan.coll_name(keys[k].expr.collation))
+        if o is .Less { return true }
+        if o is .Greater { return false }
+    }
+    seqs[ia] < seqs[ib]
+}
+
+priv fn topn_less_cand(keys: [bd.plan.OrderKey], kk: [Vec<bd.types.Value>], seqs: [u64], ei: u64, cand: [bd.types.Value], cseq: u64) -> bool {
+    if keys.len() == 1u64 && keys[0].expr.collation == 0u8 {
+        match cand[0] {
+            .Int(x) => match kk[0][ei] {
+                .Int(y) => {
+                    if top_int_lt(x, y, keys[0].desc) { return true }
+                    if top_int_lt(y, x, keys[0].desc) { return false }
+                    return cseq < seqs[ei]
+                },
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    for k in 0..keys.len() {
+        let o = top_cmp_value(cand[k].clone(), kk[k][ei].clone(), keys[k].desc, keys[k].nulls_first, bd.plan.coll_name(keys[k].expr.collation))
+        if o is .Less { return true }
+        if o is .Greater { return false }
+    }
+    cseq < seqs[ei]
+}
+
+// Max-heap by sort order: heap[0] is the worst row currently kept.
+priv fn topn_sift_up(keys: [bd.plan.OrderKey], kk: [Vec<bd.types.Value>], seqs: [u64], mut heap: Vec<u64>, pos: u64) {
+    let i = pos
+    while i > 0u64 {
+        let p = (i - 1u64) / 2u64
+        if topn_less(keys, kk, seqs, heap[p], heap[i]) {
+            let tmp = heap[p]
+            heap[p] = heap[i]
+            heap[i] = tmp
+            i = p
+        } else { break }
+    }
+}
+
+priv fn topn_sift_down(keys: [bd.plan.OrderKey], kk: [Vec<bd.types.Value>], seqs: [u64], mut heap: Vec<u64>, start: u64, hn: u64) {
+    let pos = start
+    loop {
+        let l = pos * 2u64 + 1u64
+        if l >= hn { break }
+        let r = l + 1u64
+        let worst = pos
+        if topn_less(keys, kk, seqs, heap[worst], heap[l]) { worst = l }
+        if r < hn && topn_less(keys, kk, seqs, heap[worst], heap[r]) { worst = r }
+        if worst == pos { break }
+        let tmp = heap[pos]
+        heap[pos] = heap[worst]
+        heap[worst] = tmp
+        pos = worst
+    }
+}
+
+/// Offer one candidate row; returns its slot when kept (row values filled by caller).
+priv fn topn_offer(keys: [bd.plan.OrderKey], mut st: TopN, cand: [bd.types.Value], cseq: u64) -> Option<u64> {
+    let n = st.seqs.len()
+    let kw = keys.len()
+    if n < st.cap {
+        for k in 0..kw { st.keys[k].push(cand[k].clone()) }
+        st.seqs.push(cseq)
+        for c in 0..st.rows.len() { st.rows[c].push(.Null) }
+        st.heap.push(n)
+        topn_sift_up(keys, st.keys.view_of(), st.seqs.view_of(), mut st.heap, n)
+        return .Some(n)
+    }
+    if st.cap == 0u64 || st.heap.len() == 0u64 { return .None }
+    if topn_less_cand(keys, st.keys.view_of(), st.seqs.view_of(), st.heap[0], cand, cseq) {
+        let r = st.heap[0]
+        for k in 0..kw { st.keys[k][r] = cand[k].clone() }
+        st.seqs[r] = cseq
+        topn_sift_down(keys, st.keys.view_of(), st.seqs.view_of(), mut st.heap, 0u64, st.heap.len())
+        .Some(r)
+    } else { .None }
+}
+
+/// Feed materialised columns into the top-N heap (one candidate per row).
+priv fn topn_feed_cols(cat: bd.types.Catalog, outer: [bd.types.Value], keys: [bd.plan.OrderKey], cols: [bd.types.Column], rows: u64, base: u64, seqs: Vec<std.cell.Cell<i64>>, deadline_ns: u64, mut st: TopN) -> () needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let kw = keys.len()
+    let w = st.w
+    let cand: Vec<bd.types.Value> = Vec.with_capacity(kw)
+    for _ in 0..kw { cand.push(.Null) }
+    let kci: Vec<i64> = Vec.with_capacity(kw)
+    for k in 0..kw {
+        match keys[k].expr.kind.clone() {
+            .Column(ci) => kci.push(ci.to_i64()),
+            _ => kci.push(-1)
+        }
+    }
+    let dkey: i64 = if kw == 1u64 { kci[0] } else { -1 }
+    for r in 0..rows {
+        if (r & 4095u64) == 0u64 { exec_timeout_check(deadline_ns)? }
+        for k in 0..kw {
+            let ci = kci[k]
+            let done = false
+            if ci >= 0 {
+                let ciu = ci.to_u64()
+                if ciu < cols.len() {
+                    cand[k] = cols[ciu].get(r)
+                    done = true
+                }
+            }
+            if !done {
+                cand[k] = eval(cat, outer, keys[k].expr.clone(), cols, r, seqs)?
+            }
+        }
+        match topn_offer(keys, mut st, cand.view_of(), base + r) {
+            .Some(ei) => {
+                for c in 0..w {
+                    if c < cols.len() {
+                        if dkey >= 0 && dkey == c.to_i64() {
+                            st.rows[c][ei] = cand[0].clone()
+                        } else {
+                            st.rows[c][ei] = cols[c].get(r)
+                        }
+                    } else {
+                        st.rows[c][ei] = .Null
+                    }
+                }
+            },
+            .None => {}
+        }
+    }
+}
+
+/// Stream rows [base, base+count) of a range chain into the top-N heap.
+priv fn topn_feed_range(cat: bd.types.Catalog, outer: [bd.types.Value], schema: bd.types.Schema, rs: RangeSpec, stages: Vec<OrderStage>, keys: Vec<bd.plan.OrderKey>, cap: u64, base: u64, count: u64, deadline_ns: u64, seqs: Vec<std.cell.Cell<i64>>, mut st: TopN) -> () needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let kref: [bd.plan.OrderKey] = keys.view_of()
+    let stages_ref: [OrderStage] = stages.view_of()
+    let row_idx: u64 = 0
+    while row_idx < count {
+        exec_timeout_check(deadline_ns)?
+        let n = if count - row_idx > VECTOR_SIZE { VECTOR_SIZE } else { count - row_idx }
+        let col = range_chunk_col(rs, base + row_idx, n)?
+        let got = col.len()
+        let in_cols: Vec<bd.types.Column> = Vec.with_capacity(1)
+        in_cols.push(move col)
+        let (cols, rows) = ord_apply_stage(cat.clone(), outer, stages_ref, 0u64, move in_cols, got, seqs)?
+        let cref: [bd.types.Column] = cols.view_of()
+        topn_feed_cols(cat.clone(), outer, kref, cref, rows, base + row_idx, seqs, deadline_ns, mut st)?
+        row_idx += n
+        if got < n { break }
+    }
+}
+
+/// Final sorted candidate rows from the heap (ascending by sort key, then seq).
+priv fn topn_sorted_rows(keys: [bd.plan.OrderKey], st: TopN) -> Vec<TopRow> {
+    let hp: Vec<u64> = Vec.with_capacity(st.heap.len())
+    for i in 0..st.heap.len() { hp.push(st.heap[i]) }
+    let kk: [Vec<bd.types.Value>] = st.keys.view_of()
+    let sref: [u64] = st.seqs.view_of()
+    hp.sort_by { a, b =>
+        if topn_less(keys, kk, sref, a, b) { .Less }
+        else if topn_less(keys, kk, sref, b, a) { .Greater }
+        else { .Equal }
+    }
+    let out: Vec<TopRow> = Vec.with_capacity(hp.len())
+    for i in 0..hp.len() {
+        let e = hp[i]
+        let kvals: Vec<bd.types.Value> = Vec.with_capacity(keys.len())
+        for k in 0..keys.len() { kvals.push(st.keys[k][e].clone()) }
+        let rvals: Vec<bd.types.Value> = Vec.with_capacity(st.w)
+        for c in 0..st.w { rvals.push(st.rows[c][e].clone()) }
+        out.push(TopRow { seq: st.seqs[e], keys: kvals, row: rvals })
+    }
+    out
+}
+
+/// Parallel top-N for range chains: each morsel keeps its own top cap rows,
+/// then the main thread merges candidates in (key, seq) order.
+/// shortcut: cap <= 1024 and <= 262144 combined candidates per query; larger
+/// limits use the serial streaming heap.
+priv fn try_parallel_range_topn(cat: bd.types.Catalog, schema: bd.types.Schema, rs: RangeSpec, stages: Vec<OrderStage>, keys: Vec<bd.plan.OrderKey>, cap: u64, outer: [bd.types.Value], opts: ParallelOpts, deadline_ns: u64, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> Option<Vec<TopRow>> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    if opts.threads <= 1 || keys.len() == 0 || seqs.len() > 0 { return .None }
+    if cap > 1024u64 || rs.count < RANGE_MORSEL_ROWS { return .None }
+    let nmors = range_morsel_count(rs.count)
+    if nmors < 2u64 || nmors > 65_536u64 { return .None }
+    if std.u64.saturating_mul(nmors, cap) > 262_144u64 { return .None }
+    exec_timeout_check(deadline_ns)?
+    let nworkers = if opts.threads > nmors { nmors } else { opts.threads }
+    let slots: Vec<u64> = Vec.with_capacity(nworkers)
+    for s in 0..nworkers { slots.push(s) }
+    let outer_v: Vec<bd.types.Value> = Vec.with_capacity(outer.len())
+    for i in 0..outer.len() { outer_v.push(outer[i].clone()) }
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let results = std.tasks.par_map(slots.view_of(), |_slot| {
+        let r: Result<Vec<(u64, Vec<TopRow>)>, bd.types.DbError> = try {
+            let lkeys = keys.clone()
+            let lstages = stages.clone()
+            let lsch = schema.clone()
+            let kref: [bd.plan.OrderKey] = lkeys.view_of()
+            let wseqs: Vec<std.cell.Cell<i64>> = Vec.new()
+            let out: Vec<(u64, Vec<TopRow>)> = Vec.with_capacity(nmors)
+            loop {
+                let mi = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                if mi >= nmors { break }
+                let base = mi * RANGE_MORSEL_ROWS
+                let mcount = if rs.count - base > RANGE_MORSEL_ROWS { RANGE_MORSEL_ROWS } else { rs.count - base }
+                let st = topn_new(lkeys.len(), lsch.fields.len(), cap)
+                topn_feed_range(cat.clone(), outer_v.view_of(), lsch.clone(), rs, lstages.clone(), lkeys.clone(), cap, base, mcount, deadline_ns, wseqs, mut st)?
+                let rows = topn_sorted_rows(kref, st)
+                out.push((mi, rows))
+            }
+            .Ok(out)
+        } catch { e => .Err(e) }
+        r
+    })
+    let cands: Vec<TopRow> = Vec.new()
+    let idx: u64 = 0
+    for r in move results {
+        match r {
+            .Ok(ps) => {
+                for pair in move ps {
+                    idx += 1u64
+                    for tr in move pair.1 { cands.push(move tr) }
+                }
+            },
+            .Err(e) => fail e
+        }
+    }
+    if idx != nmors {
+        fail bd.types.DbError.new(.Internal, "parallel top-n workers returned ${idx} runs for ${nmors} morsels")
+    }
+    exec_timeout_check(deadline_ns)?
+    let kref2: [bd.plan.OrderKey] = keys.view_of()
+    let ord: Vec<u64> = Vec.with_capacity(cands.len())
+    for i in 0..cands.len() { ord.push(i) }
+    ord.sort_by { a, b =>
+        if top_less_vals(kref2, cands[a].keys.view_of(), cands[a].seq, cands[b].keys.view_of(), cands[b].seq) { .Less }
+        else if top_less_vals(kref2, cands[b].keys.view_of(), cands[b].seq, cands[a].keys.view_of(), cands[a].seq) { .Greater }
+        else { .Equal }
+    }
+    let out: Vec<TopRow> = Vec.with_capacity(ord.len())
+    for i in 0..ord.len() {
+        let c = cands[ord[i]]
+        out.push(TopRow { seq: c.seq, keys: c.keys.clone(), row: c.row.clone() })
+    }
+    exec_timeout_check(deadline_ns)?
+    .Some(out)
+}
+
+/// Order+Limit top-N: bounded heap of offset+limit rows with the same stable
+/// comparator as the full sort (ties keep input order). Range chains stream in
+/// 2048-row chunks, so no full input or sort is materialised.
+/// shortcut: LIMIT+OFFSET > 262144 or limited-memory queries fall back to the
+/// serial sort/spill path; upgrade with a top-N aware spill heap if needed.
+priv fn run_order_topn(cat: bd.types.Catalog, schema: bd.types.Schema, oin: bd.plan.Rel, keys: Vec<bd.plan.OrderKey>, lim: u64, off: u64, outer: [bd.types.Value], smask: [bool], opts: ParallelOpts, mut prof: Profile, mut spill: SpillSession, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> Option<(Vec<bd.types.Column>, u64)> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    if prof.is_enabled() || prof.memory.is_limited() { return .None }
+    let cap = std.u64.saturating_add(off, lim)
+    if cap == 0u64 || cap > 262_144u64 { return .None }
+    let kref: [bd.plan.OrderKey] = keys.view_of()
+    let w = schema.fields.len()
+    let rows: Vec<TopRow> = Vec.new()
+    let chain = ord_range_chain(cat.clone(), oin.clone(), outer, seqs)?
+    match chain {
+        .Some(ch) => {
+            let rs = ch.rs
+            let stages = ch.stages
+            let par = try_parallel_range_topn(cat.clone(), schema.clone(), rs, stages.clone(), keys.clone(), cap, outer, opts, prof.deadline_ns, seqs)?
+            match par {
+                .Some(prs) => {
+                    for tr in move prs { rows.push(move tr) }
+                },
+                .None => {
+                    let st = topn_new(keys.len(), w, cap)
+                    topn_feed_range(cat.clone(), outer, schema.clone(), rs, stages, keys.clone(), cap, 0u64, rs.count, prof.deadline_ns, seqs, mut st)?
+                    rows = topn_sorted_rows(kref, st)
+                }
+            }
+        },
+        .None => {
+            let oneed = need_pass(smask, schema.fields.len(), oin.schema.fields.len())
+            if oneed.len() > 0 {
+                let ok = true
+                for k in 0..keys.len() {
+                    if ok && !mark_expr(keys[k].expr.clone(), mut oneed) { ok = false }
+                }
+                if !ok { oneed = Vec.new() }
+            }
+            let (icols, inrows) = run_rel_m(cat.clone(), oin.clone(), outer, oneed.view_of(), opts, mut prof, mut spill, seqs)?
+            let iref: [bd.types.Column] = icols.view_of()
+            let st = topn_new(keys.len(), w, cap)
+            topn_feed_cols(cat.clone(), outer, kref, iref, inrows, 0u64, seqs, prof.deadline_ns, mut st)?
+            rows = topn_sorted_rows(kref, st)
+        }
+    }
+    let out = new_cols(schema.clone())
+    let start = if off > rows.len() { rows.len() } else { off }
+    let end0 = std.u64.saturating_add(start, lim)
+    let end = if end0 > rows.len() { rows.len() } else { end0 }
+    for i in start..end {
+        let e = rows[i]
+        for c in 0..out.len() {
+            let v: bd.types.Value = if c < e.row.len() { e.row[c].clone() } else { .Null }
+            push_typed(mut out[c], move v)?
+        }
+    }
+    exec_timeout_check(prof.deadline_ns)?
+    .Some((out, end - start))
+}
+
+priv fn pord_run_lt(runs: [OrderRun], cpos: [u64], keys: [bd.plan.OrderKey], ia: u64, ib: u64) -> bool {
+    if ia == ib { return false }
+    let ra = runs[ia]
+    let rb = runs[ib]
+    let a = ra.order[cpos[ia]]
+    let b = rb.order[cpos[ib]]
+    if ra.fint {
+        if top_int_lt(ra.ik[a], rb.ik[b], keys[0].desc) { return true }
+        if top_int_lt(rb.ik[b], ra.ik[a], keys[0].desc) { return false }
+        return ra.mi < rb.mi
+    }
+    let ak: [Vec<bd.types.Value>] = ra.keys.view_of()
+    let bk: [Vec<bd.types.Value>] = rb.keys.view_of()
+    if keys.len() == 1u64 && keys[0].expr.collation == 0u8 {
+        match ak[0][a] {
+            .Int(x) => match bk[0][b] {
+                .Int(y) => {
+                    if top_int_lt(x, y, keys[0].desc) { return true }
+                    if top_int_lt(y, x, keys[0].desc) { return false }
+                    return ra.mi < rb.mi
+                },
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    for k in 0..keys.len() {
+        let o = top_cmp_value(ak[k][a].clone(), bk[k][b].clone(), keys[k].desc, keys[k].nulls_first, bd.plan.coll_name(keys[k].expr.collation))
+        if o is .Less { return true }
+        if o is .Greater { return false }
+    }
+    ra.mi < rb.mi
+}
+
+priv fn pord_sift_down(runs: [OrderRun], cpos: [u64], keys: [bd.plan.OrderKey], mut heap: Vec<u64>, start: u64, hn: u64) {
+    let pos = start
+    loop {
+        let l = pos * 2u64 + 1u64
+        if l >= hn { break }
+        let r = l + 1u64
+        let smallest = pos
+        if pord_run_lt(runs, cpos, keys, heap[l], heap[smallest]) { smallest = l }
+        if r < hn && pord_run_lt(runs, cpos, keys, heap[r], heap[smallest]) { smallest = r }
+        if smallest == pos { break }
+        let tmp = heap[pos]
+        heap[pos] = heap[smallest]
+        heap[smallest] = tmp
+        pos = smallest
+    }
+}
+
+priv fn pord_sift_all(runs: [OrderRun], cpos: [u64], keys: [bd.plan.OrderKey], mut heap: Vec<u64>) {
+    let n = heap.len()
+    if n == 0u64 { return }
+    let i = n / 2u64
+    while i > 0u64 {
+        i -= 1u64
+        pord_sift_down(runs, cpos, keys, mut heap, i, n)
+    }
+}
+
+/// Deterministic parallel sort for range chains: workers build per-morsel typed
+/// output columns and stable local sort orders; the main thread k-way merges
+/// runs in morsel order (equal keys keep input order, matching the serial sort).
+priv fn try_parallel_range_order(cat: bd.types.Catalog, schema: bd.types.Schema, oin: bd.plan.Rel, keys: Vec<bd.plan.OrderKey>, outer: [bd.types.Value], opts: ParallelOpts, deadline_ns: u64, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> Option<(Vec<bd.types.Column>, u64)> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    if opts.threads <= 1 || keys.len() == 0 || seqs.len() > 0 { return .None }
+    let ch = match ord_range_chain(cat.clone(), oin, outer, seqs)? {
+        .Some(x) => x,
+        .None => return .None
+    }
+    let rs = ch.rs
+    let stages = ch.stages
+    if rs.count < RANGE_MORSEL_ROWS { return .None }
+    let nmors = range_morsel_count(rs.count)
+    if nmors < 2u64 || nmors > 65_536u64 { return .None }
+    exec_timeout_check(deadline_ns)?
+    let nworkers = if opts.threads > nmors { nmors } else { opts.threads }
+    let slots: Vec<u64> = Vec.with_capacity(nworkers)
+    for s in 0..nworkers { slots.push(s) }
+    let outer_v: Vec<bd.types.Value> = Vec.with_capacity(outer.len())
+    for i in 0..outer.len() { outer_v.push(outer[i].clone()) }
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let results = std.tasks.par_map(slots.view_of(), |_slot| {
+        let r: Result<Vec<(u64, OrderRun)>, bd.types.DbError> = try {
+            let lkeys = keys.clone()
+            let lstages = stages.clone()
+            let lkref: [bd.plan.OrderKey] = lkeys.view_of()
+            let wseqs: Vec<std.cell.Cell<i64>> = Vec.new()
+            let kdir0 = match lkeys[0].expr.kind.clone() {
+                .Column(ci) => ci == 0u64,
+                _ => false
+            }
+            let fint = lstages.len() == 0u64 && kdir0 && lkeys[0].expr.collation == 0u8 && (lkeys[0].expr.ty is .BigInt)
+            let kdesc = lkeys.len() > 0u64 && lkeys[0].desc
+            let kci: Vec<i64> = Vec.with_capacity(lkeys.len())
+            for k in 0..lkeys.len() {
+                match lkeys[k].expr.kind.clone() {
+                    .Column(ci) => kci.push(ci.to_i64()),
+                    _ => kci.push(-1)
+                }
+            }
+            let out: Vec<(u64, OrderRun)> = Vec.with_capacity(nmors)
+            loop {
+                let mi = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                if mi >= nmors { break }
+                exec_timeout_check(deadline_ns)?
+                let base = mi * RANGE_MORSEL_ROWS
+                let mcount = if rs.count - base > RANGE_MORSEL_ROWS { RANGE_MORSEL_ROWS } else { rs.count - base }
+                let kcols: Vec<Vec<bd.types.Value>> = Vec.with_capacity(lkeys.len())
+                for _ in 0..lkeys.len() { kcols.push(Vec.new()) }
+                let ik: Vec<i64> = Vec.with_capacity(mcount)
+                let ocols: Vec<bd.types.Column> = new_cols(schema.clone())
+                let off: u64 = 0
+                let n: u64 = 0
+                while off < mcount {
+                    exec_timeout_check(deadline_ns)?
+                    let cn = if mcount - off > VECTOR_SIZE { VECTOR_SIZE } else { mcount - off }
+                    let col = range_chunk_col(rs, base + off, cn)?
+                    let got = col.len()
+                    let icols: Vec<bd.types.Column> = Vec.with_capacity(1)
+                    icols.push(move col)
+                    let (ccols, crows) = ord_apply_stage(cat.clone(), outer_v.view_of(), lstages.view_of(), 0u64, move icols, got, wseqs)?
+                    let cref: [bd.types.Column] = ccols.view_of()
+                    let cok: Vec<bool> = Vec.with_capacity(ocols.len())
+                    for c in 0..ocols.len() {
+                        cok.push(c < cref.len() && ocols[c].ty() == cref[c].ty())
+                    }
+                    for rr in 0..crows {
+                        for c in 0..ocols.len() {
+                            if cok[c] {
+                                push_row_typed(mut ocols[c], cref[c], rr)
+                            } else {
+                                let v: bd.types.Value = if c < cref.len() { cref[c].get(rr) } else { .Null }
+                                push_typed(mut ocols[c], move v)?
+                            }
+                        }
+                        for k in 0..lkeys.len() {
+                            let ci = kci[k]
+                            let done = false
+                            let kv: bd.types.Value = .Null
+                            if ci >= 0 {
+                                let ciu = ci.to_u64()
+                                if ciu < cref.len() {
+                                    kv = cref[ciu].get(rr)
+                                    done = true
+                                }
+                            }
+                            if !done {
+                                kv = eval(cat, outer_v.view_of(), lkeys[k].expr.clone(), cref, rr, wseqs)?
+                            }
+                            if fint {
+                                match kv {
+                                    .Int(x) => ik.push(x),
+                                    _ => ik.push(std.i64.MAX)
+                                }
+                            } else {
+                                kcols[k].push(kv)
+                            }
+                        }
+                    }
+                    n += crows
+                    off += cn
+                    if got < cn { break }
+                }
+                let kv_ref: [Vec<bd.types.Value>] = kcols.view_of()
+                let ik_ref: [i64] = ik.view_of()
+                let ordr: Vec<u64> = Vec.with_capacity(n)
+                for i in 0..n { ordr.push(i) }
+                ordr.sort_by { a, b =>
+                    if fint {
+                        let o: Ordering = if top_int_lt(ik_ref[a], ik_ref[b], kdesc) { .Less }
+                            else if top_int_lt(ik_ref[b], ik_ref[a], kdesc) { .Greater }
+                            else { .Equal }
+                        if o is .Equal {
+                            if a < b { .Less } else if a > b { .Greater } else { .Equal }
+                        } else { o }
+                    } else {
+                        let o = top_row_cmp_row(kv_ref, lkref, a, b)
+                        if o is .Equal {
+                            if a < b { .Less } else if a > b { .Greater } else { .Equal }
+                        } else { o }
+                    }
+                }
+                exec_timeout_check(deadline_ns)?
+                out.push((mi, OrderRun { mi: mi, fint: fint, keys: kcols, ik: ik, cols: ocols, order: ordr }))
+            }
+            .Ok(out)
+        } catch { e => .Err(e) }
+        r
+    })
+    let runs: Vec<OrderRun> = Vec.with_capacity(nmors)
+    let positions: Vec<u64> = Vec.with_capacity(nmors)
+    for _ in 0..nmors { positions.push(0u64) }
+    let idx: u64 = 0
+    for r in move results {
+        match r {
+            .Ok(ps) => {
+                for pair in move ps {
+                    positions[pair.0] = idx
+                    idx += 1u64
+                    runs.push(pair.1)
+                }
+            },
+            .Err(e) => fail e
+        }
+    }
+    if idx != nmors {
+        fail bd.types.DbError.new(.Internal, "parallel sort workers returned ${idx} runs for ${nmors} morsels")
+    }
+    exec_timeout_check(deadline_ns)?
+    let cpos: Vec<u64> = Vec.with_capacity(nmors)
+    for _ in 0..nmors { cpos.push(0u64) }
+    let heap: Vec<u64> = Vec.with_capacity(nmors)
+    for mi in 0..nmors {
+        let ri = positions[mi]
+        if runs[ri].order.len() > 0u64 { heap.push(ri) }
+    }
+    let kref2: [bd.plan.OrderKey] = keys.view_of()
+    pord_sift_all(runs.view_of(), cpos.view_of(), kref2, mut heap)
+    let out = new_cols(schema.clone())
+    let cok: Vec<bool> = Vec.with_capacity(out.len())
+    for c in 0..out.len() {
+        cok.push(runs.len() > 0u64 && c < runs[0].cols.len() && out[c].ty() == runs[0].cols[c].ty())
+    }
+    let total: u64 = 0
+    let hn = heap.len()
+    while hn > 0u64 {
+        if (total & 4095u64) == 0u64 { exec_timeout_check(deadline_ns)? }
+        let ri = heap[0]
+        let li = runs[ri].order[cpos[ri]]
+        for c in 0..out.len() {
+            if cok[c] {
+                push_row_typed(mut out[c], runs[ri].cols[c], li)
+            } else if c < runs[ri].cols.len() {
+                push_typed(mut out[c], runs[ri].cols[c].get(li))?
+            } else {
+                push_typed(mut out[c], .Null)?
+            }
+        }
+        total += 1u64
+        cpos[ri] += 1u64
+        if cpos[ri] >= runs[ri].order.len() {
+            heap[0] = heap[hn - 1u64]
+            hn -= 1u64
+        }
+        if hn > 0u64 {
+            pord_sift_down(runs.view_of(), cpos.view_of(), kref2, mut heap, 0u64, hn)
+        }
+    }
+    exec_timeout_check(deadline_ns)?
+    .Some((out, total))
+}
+
 priv fn run_order(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd.plan.Rel>, keys: Vec<bd.plan.OrderKey>, outer: [bd.types.Value], smask: [bool], opts: ParallelOpts, mut prof: Profile, mut spill: SpillSession, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> (Vec<bd.types.Column>, u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
     let oneed = need_pass(smask, schema.len(), input.view().schema.len())
     if oneed.len() > 0 {
@@ -5254,6 +6052,12 @@ priv fn run_order(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd.
             if ok && !mark_expr(keys[k].expr.clone(), mut oneed) { ok = false }
         }
         if !ok { oneed = Vec.new() }
+    }
+    if keys.len() > 0 && opts.threads > 1 && !prof.is_enabled() && !prof.memory.is_limited() {
+        match try_parallel_range_order(cat.clone(), schema.clone(), input.view().to_owned(), keys.clone(), outer, opts, prof.deadline_ns, seqs)? {
+            .Some(r) => return r,
+            .None => {}
+        }
     }
     let (icols, inrows) = run_rel_m(cat, input.view(), outer, oneed.view_of(), opts, mut prof, mut spill, seqs)?
     exec_timeout_check(prof.deadline_ns)?
@@ -5366,13 +6170,66 @@ priv fn run_limit(cat: bd.types.Catalog, input: Box<bd.plan.Rel>, limit: Option<
         .Some(r) => return r,
         .None => {}
     }
+    let pre_eval = false
+    let pre_lim_v: bd.types.Value = .Null
+    let pre_off_v: bd.types.Value = .Null
+    if !percent && !sample_round && !prof.is_enabled() && !prof.memory.is_limited() {
+        match input.view().node.clone() {
+            .Order { input: oin, keys } => {
+                if limit is .Some(_) {
+                    let empty: Vec<bd.types.Column> = Vec.new()
+                    let empty_ref: [bd.types.Column] = empty.view_of()
+                    match limit.clone() {
+                        .Some(le) => {
+                            pre_lim_v = eval(cat.clone(), outer, le, empty_ref, 0, seqs)?
+                            pre_eval = true
+                        },
+                        .None => {}
+                    }
+                    match offset.clone() {
+                        .Some(oe) => {
+                            pre_off_v = eval(cat.clone(), outer, oe, empty_ref, 0, seqs)?
+                        },
+                        .None => {}
+                    }
+                    if !(pre_lim_v is .Null) {
+                        match pre_lim_v.as_i64() {
+                            .Some(lx) => {
+                                if lx >= 0 {
+                                    let off_ok = true
+                                    let off_u: u64 = 0
+                                    if !(pre_off_v is .Null) {
+                                        match pre_off_v.as_i64() {
+                                            .Some(ox) => {
+                                                if ox < 0 { off_ok = false } else { off_u = ox.to_u64() }
+                                            },
+                                            .None => { off_ok = false }
+                                        }
+                                    }
+                                    if off_ok {
+                                        let isch = input.view().schema.clone()
+                                        match run_order_topn(cat.clone(), isch, oin.view().to_owned(), keys, lx.to_u64(), off_u, outer, smask, opts, mut prof, mut spill, seqs)? {
+                                            .Some(r) => return r,
+                                            .None => {}
+                                        }
+                                    }
+                                }
+                            },
+                            .None => {}
+                        }
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
     let (icols, inrows) = run_rel_m(cat, input.view(), outer, smask, opts, mut prof, mut spill, seqs)?
     let empty: Vec<bd.types.Column> = Vec.new()
     let empty_ref: [bd.types.Column] = empty.view_of()
     let lim: Option<u64> = .None
     match limit {
         .Some(le) => {
-            let v = eval(cat, outer, le, empty_ref, 0, seqs)?
+            let v: bd.types.Value = if pre_eval { pre_lim_v.clone() } else { eval(cat, outer, le.clone(), empty_ref, 0, seqs)? }
             if !(v is .Null) {
                 if percent {
                     let pct: Option<f64> = match v.as_f64() {
@@ -5412,7 +6269,7 @@ priv fn run_limit(cat: bd.types.Catalog, input: Box<bd.plan.Rel>, limit: Option<
     let off: u64 = 0
     match offset {
         .Some(oe) => {
-            let v = eval(cat, outer, oe, empty_ref, 0, seqs)?
+            let v: bd.types.Value = if pre_eval { pre_off_v.clone() } else { eval(cat, outer, oe.clone(), empty_ref, 0, seqs)? }
             if !(v is .Null) {
                 match v.as_i64() {
                     .Some(x) => {
@@ -6263,6 +7120,36 @@ priv fn run_rel_m(cat: bd.types.Catalog, rel: bd.plan.Rel, outer: [bd.types.Valu
                 }
                 return (cols, rows.len())
             }
+            if (name == "json_each" || name == "json_tree") && (args.len() == 1 || args.len() == 2) {
+                let empty: Vec<bd.types.Column> = Vec.new()
+                let empty_ref: [bd.types.Column] = empty.view_of()
+                let v0 = eval(cat, outer, args[0].clone(), empty_ref, 0, seqs)?
+                let mut_path: Option<str> = .None
+                if args.len() == 2 {
+                    let v1 = eval(cat, outer, args[1].clone(), empty_ref, 0, seqs)?
+                    match v1 {
+                        .Null => return (bd.functions.w5_json_each_empty(), 0),
+                        .Text(s) => {
+                            bd.functions.w5_json_path_check(s.clone())?
+                            mut_path = .Some(s)
+                        }
+                        _ => {}
+                    }
+                }
+                if v0 is .Null { return (bd.functions.w5_json_each_empty(), 0) }
+                let t0 = args[0].ty.clone()
+                let mut_txt = ""
+                if t0 is .Varchar {
+                    match v0.clone() {
+                        .Text(s) => mut_txt = s,
+                        _ => mut_txt = bd.functions.w5_value_json_text(v0.clone(), t0)
+                    }
+                } else {
+                    mut_txt = bd.functions.w5_value_json_text(v0.clone(), t0)
+                }
+                let (cols, n) = bd.functions.w5_json_each_run(mut_txt, mut_path, name == "json_tree")?
+                return (cols, n)
+            }
             if bd.functions.w7_table_exists(name.clone()) {
                 let empty: Vec<bd.types.Column> = Vec.new()
                 let empty_ref: [bd.types.Column] = empty.view_of()
@@ -6521,7 +7408,12 @@ priv fn run_rel_m(cat: bd.types.Catalog, rel: bd.plan.Rel, outer: [bd.types.Valu
         .Join { left, right, kind, on } => run_join(cat, schema, left, right, kind, on, outer, mut prof, seqs)?,
         .Lateral { left, right, kind, on } => run_lateral(cat, schema, left, right, kind, on, outer, mut prof, seqs)?,
         .Order { input, keys } => run_order(cat, schema, input, keys, outer, smask, opts, mut prof, mut spill, seqs)?,
-        .Limit { input, limit, offset, percent, sample_round } => run_limit(cat, input, limit, offset, percent, sample_round, outer, smask, opts, mut prof, mut spill, seqs)?,
+        .Limit { input, limit, offset, percent, sample_round } => {
+            match bd.exec.try_table_order_topn(cat.clone(), schema.clone(), input.clone(), limit.clone(), offset.clone(), percent, sample_round, outer, prof, seqs)? {
+                .Some(r) => r,
+                .None => run_limit(cat, input, limit, offset, percent, sample_round, outer, smask, opts, mut prof, mut spill, seqs)?
+            }
+        },
         .Distinct { input, keys } => run_distinct(cat, schema, input, keys, outer, smask, opts, mut prof, mut spill, seqs)?,
         .SetOp { left, right, kind, keys } => run_setop(cat, schema, left, right, kind, keys, outer, mut prof, seqs)?,
         .Window { input, funcs } => run_window(cat, schema, input, funcs, outer, mut prof, seqs)?,
@@ -7328,7 +8220,7 @@ priv fn run_insert_with_keys(mut cat: bd.types.Catalog, idx: u64, scols: Vec<bd.
                                 if ok {
                                     let newrow = old.clone()
                                     for a in 0..assignments.len() {
-                                        let v = eval(cat.clone(), eo_ref, assignments[a].expr.clone(), cref, 0, seqs)?
+                                        let v = eval(cat, eo_ref, assignments[a].expr.clone(), cref, 0, seqs)?
                                         newrow[assignments[a].col] = v
                                     }
                                     let newrow2 = apply_generated_vals(cat.clone(), generated.clone(), tsc.clone(), newrow.clone(), seqs)?
@@ -8587,7 +9479,7 @@ priv fn execute_stmt_inner(mut catalog: bd.types.Catalog, mut settings: bd.types
             }
             let sc = query.schema.clone()
             let (cols, n) = if with_data { run_rel(catalog, query, mem.clone(), seqs, deadline)? } else {
-                let no_cols: Vec<bd.types.Column> = Vec.new()
+                let no_cols = new_cols(sc.clone())
                 let n0: u64 = 0
                 (no_cols, n0)
             }
@@ -8597,12 +9489,12 @@ priv fn execute_stmt_inner(mut catalog: bd.types.Catalog, mut settings: bd.types
                 purge_table_objects(mut catalog, nm.clone())
             }
             let t = bd.types.Table.new(move nm, move sc)
-            for r in 0..n {
-                let row: Vec<bd.types.Value> = Vec.new()
-                for j in 0..cols.len() {
-                    row.push(cols[j].get(r))
-                }
-                t.push_row(row)?
+            t.set_batch(make_batch(move cols))
+            if !catalog.txn.active {
+                // shortcut: row_versions only matter inside a txn (mark_inserted
+                // re-fills them); skipping the per-row 32-byte stamps keeps a
+                // 2M-row CREATE TABLE AS from allocating 64 MB of zeros.
+                t.row_versions.clear()
             }
             if catalog.txn.active {
                 t.mark_inserted(catalog.txn.txn_id, 0)
