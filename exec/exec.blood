@@ -1906,6 +1906,78 @@ priv fn copy_cols_to(mut out: Vec<bd.types.Column>, out_start: u64, src: [bd.typ
     }
 }
 
+/// Copy one row of `src` into `out`, skipping columns the parent does not read.
+priv fn copy_cols_need(mut out: Vec<bd.types.Column>, src: [bd.types.Column], row: u64, need: [bool]) fails { bd.types.DbError } {
+    for k in 0..src.len() {
+        if k < need.len() && !need[k] { continue }
+        if src[k].len() == 0 { continue }
+        if out[k].ty() == src[k].ty() {
+            push_row_typed(mut out[k], src[k], row)
+        } else {
+            push_typed(mut out[k], src[k].get(row))?
+        }
+    }
+}
+
+/// Need mask over a child's columns from a parent need mask that maps each
+/// needed output position i to child column i (Filter/Order/Limit chains).
+/// Empty = all needed.
+priv fn need_pass(smask: [bool], out_width: u64, width: u64) -> Vec<bool> {
+    if smask.len() != out_width { return Vec.new() }
+    let need = no_cols(width)
+    let m = if out_width < width { out_width } else { width }
+    for i in 0..m { if smask[i] { need[i] = true } }
+    need
+}
+
+/// Child need mask for a Project: the input columns its expressions read.
+/// Unneeded outputs still evaluate (errors unchanged); the mask only skips
+/// decoding columns nothing reads.
+priv fn project_child_need(exprs: Vec<bd.plan.Expr>, width: u64) -> Vec<bool> {
+    let need = no_cols(width)
+    for j in 0..exprs.len() {
+        if !mark_expr(exprs[j].clone(), mut need) { return Vec.new() }
+    }
+    need
+}
+
+/// Child need mask for an Aggregate: every group column and every aggregate
+/// argument/filter/order expression is needed to compute the outputs.
+priv fn agg_child_need(groups: Vec<bd.plan.Expr>, aggs: Vec<bd.plan.AggCall>, width: u64) -> Vec<bool> {
+    let need = no_cols(width)
+    for g in 0..groups.len() {
+        if !mark_expr(groups[g].clone(), mut need) { return Vec.new() }
+    }
+    for a in 0..aggs.len() {
+        let ac = aggs[a]
+        match ac.arg {
+            .Some(ae) => if !mark_expr(ae, mut need) { return Vec.new() },
+            .None => {}
+        }
+        match ac.arg2 {
+            .Some(ae) => if !mark_expr(ae, mut need) { return Vec.new() },
+            .None => {}
+        }
+        match ac.filter {
+            .Some(fe) => if !mark_expr(fe, mut need) { return Vec.new() },
+            .None => {}
+        }
+        for k in 0..ac.order_by.len() {
+            if !mark_expr(ac.order_by[k].expr.clone(), mut need) { return Vec.new() }
+        }
+    }
+    need
+}
+
+/// True when `c` stores LIST values in its nested vector (readable in place).
+priv fn list_col_direct(c: bd.types.Column) -> bool {
+    let t = c.ty()
+    match t {
+        .List(_) | .Array(_, _) => c.len() > 0 && c.vals.len() >= c.len(),
+        _ => false
+    }
+}
+
 priv fn pad_cols(mut out: Vec<bd.types.Column>, start: u64, count: u64) {
     for k in 0..count {
         out[start + k].push_null()
@@ -2533,6 +2605,10 @@ priv fn filter_cols(cat: bd.types.Catalog, outer: [bd.types.Value], predicate: b
 }
 
 priv fn run_filter(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd.plan.Rel>, predicate: bd.plan.Expr, outer: [bd.types.Value], smask: [bool], opts: ParallelOpts, mut prof: Profile, mut spill: SpillSession, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> (Vec<bd.types.Column>, u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let fneed = need_pass(smask, schema.len(), input.view().schema.len())
+    if fneed.len() > 0 {
+        if !mark_expr(predicate.clone(), mut fneed) { fneed = Vec.new() }
+    }
     // Direct Filter -> Parquet ScanFile: apply footer row-group pruning and
     // filter each surviving group without materialising the whole file.
     let dpath: str = ""
@@ -2551,7 +2627,7 @@ priv fn run_filter(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd
         let ev = if prof_on { prof.enter("Read Parquet", "PARQUET_SCAN") } else { PROFILE_NO_PARENT }
         let src = bd.storage.ParquetSource.open(dpath)?
         let ncols = input.view().schema.len()
-        let want = scan_want(ncols, dcols, smask)
+        let want = scan_want(ncols, dcols, fneed.view_of())
         let want_ref: [bool] = want.view_of()
         let nrg = src.num_row_groups()
         let keep = prune_keep_rg(src.row_group_stats(), predicate.clone())
@@ -2586,7 +2662,7 @@ priv fn run_filter(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd
         }
         return (out, n)
     }
-    let (icols, inrows) = run_rel_m(cat, input.view(), outer, smask, opts, mut prof, mut spill, seqs)?
+    let (icols, inrows) = run_rel_m(cat, input.view(), outer, fneed.view_of(), opts, mut prof, mut spill, seqs)?
     let icols_ref: [bd.types.Column] = icols.view_of()
     filter_cols(cat, outer, predicate, icols_ref, inrows, schema, seqs)?
 }
@@ -2596,7 +2672,7 @@ priv fn project_cols(cat: bd.types.Catalog, outer: [bd.types.Value], exprs: Vec<
     let en = exprs.len()
     for j in 0..en {
         let cc = project_vec_cols(cat, outer, exprs[j].clone(), icols_ref, inrows, seqs)?
-        let g = cc.to_column()
+        let g = bd.exec.chunkcol_plain(cc)
         if g.ty() == out[j].ty() {
             out[j] = g
         } else {
@@ -2609,7 +2685,8 @@ priv fn project_cols(cat: bd.types.Catalog, outer: [bd.types.Value], exprs: Vec<
 }
 
 priv fn run_project(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd.plan.Rel>, exprs: Vec<bd.plan.Expr>, outer: [bd.types.Value], smask: [bool], opts: ParallelOpts, mut prof: Profile, mut spill: SpillSession, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> (Vec<bd.types.Column>, u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
-    let (icols, inrows) = run_rel_m(cat, input.view(), outer, smask, opts, mut prof, mut spill, seqs)?
+    let pneed = project_child_need(exprs.clone(), input.view().schema.len())
+    let (icols, inrows) = run_rel_m(cat, input.view(), outer, pneed.view_of(), opts, mut prof, mut spill, seqs)?
     let icols_ref: [bd.types.Column] = icols.view_of()
     project_cols(cat, outer, exprs, icols_ref, inrows, schema, seqs)?
 }
@@ -3048,8 +3125,9 @@ priv fn run_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box
         if aggs[a].order_by.len() > 0 { has_order = true }
     }
     let typed_ok = !has_order && !agg_coll_sensitive(cat.clone(), groups.clone(), aggs.clone())
+    let aneed = agg_child_need(groups.clone(), aggs.clone(), input.view().schema.len())
     if typed_ok {
-        match try_parallel_aggregate(cat, schema.clone(), input.view().to_owned(), groups.clone(), aggs.clone(), outer, smask, opts, mut prof)? {
+        match try_parallel_aggregate(cat, schema.clone(), input.view().to_owned(), groups.clone(), aggs.clone(), outer, aneed.view_of(), opts, mut prof)? {
             .Some(r) => return r,
             .None => {}
         }
@@ -3140,7 +3218,7 @@ priv fn run_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box
     match chain_scan(input.view()) {
         .Some((path, cols, ncols)) => {
             let src = bd.storage.ParquetSource.open(path)?
-            let want = scan_want(ncols, cols, smask)
+            let want = scan_want(ncols, cols, aneed.view_of())
             let want_ref: [bool] = want.view_of()
             let nrg = src.num_row_groups()
             let did_fast = false
@@ -3335,7 +3413,7 @@ priv fn run_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box
                     _ => {}
                 }
             }
-            let (icols, inrows) = run_rel_m(cat, input.view(), outer, smask, opts, mut prof, mut spill, seqs)?
+            let (icols, inrows) = run_rel_m(cat, input.view(), outer, aneed.view_of(), opts, mut prof, mut spill, seqs)?
             let icols_ref: [bd.types.Column] = icols.view_of()
             if inrows > 0 {
                 if typed_ok {
@@ -5165,7 +5243,15 @@ priv fn run_window(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd
 }
 
 priv fn run_order(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd.plan.Rel>, keys: Vec<bd.plan.OrderKey>, outer: [bd.types.Value], smask: [bool], opts: ParallelOpts, mut prof: Profile, mut spill: SpillSession, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> (Vec<bd.types.Column>, u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
-    let (icols, inrows) = run_rel_m(cat, input.view(), outer, smask, opts, mut prof, mut spill, seqs)?
+    let oneed = need_pass(smask, schema.len(), input.view().schema.len())
+    if oneed.len() > 0 {
+        let ok = true
+        for k in 0..keys.len() {
+            if ok && !mark_expr(keys[k].expr.clone(), mut oneed) { ok = false }
+        }
+        if !ok { oneed = Vec.new() }
+    }
+    let (icols, inrows) = run_rel_m(cat, input.view(), outer, oneed.view_of(), opts, mut prof, mut spill, seqs)?
     exec_timeout_check(prof.deadline_ns)?
     let icols_ref: [bd.types.Column] = icols.view_of()
     let kcount = keys.len()
@@ -5392,7 +5478,16 @@ priv fn make_row_key_coll_keys(cols: [bd.types.Column], row: u64, keys: [u64], s
 }
 
 priv fn run_distinct(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd.plan.Rel>, keys: Vec<u64>, outer: [bd.types.Value], smask: [bool], opts: ParallelOpts, mut prof: Profile, mut spill: SpillSession, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> (Vec<bd.types.Column>, u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
-    let (icols, inrows) = run_rel_m(cat, input.view(), outer, smask, opts, mut prof, mut spill, seqs)?
+    let iw = input.view().schema.len()
+    let dneed = need_pass(smask, iw, iw)
+    if dneed.len() > 0 {
+        if keys.len() == 0 {
+            dneed = Vec.new()
+        } else {
+            for i in 0..keys.len() { if keys[i] < iw { dneed[keys[i]] = true } }
+        }
+    }
+    let (icols, inrows) = run_rel_m(cat, input.view(), outer, dneed.view_of(), opts, mut prof, mut spill, seqs)?
     let icols_ref: [bd.types.Column] = icols.view_of()
     let kref: [u64] = keys.view_of()
     let seen: Set<str> = Set.new()
@@ -6267,81 +6362,156 @@ priv fn run_rel_m(cat: bd.types.Catalog, rel: bd.plan.Rel, outer: [bd.types.Valu
         .Filter { input, predicate } => run_filter(cat, schema, input, predicate, outer, smask, opts, mut prof, mut spill, seqs)?,
         .Project { input, exprs } => run_project(cat, schema, input, exprs, outer, smask, opts, mut prof, mut spill, seqs)?,
         .Unnest { input, lists } => {
-            let (icols, inrows) = run_rel_p(cat, input.view(), outer, mut prof, seqs)?
-            let out = new_cols(schema)
-            let n_in = input.view().schema.len()
-            let n_lists = lists.len()
-            let total: u64 = 0
-            let icol_ref: [bd.types.Column] = icols.view_of()
-            // Hoist row-independent list expressions out of the per-row loop.
-            let empty: Vec<bd.types.Column> = Vec.new()
-            let empty_ref: [bd.types.Column] = empty.view_of()
-            let const_ok: Vec<bool> = Vec.with_capacity(n_lists)
-            let const_lists: Vec<Vec<bd.types.Value>> = Vec.with_capacity(n_lists)
-            let const_max: u64 = 0
-            for li in 0..n_lists {
-                if expr_const_list_safe(lists[li].clone()) {
-                    let lv = eval(cat, outer, lists[li].clone(), empty_ref, 0, seqs)?
-                    match lv {
-                        .List(items) => {
-                            if items.len() > const_max { const_max = items.len() }
-                            const_ok.push(true)
-                            const_lists.push(items)
-                        },
-                        .Null => {
-                            const_ok.push(true)
-                            const_lists.push(Vec.new())
-                        },
-                        _ => fail bd.types.DbError.new(.Binder, "UNNEST requires a list argument")
+            match try_unnest_lit_project(cat, schema.clone(), input.view(), lists.clone(), smask, outer, opts, mut prof, mut spill, seqs)? {
+                .Some(r) => r,
+                .None => {
+                    let n_in = input.view().schema.len()
+                    let n_lists = lists.len()
+                    // A parent need mask sized to this node's schema names the output
+                    // columns it reads; unneeded passthrough columns stay empty so a
+                    // large list column is never cloned once per output row.
+                    let want_all = smask.len() != schema.len()
+                    let pass_need: Vec<bool> = Vec.with_capacity(n_in)
+                    for k in 0..n_in {
+                        pass_need.push(want_all || (k < smask.len() && smask[k]))
                     }
-                } else {
-                    const_ok.push(false)
-                    const_lists.push(Vec.new())
-                }
-            }
-            for r in 0..inrows {
-                let row_lists: Vec<Vec<bd.types.Value>> = Vec.with_capacity(n_lists)
-                let max_len: u64 = const_max
-                for li in 0..n_lists {
-                    if const_ok[li] {
-                        row_lists.push(Vec.new())
-                    } else {
-                        let lv = eval(cat, outer, lists[li].clone(), icol_ref, r, seqs)?
-                        match lv {
-                            .List(items) => {
-                                if items.len() > max_len { max_len = items.len() }
-                                row_lists.push(items)
-                            },
-                            .Null => {
-                                let empty: Vec<bd.types.Value> = Vec.new()
-                                row_lists.push(move empty)
-                            },
-                            _ => fail bd.types.DbError.new(.Binder, "UNNEST requires a list argument")
+                    let need_in: Vec<bool> = Vec.new()
+                    if !want_all {
+                        let need = no_cols(n_in)
+                        for k in 0..n_in { if pass_need[k] { need[k] = true } }
+                        let ok = true
+                        for li in 0..n_lists {
+                            if ok && !mark_expr(lists[li].clone(), mut need) { ok = false }
                         }
+                        if ok { need_in = need }
                     }
-                }
-                for k in 0..max_len {
-                    copy_cols_to(mut out, 0, icol_ref, r)?
+                    let (icols, inrows) = run_rel_m(cat, input.view(), outer, need_in.view_of(), opts, mut prof, mut spill, seqs)?
+                    let icol_ref: [bd.types.Column] = icols.view_of()
+                    let out = new_cols(schema)
+                    let total: u64 = 0
+                    // Hoist row-independent list expressions out of the per-row loop.
+                    let empty: Vec<bd.types.Column> = Vec.new()
+                    let empty_ref: [bd.types.Column] = empty.view_of()
+                    let const_ok: Vec<bool> = Vec.with_capacity(n_lists)
+                    let const_lists: Vec<Vec<bd.types.Value>> = Vec.with_capacity(n_lists)
+                    let const_max: u64 = 0
                     for li in 0..n_lists {
-                        if const_ok[li] {
-                            if k < const_lists[li].len() {
-                                push_elem_typed(mut out[n_in + li], const_lists[li][k].clone())?
-                            } else {
-                                out[n_in + li].push_null()
+                        if expr_const_list_safe(lists[li].clone()) {
+                            let lv = eval(cat, outer, lists[li].clone(), empty_ref, 0, seqs)?
+                            match lv {
+                                .List(items) => {
+                                    if items.len() > const_max { const_max = items.len() }
+                                    const_ok.push(true)
+                                    const_lists.push(move items)
+                                },
+                                .Null => {
+                                    const_ok.push(true)
+                                    const_lists.push(Vec.new())
+                                },
+                                _ => fail bd.types.DbError.new(.Binder, "UNNEST requires a list argument")
                             }
                         } else {
-                            let xs = row_lists[li].clone()
-                            if k < xs.len() {
-                                push_elem_typed(mut out[n_in + li], xs[k].clone())?
-                            } else {
-                                out[n_in + li].push_null()
+                            const_ok.push(false)
+                            const_lists.push(Vec.new())
+                        }
+                    }
+                    // Plain LIST/ARRAY column list exprs are read in place: no per-row
+                    // list clone (src_col[li] = input column index, -1 = evaluate).
+                    let src_col: Vec<i64> = Vec.with_capacity(n_lists)
+                    for li in 0..n_lists {
+                        let ci: i64 = -1
+                        if !const_ok[li] {
+                            match lists[li].kind {
+                                .Column(c) => {
+                                    if c < icols.len() && list_col_direct(icol_ref[c]) { ci = c.to_i64() }
+                                },
+                                _ => {}
+                            }
+                        }
+                        src_col.push(ci)
+                    }
+                    // Single direct list column: flatten once, pre-sizing the output
+                    // column from the list lengths.
+                    if n_lists == 1 && !const_ok[0] && src_col[0] >= 0 {
+                        let ci = src_col[0].to_u64()
+                        let t: u64 = 0
+                        for r in 0..inrows { t += list_len_at(icol_ref[ci], r) }
+                        out[n_in] = bd.types.Column.with_capacity(schema.fields[n_in].ty.clone(), t)
+                        let any_pass = false
+                        for k in 0..n_in { if pass_need[k] { any_pass = true } }
+                        if t > 0 {
+                            for r in 0..inrows {
+                                let cnt = list_len_at(icol_ref[ci], r)
+                                if cnt == 0 { continue }
+                                if any_pass {
+                                    for _ in 0..cnt { copy_cols_need(mut out, icol_ref, r, pass_need.view_of())? }
+                                }
+                                match icol_ref[ci].vals[r] {
+                                    .List(items) => {
+                                        for x in items { push_elem_ref(mut out[n_in], x)? }
+                                    },
+                                    _ => {}
+                                }
+                                total += cnt
+                            }
+                        }
+                    } else {
+                        for r in 0..inrows {
+                            let row_lists: Vec<Vec<bd.types.Value>> = Vec.with_capacity(n_lists)
+                            let max_len: u64 = const_max
+                            for li in 0..n_lists {
+                                if const_ok[li] {
+                                    row_lists.push(Vec.new())
+                                } else if src_col[li] >= 0 {
+                                    let l = list_len_at(icol_ref[src_col[li].to_u64()], r)
+                                    if l > max_len { max_len = l }
+                                    row_lists.push(Vec.new())
+                                } else {
+                                    let lv = eval(cat, outer, lists[li].clone(), icol_ref, r, seqs)?
+                                    match lv {
+                                        .List(items) => {
+                                            if items.len() > max_len { max_len = items.len() }
+                                            row_lists.push(items)
+                                        },
+                                        .Null => {
+                                            let empty: Vec<bd.types.Value> = Vec.new()
+                                            row_lists.push(move empty)
+                                        },
+                                        _ => fail bd.types.DbError.new(.Binder, "UNNEST requires a list argument")
+                                    }
+                                }
+                            }
+                            for k in 0..max_len {
+                                copy_cols_need(mut out, icol_ref, r, pass_need.view_of())?
+                                for li in 0..n_lists {
+                                    if const_ok[li] {
+                                        if k < const_lists[li].len() {
+                                            push_elem_typed(mut out[n_in + li], const_lists[li][k].clone())?
+                                        } else {
+                                            out[n_in + li].push_null()
+                                        }
+                                    } else if src_col[li] >= 0 {
+                                        let ci = src_col[li].to_u64()
+                                        if k < list_len_at(icol_ref[ci], r) {
+                                            push_elem_typed(mut out[n_in + li], list_item_at(icol_ref[ci], r, k))?
+                                        } else {
+                                            out[n_in + li].push_null()
+                                        }
+                                    } else {
+                                        if k < row_lists[li].len() {
+                                            push_elem_typed(mut out[n_in + li], row_lists[li][k].clone())?
+                                        } else {
+                                            out[n_in + li].push_null()
+                                        }
+                                    }
+                                }
+                                total += 1
                             }
                         }
                     }
-                    total += 1
+                    (out, total)
                 }
             }
-            (out, total)
         }
         .Aggregate { input, groups, aggs } => run_aggregate(cat, schema, input, groups, aggs, outer, smask, opts, mut prof, mut spill, seqs)?,
         .Join { left, right, kind, on } => run_join(cat, schema, left, right, kind, on, outer, mut prof, seqs)?,
@@ -6369,6 +6539,62 @@ priv fn run_rel_m(cat: bd.types.Catalog, rel: bd.plan.Rel, outer: [bd.types.Valu
 
 // ---------------------------------------------------------------------------
 // DML / DDL helpers
+
+/// UNNEST of a single list literal fed by a one-expression Project: project
+/// each literal element column-wise and append per row, so the intermediate
+/// list column (one Value and one Vec per row) is never materialised.
+/// Returns None for any other shape so the caller falls back to run_unnest_rel.
+priv fn try_unnest_lit_project(cat: bd.types.Catalog, schema: bd.types.Schema, input: bd.plan.Rel, lists: Vec<bd.plan.Expr>, smask: [bool], outer: [bd.types.Value], opts: ParallelOpts, mut prof: Profile, mut spill: SpillSession, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> Option<(Vec<bd.types.Column>, u64)> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    if lists.len() != 1 { return .None }
+    match lists[0].kind {
+        .Column(ci) => if ci != 0 { return .None },
+        _ => return .None
+    }
+    let n_in = input.schema.len()
+    // A needed passthrough column needs the Project output: keep the general path.
+    if smask.len() != schema.len() { return .None }
+    for k in 0..n_in { if smask[k] { return .None } }
+    match input.node {
+        .Project { input: pinput, exprs } => {
+            if exprs.len() != 1 { return .None }
+            let e: bd.plan.Expr = exprs[0].clone()
+            let as_: Vec<bd.plan.Expr> = match e.kind {
+                .Func { name, args } => if name == "__list" || name == "list_value" { args.clone() } else { return .None },
+                _ => return .None
+            }
+            let elem: bd.types.LogicalType = match e.ty.clone() { .List(x) => x.get(), _ => return .None }
+            let simple = elem is .Boolean || elem is .TinyInt || elem is .SmallInt || elem is .Integer || elem is .BigInt
+                || (elem.is_unsigned() && !(elem is .UHugeInt)) || elem is .Float || elem is .Double || elem is .Varchar || elem is .Blob
+            if !simple { return .None }
+            for a in 0..as_.len() {
+                if as_[a].ty != elem {
+                    match as_[a].kind {
+                        .Literal(.Null) => {},
+                        _ => return .None
+                    }
+                }
+            }
+            let iw = pinput.view().schema.len()
+            let need = no_cols(iw)
+            for a in 0..as_.len() {
+                if !mark_expr(as_[a].clone(), mut need) { return .None }
+            }
+            let (icols, inrows) = run_rel_m(cat, pinput.view(), outer, need.view_of(), opts, mut prof, mut spill, seqs)?
+            let icol_ref: [bd.types.Column] = icols.view_of()
+            let acols: Vec<bd.types.Column> = Vec.with_capacity(as_.len())
+            for a in 0..as_.len() {
+                let cc = project_vec_cols(cat, outer, as_[a].clone(), icol_ref, inrows, seqs)?
+                acols.push(bd.exec.chunkcol_plain(cc))
+            }
+            let out = new_cols(schema)
+            let total = std.u64.saturating_mul(inrows, acols.len())
+            let ac_ref: [bd.types.Column] = acols.view_of()
+            out[n_in] = bd.exec.zip_lit_rows(ac_ref, inrows, schema.fields[n_in].ty.clone())?
+            .Some((out, total))
+        },
+        _ => .None
+    }
+}
 
 priv fn expr_const_list_safe(e: bd.plan.Expr) -> bool {
     match e.kind {
