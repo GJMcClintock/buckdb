@@ -3,7 +3,6 @@
 All cases are order-sensitive: the streaming path must preserve insertion order
 when preserve_insertion_order is the default (true).
 """
-from __future__ import annotations
 
 CASES = [
     # --- LIMIT/OFFSET edge cases ---

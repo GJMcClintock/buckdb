@@ -3,7 +3,6 @@
 DuckDB 2.0.1 oracle parity. File-backed cases only read a repo fixture
 (READ_ONLY) because bloodduck's attached .duckdb writes are not persisted.
 """
-from __future__ import annotations
 
 import os
 

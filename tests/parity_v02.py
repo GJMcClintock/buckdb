@@ -58,131 +58,28 @@ TMP_TOKEN = "{TMP}"
 # Wave golden cases: cases_w3 ... cases_w9 are appended after cases_v02 when
 # present, so each wave lane adds its own file without editing cases_v02.py.
 CASES_V02 = list(_BASE_CASES)
-for _wave in range(1, 10):
-    _modname = f"cases_w{_wave}"
+
+def _add_module_cases(name):
     try:
-        _mod = importlib.import_module(_modname)
-    except ModuleNotFoundError as _exc:
-        if _exc.name != _modname:
+        mod = importlib.import_module(name)
+    except ModuleNotFoundError as exc:
+        if exc.name != name:
             raise
-        continue
-    CASES_V02.extend(getattr(_mod, "CASES", []))
-try:
-    _mod9a = importlib.import_module("cases_w9a")
-except ModuleNotFoundError as _exc:
-    if _exc.name != "cases_w9a":
-        raise
-else:
-    CASES_V02.extend(getattr(_mod9a, "CASES", []))
-try:
-    _modp7 = importlib.import_module("cases_p7")
-except ModuleNotFoundError as _exc:
-    if _exc.name != "cases_p7":
-        raise
-else:
-    CASES_V02.extend(getattr(_modp7, "CASES", []))
-try:
-    _modp7ddl = importlib.import_module("cases_p7_ddl")
-except ModuleNotFoundError as _exc:
-    if _exc.name != "cases_p7_ddl":
-        raise
-else:
-    CASES_V02.extend(getattr(_modp7ddl, "CASES", []))
-try:
-    _modp7l = importlib.import_module("cases_p7_lateral")
-except ModuleNotFoundError as _exc:
-    if _exc.name != "cases_p7_lateral":
-        raise
-else:
-    CASES_V02.extend(getattr(_modp7l, "CASES", []))
-try:
-    _mod9c = importlib.import_module("cases_w9c")
-except ModuleNotFoundError as _exc:
-    if _exc.name != "cases_w9c":
-        raise
-else:
-    CASES_V02.extend(getattr(_mod9c, "CASES", []))
-try:
-    _modsqltail = importlib.import_module("cases_sqltail")
-except ModuleNotFoundError as _exc:
-    if _exc.name != "cases_sqltail":
-        raise
-else:
-    CASES_V02.extend(getattr(_modsqltail, "CASES", []))
-try:
-    _modp6exp = importlib.import_module("cases_p6_export")
-except ModuleNotFoundError as _exc:
-    if _exc.name != "cases_p6_export":
-        raise
-else:
-    CASES_V02.extend(getattr(_modp6exp, "CASES", []))
-try:
-    _modcsvopts = importlib.import_module("cases_csv_opts")
-except ModuleNotFoundError as _exc:
-    if _exc.name != "cases_csv_opts":
-        raise
-else:
-    CASES_V02.extend(getattr(_modcsvopts, "CASES", []))
-try:
-    _modw7f = importlib.import_module("cases_w7_files")
-except ModuleNotFoundError as _exc:
-    if _exc.name != "cases_w7_files":
-        raise
-else:
-    CASES_V02.extend(getattr(_modw7f, "CASES", []))
-try:
-    _modp5txn = importlib.import_module("cases_p5_txn")
-except ModuleNotFoundError as _exc:
-    if _exc.name != "cases_p5_txn":
-        raise
-else:
-    CASES_V02.extend(getattr(_modp5txn, "CASES", []))
-try:
-    _modp5att = importlib.import_module("cases_p5_attach")
-except ModuleNotFoundError as _exc:
-    if _exc.name != "cases_p5_attach":
-        raise
-else:
-    CASES_V02.extend(getattr(_modp5att, "CASES", []))
+        return
+    CASES_V02.extend(getattr(mod, "CASES", []))
+
+for _name in [f"cases_w{i}" for i in range(1, 10)] + [
+    "cases_w9a", "cases_p7", "cases_p7_ddl", "cases_p7_lateral", "cases_w9c",
+    "cases_sqltail", "cases_p6_export", "cases_csv_opts", "cases_w7_files",
+    "cases_p5_txn", "cases_p5_attach", "cases_p8_set", "cases_p8res",
+    "cases_sqlres", "cases_cli"
+]:
+    _add_module_cases(_name)
 for _fn in sorted(os.listdir(HERE)):
     if _fn.startswith("cases_p3_") and _fn.endswith(".py"):
-        _mod = importlib.import_module(_fn[:-3])
-        CASES_V02.extend(getattr(_mod, "CASES", []))
-for _fn in sorted(os.listdir(HERE)):
-    # cases_p6_export is loaded explicitly above; skip it in the wildcard.
-    if _fn.startswith("cases_p6_") and _fn != "cases_p6_export.py" and _fn.endswith(".py"):
-        _mod = importlib.import_module(_fn[:-3])
-        CASES_V02.extend(getattr(_mod, "CASES", []))
-try:
-    _modp8 = importlib.import_module("cases_p8_set")
-except ModuleNotFoundError as _exc:
-    if _exc.name != "cases_p8_set":
-        raise
-else:
-    CASES_V02.extend(getattr(_modp8, "CASES", []))
-try:
-    _modp8res = importlib.import_module("cases_p8res")
-except ModuleNotFoundError as _exc:
-    if _exc.name != "cases_p8res":
-        raise
-else:
-    CASES_V02.extend(getattr(_modp8res, "CASES", []))
-try:
-    _modsqlres = importlib.import_module("cases_sqlres")
-except ModuleNotFoundError as _exc:
-    if _exc.name != "cases_sqlres":
-        raise
-else:
-    CASES_V02.extend(getattr(_modsqlres, "CASES", []))
-
-try:
-    _modcli = importlib.import_module("cases_cli")
-except ModuleNotFoundError as _exc:
-    if _exc.name != "cases_cli":
-        raise
-else:
-    CASES_V02.extend(getattr(_modcli, "CASES", []))
-
+        _add_module_cases(_fn[:-3])
+    elif _fn.startswith("cases_p6_") and _fn != "cases_p6_export.py" and _fn.endswith(".py"):
+        _add_module_cases(_fn[:-3])
 
 # ---------------------------------------------------------------- case helpers
 
