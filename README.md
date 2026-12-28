@@ -1,16 +1,23 @@
-# bux
+# BuckDB and bux
 
-bux is the BuckDB user experience: look at and analyse your own data files
-locally, with a DuckDB-compatible engine. No telemetry, no account.
+BuckDB is a DuckDB-compatible SQL engine written in
+[Blood](https://github.com/anomalyco/blood). It reads CSV/TSV, Parquet and
+`.duckdb` files and runs DuckDB SQL with a DuckDB 2.0 compatible CLI and
+output surface.
+
+Two programs come from this repository:
+
+- `buckdb`: the command-line SQL shell, built from the `cli` package.
+- `bux`: the native desktop app. The same engine is compiled into the app, so
+  you can open local data files and run SQL, Ask or a terminal without a
+  server.
 
 ![bux](docs/images/banner.png)
 
-bux is a single native desktop program written in [Blood](https://github.com/anomalyco/blood),
-using Blood's own `pkg/ui` window toolkit. No Electron, no Node, no browser.
-The SQL engine (`buckdb`) is in the same program, also written in Blood. Run
-`bux` and a window opens.
+bux is a single native desktop program built on Blood's `pkg/ui` window
+toolkit. No Electron, no Node, no browser. Run `bux` and a window opens.
 
-## Modes
+## bux modes
 
 **Ask.** Type a question in plain language. bux asks a local model for SQL,
 runs read-only queries against your data, and shows the answer with the
@@ -37,22 +44,27 @@ catalog and never modified.
 
 ## Install
 
+GitHub Releases ship prebuilt `bux` desktop archives. The `buckdb` CLI is
+built from source.
+
+### Prebuilt bux releases
+
 Grab the archive for your platform from
 [GitHub Releases](https://github.com/GJMcClintock/buckdb/releases) and
 unpack it.
 
 | Platform | Archive | Note |
 | --- | --- | --- |
-| macOS (Apple Silicon) | `bux-macos-arm64.zip` | Open `bux.app`. The build is unsigned, so the first time use right-click > Open (or System Settings > Privacy & Security > Open Anyway). |
-| macOS (Intel) | `bux-macos-x64.zip` | Same, experimental (cross-compiled). |
+| macOS (Apple Silicon) | `bux-macos-arm64.zip` | Unzip and open `bux.app`. The build is unsigned, so the first time use right-click > Open (or System Settings > Privacy & Security > Open Anyway). |
+| macOS (Intel) | `bux-macos-x64.zip` | Unzip and open `bux.app`. Same unsigned first-launch steps. Experimental (cross-compiled). |
 | Linux (x64) | `bux-linux-x64.tar.gz` | `tar -xzf bux-linux-x64.tar.gz && ./bux-linux-x64/bux`. Needs Wayland or X11 with Vulkan and the usual xkbcommon/FreeType/HarfBuzz/Fontconfig libraries; `lib/libwgpu_native.so` ships next to the binary. |
-| Windows (x64) | `bux-windows-x64.zip` | Run `bux.exe`. Experimental in Blood; unsigned, so SmartScreen may warn: More info > Run anyway. |
+| Windows (x64) | `bux-windows-x64.zip` | Unzip and run `bux.exe`. Experimental in Blood; unsigned, so SmartScreen may warn: More info > Run anyway. |
 
-## Build from source
+### Build from source
 
-bux is built with the Blood toolchain. Install it once:
+#### Install the Blood toolchain
 
-macOS (Xcode Command Line Tools, 15 or newer) or Linux:
+macOS 15+ on Apple Silicon (Xcode Command Line Tools) or Linux x86-64-v3:
 
 ```sh
 curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
@@ -60,15 +72,132 @@ sh install.sh
 export PATH="$HOME/.blood/bin:$PATH"
 ```
 
-Windows: `install.ps1` from the same `tools/install` folder.
+Windows 10/11 (PowerShell 7):
 
-Then, from the repository root:
+```powershell
+Invoke-WebRequest -Uri https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.ps1 -OutFile install-blood.ps1
+pwsh -File install-blood.ps1 -Version latest
+$env:PATH = "$env:LOCALAPPDATA\Programs\Blood\bin;$env:PATH"
+blood --version
+```
+
+Native builds need Clang 16+. Blood uses `$BLOOD_CC` as its C compiler. Set
+it to Clang 16+ or to a wrapper that adds any required include and library
+flags. Windows native builds also need `lld-link`, the MSVC C++ Build Tools
+and the Windows SDK.
+
+From the repository root, fetch package dependencies once:
 
 ```sh
+blood pkg fetch
+```
+
+#### Build and run the buckdb CLI
+
+```sh
+blood pkg fetch
+blood build cli --release -o buckdb
+./buckdb
+```
+
+Examples:
+
+```sh
+./buckdb                                      # interactive REPL
+./buckdb -c "SELECT 42 AS answer"             # one-shot SQL
+./buckdb -csv -c "SELECT 1 AS a, 'x' AS b"    # CSV with header
+./buckdb -box -c "SELECT 1 AS a"              # box table
+./buckdb -json -c "SELECT 1 AS a"             # JSON
+./buckdb -markdown -c "SELECT 1 AS a"         # Markdown table
+./buckdb mydata.duckdb                        # open a .duckdb database
+./buckdb -readonly mydata.duckdb -c "SELECT * FROM t"
+./buckdb -c "SET threads=4; SELECT sum(l_extendedprice) FROM read_parquet('lineitem.parquet')"
+```
+
+`-csv` and the other output mode flags disable agent mode; pass `-no-agent`
+explicitly in scripts. The DuckDB 2.0.1 CLI accepts the same `-csv -no-agent
+-c "..."` form and prints the same CSV header and values, so both shells can
+be compared directly.
+
+Dot commands work in the REPL or on stdin:
+
+```text
+.help
+.tables
+.schema lineitem
+.mode box
+.mode csv
+.timer on
+```
+
+Dot commands are not parsed inside `-c "..."`; put them on stdin or in an
+`-f script.sql` file. `docs/p8-cli-dot-commands.md` documents the full DuckDB
+2.0 dot command and output mode surface.
+
+#### Build and run the bux desktop app
+
+macOS:
+
+```sh
+blood build bux.main -o bux
+./bux
+```
+
+Linux needs Wayland/XCB/xkbcommon/FreeType/HarfBuzz/Fontconfig development
+packages and wgpu-native v29. This matches the CI build:
+
+```sh
+sudo apt-get update -qq
+sudo apt-get install -y -qq \
+  libwayland-dev wayland-protocols libxkbcommon-dev libxkbcommon-x11-dev \
+  libxcb1-dev libxcb-xkb-dev libxcb-xfixes0-dev libxcb-randr0-dev libxcb-shm0-dev \
+  libxcb-render0-dev libxcb-shape0-dev libxcb-keysyms1-dev \
+  libfreetype-dev libharfbuzz-dev libfontconfig1-dev
+
+mkdir -p "$HOME/.local/bin" "$HOME/.local/share/wgpu-native"
+curl -fsSL https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip \
+  -o /tmp/wgpu.zip
+unzip -q /tmp/wgpu.zip -d "$HOME/.local/share/wgpu-native"
+
+WG="$HOME/.local/share/wgpu-native"
+INC="$(dirname "$(dirname "$(find "$WG" -path '*/include/webgpu/webgpu.h' | head -1)")")"
+LIB="$(dirname "$(find "$WG" -name 'libwgpu_native.so*' | head -1)")"
+
+cat > "$HOME/.local/bin/wgpu-cc" <<EOF
+#!/usr/bin/env bash
+exec /usr/bin/clang "\$@" -I$INC -L$LIB -Wl,-rpath,$LIB
+EOF
+chmod +x "$HOME/.local/bin/wgpu-cc"
+
+export BLOOD_CC="$HOME/.local/bin/wgpu-cc"
+export LD_LIBRARY_PATH="$LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
 blood pkg fetch
 blood build bux.main -o bux
 ./bux
 ```
+
+Windows:
+
+```powershell
+blood pkg fetch
+blood build bux.main --target windows-x64 -o bux.exe
+.\bux.exe
+```
+
+#### Connect Ollama for Ask mode
+
+```sh
+ollama serve
+ollama pull llama3.2
+```
+
+Ask defaults to `http://127.0.0.1:11434`. In the app, open the Ask tab and
+use the Endpoint and Model fields in the Ask setup card to point at another
+Ollama endpoint or model, then press Retry to refresh the status. The model
+name is shown under the Ask box once a model is detected.
+
+## Testing and benchmarks
 
 Engine and app tests:
 
@@ -84,10 +213,41 @@ blood test bux_backend
 blood test bux --engine vm
 ```
 
-The CLI build of the engine is `blood build cli -o bloodduck-bin`; the parity
-suite is `python3 tests/parity.py` (needs `duckdb==1.4.0` in Python).
-The shell's DuckDB 2.0 dot commands and output modes are documented in
-`docs/p8-cli-dot-commands.md`.
+Parity suite (needs `duckdb==2.0.1` in Python):
+
+```sh
+python3 -m pip install duckdb==2.0.1
+python3 tests/parity.py
+```
+
+Parity and performance harnesses look for `bloodduck-bin` by default; either
+build the CLI to that name (`blood build cli --release -o bloodduck-bin`) or
+set `BLOODDUCK_BIN=./buckdb`.
+
+Comprehensive benchmark against DuckDB 2.0.1:
+
+```sh
+python3 tests/bench_full.py --buckdb-bin ./buckdb
+```
+
+It reports binary size (raw, stripped, `gzip -9`), `SELECT 1` startup time and
+RSS, Parquet scaling (100k to 10M rows), CSV scaling (100k and 1M rows),
+thread scaling (`SET threads=1` vs `8`), and verifies every result against
+DuckDB 2.0.1. Datasets are generated by the DuckDB 2.0.1 CLI itself and need
+no Python packages. Use `--volumes`, `--csv-volumes`, `--thread-volume`,
+`--reps`, `--data-dir`, `--skip-generate`, `--json PATH` and `--cleanup` to
+tune it. The oracle defaults to `/home/garrett/.hermes/bin/duckdb-cli-2.0.1`;
+override it with `--oracle-bin /path/to/duckdb` or `DUCKDB_ORACLE_CLI`. A
+quick self-test:
+
+```sh
+python3 tests/bench_full.py --buckdb-bin ./buckdb \
+  --volumes 10000 --csv-volumes 10000 --thread-volume 10000 --reps 1 --cleanup
+```
+
+`tests/perf_wave2.py` runs the wave-2 performance suite. Methodology and
+recorded numbers live in `docs/benchmarks.md`; logo and brand rules live in
+`brand/BRAND.md`.
 
 ## Privacy
 
@@ -101,8 +261,9 @@ process, and only to the local endpoint you configure (Ollama on localhost).
 types/ functions/ parser/ planner/ exec/ storage/ cli/   buckdb engine (Blood)
 bux_backend/            session + Ask over the engine (Blood)
 bux/                    the native app: window, modes, rendering (Blood, pkg/ui)
+brand/                  brand guidelines and logo assets
 build/                  deer logo source and generated PNG icons
-docs/                   architecture notes, images
+docs/                   architecture notes, benchmarks, images
 tests/                  engine parity, robustness and benchmark harnesses
 .github/workflows/      CI: tests and native builds for macOS, Linux, Windows
 ```

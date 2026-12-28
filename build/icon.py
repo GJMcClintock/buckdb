@@ -40,6 +40,17 @@ ANTLERS_RIGHT = [
 EYE = (452, 512)
 EYE_R = 18
 NOSE = (512, 716)
+NOSE_R = (32, 20)
+
+# Each mark variant: body, ear tint, nose and eye ink. "mono" punches the ear
+# tint, eyes and nose out of the silhouette instead of painting them.
+PALETTES = {
+    "light": {"body": BROWN, "ear": AMBER, "nose": DARK, "eye": PAPER},
+    "dark": {"body": "#e3b98b", "ear": AMBER, "nose": "#16130f", "eye": "#16130f"},
+    "mono": {"body": "currentColor"},
+}
+FONT_STACK = ("system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', "
+              "'Helvetica Neue', Arial, sans-serif")
 
 
 def mirror(pts):
@@ -89,7 +100,13 @@ def catmull_open(points, samples=10):
 
 
 def head_polygon():
-    return catmull_closed(HEAD_RIGHT)
+    # Right side top -> bottom, then the mirrored left side bottom -> top. Drop
+    # the two centreline points so they are not repeated.
+    left = list(reversed(mirror(HEAD_RIGHT)))[1:-1]
+    poly = catmull_closed(HEAD_RIGHT + left)
+    xs = [x for x, _ in poly]
+    assert abs((min(xs) + max(xs)) / 2 - 512) < 0.01, "head must be symmetric about x=512"
+    return poly
 
 
 def ear_polygon(side):
@@ -194,25 +211,97 @@ def fmt(pts):
     return " ".join(f"{x:.0f},{y:.0f}" for x, y in pts)
 
 
-def svg(backdrop, size=1024):
+def ellipse_poly(cx, cy, rx, ry, n=48):
+    return [(cx + rx * math.cos(2 * math.pi * i / n),
+             cy + ry * math.sin(2 * math.pi * i / n)) for i in range(n)]
+
+
+def eye_polys():
+    return [ellipse_poly(ex, EYE[1], EYE_R, EYE_R * 1.25)
+            for ex in (EYE[0], 1024 - EYE[0])]
+
+
+def mark_bbox():
+    pts = []
+    for side in (1, -1):
+        pts.extend(ear_polygon(side))
+        pts.extend(ear_inner_polygon(side))
+        for p, w in antler_strokes(side):
+            pts.extend(stroke_polygons(p, w))
+    pts.extend(head_polygon())
+    pts.extend(ellipse_poly(NOSE[0], NOSE[1], *NOSE_R))
+    xs, ys = zip(*pts)
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def mark_elements(variant="light"):
+    """The mark itself (no <svg> wrapper), 1024 canvas."""
+    p = PALETTES[variant]
+    out = []
+    if variant == "mono":
+        # One ink: ear tint, eyes and nose are cut out with fill-rule="evenodd".
+        for side in (1, -1):
+            out.append(f'<path d="M{fmt(ear_polygon(side))}Z M{fmt(ear_inner_polygon(side))}Z" '
+                       f'fill-rule="evenodd" fill="{p["body"]}"/>')
+            for pts, w in antler_strokes(side):
+                out.append(f'<polygon points="{fmt(stroke_polygons(pts, w))}" fill="{p["body"]}"/>')
+        d = f"M{fmt(head_polygon())}Z"
+        d += "".join(f" M{fmt(h)}Z" for h in eye_polys())
+        d += f" M{fmt(ellipse_poly(NOSE[0], NOSE[1], *NOSE_R))}Z"
+        out.append(f'<path d="{d}" fill-rule="evenodd" fill="{p["body"]}"/>')
+        return out
+
+    for side in (1, -1):
+        out.append(f'<polygon points="{fmt(ear_polygon(side))}" fill="{p["body"]}"/>')
+        out.append(f'<polygon points="{fmt(ear_inner_polygon(side))}" fill="{p["ear"]}"/>')
+        for pts, w in antler_strokes(side):
+            out.append(f'<polygon points="{fmt(stroke_polygons(pts, w))}" fill="{p["body"]}"/>')
+    out.append(f'<polygon points="{fmt(head_polygon())}" fill="{p["body"]}"/>')
+    for ex in (EYE[0], 1024 - EYE[0]):
+        out.append(f'<ellipse cx="{ex}" cy="{EYE[1]}" rx="{EYE_R}" ry="{EYE_R * 1.25:.1f}" '
+                   f'fill="{p["eye"]}"/>')
+    out.append(f'<ellipse cx="{NOSE[0]}" cy="{NOSE[1]}" rx="{NOSE_R[0]}" ry="{NOSE_R[1]}" '
+               f'fill="{p["nose"]}"/>')
+    return out
+
+
+def svg(backdrop, size=1024, variant="light", label="bux"):
     parts = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" '
-        f'width="{size}" height="{size}" role="img" aria-label="bux">',
-        "<title>bux</title>",
+        f'width="{size}" height="{size}" role="img" aria-label="{label}"'
+        + (' color="#1d1b18"' if variant == "mono" else '') + '>',
+        f"<title>{label}</title>",
     ]
     if backdrop:
         parts.append(f'<rect x="0" y="0" width="1024" height="1024" rx="190" '
                      f'fill="{PAPER}" stroke="{PAPER_EDGE}" stroke-width="12"/>')
-    for side in (1, -1):
-        parts.append(f'<polygon points="{fmt(ear_polygon(side))}" fill="{BROWN}"/>')
-        parts.append(f'<polygon points="{fmt(ear_inner_polygon(side))}" fill="{AMBER}"/>')
-        for pts, w in antler_strokes(side):
-            parts.append(f'<polygon points="{fmt(stroke_polygons(pts, w))}" fill="{BROWN}"/>')
-    parts.append(f'<polygon points="{fmt(head_polygon())}" fill="{BROWN}"/>')
-    for ex in (EYE[0], 1024 - EYE[0]):
-        parts.append(f'<ellipse cx="{ex}" cy="{EYE[1]}" rx="{EYE_R}" ry="{EYE_R * 1.25:.1f}" fill="{PAPER}"/>')
-    parts.append(f'<ellipse cx="{NOSE[0]}" cy="{NOSE[1]}" rx="32" ry="20" fill="{DARK}"/>')
+    parts.extend(mark_elements(variant))
     parts.append("</svg>")
+    return "\n".join(parts) + "\n"
+
+
+def wordmark(name, dark=False):
+    """Horizontal lockup: mark + live text, 200 tall. Names: buckdb | bux."""
+    text = "BuckDB" if name == "buckdb" else "bux"
+    ink = "#faf8f3" if dark else "#1d1b18"
+    font = ImageFont.truetype(BOLD, 150)
+    tw = font.getlength(text)
+    w = int(206 + tw + 8)
+    x0, y0, x1, y1 = mark_bbox()
+    assert 3 + (x1 - x0) * 0.25 < 206 and 3 + (y1 - y0) * 0.25 <= 200, "mark overruns lockup"
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} 200" '
+        f'width="{w}" height="200" role="img" aria-label="{text}">',
+        f"<title>{text}</title>",
+        # Crop the 1024 canvas to the mark bbox and park it at (3, 3).
+        f'<g transform="translate({3 - x0 * 0.25:.1f},{3 - y0 * 0.25:.1f}) scale(0.25)">',
+        *mark_elements("dark" if dark else "light"),
+        "</g>",
+        f'<text x="206" y="148" font-family="{FONT_STACK}" font-size="150" '
+        f'font-weight="700" textLength="{tw:.0f}" lengthAdjust="spacing" '
+        f'fill="{ink}">{text}</text>',
+        "</svg>",
+    ]
     return "\n".join(parts) + "\n"
 
 
@@ -220,7 +309,8 @@ BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 REG = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 
 
-def banner():
+def banner(title="bux", tagline="BuckDB User eXperience",
+           blurb="Look at and analyse your own data locally."):
     W, H = 1200, 630
     img = Image.new("RGB", (W, H), PAPER)
     d = ImageDraw.Draw(img)
@@ -229,16 +319,21 @@ def banner():
     logo = bitmap(1024, backdrop=False).resize((340, 340), Image.LANCZOS)
     img.paste(logo, (96, (H - 340) // 2 - 8), logo)
 
-    title_font = ImageFont.truetype(BOLD, 168)
-    tag_font = ImageFont.truetype(REG, 46)
-    sub_font = ImageFont.truetype(REG, 30)
-
     x = 500
-    d.text((x, 170), "bux", font=title_font, fill=BROWN)
-    d.text((x + 6, 372), "BuckDB User eXperience", font=tag_font, fill=BROWN)
+
+    def fitted(text, path, size):
+        while d.textlength(text, font=ImageFont.truetype(path, size)) > W - x - 56 and size > 22:
+            size -= 4
+        return ImageFont.truetype(path, size)
+
+    title_font = fitted(title, BOLD, 168)
+    tag_font = fitted(tagline, REG, 46)
+    sub_font = fitted(blurb, REG, 30)
+
+    d.text((x, 170), title, font=title_font, fill=BROWN)
+    d.text((x + 6, 372), tagline, font=tag_font, fill=BROWN)
     d.line([(x + 6, 446), (x + 430, 446)], fill=AMBER, width=4)
-    d.text((x + 6, 474), "Look at and analyse your own data locally.", font=sub_font,
-           fill="#6b5a4b")
+    d.text((x + 6, 474), blurb, font=sub_font, fill="#6b5a4b")
     return img
 
 
