@@ -7741,6 +7741,745 @@ priv fn rel_scan_need(rel: bd.plan.Rel, need_out: Vec<bool>) -> Option<Vec<bool>
     }
 }
 
+// ---------------------------------------------------------------------------
+// Uncorrelated scalar / IN subquery hoisting.
+//
+// One prepass per top-level query precomputes uncorrelated scalar subqueries
+// to typed literals and uncorrelated IN subqueries to semi/anti joins against a
+// literal Values relation (or a literal/InList when the IN subquery is not a
+// top-level Filter conjunct).  Subqueries with any outer-row dependency,
+// sequence side effects, or a free recursive-CTE WorkTable are left untouched.
+//
+// shortcut: hoisting runs before the outer relation produces rows, so an error
+// (or sequence side effect) in an uncorrelated subquery fires even when the
+// enclosing expression/table would not have evaluated it; upgrade by caching
+// lazily per query when short-circuit error timing must be preserved exactly.
+
+priv fn subq_any_expr_reads_beyond(es: Vec<bd.plan.Expr>, local_w: u64, avail: u64) -> bool {
+    for e in es {
+        if subq_expr_reads_beyond(e, local_w, avail) { return true }
+    }
+    false
+}
+
+priv fn subq_order_keys_reads_beyond(ks: Vec<bd.plan.OrderKey>, local_w: u64, avail: u64) -> bool {
+    for k in ks {
+        if subq_expr_reads_beyond(k.expr, local_w, avail) { return true }
+    }
+    false
+}
+
+priv fn subq_agg_reads_beyond(ac: bd.plan.AggCall, local_w: u64, avail: u64) -> bool {
+    match ac.arg {
+        .Some(e) => if subq_expr_reads_beyond(e, local_w, avail) { return true },
+        .None => {}
+    }
+    match ac.arg2 {
+        .Some(e) => if subq_expr_reads_beyond(e, local_w, avail) { return true },
+        .None => {}
+    }
+    match ac.filter {
+        .Some(e) => if subq_expr_reads_beyond(e, local_w, avail) { return true },
+        .None => {}
+    }
+    subq_order_keys_reads_beyond(ac.order_by, local_w, avail)
+}
+
+priv fn subq_bound_reads_beyond(b: bd.plan.FrameBound, local_w: u64, avail: u64) -> bool {
+    match b.offset {
+        .Some(e) => subq_expr_reads_beyond(e, local_w, avail),
+        .None => false
+    }
+}
+
+priv fn subq_window_reads_beyond(wc: bd.plan.WindowCall, local_w: u64, avail: u64) -> bool {
+    if subq_any_expr_reads_beyond(wc.args, local_w, avail) { return true }
+    if subq_any_expr_reads_beyond(wc.partition_by, local_w, avail) { return true }
+    if subq_order_keys_reads_beyond(wc.order_by, local_w, avail) { return true }
+    if subq_order_keys_reads_beyond(wc.arg_order_by, local_w, avail) { return true }
+    match wc.frame {
+        .Some(fr) => {
+            if subq_bound_reads_beyond(fr.start, local_w, avail) { return true }
+            if subq_bound_reads_beyond(fr.end, local_w, avail) { return true }
+        },
+        .None => {}
+    }
+    match wc.filter {
+        .Some(fe) => subq_expr_reads_beyond(fe, local_w, avail),
+        .None => false
+    }
+}
+
+// Does e read an outer value beyond the `avail` rows already visible to the
+// current rel?  `local_w` is the width of the row passed to eval at this site;
+// nested subqueries see that row prepended to the outer array.
+priv fn subq_expr_reads_beyond(e: bd.plan.Expr, local_w: u64, avail: u64) -> bool {
+    match e.kind {
+        .Column(_) => false,
+        .Literal(_) => false,
+        .WindowRef(_) => false,
+        .OuterRef(i) => i >= avail,
+        .Unary { arg, .. } => subq_expr_reads_beyond(arg.view().to_owned(), local_w, avail),
+        .Binary { left, right, .. } => subq_expr_reads_beyond(left.view().to_owned(), local_w, avail)
+            || subq_expr_reads_beyond(right.view().to_owned(), local_w, avail),
+        .Func { args, .. } => subq_any_expr_reads_beyond(args, local_w, avail),
+        .Cast { arg, .. } => subq_expr_reads_beyond(arg.view().to_owned(), local_w, avail),
+        .Case { whens, else_ } => {
+            for w in whens {
+                if subq_expr_reads_beyond(w.0.clone(), local_w, avail) { return true }
+                if subq_expr_reads_beyond(w.1.clone(), local_w, avail) { return true }
+            }
+            match else_ {
+                .Some(ee) => subq_expr_reads_beyond(ee.view().to_owned(), local_w, avail),
+                .None => false
+            }
+        },
+        .IsNull { arg, .. } => subq_expr_reads_beyond(arg.view().to_owned(), local_w, avail),
+        .InList { arg, list, .. } => subq_expr_reads_beyond(arg.view().to_owned(), local_w, avail)
+            || subq_any_expr_reads_beyond(list, local_w, avail),
+        .Like { arg, pattern, .. } => subq_expr_reads_beyond(arg.view().to_owned(), local_w, avail)
+            || subq_expr_reads_beyond(pattern.view().to_owned(), local_w, avail),
+        .ScalarSubquery { rel } => subq_rel_reads_beyond(rel.view().to_owned(), local_w + avail),
+        .InSubquery { arg, rel, .. } => subq_expr_reads_beyond(arg.view().to_owned(), local_w, avail)
+            || subq_rel_reads_beyond(rel.view().to_owned(), local_w + avail),
+        .AnyAll { left, rel, .. } => subq_expr_reads_beyond(left.view().to_owned(), local_w, avail)
+            || subq_rel_reads_beyond(rel.view().to_owned(), local_w + avail),
+        .Exists { rel, .. } => subq_rel_reads_beyond(rel.view().to_owned(), local_w + avail)
+    }
+}
+
+// Available outer rows for direct expressions of `rel` is `avail`; callers
+// testing a standalone subquery pass 0 so any direct OuterRef counts.
+priv fn subq_rel_reads_beyond(rel: bd.plan.Rel, avail: u64) -> bool {
+    match rel.node {
+        .Scan { .. } => false,
+        .ScanFile { .. } => false,
+        .WorkTable { .. } => false,
+        .Empty => false,
+        .TableFunction { args, .. } => subq_any_expr_reads_beyond(args, 0, avail),
+        .Values { rows } => {
+            for row in rows {
+                if subq_any_expr_reads_beyond(row, 0, avail) { return true }
+            }
+            false
+        },
+        .Filter { input, predicate } => {
+            let iw = input.view().schema.len()
+            if subq_expr_reads_beyond(predicate, iw, avail) { return true }
+            subq_rel_reads_beyond(input.view().to_owned(), avail)
+        },
+        .Project { input, exprs } => {
+            let iw = input.view().schema.len()
+            if subq_any_expr_reads_beyond(exprs, iw, avail) { return true }
+            subq_rel_reads_beyond(input.view().to_owned(), avail)
+        },
+        .Unnest { input, lists } => {
+            let iw = input.view().schema.len()
+            if subq_any_expr_reads_beyond(lists, iw, avail) { return true }
+            subq_rel_reads_beyond(input.view().to_owned(), avail)
+        },
+        .Aggregate { input, groups, aggs } => {
+            let iw = input.view().schema.len()
+            if subq_any_expr_reads_beyond(groups, iw, avail) { return true }
+            for ac in aggs {
+                if subq_agg_reads_beyond(ac, iw, avail) { return true }
+            }
+            subq_rel_reads_beyond(input.view().to_owned(), avail)
+        },
+        .Join { left, right, on, .. } => {
+            let lw = left.view().schema.len()
+            let rw = right.view().schema.len()
+            match on {
+                .Some(oe) => if subq_expr_reads_beyond(oe, lw + rw, avail) { return true },
+                .None => {}
+            }
+            if subq_rel_reads_beyond(left.view().to_owned(), avail) { return true }
+            subq_rel_reads_beyond(right.view().to_owned(), avail)
+        },
+        .Lateral { left, right, on, .. } => {
+            let lw = left.view().schema.len()
+            let rw = right.view().schema.len()
+            match on {
+                .Some(oe) => if subq_expr_reads_beyond(oe, lw + rw, avail) { return true },
+                .None => {}
+            }
+            if subq_rel_reads_beyond(left.view().to_owned(), avail) { return true }
+            subq_rel_reads_beyond(right.view().to_owned(), lw + avail)
+        },
+        .Order { input, keys } => {
+            let iw = input.view().schema.len()
+            if subq_order_keys_reads_beyond(keys, iw, avail) { return true }
+            subq_rel_reads_beyond(input.view().to_owned(), avail)
+        },
+        .Limit { input, limit, offset, .. } => {
+            match limit {
+                .Some(le) => if subq_expr_reads_beyond(le, 0, avail) { return true },
+                .None => {}
+            }
+            match offset {
+                .Some(oe) => if subq_expr_reads_beyond(oe, 0, avail) { return true },
+                .None => {}
+            }
+            subq_rel_reads_beyond(input.view().to_owned(), avail)
+        },
+        .Distinct { input, .. } => subq_rel_reads_beyond(input.view().to_owned(), avail),
+        .SetOp { left, right, .. } => {
+            if subq_rel_reads_beyond(left.view().to_owned(), avail) { return true }
+            subq_rel_reads_beyond(right.view().to_owned(), avail)
+        },
+        .Window { input, funcs } => {
+            let iw = input.view().schema.len()
+            for wc in funcs {
+                if subq_window_reads_beyond(wc, iw, avail) { return true }
+            }
+            subq_rel_reads_beyond(input.view().to_owned(), avail)
+        },
+        .RecursiveCte { anchor, recursive, .. } => {
+            if subq_rel_reads_beyond(anchor.view().to_owned(), avail) { return true }
+            subq_rel_reads_beyond(recursive.view().to_owned(), avail)
+        }
+    }
+}
+
+// Sequence side effects or an unresolved recursive WorkTable make a subquery
+// unsafe to run early / replace with a materialized Values relation.
+priv fn subq_any_expr_unsafe(es: Vec<bd.plan.Expr>) -> bool {
+    for e in es {
+        if subq_expr_unsafe(e) { return true }
+    }
+    false
+}
+
+priv fn subq_order_keys_unsafe(ks: Vec<bd.plan.OrderKey>) -> bool {
+    for k in ks {
+        if subq_expr_unsafe(k.expr) { return true }
+    }
+    false
+}
+
+priv fn subq_agg_unsafe(ac: bd.plan.AggCall) -> bool {
+    match ac.arg {
+        .Some(e) => if subq_expr_unsafe(e) { return true },
+        .None => {}
+    }
+    match ac.arg2 {
+        .Some(e) => if subq_expr_unsafe(e) { return true },
+        .None => {}
+    }
+    match ac.filter {
+        .Some(e) => if subq_expr_unsafe(e) { return true },
+        .None => {}
+    }
+    subq_order_keys_unsafe(ac.order_by)
+}
+
+priv fn subq_bound_unsafe(b: bd.plan.FrameBound) -> bool {
+    match b.offset {
+        .Some(e) => subq_expr_unsafe(e),
+        .None => false
+    }
+}
+
+priv fn subq_window_unsafe(wc: bd.plan.WindowCall) -> bool {
+    if subq_any_expr_unsafe(wc.args) { return true }
+    if subq_any_expr_unsafe(wc.partition_by) { return true }
+    if subq_order_keys_unsafe(wc.order_by) { return true }
+    if subq_order_keys_unsafe(wc.arg_order_by) { return true }
+    match wc.frame {
+        .Some(fr) => {
+            if subq_bound_unsafe(fr.start) { return true }
+            if subq_bound_unsafe(fr.end) { return true }
+        },
+        .None => {}
+    }
+    match wc.filter {
+        .Some(fe) => subq_expr_unsafe(fe),
+        .None => false
+    }
+}
+
+priv fn subq_expr_unsafe(e: bd.plan.Expr) -> bool {
+    match e.kind {
+        .Func { name, args } => {
+            let low = lower_ascii(name)
+            if low == "nextval" || low == "currval" || low == "setval" { return true }
+            subq_any_expr_unsafe(args)
+        },
+        .Column(_) => false,
+        .Literal(_) => false,
+        .OuterRef(_) => false,
+        .WindowRef(_) => false,
+        .Unary { arg, .. } => subq_expr_unsafe(arg.view().to_owned()),
+        .Binary { left, right, .. } => subq_expr_unsafe(left.view().to_owned()) || subq_expr_unsafe(right.view().to_owned()),
+        .Cast { arg, .. } => subq_expr_unsafe(arg.view().to_owned()),
+        .Case { whens, else_ } => {
+            for w in whens {
+                if subq_expr_unsafe(w.0.clone()) { return true }
+                if subq_expr_unsafe(w.1.clone()) { return true }
+            }
+            match else_ {
+                .Some(ee) => subq_expr_unsafe(ee.view().to_owned()),
+                .None => false
+            }
+        },
+        .IsNull { arg, .. } => subq_expr_unsafe(arg.view().to_owned()),
+        .InList { arg, list, .. } => subq_expr_unsafe(arg.view().to_owned()) || subq_any_expr_unsafe(list),
+        .Like { arg, pattern, .. } => subq_expr_unsafe(arg.view().to_owned()) || subq_expr_unsafe(pattern.view().to_owned()),
+        .ScalarSubquery { rel } => subq_rel_unsafe(rel.view().to_owned()),
+        .InSubquery { arg, rel, .. } => subq_expr_unsafe(arg.view().to_owned()) || subq_rel_unsafe(rel.view().to_owned()),
+        .AnyAll { left, rel, .. } => subq_expr_unsafe(left.view().to_owned()) || subq_rel_unsafe(rel.view().to_owned()),
+        .Exists { rel, .. } => subq_rel_unsafe(rel.view().to_owned())
+    }
+}
+
+priv fn subq_rel_unsafe(rel: bd.plan.Rel) -> bool {
+    match rel.node {
+        .Scan { .. } => false,
+        .ScanFile { .. } => false,
+        .WorkTable { .. } => true,
+        .Empty => false,
+        .TableFunction { args, .. } => subq_any_expr_unsafe(args),
+        .Values { rows } => {
+            for row in rows {
+                if subq_any_expr_unsafe(row) { return true }
+            }
+            false
+        },
+        .Filter { input, predicate } => subq_expr_unsafe(predicate) || subq_rel_unsafe(input.view().to_owned()),
+        .Project { input, exprs } => subq_any_expr_unsafe(exprs) || subq_rel_unsafe(input.view().to_owned()),
+        .Unnest { input, lists } => subq_any_expr_unsafe(lists) || subq_rel_unsafe(input.view().to_owned()),
+        .Aggregate { input, groups, aggs } => {
+            if subq_any_expr_unsafe(groups) { return true }
+            for ac in aggs {
+                if subq_agg_unsafe(ac) { return true }
+            }
+            subq_rel_unsafe(input.view().to_owned())
+        },
+        .Join { left, right, on, .. } => {
+            match on {
+                .Some(oe) => if subq_expr_unsafe(oe) { return true },
+                .None => {}
+            }
+            subq_rel_unsafe(left.view().to_owned()) || subq_rel_unsafe(right.view().to_owned())
+        },
+        .Lateral { left, right, on, .. } => {
+            match on {
+                .Some(oe) => if subq_expr_unsafe(oe) { return true },
+                .None => {}
+            }
+            subq_rel_unsafe(left.view().to_owned()) || subq_rel_unsafe(right.view().to_owned())
+        },
+        .Order { input, keys } => subq_order_keys_unsafe(keys) || subq_rel_unsafe(input.view().to_owned()),
+        .Limit { input, limit, offset, .. } => {
+            match limit {
+                .Some(le) => if subq_expr_unsafe(le) { return true },
+                .None => {}
+            }
+            match offset {
+                .Some(oe) => if subq_expr_unsafe(oe) { return true },
+                .None => {}
+            }
+            subq_rel_unsafe(input.view().to_owned())
+        },
+        .Distinct { input, .. } => subq_rel_unsafe(input.view().to_owned()),
+        .SetOp { left, right, .. } => subq_rel_unsafe(left.view().to_owned()) || subq_rel_unsafe(right.view().to_owned()),
+        .Window { input, funcs } => {
+            for wc in funcs {
+                if subq_window_unsafe(wc) { return true }
+            }
+            subq_rel_unsafe(input.view().to_owned())
+        },
+        .RecursiveCte { anchor, recursive, .. } => subq_rel_unsafe(anchor.view().to_owned()) || subq_rel_unsafe(recursive.view().to_owned())
+    }
+}
+
+priv fn prep_order_key(cat: bd.types.Catalog, k: bd.plan.OrderKey, seqs: Vec<std.cell.Cell<i64>>) -> bd.plan.OrderKey needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let ne = prep_expr(cat, k.expr, seqs)?
+    bd.plan.OrderKey { expr: ne, desc: k.desc, nulls_first: k.nulls_first }
+}
+
+priv fn prep_agg(cat: bd.types.Catalog, ac: bd.plan.AggCall, seqs: Vec<std.cell.Cell<i64>>) -> bd.plan.AggCall needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let narg: Option<bd.plan.Expr> = match ac.arg {
+        .Some(e) => .Some(prep_expr(cat.clone(), e, seqs)?),
+        .None => .None
+    }
+    let narg2: Option<bd.plan.Expr> = match ac.arg2 {
+        .Some(e) => .Some(prep_expr(cat.clone(), e, seqs)?),
+        .None => .None
+    }
+    let nfilt: Option<bd.plan.Expr> = match ac.filter {
+        .Some(e) => .Some(prep_expr(cat.clone(), e, seqs)?),
+        .None => .None
+    }
+    let nkeys: Vec<bd.plan.OrderKey> = Vec.with_capacity(ac.order_by.len())
+    for i in 0..ac.order_by.len() {
+        nkeys.push(prep_order_key(cat.clone(), ac.order_by[i].clone(), seqs)?)
+    }
+    bd.plan.AggCall { kind: ac.kind, arg: narg, arg2: narg2, distinct: ac.distinct, filter: nfilt, order_by: nkeys, ty: ac.ty.clone(), name: ac.name.clone() }
+}
+
+priv fn prep_bound(cat: bd.types.Catalog, b: bd.plan.FrameBound, seqs: Vec<std.cell.Cell<i64>>) -> bd.plan.FrameBound needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let noff: Option<bd.plan.Expr> = match b.offset {
+        .Some(e) => .Some(prep_expr(cat, e, seqs)?),
+        .None => .None
+    }
+    bd.plan.FrameBound { kind: b.kind, offset: noff }
+}
+
+priv fn prep_window_call(cat: bd.types.Catalog, wc: bd.plan.WindowCall, seqs: Vec<std.cell.Cell<i64>>) -> bd.plan.WindowCall needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let nargs: Vec<bd.plan.Expr> = Vec.with_capacity(wc.args.len())
+    for i in 0..wc.args.len() { nargs.push(prep_expr(cat.clone(), wc.args[i].clone(), seqs)?) }
+    let npart: Vec<bd.plan.Expr> = Vec.with_capacity(wc.partition_by.len())
+    for i in 0..wc.partition_by.len() { npart.push(prep_expr(cat.clone(), wc.partition_by[i].clone(), seqs)?) }
+    let norder: Vec<bd.plan.OrderKey> = Vec.with_capacity(wc.order_by.len())
+    for i in 0..wc.order_by.len() { norder.push(prep_order_key(cat.clone(), wc.order_by[i].clone(), seqs)?) }
+    let nargorder: Vec<bd.plan.OrderKey> = Vec.with_capacity(wc.arg_order_by.len())
+    for i in 0..wc.arg_order_by.len() { nargorder.push(prep_order_key(cat.clone(), wc.arg_order_by[i].clone(), seqs)?) }
+    let nframe: Option<bd.plan.WindowFrame> = match wc.frame {
+        .Some(fr) => .Some(bd.plan.WindowFrame {
+            mode: fr.mode
+            start: prep_bound(cat.clone(), fr.start, seqs)?
+            end: prep_bound(cat.clone(), fr.end, seqs)?
+            exclude: fr.exclude
+        }),
+        .None => .None
+    }
+    let nfilt: Option<bd.plan.Expr> = match wc.filter {
+        .Some(e) => .Some(prep_expr(cat.clone(), e, seqs)?),
+        .None => .None
+    }
+    bd.plan.WindowCall {
+        name: wc.name.clone()
+        args: nargs
+        star: wc.star
+        partition_by: npart
+        order_by: norder
+        frame: nframe
+        arg_order_by: nargorder
+        null_treatment: wc.null_treatment
+        ty: wc.ty.clone()
+        filter: nfilt
+    }
+}
+
+priv fn prep_expr(cat: bd.types.Catalog, e: bd.plan.Expr, seqs: Vec<std.cell.Cell<i64>>) -> bd.plan.Expr needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let ty = e.ty.clone()
+    let coll = e.collation
+    match e.kind {
+        .Column(i) => bd.plan.Expr { kind: .Column(i), ty: ty, collation: coll },
+        .Literal(v) => bd.plan.Expr { kind: .Literal(v.clone()), ty: ty, collation: coll },
+        .WindowRef(i) => bd.plan.Expr { kind: .WindowRef(i), ty: ty, collation: coll },
+        .OuterRef(i) => bd.plan.Expr { kind: .OuterRef(i), ty: ty, collation: coll },
+        .Unary { op, arg } => bd.plan.Expr {
+            kind: .Unary { op: op, arg: Box.new(prep_expr(cat, arg.view().to_owned(), seqs)?) }
+            ty: ty
+            collation: coll
+        },
+        .Binary { op, left, right } => {
+            let nl = prep_expr(cat.clone(), left.view().to_owned(), seqs)?
+            let nr = prep_expr(cat.clone(), right.view().to_owned(), seqs)?
+            bd.plan.Expr { kind: .Binary { op: op, left: Box.new(nl), right: Box.new(nr) }, ty: ty, collation: coll }
+        },
+        .Func { name, args } => {
+            let na: Vec<bd.plan.Expr> = Vec.with_capacity(args.len())
+            for i in 0..args.len() { na.push(prep_expr(cat.clone(), args[i].clone(), seqs)?) }
+            bd.plan.Expr { kind: .Func { name: name.clone(), args: na }, ty: ty, collation: coll }
+        },
+        .Cast { arg, ty: cty, try_ } => bd.plan.Expr {
+            kind: .Cast { arg: Box.new(prep_expr(cat, arg.view().to_owned(), seqs)?), ty: cty.clone(), try_: try_ }
+            ty: ty
+            collation: coll
+        },
+        .Case { whens, else_ } => {
+            let nw: Vec<(bd.plan.Expr, bd.plan.Expr)> = Vec.with_capacity(whens.len())
+            for i in 0..whens.len() {
+                let nc = prep_expr(cat.clone(), whens[i].0.clone(), seqs)?
+                let nv = prep_expr(cat.clone(), whens[i].1.clone(), seqs)?
+                nw.push((nc, nv))
+            }
+            let ne: Option<Box<bd.plan.Expr>> = match else_ {
+                .Some(ee) => .Some(Box.new(prep_expr(cat.clone(), ee.view().to_owned(), seqs)?)),
+                .None => .None
+            }
+            bd.plan.Expr { kind: .Case { whens: nw, else_: ne }, ty: ty, collation: coll }
+        },
+        .IsNull { arg, negated } => bd.plan.Expr {
+            kind: .IsNull { arg: Box.new(prep_expr(cat, arg.view().to_owned(), seqs)?), negated: negated }
+            ty: ty
+            collation: coll
+        },
+        .InList { arg, list, negated } => {
+            let na = prep_expr(cat.clone(), arg.view().to_owned(), seqs)?
+            let nl: Vec<bd.plan.Expr> = Vec.with_capacity(list.len())
+            for i in 0..list.len() { nl.push(prep_expr(cat.clone(), list[i].clone(), seqs)?) }
+            bd.plan.Expr { kind: .InList { arg: Box.new(na), list: nl, negated: negated }, ty: ty, collation: coll }
+        },
+        .Like { arg, pattern, negated, ilike } => {
+            let na = prep_expr(cat.clone(), arg.view().to_owned(), seqs)?
+            let np = prep_expr(cat.clone(), pattern.view().to_owned(), seqs)?
+            bd.plan.Expr {
+                kind: .Like { arg: Box.new(na), pattern: Box.new(np), negated: negated, ilike: ilike }
+                ty: ty
+                collation: coll
+            }
+        },
+        .ScalarSubquery { rel } => {
+            let nrel = prep_rel(cat.clone(), rel.view().to_owned(), seqs)?
+            if !subq_rel_reads_beyond(nrel.clone(), 0) && !subq_rel_unsafe(nrel.clone()) {
+                let empty: Vec<bd.types.Value> = Vec.new()
+                let (rcols, rn) = run_rel_o(cat.clone(), nrel.clone(), empty.view_of(), seqs)? 
+                if rcols.len() != 1 {
+                    fail bd.types.DbError.new(.InvalidInput, "Subquery returns ${rcols.len()} columns - expected 1")
+                }
+                if rn > 1 {
+                    fail bd.types.DbError.new(.InvalidInput, "More than one row returned by a subquery used as an expression - scalar subqueries can only return a single row.")
+                }
+                let v: bd.types.Value = if rn == 0 { .Null } else { rcols[0].get(0) }
+                return bd.plan.Expr { kind: .Literal(v), ty: ty, collation: coll }
+            }
+            bd.plan.Expr { kind: .ScalarSubquery { rel: Box.new(nrel) }, ty: ty, collation: coll }
+        },
+        .InSubquery { arg, rel, negated } => {
+            let narg = prep_expr(cat.clone(), arg.view().to_owned(), seqs)?
+            let nrel = prep_rel(cat.clone(), rel.view().to_owned(), seqs)?
+            if !subq_rel_reads_beyond(nrel.clone(), 0) && !subq_rel_unsafe(nrel.clone()) && !subq_expr_unsafe(narg.clone()) {
+                let empty: Vec<bd.types.Value> = Vec.new()
+                let (rcols, rn) = run_rel_o(cat.clone(), nrel.clone(), empty.view_of(), seqs)?
+                if rcols.len() != 1 {
+                    fail bd.types.DbError.new(.InvalidInput, "Subquery returns ${rcols.len()} columns - expected 1")
+                }
+                if rn == 0 {
+                    return bd.plan.Expr { kind: .Literal(.Bool(negated)), ty: ty, collation: coll }
+                }
+                let item_ty = if nrel.schema.fields.len() > 0 { nrel.schema.fields[0].ty.clone() } else { narg.ty.clone() }
+                let list: Vec<bd.plan.Expr> = Vec.with_capacity(rn)
+                for i in 0..rn {
+                    list.push(bd.plan.Expr { kind: .Literal(rcols[0].get(i)), ty: item_ty.clone() })
+                }
+                return bd.plan.Expr { kind: .InList { arg: Box.new(narg), list: list, negated: negated }, ty: ty, collation: coll }
+            }
+            bd.plan.Expr { kind: .InSubquery { arg: Box.new(narg), rel: Box.new(nrel), negated: negated }, ty: ty, collation: coll }
+        },
+        .Exists { rel, negated } => {
+            let nrel = prep_rel(cat, rel.view().to_owned(), seqs)?
+            bd.plan.Expr { kind: .Exists { rel: Box.new(nrel), negated: negated }, ty: ty, collation: coll }
+        },
+        .AnyAll { op, quant, left, rel } => {
+            let nl = prep_expr(cat.clone(), left.view().to_owned(), seqs)?
+            let nrel = prep_rel(cat, rel.view().to_owned(), seqs)?
+            bd.plan.Expr { kind: .AnyAll { op: op, quant: quant, left: Box.new(nl), rel: Box.new(nrel) }, ty: ty, collation: coll }
+        }
+    }
+}
+
+priv fn prep_flush_filter(cur: bd.plan.Rel, seg: Vec<bd.plan.Expr>) -> bd.plan.Rel {
+    if seg.len() == 0 { return cur.clone() }
+    let pred = seg[0].clone()
+    for i in 1..seg.len() {
+        pred = bd.plan.Expr { kind: .Binary { op: .And, left: Box.new(pred), right: Box.new(seg[i].clone()) }, ty: .Boolean }
+    }
+    let sch = cur.schema.clone()
+    bd.plan.Rel { schema: sch, node: .Filter { input: Box.new(cur.clone()), predicate: pred } }
+}
+
+// Materialize an uncorrelated IN subquery result as a one-column Values rel
+// and join it semi/anti against `cur`.
+priv fn prep_in_join(cur: bd.plan.Rel, narg: bd.plan.Expr, nrel: bd.plan.Rel, rcol: bd.types.Column, rn: u64, kind: bd.plan.JoinKind) -> bd.plan.Rel {
+    let sch = cur.schema.clone()
+    let lw = sch.len()
+    let item_ty = if nrel.schema.fields.len() > 0 { nrel.schema.fields[0].ty.clone() } else { narg.ty.clone() }
+    let rows: Vec<Vec<bd.plan.Expr>> = Vec.with_capacity(rn)
+    for i in 0..rn {
+        let row: Vec<bd.plan.Expr> = Vec.with_capacity(1)
+        row.push(bd.plan.Expr { kind: .Literal(rcol.get(i)), ty: item_ty.clone() })
+        rows.push(move row)
+    }
+    let vals = bd.plan.Rel { schema: nrel.schema.clone(), node: .Values { rows: rows } }
+    let rexpr = bd.plan.Expr { kind: .Column(lw), ty: item_ty.clone(), collation: narg.collation }
+    let on = bd.plan.Expr { kind: .Binary { op: .Eq, left: Box.new(narg.clone()), right: Box.new(rexpr) }, ty: .Boolean }
+    bd.plan.Rel { schema: sch, node: .Join { left: Box.new(cur.clone()), right: Box.new(move vals), kind: kind, on: .Some(on) } }
+}
+
+priv fn prep_filter(cat: bd.types.Catalog, move schema: bd.types.Schema, move input: bd.plan.Rel, predicate: bd.plan.Expr, seqs: Vec<std.cell.Cell<i64>>) -> bd.plan.Rel needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let parts: Vec<bd.plan.Expr> = Vec.new()
+    collect_conjuncts(predicate.clone(), mut parts)
+    let has_in = false
+    for i in 0..parts.len() {
+        match parts[i].kind {
+            .InSubquery { .. } => has_in = true,
+            _ => {}
+        }
+    }
+    if !has_in {
+        // No IN-subquery conjunct: keep the original AND tree untouched.
+        let nin = prep_rel(cat.clone(), input, seqs)?
+        let np = prep_expr(cat, predicate, seqs)?
+        return bd.plan.Rel { schema: schema, node: .Filter { input: Box.new(nin), predicate: np } }
+    }
+    let nin = prep_rel(cat.clone(), input, seqs)?
+    let cur = nin
+    let seg: Vec<bd.plan.Expr> = Vec.new()
+    let force_false = false
+    for i in 0..parts.len() {
+        let part = parts[i].clone()
+        let skip_prep = false
+        match part.kind.clone() {
+            .InSubquery { arg, rel, negated } => {
+                let narg = prep_expr(cat.clone(), arg.view().to_owned(), seqs)?
+                let nrel = prep_rel(cat.clone(), rel.view().to_owned(), seqs)?
+                skip_prep = true
+                if !subq_rel_reads_beyond(nrel.clone(), 0) && !subq_rel_unsafe(nrel.clone()) && !subq_expr_unsafe(narg.clone()) {
+                    let empty: Vec<bd.types.Value> = Vec.new()
+                    let (rcols, rn) = run_rel_o(cat.clone(), nrel.clone(), empty.view_of(), seqs)?
+                    if rcols.len() != 1 {
+                        fail bd.types.DbError.new(.InvalidInput, "Subquery returns ${rcols.len()} columns - expected 1")
+                    }
+                    if rn == 0 {
+                        if !negated { force_false = true }
+                    } else if negated {
+                        let has_null = false
+                        for j in 0..rn {
+                            let vj = rcols[0].get(j)
+                            if vj is .Null { has_null = true }
+                        }
+                        if has_null {
+                            force_false = true
+                        } else {
+                            cur = prep_flush_filter(cur, seg)
+                            seg = Vec.new()
+                            cur = prep_in_join(cur, narg.clone(), nrel.clone(), rcols[0].clone(), rn, .Anti)
+                            // NOT IN excludes a NULL left operand (3VL NULL, not true).
+                            seg.push(bd.plan.Expr {
+                                kind: .IsNull { arg: Box.new(narg.clone()), negated: true }
+                                ty: .Boolean
+                            })
+                        }
+                    } else {
+                        cur = prep_flush_filter(cur, seg)
+                        seg = Vec.new()
+                        cur = prep_in_join(cur, narg.clone(), nrel.clone(), rcols[0].clone(), rn, .Semi)
+                    }
+                } else {
+                    seg.push(bd.plan.Expr {
+                        kind: .InSubquery { arg: Box.new(narg), rel: Box.new(nrel), negated: negated }
+                        ty: part.ty.clone()
+                        collation: part.collation
+                    })
+                }
+            },
+            _ => {}
+        }
+        if !skip_prep {
+            seg.push(prep_expr(cat.clone(), part, seqs)?)
+        }
+    }
+    if force_false {
+        return bd.plan.Rel { schema: schema, node: .Empty }
+    }
+    cur = prep_flush_filter(cur, seg)
+    cur
+}
+
+priv fn prep_rel(cat: bd.types.Catalog, move rel: bd.plan.Rel, seqs: Vec<std.cell.Cell<i64>>) -> bd.plan.Rel needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let sch = rel.schema.clone()
+    match rel.node {
+        .Scan { table } => bd.plan.Rel { schema: sch, node: .Scan { table: table.clone() } },
+        .ScanFile { path, format, cols, read_opts, json_opts } => bd.plan.Rel {
+            schema: sch
+            node: .ScanFile { path: path.clone(), format: format, cols: cols.clone(), read_opts: read_opts.clone(), json_opts: json_opts.clone() }
+        },
+        .TableFunction { name, args, inclusive } => {
+            let na: Vec<bd.plan.Expr> = Vec.with_capacity(args.len())
+            for i in 0..args.len() { na.push(prep_expr(cat.clone(), args[i].clone(), seqs)?) }
+            bd.plan.Rel { schema: sch, node: .TableFunction { name: name.clone(), args: na, inclusive: inclusive } }
+        },
+        .Values { rows } => {
+            let nrows: Vec<Vec<bd.plan.Expr>> = Vec.with_capacity(rows.len())
+            for i in 0..rows.len() {
+                let nr: Vec<bd.plan.Expr> = Vec.with_capacity(rows[i].len())
+                for j in 0..rows[i].len() {
+                    nr.push(prep_expr(cat.clone(), rows[i][j].clone(), seqs)?)
+                }
+                nrows.push(move nr)
+            }
+            bd.plan.Rel { schema: sch, node: .Values { rows: nrows } }
+        },
+        .Filter { input, predicate } => prep_filter(cat, sch, input.view().to_owned(), predicate, seqs)?,
+        .Project { input, exprs } => {
+            let nin = prep_rel(cat.clone(), input.view().to_owned(), seqs)?
+            let ne: Vec<bd.plan.Expr> = Vec.with_capacity(exprs.len())
+            for i in 0..exprs.len() { ne.push(prep_expr(cat.clone(), exprs[i].clone(), seqs)?) }
+            bd.plan.Rel { schema: sch, node: .Project { input: Box.new(nin), exprs: ne } }
+        },
+        .Unnest { input, lists } => {
+            let nin = prep_rel(cat.clone(), input.view().to_owned(), seqs)?
+            let nl: Vec<bd.plan.Expr> = Vec.with_capacity(lists.len())
+            for i in 0..lists.len() { nl.push(prep_expr(cat.clone(), lists[i].clone(), seqs)?) }
+            bd.plan.Rel { schema: sch, node: .Unnest { input: Box.new(nin), lists: nl } }
+        },
+        .Aggregate { input, groups, aggs } => {
+            let nin = prep_rel(cat.clone(), input.view().to_owned(), seqs)?
+            let ng: Vec<bd.plan.Expr> = Vec.with_capacity(groups.len())
+            for i in 0..groups.len() { ng.push(prep_expr(cat.clone(), groups[i].clone(), seqs)?) }
+            let na: Vec<bd.plan.AggCall> = Vec.with_capacity(aggs.len())
+            for i in 0..aggs.len() { na.push(prep_agg(cat.clone(), aggs[i].clone(), seqs)?) }
+            bd.plan.Rel { schema: sch, node: .Aggregate { input: Box.new(nin), groups: ng, aggs: na } }
+        },
+        .Join { left, right, kind, on } => {
+            let nl = prep_rel(cat.clone(), left.view().to_owned(), seqs)?
+            let nr = prep_rel(cat.clone(), right.view().to_owned(), seqs)?
+            let non: Option<bd.plan.Expr> = match on {
+                .Some(oe) => .Some(prep_expr(cat.clone(), oe, seqs)?),
+                .None => .None
+            }
+            bd.plan.Rel { schema: sch, node: .Join { left: Box.new(nl), right: Box.new(nr), kind: kind, on: non } }
+        },
+        .Lateral { left, right, kind, on } => {
+            let nl = prep_rel(cat.clone(), left.view().to_owned(), seqs)?
+            let nr = prep_rel(cat.clone(), right.view().to_owned(), seqs)?
+            let non: Option<bd.plan.Expr> = match on {
+                .Some(oe) => .Some(prep_expr(cat.clone(), oe, seqs)?),
+                .None => .None
+            }
+            bd.plan.Rel { schema: sch, node: .Lateral { left: Box.new(nl), right: Box.new(nr), kind: kind, on: non } }
+        },
+        .Order { input, keys } => {
+            let nin = prep_rel(cat.clone(), input.view().to_owned(), seqs)?
+            let nk: Vec<bd.plan.OrderKey> = Vec.with_capacity(keys.len())
+            for i in 0..keys.len() { nk.push(prep_order_key(cat.clone(), keys[i].clone(), seqs)?) }
+            bd.plan.Rel { schema: sch, node: .Order { input: Box.new(nin), keys: nk } }
+        },
+        // LIMIT/OFFSET scalar subqueries keep their original expression kind:
+        // limit_negative_err distinguishes ScalarSubquery error wording.
+        .Limit { input, limit, offset, percent, sample_round } => {
+            let nin = prep_rel(cat.clone(), input.view().to_owned(), seqs)?
+            bd.plan.Rel { schema: sch, node: .Limit { input: Box.new(nin), limit: limit, offset: offset, percent: percent, sample_round: sample_round } }
+        },
+        .Distinct { input, keys } => {
+            let nin = prep_rel(cat.clone(), input.view().to_owned(), seqs)?
+            bd.plan.Rel { schema: sch, node: .Distinct { input: Box.new(nin), keys: keys } }
+        },
+        .SetOp { left, right, kind, keys } => {
+            let nl = prep_rel(cat.clone(), left.view().to_owned(), seqs)?
+            let nr = prep_rel(cat.clone(), right.view().to_owned(), seqs)?
+            bd.plan.Rel { schema: sch, node: .SetOp { left: Box.new(nl), right: Box.new(nr), kind: kind, keys: keys } }
+        },
+        .Window { input, funcs } => {
+            let nin = prep_rel(cat.clone(), input.view().to_owned(), seqs)?
+            let nf: Vec<bd.plan.WindowCall> = Vec.with_capacity(funcs.len())
+            for i in 0..funcs.len() { nf.push(prep_window_call(cat.clone(), funcs[i].clone(), seqs)?) }
+            bd.plan.Rel { schema: sch, node: .Window { input: Box.new(nin), funcs: nf } }
+        },
+        .RecursiveCte { name, anchor, recursive, union_all } => {
+            let na = prep_rel(cat.clone(), anchor.view().to_owned(), seqs)?
+            let nr = prep_rel(cat.clone(), recursive.view().to_owned(), seqs)?
+            bd.plan.Rel { schema: sch, node: .RecursiveCte { name: name.clone(), anchor: Box.new(na), recursive: Box.new(nr), union_all: union_all } }
+        },
+        .WorkTable { name } => bd.plan.Rel { schema: sch, node: .WorkTable { name: name.clone() } },
+        .Empty => bd.plan.Rel { schema: sch, node: .Empty }
+    }
+}
+
 priv fn run_rel(cat: bd.types.Catalog, rel: bd.plan.Rel, mem: MemoryManager, seqs: Vec<std.cell.Cell<i64>> = Vec.new(), deadline_ns: u64 = 0u64) -> (Vec<bd.types.Column>, u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
     let prof = Profile.disabled()
     // shortcut: nested statement relations get a copy of the query budget, so
@@ -7748,20 +8487,22 @@ priv fn run_rel(cat: bd.types.Catalog, rel: bd.plan.Rel, mem: MemoryManager, seq
     // live accounting; upgrade when statement-level memory tracking is shared.
     prof.memory = mem.clone()
     prof.deadline_ns = deadline_ns
+    let prel = prep_rel(cat.clone(), rel.clone(), seqs)?
     let eo: Vec<bd.types.Value> = Vec.new()
     let nomask: Vec<bool> = Vec.new()
     let spill = SpillSession.ephemeral()
-    run_rel_m(cat, rel, eo.view_of(), nomask.view_of(), parallel_opts_serial(), mut prof, mut spill, seqs)?
+    run_rel_m(cat, prel, eo.view_of(), nomask.view_of(), parallel_opts_serial(), mut prof, mut spill, seqs)?
 }
 
 priv fn run_query_planned(cat: bd.types.Catalog, rel: bd.plan.Rel, opts: ParallelOpts, mut prof: Profile, mut spill: SpillSession, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> (Vec<bd.types.Column>, u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
-    let roots = all_cols(rel.schema.len())
-    let smask: Vec<bool> = match rel_scan_need(rel, roots) {
+    let prel = prep_rel(cat.clone(), rel.clone(), seqs)?
+    let roots = all_cols(prel.schema.len())
+    let smask: Vec<bool> = match rel_scan_need(prel, roots) {
         .Some(m) => m,
         .None => Vec.new()
     }
     let eo: Vec<bd.types.Value> = Vec.new()
-    run_rel_m(cat, rel, eo.view_of(), smask.view_of(), opts, mut prof, mut spill, seqs)?
+    run_rel_m(cat, prel, eo.view_of(), smask.view_of(), opts, mut prof, mut spill, seqs)?
 }
 
 priv fn run_rel_o(cat: bd.types.Catalog, rel: bd.plan.Rel, outer: [bd.types.Value], seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> (Vec<bd.types.Column>, u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
