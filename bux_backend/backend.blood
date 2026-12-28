@@ -258,9 +258,28 @@ pub fn Session.open_path(mut s: Session, path: str) -> OpenOutcome needs { std.s
     if !exists {
         return OpenOutcome { ok: false, message: "File not found: ${path}" }
     }
+    let is_dir = try {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path.clone()))?
+        st.kind is .Dir
+    } catch { _ => false }
+    if is_dir { return open_dir_path(mut s, path) }
+    open_file_path(mut s, path)
+}
+
+priv fn open_file_path(mut s: Session, path: str) -> OpenOutcome needs { std.sys.Fs } {
     let ext = extension_lower(path)
-    if ext == "json" || ext == "ndjson" || ext == "jsonl" {
-        return OpenOutcome { ok: false, message: "JSON files are not supported yet" }
+    if ext == "json" || ext == "jsonl" || ext == "ndjson" {
+        let tr: Result<bd.types.Table, bd.types.DbError> = try {
+            if ext == "json" {
+                .Ok(bd.storage.read_json(path)?)
+            } else {
+                .Ok(bd.storage.read_ndjson(path)?)
+            }
+        } catch { e => .Err(e) }
+        match tr {
+            .Ok(t) => return add_loaded_table(mut s, move t, sanitize_table_name(path)),
+            .Err(e) => return OpenOutcome { ok: false, message: "Could not open ${path}: ${e.format()}" },
+        }
     }
     if ext == "csv" || ext == "tsv" || ext == "txt" {
         let tr: Result<bd.types.Table, bd.types.DbError> = try bd.storage.read_csv(path)
@@ -283,6 +302,49 @@ pub fn Session.open_path(mut s: Session, path: str) -> OpenOutcome needs { std.s
         return OpenOutcome { ok: false, message: "Unsupported file type: ${path}" }
     }
     OpenOutcome { ok: false, message: "Unsupported file type: .${ext}" }
+}
+
+priv fn supported_ext(ext: str) -> bool {
+    ext == "csv" || ext == "tsv" || ext == "txt" || ext == "parquet"
+        || ext == "duckdb" || ext == "db" || ext == "json" || ext == "jsonl" || ext == "ndjson"
+}
+
+priv fn join_path(dir: str, name: str) -> str {
+    if dir.len() > 0u64 && dir.byte(dir.len() - 1u64) == '/' { "${dir}${name}" } else { "${dir}/${name}" }
+}
+
+/// Open every supported file directly inside `path` (non-recursive), like a folder drop.
+priv fn open_dir_path(mut s: Session, path: str) -> OpenOutcome needs { std.sys.Fs } {
+    let lr: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.list(path)?)
+    } catch { e => .Err(e) }
+    let entries = match lr {
+        .Ok(v) => v,
+        .Err(_) => return OpenOutcome { ok: false, message: "Could not read folder: ${path}" },
+    }
+    let opened: u64 = 0u64
+    let failed: u64 = 0u64
+    let first_error = ""
+    for e in entries {
+        if !(e.kind is .File) { continue }
+        if e.hidden { continue }
+        if !supported_ext(extension_lower(e.name.clone())) { continue }
+        let full = join_path(path.clone(), e.name.clone())
+        let out = open_file_path(mut s, full)
+        if out.ok {
+            opened += 1u64
+        } else {
+            failed += 1u64
+            if first_error.len() == 0u64 { first_error = out.message.clone() }
+        }
+    }
+    if opened == 0u64 {
+        if failed > 0u64 { return OpenOutcome { ok: false, message: "No files opened in ${path}: ${first_error}" } }
+        return OpenOutcome { ok: false, message: "No supported files found in ${path}" }
+    }
+    let msg = "Opened ${opened} file(s) from ${path}"
+    if failed > 0u64 { msg.push("; ${failed} failed") }
+    OpenOutcome { ok: true, message: msg }
 }
 
 priv fn add_loaded_table(mut s: Session, move t: bd.types.Table, base: str) -> OpenOutcome {
@@ -1137,6 +1199,105 @@ priv fn save_settings(s: Session) needs { std.sys.Fs, std.sys.Env } {
     out.push(s.model)
     out.push("\n")
     let wr: Result<(), std.sys.IoError> = try std.sys.write_text(path, out)
+    match wr {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Recent files (`$HOME/.config/bux/recents.txt`, most recent first, capped).
+
+const RECENTS_MAX: u64 = 10u64
+
+priv fn recents_path() -> Option<str> needs { std.sys.Env } {
+    let h = std.sys.Env.var("HOME")
+    match h {
+        .Some(home) => if home.len() > 0 { .Some("${home}/.config/bux/recents.txt") } else { .None },
+        .None => .None,
+    }
+}
+
+/// Newest-first deduped recents list with `path` at the front, capped at `cap`.
+pub fn recents_push(existing: Vec<str>, path: str, cap: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if cap == 0u64 { return out }
+    out.push(path.clone())
+    for p in existing {
+        if p == path { continue }
+        if out.len() >= cap { break }
+        out.push(p.clone())
+    }
+    out
+}
+
+priv fn parse_recents(txt: str, cap: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for line in txt.lines() {
+        let p = line.trim()
+        if p.len() == 0u64 { continue }
+        let dup = false
+        for x in out { if x == p { dup = true } }
+        if dup { continue }
+        if out.len() >= cap { break }
+        out.push(p.clone())
+    }
+    out
+}
+
+/// Recent paths, most recent first (at most 10).
+pub fn Session.recents(s: Session) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let _ = s
+    let path = match recents_path() {
+        .Some(p) => p,
+        .None => return Vec.new(),
+    }
+    let er: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(path)
+    let exists = match er {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+    if !exists { return Vec.new() }
+    let txt: str = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    parse_recents(txt, RECENTS_MAX)
+}
+
+/// Put `path` first in the recents file, deduping and capping.
+pub fn Session.remember(s: Session, path: str) needs { std.sys.Fs, std.sys.Env } {
+    let _ = s
+    let rpath = match recents_path() {
+        .Some(p) => p,
+        .None => return,
+    }
+    let old: str = try {
+        let ex = std.sys.Fs.exists(rpath.clone())?
+        if ex { std.sys.Fs.read_text(rpath.clone())? } else { "" }
+    } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    let updated = recents_push(parse_recents(old, RECENTS_MAX), path, RECENTS_MAX)
+    let slash: i64 = -1
+    for i in 0..rpath.len() {
+        if rpath.byte(i) == '/' { slash = i.to_i64() }
+    }
+    if slash > 0 {
+        let dir = rpath[..slash.to_u64()].clone()
+        let mr: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(dir)
+        match mr {
+            .Ok(_) => (),
+            .Err(_) => return,
+        }
+    }
+    let out = ""
+    for p in updated {
+        out.push(p)
+        out.push("\n")
+    }
+    let wr: Result<(), std.sys.IoError> = try std.sys.write_text(rpath, out)
     match wr {
         .Ok(_) => (),
         .Err(_) => (),

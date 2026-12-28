@@ -76,6 +76,8 @@ Copy text and Export CSV buttons already shipped). Now: `QueryResult` capped at 
 format, keep), JSON/MD/SQL emitters in `logic.blood`, selection model + per-tab result stack.
 Deps: P0. Files: `bux/results.blood`, `results_tests.blood`, `bux/logic.blood`,
 `bux_backend/query.blood` (+ tests).
+Landed (pass 2): per-tab result history (20, Keep never evicted), Copy MD and Copy SQL in
+`logic.blood`; cell/row selection and JSON/TSV copy still open.
 **P2 Run runtime: cancel + non-blocking + Live Preview (L).** Value: Cancel (⌘.) stops a run;
 window stays live; ⇧⌘L preview while typing, read-only, debounced. UI: `View.key`,
 `Cmds.after` tick; no async Effect ⇒ engine time-slice: `Session.run_step(budget_ms)` +
@@ -95,6 +97,8 @@ entries (`types/catalog.blood`). Add: wire JSON reader; `storage/xlsx_reader.blo
 `storage/archive_reader.blood` (zip/tar); folder walk via `std.sys.Fs`; `storage/sqlite_reader.blood`
 (b-tree, read-only); `Session.attach`; catalog db/schema grouping; recents in settings.
 Deps: P0. Files: `bux/open.blood` (+ tests), `bux_backend/readers.blood`, storage new files.
+Landed (pass 2): JSON/JSONL opening via `storage/json_reader`, non-recursive folder open,
+`~/.config/bux/recents.txt` + sidebar Open recent; Excel/archives/SQLite/ATTACH still open.
 **P4 Terminal as buckdb CLI REPL (M).** Value: full dot-command + output-mode parity, history.
 UI: `View.scroll`, `View.field` input (multi-line via editor blocked by B1), `View.key`
 (up/down, Tab). Now: `cli/dot.blood` (`parse_dot`, `CliState`, mode renderers),
@@ -123,6 +127,9 @@ testable now; editor wiring lands when B1 lands. Now: `parser.parse_sql`, `split
 `bux_backend/sql.blood` (statement-at-offset, formatter, catalog/function completions).
 Deps: P0, P2, P1. Files: `bux/editor_view.blood`, `editor_tests.blood`,
 `bux_backend/sql.blood` (+ tests).
+Landed (pass 2): query tabs (up to 8, Cmd/Ctrl+T, per-tab SQL/result/history) with
+`ui.kit.tabs`; the multi-line SQL editor, syntax highlight, completion, formatter and
+statement-at-offset are still pending.
 **P7 Column Explorer + Execution view (M).** Value: per-column stats panel; operator tree with
 timings/row counts. UI: `View.list`, `ui.kit.tabs` (Results|Execution), `View.canvas` spark
 bars, `View.grid`. Now: `Session.summarize` gives count/nulls/distinct/min/max/avg (re-runs

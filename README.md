@@ -47,10 +47,16 @@ on `http://127.0.0.1:11434` by default. The endpoint is configurable; if you
 set one that is not on your machine, bux sends your question, the catalog
 schema and recent turns to that endpoint.
 
-**SQL.** A query line, a fixed-width monospace results table (200 rows shown,
-up to 2000 retained), a separate Summarize button that computes per-column
-count, nulls, distinct, min, max and mean, and an Explain button that prints
-the logical plan tree without timings or row counts.
+**SQL.** Query tabs (up to 8; ⌘T opens a new one; each keeps its own SQL,
+result and history), a fixed-width monospace results table (200 rows shown, up
+to 2000 retained), per-tab result history (up to 20 entries plus older Keep
+entries, which are never evicted; Older/Newer browse, Keep protects an entry
+from eviction), Copy CSV / Copy text / Copy MD / Copy SQL and Export CSV, a
+separate Summarize button that computes per-column count, nulls, distinct,
+min, max and mean, and an Explain button that prints the logical plan tree
+without timings or row counts. Copy SQL writes `INSERT INTO result VALUES
+(...)` using displayed text literals; LIST/STRUCT/BLOB values and a VARCHAR
+`'NULL'` may not round-trip.
 
 **Terminal.** An in-app REPL over the same open files and catalog, with
 `.help`/`.h`, `.tables`, `.schema [name]` and `.mode box|csv|table`.
@@ -58,13 +64,18 @@ the logical plan tree without timings or row counts.
 ## Supported files
 
 - CSV and TSV
+- JSON (arrays or newline-delimited `.jsonl`/`.ndjson`)
 - Parquet
 - `.duckdb` databases, read only (tables stored with uncompressed or constant
   segments; compressed tables are skipped with a message)
+- folders: every supported file directly inside the folder (non-recursive);
+  top-level symlinks to folders are followed
 - sample data (Try it with the sample data)
 
-JSON is not supported yet. Opened files are added as tables in the session
-catalog and never modified.
+Opened files are added as tables in the session catalog and never modified.
+The sidebar shows recently opened file or folder basenames (duplicate
+basenames are possible) when the catalog is empty; the last 10 paths are kept
+in `~/.config/bux/recents.txt`.
 
 ## Install
 
