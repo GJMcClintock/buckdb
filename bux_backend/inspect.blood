@@ -1,0 +1,320 @@
+/// Column Explorer + Execution view helpers for bux (profiles and analyzed plans).
+namespace bux.backend
+
+/// One operator row of an analyzed plan.
+pub struct PlanOp {
+    name: str
+    depth: u64
+    rows: u64
+    ms: f64
+}
+
+/// Compact summary of the engine's `EXPLAIN (ANALYZE, FORMAT JSON)` output.
+pub struct ExplainSummary {
+    ok: bool
+    error: str
+    total_ms: f64
+    ops: Vec<PlanOp>
+}
+
+/// A value with the number of times it occurred in a column.
+pub struct ValueCount {
+    value: str
+    count: u64
+}
+
+/// Statistics for one result column.
+pub struct ColumnProfile {
+    name: str
+    ty: str
+    numeric: bool
+    rows: u64
+    nulls: u64
+    distinct: u64
+    min: str
+    max: str
+    mean: str
+    top: Vec<ValueCount>
+    hist: Vec<u64>
+}
+
+/// Profiles for every column of one query result, or an error.
+pub struct ColumnProfileSet {
+    ok: bool
+    error: str
+    profiles: Vec<ColumnProfile>
+}
+
+priv const PROFILE_ROW_LIMIT: u64 = 100000u64
+priv const PROFILE_BUCKETS: u64 = 8u64
+priv const PROFILE_TOP_K: u64 = 5u64
+
+// ---------------------------------------------------------------------------
+// Execution view.
+
+fn json_str_field(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(f) => match f.as_str() {
+            .Some(s) => s.clone(),
+            .None => "".clone(),
+        },
+        .None => "".clone(),
+    }
+}
+
+fn json_num_field(v: std.json.Value, key: str) -> f64 {
+    match v.get_view(key) {
+        .Some(f) => match f.as_f64() {
+            .Some(x) => x,
+            .None => 0.0,
+        },
+        .None => 0.0,
+    }
+}
+
+fn json_u64_field(v: std.json.Value, key: str) -> u64 {
+    let x = json_num_field(v, key)
+    if x > 0.0 { x.to_u64() } else { 0u64 }
+}
+
+fn first_child(v: std.json.Value) -> Option<std.json.Value> {
+    match v.get_view("children") {
+        .Some(kids) => {
+            if kids.len() > 0u64 {
+                match kids.at_view(0) {
+                    .Some(k) => Option.Some(k.to_owned()),
+                    .None => Option.None,
+                }
+            } else {
+                Option.None
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+fn collect_plan_ops(v: std.json.Value, depth: u64, mut out: Vec<PlanOp>) {
+    out.push(PlanOp {
+        name: json_str_field(v, "name")
+        depth: depth
+        rows: json_u64_field(v, "intermediate_rows")
+        ms: json_num_field(v, "timing") * 1000.0
+    })
+    match v.get_view("children") {
+        .Some(kids) => {
+            for i in 0..kids.len() {
+                match kids.at_view(i) {
+                    .Some(k) => collect_plan_ops(k.to_owned(), depth + 1u64, mut out),
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
+}
+
+/// Parse the engine's analyzed-plan JSON into a flat pre-order operator list.
+pub fn parse_explain_json(text: str) -> ExplainSummary {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(text)
+    let doc = match parsed {
+        .Ok(v) => v,
+        .Err(_) => return ExplainSummary { ok: false, error: "Could not parse the analyzed plan.", total_ms: 0.0, ops: Vec.new() },
+    }
+    let ops_json = match doc.get_view("operator") {
+        .Some(o) => o,
+        .None => return ExplainSummary { ok: false, error: "The plan JSON has no operators.", total_ms: 0.0, ops: Vec.new() },
+    }
+    let top = match ops_json.at_view(0) {
+        .Some(t) => t.to_owned(),
+        .None => return ExplainSummary { ok: false, error: "The plan JSON has no operators.", total_ms: 0.0, ops: Vec.new() },
+    }
+    // operator[0] = RESULT_COLLECTOR -> EXPLAIN_ANALYZE -> the real plan tree.
+    let analyze = match first_child(top) {
+        .Some(a) => a,
+        .None => top,
+    }
+    let total_ms = json_num_field(analyze, "timing") * 1000.0
+    let ops: Vec<PlanOp> = Vec.new()
+    match first_child(analyze) {
+        .Some(root) => collect_plan_ops(root, 0u64, mut ops),
+        .None => collect_plan_ops(analyze, 0u64, mut ops),
+    }
+    ExplainSummary { ok: true, error: "", total_ms: total_ms, ops: ops }
+}
+
+/// Run `sql` under `EXPLAIN (ANALYZE, FORMAT JSON)` and flatten the operator tree.
+/// Only the first statement is analyzed; trailing statements are never passed to the engine.
+pub fn Session.explain_analyze(mut s: Session, sql: str) -> ExplainSummary needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    let parts = split_statements(sql)
+    let q = if parts.len() > 0u64 { parts[0].trim().clone() } else { "".clone() }
+    if q.len() == 0u64 {
+        return ExplainSummary { ok: false, error: "Type a SQL statement to explain.", total_ms: 0.0, ops: Vec.new() }
+    }
+    let kw = first_keyword(q.clone())
+    if kw != "select" && kw != "with" {
+        return ExplainSummary { ok: false, error: "bux only explains read-only SELECT and WITH queries.", total_ms: 0.0, ops: Vec.new() }
+    }
+    let results = s.run("EXPLAIN (ANALYZE, FORMAT JSON) ${q}")
+    let last: Option<QueryResult> = .None
+    for r in move results { last = .Some(r) }
+    let r = match last {
+        .Some(x) => x,
+        .None => return ExplainSummary { ok: false, error: "No statements ran.", total_ms: 0.0, ops: Vec.new() },
+    }
+    if !r.ok {
+        return ExplainSummary { ok: false, error: r.error.clone(), total_ms: 0.0, ops: Vec.new() }
+    }
+    if r.rows.len() == 0u64 || r.rows[0].len() < 2u64 {
+        return ExplainSummary { ok: false, error: "EXPLAIN returned no plan.", total_ms: 0.0, ops: Vec.new() }
+    }
+    parse_explain_json(r.rows[0][1].clone())
+}
+
+// ---------------------------------------------------------------------------
+// Column Explorer.
+
+/// Per-column statistics, top-k frequent values and an 8-bucket histogram
+/// over the first 100k rows of `sql` (SELECT/WITH only).
+pub fn Session.column_profile(mut s: Session, sql: str) -> ColumnProfileSet needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    let kw = first_keyword(sql)
+    if kw != "select" && kw != "with" {
+        return ColumnProfileSet { ok: false, error: "bux only profiles SELECT and WITH queries.", profiles: Vec.new() }
+    }
+    let rs_out = match first_result_set(mut s, sql) {
+        .Ok(o) => o,
+        .Err(e) => return ColumnProfileSet { ok: false, error: e, profiles: Vec.new() },
+    }
+    match rs_out {
+        .Some(rs) => ColumnProfileSet { ok: true, error: "", profiles: profile_result(rs) },
+        .None => ColumnProfileSet { ok: true, error: "", profiles: Vec.new() },
+    }
+}
+
+fn profile_result(rs: bd.types.ResultSet) -> Vec<ColumnProfile> {
+    let schema = rs.schema.clone()
+    let batch = rs.batch
+    let ncols = schema.fields.len()
+    let total = batch.len()
+    let nrows = if total > PROFILE_ROW_LIMIT { PROFILE_ROW_LIMIT } else { total }
+    let out: Vec<ColumnProfile> = Vec.new()
+    for c in 0..ncols {
+        let cname = schema.fields[c].name.clone()
+        let ty = schema.fields[c].ty
+        let numeric = ty.is_numeric()
+        let bucketable = numeric || ty.is_temporal()
+        let nulls: u64 = 0
+        let stat_n: u64 = 0
+        let distinct = std.Set.new<str>()
+        let counts: Map<str, u64> = Map.new()
+        let keys: Vec<str> = Vec.new()
+        let nums: Vec<f64> = Vec.new()
+        let has_min = false
+        let has_max = false
+        let min_v = bd.types.Value.Null
+        let max_v = bd.types.Value.Null
+        let sum: f64 = 0.0
+        for r in 0..nrows {
+            let v = batch.columns[c].get(r)
+            let txt = v.format(ty)
+            let _ = distinct.insert(txt.clone())
+            if v.is_null() {
+                nulls += 1u64
+            } else {
+                // NaN is skipped from counts, histogram, mean and min/max so it cannot poison them.
+                if !v.is_nan() {
+                    stat_n += 1u64
+                    match counts.lookup(txt.clone()) {
+                        .Some(n) => { let _ = counts.insert(txt, n + 1u64) },
+                        .None => {
+                            counts.insert(txt.clone(), 1u64)
+                            keys.push(txt)
+                        },
+                    }
+                    if numeric {
+                        match v.as_f64() {
+                            .Some(x) => { sum += x },
+                            .None => (),
+                        }
+                    }
+                    if bucketable {
+                        match v.as_f64() {
+                            .Some(x) => { nums.push(x) },
+                            .None => (),
+                        }
+                    }
+                    if !has_min {
+                        min_v = v.clone()
+                        has_min = true
+                    } else {
+                        match v.compare(min_v) {
+                            .Some(.Less) => { min_v = v.clone() },
+                            _ => (),
+                        }
+                    }
+                    if !has_max {
+                        max_v = v.clone()
+                        has_max = true
+                    } else {
+                        match v.compare(max_v) {
+                            .Some(.Greater) => { max_v = v.clone() },
+                            _ => (),
+                        }
+                    }
+                }
+            }
+        }
+        let min_s = if has_min { min_v.format(ty) } else { "NULL".clone() }
+        let max_s = if has_max { max_v.format(ty) } else { "NULL".clone() }
+        let mean_s = if numeric {
+            if stat_n > 0u64 { std.text.show(sum / stat_n.to_f64()) } else { "NULL".clone() }
+        } else {
+            "-".clone()
+        }
+        let all: Vec<ValueCount> = Vec.new()
+        for k in keys {
+            let n = counts.lookup(k.clone()) ?? 0u64
+            all.push(ValueCount { value: k.clone(), count: n })
+        }
+        all.sort_by(|a: ValueCount, b: ValueCount| -> std.Ordering {
+            if a.count > b.count { std.Ordering.Less }
+            else if a.count < b.count { std.Ordering.Greater }
+            else { std.text.cmp(a.value.clone(), b.value.clone()) }
+        })
+        let top: Vec<ValueCount> = Vec.new()
+        for i in 0..std.num.min<u64>(all.len(), PROFILE_TOP_K) {
+            top.push(all[i].clone())
+        }
+        let hist: Vec<u64> = Vec.new()
+        if bucketable {
+            for _ in 0..PROFILE_BUCKETS { hist.push(0u64) }
+            if nums.len() > 0u64 {
+                let lo = min_v.as_f64() ?? 0.0
+                let hi = max_v.as_f64() ?? 0.0
+                let span = hi - lo
+                for x in nums {
+                    let idx = if span <= 0.0 {
+                        0u64
+                    } else {
+                        let raw = ((x - lo) / span * PROFILE_BUCKETS.to_f64()).to_u64()
+                        if raw >= PROFILE_BUCKETS { PROFILE_BUCKETS - 1u64 } else { raw }
+                    }
+                    hist[idx] += 1u64
+                }
+            }
+        }
+        out.push(ColumnProfile {
+            name: cname
+            ty: ty.name()
+            numeric: numeric
+            rows: nrows
+            nulls: nulls
+            distinct: distinct.len()
+            min: min_s
+            max: max_s
+            mean: mean_s
+            top: top
+            hist: hist
+        })
+    }
+    out
+}

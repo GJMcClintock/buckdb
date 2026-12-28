@@ -138,6 +138,12 @@ query, 100k cap); `Session.explain` returns static text tree only; engine
 Add: stats over stored result + histogram/top-k; `Session.explain_analyze` wrapping the
 existing JSON renderer; expose profiles. Deps: P1 (result handle), P0.
 Files: `bux/columns.blood`, `bux/execution.blood`, `bux_backend/inspect.blood` (+ tests).
+Landed (pass 3): `Session.explain_analyze` runs the query under `EXPLAIN (ANALYZE,
+FORMAT JSON)` and flattens operators (name/depth/rows/ms); `Session.column_profile`
+returns per-column nulls/distinct/min/max/mean, top-5 values and an 8-bucket histogram
+(100k cap); SQL result area has Results | Execution tabs, Explain runs the analyzed
+plan, and Columns opens the Column Explorer card. Spark-bar canvas charts and
+per-result stored profiling still open.
 **P8 Result filtering: search, filter chips, Apply to Query (L).** Value: narrow a result
 without rewriting SQL; turn filters into a query tab. UI: `View.field`, `ui.kit.select`,
 `View.on_click` chips, `ui.kit.popover` per-column menu, `View.key`. Now: results are a fixed

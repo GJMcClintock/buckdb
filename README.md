@@ -49,14 +49,18 @@ schema and recent turns to that endpoint.
 
 **SQL.** Query tabs (up to 8; ⌘T opens a new one; each keeps its own SQL,
 result and history), a fixed-width monospace results table (200 rows shown, up
-to 2000 retained), per-tab result history (up to 20 entries plus older Keep
-entries, which are never evicted; Older/Newer browse, Keep protects an entry
-from eviction), Copy CSV / Copy text / Copy MD / Copy SQL and Export CSV, a
-separate Summarize button that computes per-column count, nulls, distinct,
-min, max and mean, and an Explain button that prints the logical plan tree
-without timings or row counts. Copy SQL writes `INSERT INTO result VALUES
-(...)` using displayed text literals; LIST/STRUCT/BLOB values and a VARCHAR
-`'NULL'` may not round-trip.
+to 2000 retained), Results | Execution tabs over the result area, per-tab
+result history (up to 20 entries plus older Keep entries, which are never
+evicted; Older/Newer browse, Keep protects an entry from eviction), Copy CSV /
+Copy text / Copy MD / Copy SQL and Export CSV, a separate Summarize button
+that computes per-column count, nulls, distinct, min, max and mean, an Explain
+button (or the Execution tab) that runs the query under `EXPLAIN (ANALYZE,
+FORMAT JSON)` and shows the operator tree with row counts and per-operator
+timings, and a Columns button that opens a Column Explorer with per-column
+null/distinct/min/max/mean stats, top-5 frequent values and an 8-bucket
+histogram for numeric/date columns (first 100k rows, SELECT/WITH only). Copy
+SQL writes `INSERT INTO result VALUES (...)` using displayed text literals;
+LIST/STRUCT/BLOB values and a VARCHAR `'NULL'` may not round-trip.
 
 **Terminal.** An in-app REPL over the same open files and catalog, with
 `.help`/`.h`, `.tables`, `.schema [name]` and `.mode box|csv|table`.
