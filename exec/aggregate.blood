@@ -271,6 +271,14 @@ priv fn src_text_idx(spec: KeySpec) -> Option<u64> {
     }
 }
 
+priv fn src_int_idx(spec: KeySpec) -> Option<u64> {
+    if spec.kind != KK_INT { return .None }
+    match spec.data {
+        .Src(ci) => .Some(ci),
+        .Expr(_) => .None
+    }
+}
+
 priv fn key_row(spec: KeySpec, base: u64, slot: u64) -> u64 {
     match spec.data {
         .Src(_) => base + slot,
@@ -320,12 +328,21 @@ priv const AM_MIN: u8 = 4
 priv const AM_MAX: u8 = 5
 priv const AM_AVG: u8 = 6
 priv const DENSE_MAX_SPAN: u64 = 262_144u64
+// Dense single-int-key index: u32 slot array bounded to keep memory acceptable.
+priv const DKEY_MAX_SPAN: u64 = 1_048_576u64
+
+priv struct DecProg {
+    nodes: Vec<DecNode>
+    root: u64
+    expr: bd.plan.Expr
+}
 
 priv enum InputSrc {
     None
     Src(u64)
     Expr(ChunkCol)
     In(u64)
+    DecExpr(DecProg)
 }
 
 priv struct AggSpec {
@@ -353,6 +370,24 @@ pub struct DenseAgg {
     pub isums: Vec<Vec<bd.types.I128>> = []
     pub emit_order: Vec<u64> = []
 }
+
+/// Dense key -> group-id index for high-cardinality single int keys whose
+/// value span is bounded (slot array u32, 0 = unseen). Groups still live in
+/// AggRuntime's normal group_vals/flat buffers, so every aggregate shape works.
+pub struct DenseKeyMap {
+    base: i64,
+    span: u64,
+    gids: Vec<u32>,
+    has_null: bool,
+    null_gid: u64,
+    rows: u64,
+    acc_on: bool,
+    acc_sum: Vec<i64>,
+    acc_cnt: Vec<u64>,
+    acc_wsum: Vec<bd.types.I128>,
+}
+
+priv const ACC_WIDE_BIT: u64 = 0x8000000000000000u64
 
 pub fn DenseAgg.new(base: i64, span: u64, kinds: Vec<u8>, is_uint: bool = false) -> DenseAgg {
     let na = kinds.len()
@@ -434,14 +469,14 @@ priv fn flat_agg_kinds(aggs: [bd.plan.AggCall]) -> Option<Vec<u8>> {
             .Sum => match ac.arg {
                 .Some(ae) => {
                     if ae.ty.is_float() { ks.push(3u8) }
-                    else if ae.ty.uses_int_storage() && !ae.ty.is_decimal() && !(ae.ty is .Boolean) { ks.push(4u8) }
+                    else if ae.ty.is_decimal() || (ae.ty.uses_int_storage() && !(ae.ty is .Boolean)) { ks.push(4u8) }
                     else { return .None }
                 },
                 .None => return .None
             },
             .Avg => match ac.arg {
                 .Some(ae) => {
-                    if ae.ty.is_float() || (ae.ty.uses_int_storage() && !ae.ty.is_decimal() && !(ae.ty is .Boolean) && !(ae.ty is .Date) && !(ae.ty is .Time) && !(ae.ty is .Timestamp) && !(ae.ty is .TimestampTz)) {
+                    if ae.ty.is_decimal() || ae.ty.is_float() || (ae.ty.uses_int_storage() && !ae.ty.is_decimal() && !(ae.ty is .Boolean) && !(ae.ty is .Date) && !(ae.ty is .Time) && !(ae.ty is .Timestamp) && !(ae.ty is .TimestampTz)) {
                         ks.push(5u8)
                     } else { return .None }
                 },
@@ -472,6 +507,70 @@ pub struct AggRuntime {
     pub emit_order: Vec<u64>
     pub dense: Option<DenseAgg> = .None
     pub flat: Option<FlatAgg> = .None
+    pub direct: Option<DirectState> = .None
+    dkey: Option<DenseKeyMap> = .None
+}
+
+/// Persistent direct-column group-key codes for compact/dense grouping:
+/// per-column text/bool dictionaries yield stable u64 codes (0 = NULL), while
+/// int/uint/double/decimal keys hash/compare directly. Dense packing is used
+/// when the product of per-column code capacities fits in DENSE_MAX_SPAN.
+pub struct DirectState {
+    ncol: u64,
+    ncoded: u64,
+    kinds: Vec<u8>,
+    cidx: Vec<u64>,
+    coded: Vec<bool>,
+    code_pos: Vec<u64>,
+    dicts: Vec<Vec<str>>,
+    maps: Vec<Map<str, u64>>,
+    bits: Vec<u8>,
+    shifts: Vec<u64>,
+    dense: bool,
+    gids: Vec<u64>,
+    gcodes: Vec<u64>,
+    dhashes: Vec<u64>,
+    dslots: Vec<u64>,
+    dict_bytes: u64,
+}
+
+pub fn DirectState.new(move kinds: Vec<u8>, move cidx: Vec<u64>) -> DirectState {
+    let ncol = kinds.len()
+    let dicts: Vec<Vec<str>> = Vec.with_capacity(ncol)
+    let maps: Vec<Map<str, u64>> = Vec.with_capacity(ncol)
+    let coded: Vec<bool> = Vec.with_capacity(ncol)
+    let code_pos: Vec<u64> = Vec.with_capacity(ncol)
+    let ncoded: u64 = 0
+    for k in 0..ncol {
+        dicts.push(Vec.new())
+        maps.push(Map.new())
+        let isc = kinds[k] == KK_TEXT || kinds[k] == KK_BOOL
+        coded.push(isc)
+        if isc {
+            code_pos.push(ncoded)
+            ncoded += 1u64
+        } else {
+            code_pos.push(0u64)
+        }
+    }
+    DirectState {
+        ncol: ncol,
+        ncoded: ncoded,
+        kinds: kinds,
+        cidx: cidx,
+        coded: coded,
+        code_pos: code_pos,
+        dicts: dicts,
+        maps: maps,
+        bits: Vec.new(),
+        shifts: Vec.new(),
+        dense: false,
+        gids: Vec.new(),
+        gcodes: Vec.new(),
+        dhashes: Vec.new(),
+        dslots: Vec.new(),
+        dict_bytes: 0u64
+    }
 }
 
 pub fn AggRuntime.new(schema: bd.types.Schema, groups: Vec<bd.plan.Expr>, aggs: Vec<bd.plan.AggCall>) -> AggRuntime {
@@ -511,7 +610,9 @@ pub fn AggRuntime.new(schema: bd.types.Schema, groups: Vec<bd.plan.Expr>, aggs: 
         has_distinct: has_distinct,
         emit_order: Vec.new(),
         dense: .None,
-        flat: flat_init
+        flat: flat_init,
+        direct: .None,
+        dkey: .None
     }
     if gcount == 0 {
         let rt1 = rt0
@@ -570,7 +671,11 @@ pub fn flat_flush_to_states(mut rt: AggRuntime) {
                 st.dsum = f.dsums[a][g]
             } else if k == 4u8 {
                 let s128 = f.isums[a][g]
-                st.hsum = bd.types.Value.HugeInt { hi: s128.high_i64(), lo: s128.low_u64() }
+                if agg_arg_type(ac).is_decimal() {
+                    st.dsum128 = s128
+                } else {
+                    st.hsum = bd.types.Value.HugeInt { hi: s128.high_i64(), lo: s128.low_u64() }
+                }
             }
             rt.states.push(move st)
         }
@@ -581,6 +686,20 @@ pub fn AggRuntime.group_count(s: AggRuntime) -> u64 {
     match s.dense {
         .Some(d) => d.ng,
         .None => s.group_vals.len()
+    }
+}
+
+pub fn AggRuntime.direct_dense(s: AggRuntime) -> bool {
+    match s.direct {
+        .Some(d) => d.dense,
+        .None => false
+    }
+}
+
+pub fn AggRuntime.dense_int_direct(s: AggRuntime) -> bool {
+    match s.dkey {
+        .Some(_) => true,
+        .None => false
     }
 }
 
@@ -595,11 +714,45 @@ pub fn AggRuntime.estimated_bytes(rt: AggRuntime) -> u64 {
     }
     let groups = rt.group_vals.len()
     let per_group = std.u64.saturating_add(std.u64.saturating_mul(rt.gcount, 32), std.u64.saturating_mul(rt.aggs.len(), 64)) + 64
-    std.u64.saturating_add(std.u64.saturating_mul(groups, per_group), std.u64.saturating_mul(rt.gcols.len(), 64))
+    let est = std.u64.saturating_add(std.u64.saturating_mul(groups, per_group), std.u64.saturating_mul(rt.gcols.len(), 64))
+    match rt.dkey {
+        .Some(d) => {
+            let acc = std.u64.saturating_add(
+                std.u64.saturating_mul(d.acc_sum.len(), 8u64),
+                std.u64.saturating_add(
+                    std.u64.saturating_mul(d.acc_cnt.len(), 8u64),
+                    std.u64.saturating_mul(d.acc_wsum.len(), 16u64)))
+            est = std.u64.saturating_add(
+                est,
+                std.u64.saturating_add(std.u64.saturating_mul(d.span, 4u64), acc))
+        },
+        .None => {}
+    }
+    match rt.direct {
+        .Some(ds) => {
+            let db = std.u64.saturating_add(ds.dict_bytes, std.u64.saturating_add(
+                std.u64.saturating_mul(ds.gcodes.len(), 8u64),
+                std.u64.saturating_add(
+                    std.u64.saturating_mul(ds.gids.len(), 8u64),
+                    std.u64.saturating_add(
+                        std.u64.saturating_mul(ds.dhashes.len(), 8u64),
+                        std.u64.saturating_mul(ds.dslots.len(), 8u64)))))
+            est = std.u64.saturating_add(est, db)
+        },
+        .None => {}
+    }
+    est
+}
+
+priv fn cols_cap(schema: bd.types.Schema, n: u64) -> Vec<bd.types.Column> {
+    let out: Vec<bd.types.Column> = Vec.with_capacity(schema.fields.len())
+    for f in schema.fields {
+        out.push(bd.types.Column.with_capacity(f.ty, n))
+    }
+    out
 }
 
 pub fn AggRuntime.finalize(mut s: AggRuntime) -> (Vec<bd.types.Column>, u64) fails { bd.types.DbError } {
-    let out = new_cols(s.schema.clone())
     match s.dense {
         .Some(d) => {
             let active: Vec<u64> = if d.emit_order.len() > 0u64 {
@@ -612,6 +765,7 @@ pub fn AggRuntime.finalize(mut s: AggRuntime) -> (Vec<bd.types.Column>, u64) fai
                 v
             }
             let groups_out = active.len()
+            let out = cols_cap(s.schema.clone(), groups_out)
             let na = d.kinds.len()
             for ai in 0..groups_out {
                 let idx = active[ai]
@@ -654,12 +808,97 @@ pub fn AggRuntime.finalize(mut s: AggRuntime) -> (Vec<bd.types.Column>, u64) fai
     let ordered = s.emit_order.len() == groups_out
     match s.flat {
         .Some(f) => {
+            let out = cols_cap(s.schema.clone(), groups_out)
             let na = f.kinds.len()
+            match s.dkey {
+                .Some(d) => {
+                    if d.acc_on {
+                        let ng = groups_out
+                        let gslot: Vec<u64> = Vec.with_capacity(ng)
+                        for _ in 0..ng { gslot.push(0u64) }
+                        for idx in 0..d.span {
+                            let v = d.gids[idx]
+                            if v != 0u32 { gslot[(v - 1u32).to_u64()] = idx }
+                        }
+                        let sc = agg_arg_type(s.aggs[0]).decimal_scale()
+                        for g0 in 0..ng {
+                            let g = if ordered { s.emit_order[g0] } else { g0 }
+                            let slot = gslot[g]
+                            out[0].push_int(d.base + slot.to_i64())
+                            let cntv = d.acc_cnt[slot]
+                            let cnt = cntv & (ACC_WIDE_BIT - 1u64)
+                            if cnt > 0u64 {
+                                let s128: bd.types.I128 = if (cntv & ACC_WIDE_BIT) != 0u64 { d.acc_wsum[slot] } else { bd.types.I128.from_i64(d.acc_sum[slot]) }
+                                if s128.to_i64() is .Some(_) {
+                                    out[s.gcount].push_nested(.Decimal(bd.types.Decimal128 { value: s128, width: 38u8, scale: sc }))
+                                } else {
+                                    let raw = bd.types.Decimal128 { value: s128, width: 38u8, scale: sc }
+                                    match try bd.types.Decimal128.new(s128, 38u8, sc) {
+                                        .Ok(dd) => out[s.gcount].push_nested(.Decimal(dd)),
+                                        .Err(_) => out[s.gcount].push_value(.Decimal(raw))?
+                                    }
+                                }
+                            } else {
+                                out[s.gcount].push_null()
+                            }
+                        }
+                        return (out, ng)
+                    }
+                },
+                .None => {}
+            }
+            let use_gcols = s.gcount > 0u64 && s.gcols.len() == s.gcount && s.gcols[0].len() >= groups_out
+            let single_dec_sum = na == 1u64 && f.kinds[0] == 4u8 && agg_arg_type(s.aggs[0]).is_decimal()
+            let int_gcols = use_gcols
+            if int_gcols {
+                for k in 0..s.gcount {
+                    let gty = s.gcols[k].ty()
+                    if s.gcols[k].ints.len() < groups_out || gty != out[k].ty() || gty.is_decimal() {
+                        int_gcols = false
+                        break
+                    }
+                }
+            }
+            if use_gcols && int_gcols && single_dec_sum {
+                let sc = agg_arg_type(s.aggs[0]).decimal_scale()
+                for g0 in 0..groups_out {
+                    let g = if ordered { s.emit_order[g0] } else { g0 }
+                    for k in 0..s.gcount {
+                        let gc = s.gcols[k]
+                        if gc.is_valid(g) { out[k].push_int(gc.ints[g]) } else { out[k].push_null() }
+                    }
+                    if f.counts[0][g] > 0u64 {
+                        let s128 = f.isums[0][g]
+                        if s128.to_i64() is .Some(_) {
+                            out[s.gcount].push_nested(.Decimal(bd.types.Decimal128 { value: s128, width: 38u8, scale: sc }))
+                        } else {
+                            let raw = bd.types.Decimal128 { value: s128, width: 38u8, scale: sc }
+                            match try bd.types.Decimal128.new(s128, 38u8, sc) {
+                                .Ok(d) => out[s.gcount].push_nested(.Decimal(d)),
+                                .Err(_) => out[s.gcount].push_value(.Decimal(raw))?
+                            }
+                        }
+                    } else {
+                        out[s.gcount].push_null()
+                    }
+                }
+                return (out, groups_out)
+            }
             for g0 in 0..groups_out {
                 let g = if ordered { s.emit_order[g0] } else { g0 }
-                for k in 0..s.gcount {
-                    let v = s.group_vals[g][k].clone()
-                    out[k].push_value(v)?
+                if use_gcols {
+                    for k in 0..s.gcount {
+                        push_row_typed(mut out[k], s.gcols[k], g)
+                    }
+                } else if s.group_vals.len() > g && s.group_vals[g].len() == 0u64 && s.gcols.len() >= s.gcount {
+                    for k in 0..s.gcount {
+                        out[k].push_value(s.gcols[k].get(g))?
+                    }
+                } else {
+                    for k in 0..s.gcount {
+                        let v = s.group_vals[g][k].clone()
+                        out[k].push_value(v)?
+                    }
                 }
                 for a in 0..na {
                     let fk = f.kinds[a]
@@ -674,7 +913,22 @@ pub fn AggRuntime.finalize(mut s: AggRuntime) -> (Vec<bd.types.Column>, u64) fai
                     } else if fk == 4u8 {
                         if f.counts[a][g] > 0u64 {
                             let s128 = f.isums[a][g]
-                            out[s.gcount + a].push_value(bd.types.Value.HugeInt { hi: s128.high_i64(), lo: s128.low_u64() })?
+                            let aty = agg_arg_type(s.aggs[a])
+                            if aty.is_decimal() {
+                                let sc = aty.decimal_scale()
+                                if s128.to_i64() is .Some(_) {
+                                    // Any i64 fits DECIMAL(38,scale): skip max-magnitude validation.
+                                    out[s.gcount + a].push_nested(.Decimal(bd.types.Decimal128 { value: s128, width: 38u8, scale: sc }))
+                                } else {
+                                    let raw = bd.types.Decimal128 { value: s128, width: 38u8, scale: sc }
+                                    match try bd.types.Decimal128.new(s128, 38u8, sc) {
+                                        .Ok(d) => out[s.gcount + a].push_nested(.Decimal(d)),
+                                        .Err(_) => out[s.gcount + a].push_value(.Decimal(raw))?
+                                    }
+                                }
+                            } else {
+                                out[s.gcount + a].push_value(bd.types.Value.HugeInt { hi: s128.high_i64(), lo: s128.low_u64() })?
+                            }
                         } else {
                             out[s.gcount + a].push_null()
                         }
@@ -691,6 +945,7 @@ pub fn AggRuntime.finalize(mut s: AggRuntime) -> (Vec<bd.types.Column>, u64) fai
         },
         .None => {}
     }
+    let out = cols_cap(s.schema.clone(), groups_out)
     for g0 in 0..groups_out {
         let g = if ordered { s.emit_order[g0] } else { g0 }
         for k in 0..s.gcount {
@@ -841,6 +1096,637 @@ priv fn dense_flush_to_hash(mut rt: AggRuntime) {
     }
 }
 
+priv fn dense_int_add_group(mut rt: AggRuntime, sv: bool, x: i64, slot: u64) -> u64 {
+    let gid = rt.group_vals.len()
+    let rowvals: Vec<bd.types.Value> = Vec.with_capacity(1u64)
+    if sv {
+        rt.gcols[0].push_int(x)
+        rowvals.push(.Int(x))
+    } else {
+        rt.gcols[0].push_null()
+        rowvals.push(.Null)
+    }
+    rt.group_vals.push(move rowvals)
+    push_group_states(mut rt)
+    rt.first_rows.push(rt.row_base + slot)
+    gid
+}
+
+priv fn dense_int_flush_to_hash(mut rt: AggRuntime) {
+    let opt = std.mem.replace(mut rt.dkey, .None)
+    match opt {
+        .Some(d) => {
+            if d.acc_on {
+                dense_acc_fill_keys(mut rt, d)
+                let ngf = rt.group_vals.len()
+                let f_opt = std.mem.replace(mut rt.flat, .None)
+                match f_opt {
+                    .Some(f) => {
+                        dense_acc_to_flat(d.gids.view_of(), d.acc_cnt.view_of(), d.acc_wsum.view_of(), d.acc_sum.view_of(), d.span, mut f, ngf)
+                        rt.flat = .Some(f)
+                    },
+                    .None => {}
+                }
+            }
+        },
+        .None => return
+    }
+    let ng = rt.group_vals.len()
+    if ng == 0u64 { return }
+    let cap: u64 = 64u64
+    while cap * 7u64 <= ng * 10u64 { cap = cap * 2u64 }
+    if rt.slots.len() < cap { resize_slots(mut rt, cap) }
+    let mask = rt.slots.len() - 1u64
+    for g in 0..ng {
+        let sv = rt.gcols[0].is_valid(g)
+        let x: i64 = if sv { rt.gcols[0].ints[g] } else { 0i64 }
+        let h: u64 = hash_combine(AGG_HASH_SEED, if sv { agg_hash_i64(x) } else { AGG_NULL_KEY_HASH })
+        let i = h & mask
+        while rt.slots[i] != 0u64 { i = (i + 1u64) & mask }
+        rt.ghashes.push(h)
+        rt.slots[i] = g + 1u64
+    }
+}
+
+/// Dense single-int-key lookup: O(1) slot index, first-seen group ids, NULL
+/// in its own slot. Returns false when span/cap or states rule it out.
+priv fn try_dense_int_map(
+    mut rt: AggRuntime,
+    kcol: bd.types.Column,
+    ags: [AggSpec],
+    cols: [bd.types.Column],
+    inputs: [ChunkCol],
+    sel: [u32],
+    m: u64,
+    base: u64,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Clock } fails { bd.types.DbError } {
+    if m == 0u64 { return true }
+    if sel.len() != 0u64 {
+        if rt.dkey is .Some(_) { dense_int_flush_to_hash(mut rt) }
+        return false
+    }
+    let has_valid = false
+    let min_k: i64 = 0i64
+    let max_k: i64 = 0i64
+    if col_all_valid_range(kcol, base, m) {
+        let x0 = kcol.ints[base]
+        min_k = x0
+        max_k = x0
+        has_valid = true
+        for slot in 1..m {
+            if (slot & 4095u64) == 0u64 { exec_timeout_check(deadline_ns)? }
+            let x = kcol.ints[base + slot]
+            if x < min_k { min_k = x }
+            if x > max_k { max_k = x }
+        }
+    } else {
+        for slot in 0..m {
+            if (slot & 4095u64) == 0u64 { exec_timeout_check(deadline_ns)? }
+            let row = base + slot
+            if !kcol.is_valid(row) { continue }
+            let x = kcol.ints[row]
+            if !has_valid {
+                min_k = x
+                max_k = x
+                has_valid = true
+            } else {
+                if x < min_k { min_k = x }
+                if x > max_k { max_k = x }
+            }
+        }
+    }
+    let d_opt = std.mem.replace(mut rt.dkey, .None)
+    let d = match d_opt {
+        .Some(x) => x,
+        .None => {
+            if rt.group_vals.len() > 0u64 || rt.ghashes.len() > 0u64 || rt.dense is .Some(_) { return false }
+            if !has_valid { return false }
+            let diff = match try std.i64.checked_sub(max_k, min_k) {
+                .Ok(v) => v.to_u64(),
+                .Err(_) => return false
+            }
+            let span = diff + 1u64
+            let gate: u64 = 4u64 * m
+            let floor: u64 = if gate > DENSE_MAX_SPAN { gate } else { DENSE_MAX_SPAN }
+            if span > DKEY_MAX_SPAN || span > floor { return false }
+            let gids: Vec<u32> = Vec.with_capacity(span)
+            for _ in 0..span { gids.push(0u32) }
+            DenseKeyMap { base: min_k, span: span, gids: gids, has_null: false, null_gid: 0u64, rows: 0u64, acc_on: false, acc_sum: Vec.new(), acc_cnt: Vec.new(), acc_wsum: Vec.new() }
+        }
+    }
+    if has_valid {
+        let hi = d.base + (d.span - 1u64).to_i64()
+        if min_k < d.base || max_k > hi {
+            let nb = if min_k < d.base { min_k } else { d.base }
+            let nh = if max_k > hi { max_k } else { hi }
+            let span_ok = match try std.i64.checked_sub(nh, nb) {
+                .Ok(v) => {
+                    let ns = v.to_u64() + 1u64
+                    let gate: u64 = 4u64 * (d.rows + m)
+                    let floor: u64 = if gate > DENSE_MAX_SPAN { gate } else { DENSE_MAX_SPAN }
+                    if ns > DKEY_MAX_SPAN || ns > floor { false } else {
+                        let offset = (d.base - nb).to_u64()
+                        let ngids: Vec<u32> = Vec.with_capacity(ns)
+                        for _ in 0..ns { ngids.push(0u32) }
+                        for i in 0..d.span {
+                            let v = d.gids[i]
+                            if v != 0u32 { ngids[offset + i] = v }
+                        }
+                        if d.acc_on {
+                            let nsum: Vec<i64> = Vec.with_capacity(ns)
+                            let ncnt: Vec<u64> = Vec.with_capacity(ns)
+                            let nwsum: Vec<bd.types.I128> = if d.acc_wsum.len() > 0u64 { Vec.with_capacity(ns) } else { Vec.new() }
+                            for _ in 0..ns {
+                                nsum.push(0i64)
+                                ncnt.push(0u64)
+                                if nwsum.len() > 0u64 || d.acc_wsum.len() > 0u64 { nwsum.push(bd.types.I128.ZERO) }
+                            }
+                            for i in 0..d.span {
+                                nsum[offset + i] = d.acc_sum[i]
+                                ncnt[offset + i] = d.acc_cnt[i]
+                                if d.acc_wsum.len() > 0u64 { nwsum[offset + i] = d.acc_wsum[i] }
+                            }
+                            d.acc_sum = nsum
+                            d.acc_cnt = ncnt
+                            d.acc_wsum = nwsum
+                        }
+                        d.base = nb
+                        d.span = ns
+                        d.gids = ngids
+                        true
+                    }
+                },
+                .Err(_) => false
+            }
+            if !span_ok {
+                rt.dkey = .Some(d)
+                dense_int_flush_to_hash(mut rt)
+                return false
+            }
+        }
+    }
+    // Fused single-int-key dense SUM(DECIMAL): one lookup pass and direct
+    // per-group run accumulation, no row_group or per-chunk run buffers.
+    if ags.len() == 1u64 && ags[0].fast == AM_SUM && (ags[0].filter is .None) && (ags[0].arg2 is .None) {
+        let ty = ags[0].arg_ty.clone()
+        if ty.is_decimal() {
+            match ags[0].arg {
+                .Src(vci) => {
+                    if vci < cols.len() && cols[vci].ty() == ty {
+                        let vc = cols[vci]
+                        let ints_mode = vc.ints.len() >= base + m
+                        let vals_mode = !ints_mode && vc.vals.len() >= base + m
+                        if ints_mode || vals_mode {
+                            let f_opt = std.mem.replace(mut rt.flat, .None)
+                            match f_opt {
+                                .Some(f) => {
+                                    if f.kinds.len() == 1u64 && f.kinds[0] == 4u8 {
+                                        let tyname = ty.name()
+                                        let dscale = ty.decimal_scale()
+                                        let all_ok = (ints_mode || vals_mode) && col_all_valid_range(kcol, base, m) && col_all_valid_range(vc, base, m)
+                                        if !d.acc_on && rt.group_vals.len() == 0u64 && all_ok {
+                                            let nsum: Vec<i64> = Vec.with_capacity(d.span)
+                                            let ncnt: Vec<u64> = Vec.with_capacity(d.span)
+                                            for _ in 0..d.span {
+                                                nsum.push(0i64)
+                                                ncnt.push(0u64)
+                                            }
+                                            let cap_g: u64 = if d.span < 262144u64 { d.span } else { 262144u64 }
+                                            rt.group_vals.reserve(cap_g)
+                                            rt.first_rows.reserve(cap_g)
+                                            d.acc_sum = nsum
+                                            d.acc_cnt = ncnt
+                                            d.acc_wsum = Vec.new()
+                                            d.acc_on = true
+                                        }
+                                        if d.acc_on && all_ok {
+                                            let cap_more = rt.group_vals.len() + m / 2u64 + 16u64
+                                            rt.group_vals.reserve(cap_more)
+                                            rt.first_rows.reserve(cap_more)
+                                            dense_acc_ingest(mut rt, mut d, kcol, vc, ints_mode, m, base, deadline_ns, tyname.clone(), dscale)?
+                                            d.rows += m
+                                            rt.flat = .Some(f)
+                                            rt.dkey = .Some(d)
+                                            return true
+                                        }
+                                        if d.acc_on && !all_ok {
+                                            let ngm = rt.group_vals.len()
+                                            dense_acc_to_flat(d.gids.view_of(), d.acc_cnt.view_of(), d.acc_wsum.view_of(), d.acc_sum.view_of(), d.span, mut f, ngm)
+                                            dense_acc_fill_keys(mut rt, d)
+                                            d.acc_on = false
+                                        }
+                                        // Direct per-group i64 sums indexed by gid: no per-row
+                                        // I128 checks/run flushes; overflow or wide values fall
+                                        // back to the exact per-row I128 accumulator.
+                                        let ng0 = rt.group_vals.len()
+                                        let reserve_n = ng0 + m / 2u64 + 16u64
+                                        rt.group_vals.reserve(reserve_n)
+                                        rt.first_rows.reserve(reserve_n)
+                                        f.counts[0].reserve(reserve_n)
+                                        f.isums[0].reserve(reserve_n)
+                                        let gsums: Vec<i64> = Vec.with_capacity(reserve_n)
+                                        let gcounts: Vec<u64> = Vec.with_capacity(reserve_n)
+                                        let gwide: Vec<u8> = Vec.with_capacity(reserve_n)
+                                        for g in 0..ng0 {
+                                            match f.isums[0][g].to_i64() {
+                                                .Some(v) => {
+                                                    gsums.push(v)
+                                                    gwide.push(0u8)
+                                                },
+                                                .None => {
+                                                    gsums.push(0i64)
+                                                    gwide.push(1u8)
+                                                }
+                                            }
+                                            gcounts.push(0u64)
+                                        }
+                                        if ints_mode && col_all_valid_range(kcol, base, m) && col_all_valid_range(vc, base, m) {
+                                            for slot in 0..m {
+                                                if (slot & 4095u64) == 0u64 { exec_timeout_check(deadline_ns)? }
+                                                let row = base + slot
+                                                let x = kcol.ints[row]
+                                                let idx = (x - d.base).to_u64()
+                                                let v = d.gids[idx]
+                                                let gid: u64 = if v == 0u32 {
+                                                    let g = rt.group_vals.len()
+                                                    rt.gcols[0].push_int(x)
+                                                    rt.group_vals.push(Vec.new())
+                                                    f.counts[0].push(0u64)
+                                                    f.isums[0].push(bd.types.I128.ZERO)
+                                                    gsums.push(0i64)
+                                                    gcounts.push(0u64)
+                                                    gwide.push(0u8)
+                                                    rt.first_rows.push(rt.row_base + slot)
+                                                    d.gids[idx] = (g + 1u64).to_u32()
+                                                    g
+                                                } else { (v - 1u32).to_u64() }
+                                                let xv = vc.ints[row]
+                                                if gwide[gid] != 0u8 {
+                                                    flat_sum_dec_add_run(mut f, 0u64, gid, xv, 1u64, true, tyname.clone(), dscale)?
+                                                    continue
+                                                }
+                                                match try std.i64.checked_add(gsums[gid], xv) {
+                                                    .Ok(nv) => {
+                                                        gsums[gid] = nv
+                                                        gcounts[gid] += 1u64
+                                                    },
+                                                    .Err(_) => {
+                                                        if gcounts[gid] > 0u64 {
+                                                            f.isums[0][gid] = bd.types.I128.from_i64(gsums[gid])
+                                                            f.counts[0][gid] += gcounts[gid]
+                                                            gcounts[gid] = 0u64
+                                                        }
+                                                        gwide[gid] = 1u8
+                                                        flat_sum_dec_add_run(mut f, 0u64, gid, xv, 1u64, true, tyname.clone(), dscale)?
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                        for slot in 0..m {
+                                            if (slot & 4095u64) == 0u64 { exec_timeout_check(deadline_ns)? }
+                                            let row = base + slot
+                                            let sv = kcol.is_valid(row)
+                                            let gid: u64 = if !sv {
+                                                if !d.has_null {
+                                                    let g = rt.group_vals.len()
+                                                    rt.gcols[0].push_null()
+                                                    rt.group_vals.push(Vec.new())
+                                                    f.counts[0].push(0u64)
+                                                    f.isums[0].push(bd.types.I128.ZERO)
+                                                    gsums.push(0i64)
+                                                    gcounts.push(0u64)
+                                                    gwide.push(0u8)
+                                                    rt.first_rows.push(rt.row_base + slot)
+                                                    d.has_null = true
+                                                    d.null_gid = g
+                                                    g
+                                                } else { d.null_gid }
+                                            } else {
+                                                let x = kcol.ints[row]
+                                                let idx = (x - d.base).to_u64()
+                                                let v = d.gids[idx]
+                                                if v == 0u32 {
+                                                    let g = rt.group_vals.len()
+                                                    rt.gcols[0].push_int(x)
+                                                    rt.group_vals.push(Vec.new())
+                                                    f.counts[0].push(0u64)
+                                                    f.isums[0].push(bd.types.I128.ZERO)
+                                                    gsums.push(0i64)
+                                                    gcounts.push(0u64)
+                                                    gwide.push(0u8)
+                                                    rt.first_rows.push(rt.row_base + slot)
+                                                    d.gids[idx] = (g + 1u64).to_u32()
+                                                    g
+                                                } else { (v - 1u32).to_u64() }
+                                            }
+                                            let xv: i64 = 0i64
+                                            let wide_dec = false
+                                            let skip_val = false
+                                            let wide_v = bd.types.I128.ZERO
+                                            if ints_mode {
+                                                if !vc.is_valid(row) { continue }
+                                                xv = vc.ints[row]
+                                            } else {
+                                                if !vc.is_valid(row) { continue }
+                                                match vc.vals[row] {
+                                                    .Decimal(dv) => match dv.value.to_i64() {
+                                                        .Some(v) => xv = v,
+                                                        .None => {
+                                                            wide_dec = true
+                                                            wide_v = dv.value
+                                                        }
+                                                    },
+                                                    _ => {
+                                                        skip_val = true
+                                                    }
+                                                }
+                                            }
+                                            if skip_val { continue }
+                                            if wide_dec {
+                                                if gwide[gid] != 0u8 {
+                                                    let cur = f.isums[0][gid]
+                                                    let nv = try { bd.types.I128.add(cur, wide_v)? } catch {
+                                                        bd.types.DbError { .. } => fail sum_overflow_err(tyname.clone())
+                                                    }
+                                                    let _chk = try { bd.types.Decimal128.new(nv, 38u8, dscale)? } catch {
+                                                        bd.types.DbError { .. } => fail sum_overflow_err(tyname.clone())
+                                                    }
+                                                    f.isums[0][gid] = nv
+                                                    f.counts[0][gid] += 1u64
+                                                    continue
+                                                }
+                                                if gcounts[gid] > 0u64 {
+                                                    // All chunk-local sums fit i64, so committing the
+                                                    // subtotal before the wide value keeps exact order.
+                                                    f.isums[0][gid] = bd.types.I128.from_i64(gsums[gid])
+                                                    f.counts[0][gid] += gcounts[gid]
+                                                    gcounts[gid] = 0u64
+                                                }
+                                                gwide[gid] = 1u8
+                                                let cur = f.isums[0][gid]
+                                                let nv = try { bd.types.I128.add(cur, wide_v)? } catch {
+                                                    bd.types.DbError { .. } => fail sum_overflow_err(tyname.clone())
+                                                }
+                                                let _chk = try { bd.types.Decimal128.new(nv, 38u8, dscale)? } catch {
+                                                    bd.types.DbError { .. } => fail sum_overflow_err(tyname.clone())
+                                                }
+                                                f.isums[0][gid] = nv
+                                                f.counts[0][gid] += 1u64
+                                                continue
+                                            }
+                                            if gwide[gid] != 0u8 {
+                                                // Out-of-i64 accumulator: add per row so each
+                                                // intermediate sum gets the Decimal(38) check.
+                                                flat_sum_dec_add_run(mut f, 0u64, gid, xv, 1u64, true, tyname.clone(), dscale)?
+                                                continue
+                                            }
+                                            match try std.i64.checked_add(gsums[gid], xv) {
+                                                .Ok(nv) => {
+                                                    gsums[gid] = nv
+                                                    gcounts[gid] += 1u64
+                                                },
+                                                .Err(_) => {
+                                                    if gcounts[gid] > 0u64 {
+                                                        f.isums[0][gid] = bd.types.I128.from_i64(gsums[gid])
+                                                        f.counts[0][gid] += gcounts[gid]
+                                                        gcounts[gid] = 0u64
+                                                    }
+                                                    gwide[gid] = 1u8
+                                                    flat_sum_dec_add_run(mut f, 0u64, gid, xv, 1u64, true, tyname.clone(), dscale)?
+                                                }
+                                            }
+                                        }
+                                        }
+                                        let ngf = rt.group_vals.len()
+                                        for g in 0..ngf {
+                                            if gwide[g] == 0u8 && gcounts[g] > 0u64 {
+                                                f.isums[0][g] = bd.types.I128.from_i64(gsums[g])
+                                                f.counts[0][g] += gcounts[g]
+                                            }
+                                        }
+                                        d.rows += m
+                                        rt.flat = .Some(f)
+                                        rt.dkey = .Some(d)
+                                        return true
+                                    }
+                                    rt.flat = .Some(f)
+                                },
+                                .None => {}
+                            }
+                        }
+                    }
+                },
+                _ => {}
+            }
+        }
+    }
+    let row_group: Vec<u64> = Vec.with_capacity(m)
+    for slot in 0..m {
+        if (slot & 4095u64) == 0u64 { exec_timeout_check(deadline_ns)? }
+        let row = base + slot
+        let sv = kcol.is_valid(row)
+        let gid: u64 = if !sv {
+            if !d.has_null {
+                let g = dense_int_add_group(mut rt, false, 0i64, slot)
+                d.has_null = true
+                d.null_gid = g
+                g
+            } else { d.null_gid }
+        } else {
+            let x = kcol.ints[row]
+            let idx = (x - d.base).to_u64()
+            let v = d.gids[idx]
+            if v == 0u32 {
+                let g = dense_int_add_group(mut rt, true, x, slot)
+                d.gids[idx] = (g + 1u64).to_u32()
+                g
+            } else {
+                (v - 1u32).to_u64()
+            }
+        }
+        row_group.push(gid)
+    }
+    d.rows += m
+    rt.dkey = .Some(d)
+    exec_timeout_check(deadline_ns)?
+    let rg_ref = row_group.view_of()
+    let ag_ref = ags
+    for ai in 0..rt.aggs.len() {
+        apply_agg(mut rt, ai, ag_ref, cols, inputs, sel, rg_ref, m, base)?
+        exec_timeout_check(deadline_ns)?
+    }
+    true
+}
+
+/// Dense single-int-key decimal SUM ingest: one slot-indexed pass, first-seen
+/// group creation only, wrapped i64 add with explicit overflow detection.
+@overflow(wrap)
+priv fn dense_acc_ingest(mut rt: AggRuntime, mut d: DenseKeyMap, kcol: bd.types.Column, vc: bd.types.Column, ints_mode: bool, m: u64, base: u64, deadline_ns: u64, tyname: str, dscale: u8) needs { std.sys.Clock } fails { bd.types.DbError } {
+    for slot in 0..m {
+        if (slot & 4095u64) == 0u64 { exec_timeout_check(deadline_ns)? }
+        let row = base + slot
+        let x = kcol.ints[row]
+        let idx = (x - d.base).to_u64()
+        if d.gids[idx] == 0u32 {
+            let g = rt.group_vals.len()
+            rt.group_vals.push(Vec.new())
+            rt.first_rows.push(rt.row_base + slot)
+            d.gids[idx] = (g + 1u64).to_u32()
+        }
+        let xv: i64 = 0i64
+        let wide_val = false
+        let skip_val = false
+        let wide_v = bd.types.I128.ZERO
+        if ints_mode {
+            xv = vc.ints[row]
+        } else {
+            match vc.vals[row] {
+                .Decimal(dv) => match dv.value.to_i64() {
+                    .Some(v) => { xv = v },
+                    .None => {
+                        wide_val = true
+                        wide_v = dv.value
+                    }
+                },
+                _ => { skip_val = true }
+            }
+        }
+        if skip_val { continue }
+        if wide_val {
+            if d.acc_wsum.len() < d.span {
+                let ws: Vec<bd.types.I128> = Vec.with_capacity(d.span)
+                for _ in 0..d.span { ws.push(bd.types.I128.ZERO) }
+                d.acc_wsum = ws
+            }
+            if (d.acc_cnt[idx] & ACC_WIDE_BIT) == 0u64 {
+                d.acc_wsum[idx] = bd.types.I128.from_i64(d.acc_sum[idx])
+                d.acc_cnt[idx] = d.acc_cnt[idx] | ACC_WIDE_BIT
+            }
+            let cur = d.acc_wsum[idx]
+            let nv = try { bd.types.I128.add(cur, wide_v)? } catch {
+                bd.types.DbError { .. } => fail sum_overflow_err(tyname.clone())
+            }
+            let _chk = try { bd.types.Decimal128.new(nv, 38u8, dscale)? } catch {
+                bd.types.DbError { .. } => fail sum_overflow_err(tyname.clone())
+            }
+            d.acc_wsum[idx] = nv
+            d.acc_cnt[idx] += 1u64
+            continue
+        }
+        if (d.acc_cnt[idx] & ACC_WIDE_BIT) != 0u64 {
+            if d.acc_wsum.len() < d.span {
+                let ws: Vec<bd.types.I128> = Vec.with_capacity(d.span)
+                for _ in 0..d.span { ws.push(bd.types.I128.ZERO) }
+                d.acc_wsum = ws
+            }
+            let cur = d.acc_wsum[idx]
+            let nv = try { bd.types.I128.add(cur, bd.types.I128.from_i64(xv))? } catch {
+                bd.types.DbError { .. } => fail sum_overflow_err(tyname.clone())
+            }
+            let _chk = try { bd.types.Decimal128.new(nv, 38u8, dscale)? } catch {
+                bd.types.DbError { .. } => fail sum_overflow_err(tyname.clone())
+            }
+            d.acc_wsum[idx] = nv
+            d.acc_cnt[idx] += 1u64
+            continue
+        }
+        let cur = d.acc_sum[idx]
+        let nv = cur + xv
+        let ov = ((nv ^ cur) & (nv ^ xv)) < 0i64
+        if !ov {
+            d.acc_sum[idx] = nv
+            d.acc_cnt[idx] += 1u64
+        } else {
+            if d.acc_wsum.len() < d.span {
+                let ws: Vec<bd.types.I128> = Vec.with_capacity(d.span)
+                for _ in 0..d.span { ws.push(bd.types.I128.ZERO) }
+                d.acc_wsum = ws
+            }
+            let nv128 = try { bd.types.I128.add(bd.types.I128.from_i64(cur), bd.types.I128.from_i64(xv))? } catch {
+                bd.types.DbError { .. } => fail sum_overflow_err(tyname.clone())
+            }
+            let _chk = try { bd.types.Decimal128.new(nv128, 38u8, dscale)? } catch {
+                bd.types.DbError { .. } => fail sum_overflow_err(tyname.clone())
+            }
+            d.acc_wsum[idx] = nv128
+            d.acc_cnt[idx] = (d.acc_cnt[idx] | ACC_WIDE_BIT) + 1u64
+        }
+    }
+}
+
+/// Copy dense slot accumulators (single-int dense SUM path) into the flat
+/// per-group buffers so generic finalize/partials/spill consumers see them.
+priv fn dense_acc_to_flat(gids: [u32], acc_cnt: [u64], acc_wsum: [bd.types.I128], acc_sum: [i64], span: u64, mut f: FlatAgg, ng: u64) {
+    while f.counts[0].len() < ng {
+        f.counts[0].push(0u64)
+        f.isums[0].push(bd.types.I128.ZERO)
+    }
+    for idx in 0..span {
+        let v = gids[idx]
+        if v != 0u32 {
+            let g = (v - 1u32).to_u64()
+            f.counts[0][g] = acc_cnt[idx] & (ACC_WIDE_BIT - 1u64)
+            if (acc_cnt[idx] & ACC_WIDE_BIT) != 0u64 {
+                f.isums[0][g] = acc_wsum[idx]
+            } else {
+                f.isums[0][g] = bd.types.I128.from_i64(acc_sum[idx])
+            }
+        }
+    }
+}
+
+priv fn dense_acc_fill_keys(mut rt: AggRuntime, d: DenseKeyMap) {
+    if rt.gcols.len() == 0u64 || rt.gcols[0].len() > 0u64 { return }
+    let ng = rt.group_vals.len()
+    let gslot: Vec<u64> = Vec.with_capacity(ng)
+    for _ in 0..ng { gslot.push(0u64) }
+    for idx in 0..d.span {
+        let v = d.gids[idx]
+        if v != 0u32 { gslot[(v - 1u32).to_u64()] = idx }
+    }
+    let c = bd.types.Column.with_capacity(rt.groups[0].ty.clone(), ng)
+    for g in 0..ng {
+        c.push_int(d.base + gslot[g].to_i64())
+    }
+    rt.gcols[0] = c
+}
+
+priv fn dense_acc_materialize_rt(mut rt: AggRuntime) {
+    let d_opt = std.mem.replace(mut rt.dkey, .None)
+    match d_opt {
+        .Some(d) => {
+            if d.acc_on {
+                let ng = rt.group_vals.len()
+                dense_acc_fill_keys(mut rt, d)
+                let f_opt = std.mem.replace(mut rt.flat, .None)
+                match f_opt {
+                    .Some(f) => {
+                        dense_acc_to_flat(d.gids.view_of(), d.acc_cnt.view_of(), d.acc_wsum.view_of(), d.acc_sum.view_of(), d.span, mut f, ng)
+                        rt.flat = .Some(f)
+                    },
+                    .None => {}
+                }
+            }
+        },
+        .None => {}
+    }
+}
+
+/// Fill empty key rows from the typed group-key columns (dense flat paths keep
+/// keys only in `gcols` to avoid one heap Vec allocation per group).
+priv fn materialize_keys(move keys: Vec<Vec<bd.types.Value>>, gcols: [bd.types.Column], gcount: u64) -> Vec<Vec<bd.types.Value>> {
+    if gcount == 0u64 { return keys }
+    for g in 0..keys.len() {
+        if keys[g].len() == 0u64 {
+            let rv: Vec<bd.types.Value> = Vec.with_capacity(gcount)
+            for k in 0..gcount { rv.push(gcols[k].get(g)) }
+            keys[g] = move rv
+        }
+    }
+    keys
+}
+
 /// Per-group keys + AggStates for P3-I merge (always materialises keys/states).
 pub fn AggRuntime.partials(move s: AggRuntime) -> AggPartials {
     match s.dense {
@@ -849,10 +1735,12 @@ pub fn AggRuntime.partials(move s: AggRuntime) -> AggPartials {
     }
     if s.flat is .Some(_) {
         let rt = s
+        dense_acc_materialize_rt(mut rt)
         flat_flush_to_states(mut rt)
         let gcount = rt.gcount
         let acount = rt.aggs.len()
-        return AggPartials { keys: rt.group_vals, states: rt.states, gcount: gcount, acount: acount, first_rows: rt.first_rows, dense: .None, flat: .None }
+        let keys = materialize_keys(rt.group_vals, rt.gcols.view_of(), gcount)
+        return AggPartials { keys: keys, states: rt.states, gcount: gcount, acount: acount, first_rows: rt.first_rows, dense: .None, flat: .None }
     }
     let gcount = s.gcount
     let acount = s.aggs.len()
@@ -862,9 +1750,12 @@ pub fn AggRuntime.partials(move s: AggRuntime) -> AggPartials {
 /// Internal parallel-worker partials that preserve compact DenseAgg/FlatAgg buffers
 /// directly into merge_partials without materialising Value/AggState structs.
 pub fn AggRuntime.partials_fast(move s: AggRuntime) -> AggPartials {
-    let gcount = s.gcount
-    let acount = s.aggs.len()
-    AggPartials { keys: s.group_vals, states: s.states, gcount: gcount, acount: acount, first_rows: s.first_rows, dense: s.dense, flat: s.flat }
+    let rt = s
+    dense_acc_materialize_rt(mut rt)
+    let gcount = rt.gcount
+    let acount = rt.aggs.len()
+    let keys = if rt.flat is .Some(_) { materialize_keys(rt.group_vals, rt.gcols.view_of(), gcount) } else { rt.group_vals }
+    AggPartials { keys: keys, states: rt.states, gcount: gcount, acount: acount, first_rows: rt.first_rows, dense: rt.dense, flat: rt.flat }
 }
 
 // ---------------------------------------------------------------------------
@@ -1082,7 +1973,10 @@ priv fn input_get(s: InputSrc, cols: [bd.types.Column], inputs: [ChunkCol], row:
         .None => .Null,
         .Src(ci) => cols[ci].get(base + row),
         .Expr(cc) => cc.get(row),
-        .In(ii) => inputs[ii].get(row)
+        .In(ii) => inputs[ii].get(row),
+        // DecExpr is only created for fast SUM/AVG args, which apply_agg
+        // materializes before fallback_agg can see them.
+        .DecExpr(_) => .Null
     }
 }
 
@@ -1095,7 +1989,7 @@ priv fn sum_fast_ok(ty: bd.types.LogicalType) -> bool {
 }
 
 priv fn avg_fast_ok(ty: bd.types.LogicalType) -> bool {
-    ty.is_float() || (ty.uses_int_storage() && !ty.is_decimal() && !(ty is .Date) && !(ty is .Time) && !(ty is .Timestamp) && !(ty is .TimestampTz)) || (ty.is_unsigned() && !(ty is .UHugeInt))
+    ty.is_decimal() || ty.is_float() || (ty.uses_int_storage() && !ty.is_decimal() && !(ty is .Date) && !(ty is .Time) && !(ty is .Timestamp) && !(ty is .TimestampTz)) || (ty.is_unsigned() && !(ty is .UHugeInt))
 }
 
 priv fn fast_mode(ac: bd.plan.AggCall) -> u8 {
@@ -1119,6 +2013,29 @@ priv fn fast_mode(ac: bd.plan.AggCall) -> u8 {
 
 priv fn sum_overflow_err(tyname: str) -> bd.types.DbError {
     bd.types.DbError.new(.OutOfRange, "Overflow in sum of $tyname")
+}
+
+/// Exactly rounded f64 for a Decimal128 without formatting/parsing through text.
+/// Bit-exact for small integer payloads (< 2^53) at scale <= 22; falls back to
+/// the generic formatter outside that range.
+priv fn dec_fast_f64(d: bd.types.Decimal128) -> f64 {
+    if d.scale <= 22u8 {
+        match d.value.to_i64() {
+            .Some(x) => {
+                if x >= -9_007_199_254_740_992i64 && x <= 9_007_199_254_740_992i64 {
+                    let den: f64 = 1.0
+                    let i: u8 = 0u8
+                    while i < d.scale {
+                        den = den * 10.0
+                        i += 1u8
+                    }
+                    return x.to_f64() / den
+                }
+            },
+            .None => {}
+        }
+    }
+    bd.types.Decimal128.to_f64(d)
 }
 
 priv fn vec_count_star(mut rt: AggRuntime, ai: u64, row_group: [u64], m: u64) {
@@ -1320,6 +2237,19 @@ priv fn vec_sum(mut rt: AggRuntime, ai: u64, col: bd.types.Column, arg_ty: bd.ty
 
 priv fn vec_avg(mut rt: AggRuntime, ai: u64, col: bd.types.Column, arg_ty: bd.types.LogicalType, sel: [u32], row_group: [u64], m: u64, base: u64) {
     let na = rt.aggs.len()
+    if arg_ty.is_decimal() {
+        for slot in 0..m {
+            let row = base + (if sel.len() == 0 { slot } else { sel_row(sel, slot) })
+            let dv = match col_dec_at(col, row) {
+                .Some(x) => x,
+                .None => continue
+            }
+            let g = row_group[slot]
+            rt.states[g * na + ai].count += 1u64
+            rt.states[g * na + ai].dsum += dec_fast_f64(dv)
+        }
+        return
+    }
     if arg_ty.is_float() {
         if sel.len() == 0 && col_all_valid_range(col, base, m) {
             for slot in 0..m {
@@ -1444,6 +2374,152 @@ priv fn fallback_agg(mut rt: AggRuntime, ai: u64, specs: [AggSpec], cols: [bd.ty
     }
 }
 
+/// Add one accumulated run into a flat SUM slot: i64 fast path first,
+/// promoting to I128 (+ DECIMAL(38,scale) range check) on overflow.
+priv fn flat_sum_dec_add_run(mut f: FlatAgg, ai: u64, g: u64, x: i64, c: u64, is_dec: bool, tyname: str, dscale: u8) fails { bd.types.DbError } {
+    let cur = f.isums[ai][g]
+    let added = false
+    match cur.to_i64() {
+        .Some(c0) => match try std.i64.checked_add(c0, x) {
+            .Ok(nv) => {
+                f.isums[ai][g] = bd.types.I128.from_i64(nv)
+                added = true
+            },
+            .Err(_) => {}
+        },
+        .None => {}
+    }
+    if !added {
+        let nv = try { bd.types.I128.add(cur, bd.types.I128.from_i64(x))? } catch {
+            bd.types.DbError { .. } => fail sum_overflow_err(tyname.clone())
+        }
+        if is_dec {
+            let _chk = try { bd.types.Decimal128.new(nv, 38u8, dscale)? } catch {
+                bd.types.DbError { .. } => fail sum_overflow_err(tyname.clone())
+            }
+        }
+        f.isums[ai][g] = nv
+    }
+    f.counts[ai][g] += c
+}
+
+/// All-i64 decimal SUM over a flat group batch: no per-row Decimal128/I128
+/// work while the values and local sums fit i64. Returns false without
+/// mutating `f` when the generic decimal path is needed.
+priv fn flat_sum_dec_fast(mut f: FlatAgg, ai: u64, col: bd.types.Column, base: u64, m: u64, row_group: [u64], ty: bd.types.LogicalType) -> bool fails { bd.types.DbError } {
+    let vals_mode = col.vals.len() >= base + m
+    let ints_mode = !vals_mode && col.ints.len() >= base + m
+    if !vals_mode && !ints_mode { return false }
+    let ng = f.counts[ai].len()
+    for g in 0..ng {
+        match f.isums[ai][g].to_i64() {
+            .Some(_) => {},
+            .None => return false
+        }
+    }
+    if ng > 1024u64 {
+        // High-cardinality groups: accumulate consecutive equal groups into runs
+        // instead of an ng-sized scratch or per-row I128 update. No mutation
+        // happens until all values fit i64, so false keeps the generic path exact.
+        let rg: Vec<u64> = Vec.with_capacity(m)
+        let rs: Vec<i64> = Vec.with_capacity(m)
+        let rc: Vec<u64> = Vec.with_capacity(m)
+        let has = false
+        let last_g: u64 = 0u64
+        let run_s: i64 = 0i64
+        let run_c: u64 = 0u64
+        for slot in 0..m {
+            let row = base + slot
+            if !col.is_valid(row) { continue }
+            let x: i64 = 0
+            if vals_mode {
+                match col.vals[row] {
+                    .Decimal(d) => match d.value.to_i64() {
+                        .Some(v) => { x = v },
+                        .None => return false
+                    },
+                    _ => return false
+                }
+            } else {
+                x = col.ints[row]
+            }
+            let g = row_group[slot]
+            if has && g != last_g {
+                rg.push(last_g)
+                rs.push(run_s)
+                rc.push(run_c)
+                run_s = 0i64
+                run_c = 0u64
+            }
+            match try std.i64.checked_add(run_s, x) {
+                .Ok(nv) => { run_s = nv },
+                .Err(_) => return false
+            }
+            run_c += 1u64
+            last_g = g
+            has = true
+        }
+        if has {
+            rg.push(last_g)
+            rs.push(run_s)
+            rc.push(run_c)
+        }
+        let tyname = ty.name()
+        let dscale = ty.decimal_scale()
+        let is_dec = ty.is_decimal()
+        for i in 0..rg.len() {
+            flat_sum_dec_add_run(mut f, ai, rg[i], rs[i], rc[i], is_dec, tyname.clone(), dscale)?
+        }
+        return true
+    }
+    let lsum: Vec<i64> = Vec.with_capacity(ng)
+    let lcnt: Vec<u64> = Vec.with_capacity(ng)
+    for _ in 0..ng {
+        lsum.push(0i64)
+        lcnt.push(0u64)
+    }
+    for slot in 0..m {
+        let row = base + slot
+        if !col.is_valid(row) { continue }
+        let x: i64 = 0
+        if vals_mode {
+            match col.vals[row] {
+                .Decimal(d) => match d.value.to_i64() {
+                    .Some(v) => { x = v },
+                    .None => return false
+                },
+                _ => return false
+            }
+        } else {
+            x = col.ints[row]
+        }
+        let g = row_group[slot]
+        match try std.i64.checked_add(lsum[g], x) {
+            .Ok(nv) => { lsum[g] = nv },
+            .Err(_) => return false
+        }
+        lcnt[g] += 1u64
+    }
+    let nsum: Vec<bd.types.I128> = Vec.with_capacity(ng)
+    for g in 0..ng {
+        if lsum[g] == 0i64 {
+            nsum.push(f.isums[ai][g])
+        } else {
+            let nv = try { bd.types.I128.add(f.isums[ai][g], bd.types.I128.from_i64(lsum[g]))? } catch {
+                bd.types.DbError { .. } => {
+                    return false
+                }
+            }
+            nsum.push(nv)
+        }
+    }
+    for g in 0..ng {
+        if lcnt[g] > 0u64 { f.counts[ai][g] += lcnt[g] }
+        f.isums[ai][g] = nsum[g]
+    }
+    true
+}
+
 priv fn flat_apply_col(mut f: FlatAgg, ai: u64, col: bd.types.Column, arg_ty: bd.types.LogicalType, sel: [u32], row_group: [u64], m: u64, base: u64) -> bool fails { bd.types.DbError } {
     let fk = f.kinds[ai]
     if fk == 2u8 {
@@ -1478,33 +2554,176 @@ priv fn flat_apply_col(mut f: FlatAgg, ai: u64, col: bd.types.Column, arg_ty: bd
         return true
     }
     if fk == 4u8 {
-        if !(col.ty() == arg_ty) || col.ints.len() < base + m { return false }
+        if !(col.ty() == arg_ty) { return false }
+        let is_dec = arg_ty.is_decimal()
+        if !is_dec && col.ints.len() < base + m { return false }
+        let ng = f.counts[ai].len()
         let tyname = arg_ty.name()
-        if sel.len() == 0 && col_all_valid_range(col, base, m) {
-            for slot in 0..m {
-                let g = row_group[slot]
-                f.counts[ai][g] += 1u64
-                let nv = try { bd.types.I128.add(f.isums[ai][g], bd.types.I128.from_i64(col.ints[base + slot]))? } catch {
+        let dscale = arg_ty.decimal_scale()
+        if is_dec && sel.len() == 0u64 {
+            if flat_sum_dec_fast(mut f, ai, col, base, m, row_group, arg_ty.clone())? { return true }
+        }
+        let lsum: Vec<i64> = Vec.with_capacity(ng)
+        let lcnt: Vec<u64> = Vec.with_capacity(ng)
+        let prom: Vec<u8> = Vec.with_capacity(ng)
+        for g in 0..ng {
+            lsum.push(0i64)
+            lcnt.push(0u64)
+            let cur = f.isums[ai][g]
+            let big = match cur.to_i64() {
+                .Some(_) => false,
+                .None => true
+            }
+            prom.push(if big { 1u8 } else { 0u8 })
+        }
+        let vals_fast = is_dec && sel.len() == 0u64 && col.vals.len() >= base + m && col_all_valid_range(col, base, m)
+        for slot in 0..m {
+            let row = base + (if sel.len() == 0 { slot } else { sel_row(sel, slot) })
+            let g = row_group[slot]
+            let xval: i64 = 0
+            let have_x = false
+            if is_dec {
+                let dv_opt: Option<bd.types.Decimal128> = if vals_fast {
+                    match col.vals[base + slot] {
+                        .Decimal(d) => .Some(d),
+                        _ => .None
+                    }
+                } else {
+                    col_dec_at(col, row)
+                }
+                let dv = match dv_opt {
+                    .Some(x) => x,
+                    .None => continue
+                }
+                match dv.value.to_i64() {
+                    .Some(x) => {
+                        xval = x
+                        have_x = true
+                    },
+                    .None => {
+                        lcnt[g] += 1u64
+                        if prom[g] == 0u8 {
+                            if lsum[g] != 0i64 {
+                                let nv0 = try { bd.types.I128.add(f.isums[ai][g], bd.types.I128.from_i64(lsum[g]))? } catch {
+                                    bd.types.DbError { .. } => fail sum_overflow_err(tyname.clone())
+                                }
+                                f.isums[ai][g] = nv0
+                                lsum[g] = 0i64
+                            }
+                            prom[g] = 1u8
+                        }
+                        let nv2 = try { bd.types.I128.add(f.isums[ai][g], dv.value)? } catch {
+                            bd.types.DbError { .. } => fail sum_overflow_err(tyname.clone())
+                        }
+                        let _chk = try { bd.types.Decimal128.new(nv2, 38u8, dscale)? } catch {
+                            bd.types.DbError { .. } => fail sum_overflow_err(tyname.clone())
+                        }
+                        f.isums[ai][g] = nv2
+                    }
+                }
+            } else {
+                if col.is_valid(row) {
+                    xval = col.ints[row]
+                    have_x = true
+                }
+            }
+            if !have_x { continue }
+            let xx = xval
+            lcnt[g] += 1u64
+            if prom[g] != 0u8 {
+                let nv = try { bd.types.I128.add(f.isums[ai][g], bd.types.I128.from_i64(xx))? } catch {
+                    bd.types.DbError { .. } => fail sum_overflow_err(tyname.clone())
+                }
+                if is_dec {
+                    let _chk = try { bd.types.Decimal128.new(nv, 38u8, dscale)? } catch {
+                        bd.types.DbError { .. } => fail sum_overflow_err(tyname.clone())
+                    }
+                }
+                f.isums[ai][g] = nv
+            } else {
+                match try std.i64.checked_add(lsum[g], xx) {
+                    .Ok(nv) => { lsum[g] = nv },
+                    .Err(_) => {
+                        let t = try { bd.types.I128.add(f.isums[ai][g], bd.types.I128.from_i64(lsum[g]))? } catch {
+                            bd.types.DbError { .. } => fail sum_overflow_err(tyname.clone())
+                        }
+                        let nv2 = try { bd.types.I128.add(t, bd.types.I128.from_i64(xx))? } catch {
+                            bd.types.DbError { .. } => fail sum_overflow_err(tyname.clone())
+                        }
+                        if is_dec {
+                            let _chk = try { bd.types.Decimal128.new(nv2, 38u8, dscale)? } catch {
+                                bd.types.DbError { .. } => fail sum_overflow_err(tyname.clone())
+                            }
+                        }
+                        f.isums[ai][g] = nv2
+                        lsum[g] = 0i64
+                        prom[g] = 1u8
+                    }
+                }
+            }
+        }
+        for g in 0..ng {
+            if lcnt[g] > 0u64 { f.counts[ai][g] += lcnt[g] }
+            if prom[g] == 0u8 && lsum[g] != 0i64 {
+                let nv = try { bd.types.I128.add(f.isums[ai][g], bd.types.I128.from_i64(lsum[g]))? } catch {
                     bd.types.DbError { .. } => fail sum_overflow_err(tyname.clone())
                 }
                 f.isums[ai][g] = nv
-            }
-        } else {
-            for slot in 0..m {
-                let row = base + (if sel.len() == 0 { slot } else { sel_row(sel, slot) })
-                if col.is_valid(row) {
-                    let g = row_group[slot]
-                    f.counts[ai][g] += 1u64
-                    let nv = try { bd.types.I128.add(f.isums[ai][g], bd.types.I128.from_i64(col.ints[row]))? } catch {
-                        bd.types.DbError { .. } => fail sum_overflow_err(tyname.clone())
-                    }
-                    f.isums[ai][g] = nv
-                }
             }
         }
         return true
     }
     if fk == 5u8 {
+        if arg_ty.is_decimal() {
+            if !(col.ty() == arg_ty) { return false }
+            if col.vals.len() >= base + m && sel.len() == 0 && col_all_valid_range(col, base, m) {
+                let dscale = arg_ty.decimal_scale()
+                let den10: f64 = 1.0
+                if dscale <= 22u8 {
+                    let di: u8 = 0u8
+                    while di < dscale {
+                        den10 = den10 * 10.0
+                        di += 1u8
+                    }
+                }
+                for slot in 0..m {
+                    match col.vals[base + slot] {
+                        .Decimal(dv) => {
+                            let g = row_group[slot]
+                            f.counts[ai][g] += 1u64
+                            let used_i64 = dscale <= 22u8 && dv.scale == dscale
+                            if used_i64 {
+                                match dv.value.to_i64() {
+                                    .Some(x) => {
+                                        if x >= -9_007_199_254_740_992i64 && x <= 9_007_199_254_740_992i64 {
+                                            f.dsums[ai][g] += x.to_f64() / den10
+                                        } else {
+                                            f.dsums[ai][g] += dec_fast_f64(dv)
+                                        }
+                                    },
+                                    .None => { f.dsums[ai][g] += dec_fast_f64(dv) }
+                                }
+                            } else {
+                                f.dsums[ai][g] += dec_fast_f64(dv)
+                            }
+                        },
+                        _ => {}
+                    }
+                }
+                return true
+            }
+            for slot in 0..m {
+                let row = base + (if sel.len() == 0 { slot } else { sel_row(sel, slot) })
+                let dv = match col_dec_at(col, row) {
+                    .Some(x) => x,
+                    .None => continue
+                }
+                let g = row_group[slot]
+                f.counts[ai][g] += 1u64
+                f.dsums[ai][g] += dec_fast_f64(dv)
+            }
+            return true
+        }
         let fl = arg_ty.is_float()
         if fl {
             if !(col.ty() == arg_ty) || col.doubles.len() < base + m { return false }
@@ -1568,6 +2787,20 @@ priv fn apply_agg(mut rt: AggRuntime, ai: u64, specs: [AggSpec], cols: [bd.types
                             .Plain(col) => { handled = flat_apply_col(mut f, ai, col, specs[ai].arg_ty.clone(), sel, row_group, m, 0u64)? },
                             .Dict(_) => {}
                         },
+                        .DecExpr(dp) => {
+                            let aty = specs[ai].arg_ty.clone()
+                            if f.kinds[ai] == 4u8 && aty.is_decimal() && sel.len() == 0u64 {
+                                if flat_sum_dec_expr_fast(mut f, ai, dp.nodes.view_of(), dp.root, aty.clone(), cols, m, row_group)? {
+                                    handled = true
+                                }
+                            }
+                            if !handled {
+                                match dec_prog_col(dp, aty.clone(), cols, m)? {
+                                    .Some(col) => { handled = flat_apply_col(mut f, ai, col, aty, sel, row_group, m, 0u64)? },
+                                    .None => {}
+                                }
+                            }
+                        },
                         .None => {}
                     }
                 }
@@ -1615,9 +2848,767 @@ priv fn apply_agg(mut rt: AggRuntime, ai: u64, specs: [AggSpec], cols: [bd.types
             },
             .Dict(_) => {}
         },
+        .DecExpr(dp) => {
+            let aty = specs[ai].arg_ty.clone()
+            match dec_prog_col(dp, aty.clone(), cols, m)? {
+                .Some(col) => {
+                    let ok = if mode == AM_SUM { col.ty() == aty } else { true }
+                    if ok {
+                        vec_kernel_col(mut rt, ai, mode, col, aty, sel, row_group, m, 0u64)?
+                        return
+                    }
+                },
+                .None => {}
+            }
+        },
         .None => {}
     }
     fallback_agg(mut rt, ai, specs, cols, inputs, sel, row_group, m, base)?
+}
+
+priv fn coll_bin_agg(c: u8) -> bool {
+    c == 0u8 || c == 4u8 || c == 5u8
+}
+
+priv fn direct_bits_for(max_code: u64) -> u8 {
+    let need = max_code + 1u64
+    let b: u8 = 0u8
+    let cap: u64 = 1u64
+    while cap < need {
+        cap = cap << 1u64
+        b += 1u8
+    }
+    if b < 2u8 { b = 2u8 }
+    b
+}
+
+priv fn direct_encode_text(mut ds: DirectState, k: u64, col: bd.types.Column, base: u64, m: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(m)
+    let prev_row: u64 = 0
+    let prev_code: u64 = 0
+    let has_prev = false
+    for slot in 0..m {
+        let row = base + slot
+        let code: u64 = 0
+        if col.is_valid(row) && row < col.texts.len() {
+            let t = col.texts[row]
+            if has_prev && t == col.texts[prev_row] {
+                code = prev_code
+            } else {
+                let dlen = ds.dicts[k].len()
+                let found: u64 = 0
+                if dlen <= 16u64 {
+                    let i: u64 = 0
+                    while i < dlen {
+                        if t == ds.dicts[k][i] {
+                            found = i + 1u64
+                            break
+                        }
+                        i += 1u64
+                    }
+                } else {
+                    match ds.maps[k].lookup(t) {
+                        .Some(c) => { found = c },
+                        .None => {}
+                    }
+                }
+                if found == 0u64 {
+                    found = dlen + 1u64
+                    ds.dicts[k].push(t.clone())
+                    ds.maps[k].insert(t.clone(), found)
+                    ds.dict_bytes += t.len() + 32u64
+                }
+                code = found
+                prev_row = row
+                prev_code = code
+                has_prev = true
+            }
+        } else {
+            has_prev = false
+        }
+        out.push(code)
+    }
+    out
+}
+
+priv fn direct_encode_bool(col: bd.types.Column, base: u64, m: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(m)
+    for slot in 0..m {
+        let row = base + slot
+        if col.is_valid(row) && row < col.bools.len() {
+            out.push(if col.bools[row] { 2u64 } else { 1u64 })
+        } else {
+            out.push(0u64)
+        }
+    }
+    out
+}
+
+priv fn direct_resize_slots(mut ds: DirectState, newcap: u64) {
+    let ns: Vec<u64> = Vec.with_capacity(newcap)
+    for _ in 0..newcap { ns.push(0u64) }
+    let mask = newcap - 1u64
+    for g in 0..ds.dhashes.len() {
+        let h = ds.dhashes[g]
+        let i = h & mask
+        let placed = false
+        while !placed {
+            if ns[i] == 0u64 {
+                ns[i] = g + 1u64
+                placed = true
+            } else {
+                i = (i + 1u64) & mask
+            }
+        }
+    }
+    ds.dslots = ns
+}
+
+priv fn direct_rebuild_hashes(mut ds: DirectState, ng: u64) {
+    ds.dhashes.clear()
+    for g in 0..ng {
+        let h: u64 = AGG_HASH_SEED
+        for k in 0..ds.ncol {
+            if ds.coded[k] {
+                let code = ds.gcodes[g * ds.ncoded + ds.code_pos[k]]
+                h = hash_combine(h, agg_hash_u64(code))
+            }
+        }
+        ds.dhashes.push(h)
+    }
+    let cap: u64 = 64u64
+    while cap * 7u64 < ng * 10u64 { cap = cap * 2u64 }
+    direct_resize_slots(mut ds, cap)
+}
+
+priv fn direct_add_group(mut rt: AggRuntime, mut ds: DirectState, cols: [bd.types.Column], code_cols: [Vec<u64>], base: u64, slot: u64) -> () fails { bd.types.DbError } {
+    let row = base + slot
+    let gid = rt.group_vals.len()
+    let rowvals: Vec<bd.types.Value> = Vec.with_capacity(ds.ncol)
+    let gh: u64 = AGG_HASH_SEED
+    for k in 0..ds.ncol {
+        let ci = ds.cidx[k]
+        let col = cols[ci]
+        let val = col.get(row)
+        rt.gcols[k].push_value(val.clone())?
+        rowvals.push(val)
+        gh = hash_combine(gh, plain_key_hash(col, ds.kinds[k], row))
+        if ds.coded[k] {
+            ds.gcodes.push(code_cols[k][slot])
+        }
+    }
+    rt.group_vals.push(move rowvals)
+    push_group_states(mut rt)
+    rt.first_rows.push(rt.row_base + slot)
+    if rt.slots.len() == 0u64 { resize_slots(mut rt, 64u64) }
+    if (rt.ghashes.len() + 1u64) * 10u64 >= rt.slots.len() * 7u64 {
+        resize_slots(mut rt, rt.slots.len() * 2u64)
+    }
+    let mask = rt.slots.len() - 1u64
+    let i = gh & mask
+    let placed = false
+    while !placed {
+        if rt.slots[i] == 0u64 {
+            rt.slots[i] = gid + 1u64
+            placed = true
+        } else {
+            i = (i + 1u64) & mask
+        }
+    }
+    rt.ghashes.push(gh)
+}
+
+/// Rebuild the generic hash table when leaving the direct-key path, or drop a
+/// completed direct state: 2-int groups skip rt.slots while direct probes run.
+priv fn direct_flush_to_hash(mut rt: AggRuntime) {
+    let ds_opt = std.mem.replace(mut rt.direct, .None)
+    let ds = match ds_opt {
+        .Some(x) => x,
+        .None => return
+    }
+    let ng = rt.group_vals.len()
+    if ng == 0u64 || rt.ghashes.len() == ng { return }
+    if rt.slots.len() == 0u64 { resize_slots(mut rt, 64u64) }
+    let mask = rt.slots.len() - 1u64
+    for g in rt.ghashes.len()..ng {
+        let h = if g < ds.dhashes.len() { ds.dhashes[g] } else { 0u64 }
+        if (rt.ghashes.len() + 1u64) * 10u64 >= rt.slots.len() * 7u64 {
+            resize_slots(mut rt, rt.slots.len() * 2u64)
+            mask = rt.slots.len() - 1u64
+        }
+        let i = h & mask
+        let placed = false
+        while !placed {
+            if rt.slots[i] == 0u64 {
+                rt.slots[i] = g + 1u64
+                placed = true
+            } else {
+                i = (i + 1u64) & mask
+            }
+        }
+        rt.ghashes.push(h)
+    }
+}
+
+priv fn direct_keys_ok(rt: AggRuntime, specs: [KeySpec], ags: [AggSpec], cols: [bd.types.Column]) -> bool {
+    if rt.gcount == 0u64 { return false }
+    if rt.gcount == 1u64 && (specs[0].kind == KK_INT || specs[0].kind == KK_UINT) { return false }
+    if rt.direct is .None && rt.group_vals.len() > 0u64 { return false }
+    for k in 0..rt.gcount {
+        let kind = specs[k].kind
+        if kind == KK_NONE { return false }
+        match specs[k].data {
+            .Src(ci) => if ci >= cols.len() { return false },
+            .Expr(_) => return false
+        }
+        if !(kind == KK_BOOL || kind == KK_INT || kind == KK_UINT || kind == KK_DOUBLE || kind == KK_DEC || kind == KK_TEXT) { return false }
+        if !coll_bin_agg(rt.groups[k].collation) { return false }
+    }
+    for a in 0..ags.len() {
+        if ags[a].fast == 0u8 { return false }
+        if !(ags[a].arg2 is .None) { return false }
+        if !(ags[a].filter is .None) { return false }
+        match ags[a].arg {
+            .None => { if ags[a].fast != AM_COUNT_STAR { return false } },
+            .Src(ci) => { if ci >= cols.len() { return false } },
+            .Expr(cc) => {
+                match cc {
+                    .Plain(_) => {},
+                    .Dict(_) => { return false }
+                }
+            },
+            .In(_) => return false,
+            .DecExpr(_) => {}
+        }
+    }
+    true
+}
+
+priv fn run_update_direct(mut rt: AggRuntime, specs: [KeySpec], move ags: Vec<AggSpec>, cols: [bd.types.Column], inputs: [ChunkCol], sel: [u32], hashes: [u64], m: u64, deadline_ns: u64, base: u64) -> () needs { std.sys.Clock } fails { bd.types.DbError } {
+    if m == 0u64 { return }
+    let ds_opt = std.mem.replace(mut rt.direct, .None)
+    let ds = match ds_opt {
+        .Some(x) => x,
+        .None => {
+            let ncol = specs.len()
+            let kinds: Vec<u8> = Vec.with_capacity(ncol)
+            let cidx: Vec<u64> = Vec.with_capacity(ncol)
+            for k in 0..ncol {
+                kinds.push(specs[k].kind)
+                match specs[k].data {
+                    .Src(ci) => cidx.push(ci),
+                    .Expr(_) => cidx.push(0u64)
+                }
+            }
+            DirectState.new(move kinds, move cidx)
+        }
+    }
+    let code_cols: Vec<Vec<u64>> = Vec.with_capacity(ds.ncol)
+    for k in 0..ds.ncol {
+        let kind = ds.kinds[k]
+        if kind == KK_TEXT {
+            let codes = direct_encode_text(mut ds, k, cols[ds.cidx[k]], base, m)
+            code_cols.push(move codes)
+        } else if kind == KK_BOOL {
+            let codes = direct_encode_bool(cols[ds.cidx[k]], base, m)
+            code_cols.push(move codes)
+        } else {
+            code_cols.push(Vec.new())
+        }
+    }
+    let dense_elig = true
+    for k in 0..ds.ncol {
+        if !(ds.kinds[k] == KK_TEXT || ds.kinds[k] == KK_BOOL) { dense_elig = false }
+    }
+    if dense_elig {
+        if ds.bits.len() == 0u64 {
+            let bits: Vec<u8> = Vec.with_capacity(ds.ncol)
+            let shifts: Vec<u64> = Vec.with_capacity(ds.ncol)
+            let total: u64 = 0u64
+            for k in 0..ds.ncol {
+                let b: u8 = if ds.kinds[k] == KK_TEXT { direct_bits_for(ds.dicts[k].len()) } else { 2u8 }
+                bits.push(b)
+                shifts.push(total)
+                total += b.to_u64()
+            }
+            ds.bits = bits
+            ds.shifts = shifts
+            if total <= 18u64 {
+                ds.dense = true
+                let size: u64 = 1u64 << total
+                let gids: Vec<u64> = Vec.with_capacity(size)
+                for _ in 0..size { gids.push(0u64) }
+                ds.gids = gids
+            } else {
+                ds.dense = false
+                ds.gids = Vec.new()
+            }
+        } else if ds.dense {
+            let too_big = false
+            for k in 0..ds.ncol {
+                let maxc: u64 = if ds.kinds[k] == KK_TEXT { ds.dicts[k].len() } else { 2u64 }
+                let cap: u64 = 1u64 << ds.bits[k].to_u64()
+                if maxc >= cap { too_big = true }
+            }
+            if too_big {
+                ds.dense = false
+                direct_rebuild_hashes(mut ds, rt.group_vals.len())
+            }
+        }
+    } else {
+        ds.dense = false
+    }
+    // Fused two-int-key direct SUM(DECIMAL): lookup and run accumulation in
+    // one pass, no row_group or per-chunk run buffers.
+    if !ds.dense && ds.ncoded == 0u64 && ds.ncol == 2u64 && ds.kinds[0] == KK_INT && ds.kinds[1] == KK_INT
+        && ags.len() == 1u64 && ags[0].fast == AM_SUM && (ags[0].filter is .None) && (ags[0].arg2 is .None) && ags[0].arg_ty.is_decimal() {
+        let ty = ags[0].arg_ty.clone()
+        match ags[0].arg {
+            .Src(vci) => {
+                if vci < cols.len() && cols[vci].ty() == ty {
+                    let vc = cols[vci]
+                    let ints_mode = vc.ints.len() >= base + m
+                    let vals_mode = !ints_mode && vc.vals.len() >= base + m
+                    if ints_mode || vals_mode {
+                        let f_opt = std.mem.replace(mut rt.flat, .None)
+                        match f_opt {
+                            .Some(f) => {
+                                if f.kinds.len() == 1u64 && f.kinds[0] == 4u8 {
+                                    if ds.dslots.len() == 0u64 { direct_resize_slots(mut ds, 64u64) }
+                                    let c0 = cols[ds.cidx[0]]
+                                    let c1 = cols[ds.cidx[1]]
+                                    let tyname = ty.name()
+                                    let dscale = ty.decimal_scale()
+                                    let ng0 = rt.group_vals.len()
+                                    let reserve_n = ng0 + m / 2u64 + 16u64
+                                    rt.group_vals.reserve(reserve_n)
+                                    rt.first_rows.reserve(reserve_n)
+                                    f.counts[0].reserve(reserve_n)
+                                    f.isums[0].reserve(reserve_n)
+                                    let gsums: Vec<i64> = Vec.with_capacity(reserve_n)
+                                    let gcounts: Vec<u64> = Vec.with_capacity(reserve_n)
+                                    let gwide: Vec<u8> = Vec.with_capacity(reserve_n)
+                                    for g in 0..ng0 {
+                                        match f.isums[0][g].to_i64() {
+                                            .Some(v) => {
+                                                gsums.push(v)
+                                                gwide.push(0u8)
+                                            },
+                                            .None => {
+                                                gsums.push(0i64)
+                                                gwide.push(1u8)
+                                            }
+                                        }
+                                        gcounts.push(0u64)
+                                    }
+                                    if ints_mode && col_all_valid_range(c0, base, m) && col_all_valid_range(c1, base, m) && col_all_valid_range(vc, base, m) {
+                                    for slot in 0..m {
+                                        if (slot & 4095u64) == 0u64 { exec_timeout_check(deadline_ns)? }
+                                        let row = base + slot
+                                        let x0 = c0.ints[row]
+                                        let x1 = c1.ints[row]
+                                        let h = if hashes.len() >= m {
+                                            hashes[slot]
+                                        } else {
+                                            hash_combine(hash_combine(AGG_HASH_SEED, agg_hash_i64(x0)), agg_hash_i64(x1))
+                                        }
+                                        let mask = ds.dslots.len() - 1u64
+                                        let i = h & mask
+                                        let done = false
+                                        let gid: u64 = 0
+                                        while !done {
+                                            let v = ds.dslots[i]
+                                            if v == 0u64 {
+                                                if (ds.dhashes.len() + 1u64) * 10u64 >= ds.dslots.len() * 7u64 {
+                                                    direct_resize_slots(mut ds, ds.dslots.len() * 2u64)
+                                                    mask = ds.dslots.len() - 1u64
+                                                    i = h & mask
+                                                } else {
+                                                    gid = rt.group_vals.len()
+                                                    rt.gcols[0].push_int(x0)
+                                                    rt.gcols[1].push_int(x1)
+                                                    rt.group_vals.push(Vec.new())
+                                                    f.counts[0].push(0u64)
+                                                    f.isums[0].push(bd.types.I128.ZERO)
+                                                    gsums.push(0i64)
+                                                    gcounts.push(0u64)
+                                                    gwide.push(0u8)
+                                                    rt.first_rows.push(rt.row_base + slot)
+                                                    ds.dhashes.push(h)
+                                                    ds.dslots[i] = gid + 1u64
+                                                    done = true
+                                                }
+                                            } else {
+                                                let g = v - 1u64
+                                                if ds.dhashes[g] == h && rt.gcols[0].ints[g] == x0 && rt.gcols[1].ints[g] == x1 {
+                                                    gid = g
+                                                    done = true
+                                                } else {
+                                                    i = (i + 1u64) & mask
+                                                }
+                                            }
+                                        }
+                                        let xv = vc.ints[row]
+                                        if gwide[gid] != 0u8 {
+                                            flat_sum_dec_add_run(mut f, 0u64, gid, xv, 1u64, true, tyname.clone(), dscale)?
+                                            continue
+                                        }
+                                        match try std.i64.checked_add(gsums[gid], xv) {
+                                            .Ok(nv) => {
+                                                gsums[gid] = nv
+                                                gcounts[gid] += 1u64
+                                            },
+                                            .Err(_) => {
+                                                if gcounts[gid] > 0u64 {
+                                                    f.isums[0][gid] = bd.types.I128.from_i64(gsums[gid])
+                                                    f.counts[0][gid] += gcounts[gid]
+                                                    gcounts[gid] = 0u64
+                                                }
+                                                gwide[gid] = 1u8
+                                                flat_sum_dec_add_run(mut f, 0u64, gid, xv, 1u64, true, tyname.clone(), dscale)?
+                                            }
+                                        }
+                                    }
+                                    } else {
+                                    for slot in 0..m {
+                                        if (slot & 4095u64) == 0u64 { exec_timeout_check(deadline_ns)? }
+                                        let row = base + slot
+                                        let v0 = c0.is_valid(row) && row < c0.ints.len()
+                                        let v1 = c1.is_valid(row) && row < c1.ints.len()
+                                        let x0: i64 = if v0 { c0.ints[row] } else { 0i64 }
+                                        let x1: i64 = if v1 { c1.ints[row] } else { 0i64 }
+                                        let h = if hashes.len() >= m {
+                                            hashes[slot]
+                                        } else {
+                                            let h0: u64 = if v0 { agg_hash_i64(x0) } else { AGG_NULL_KEY_HASH }
+                                            let h1: u64 = if v1 { agg_hash_i64(x1) } else { AGG_NULL_KEY_HASH }
+                                            hash_combine(hash_combine(AGG_HASH_SEED, h0), h1)
+                                        }
+                                        let mask = ds.dslots.len() - 1u64
+                                        let i = h & mask
+                                        let done = false
+                                        let gid: u64 = 0
+                                        while !done {
+                                            let v = ds.dslots[i]
+                                            if v == 0u64 {
+                                                if (ds.dhashes.len() + 1u64) * 10u64 >= ds.dslots.len() * 7u64 {
+                                                    direct_resize_slots(mut ds, ds.dslots.len() * 2u64)
+                                                    mask = ds.dslots.len() - 1u64
+                                                    i = h & mask
+                                                } else {
+                                                    gid = rt.group_vals.len()
+                                                    if v0 {
+                                                        rt.gcols[0].push_int(x0)
+                                                    } else {
+                                                        rt.gcols[0].push_null()
+                                                    }
+                                                    if v1 {
+                                                        rt.gcols[1].push_int(x1)
+                                                    } else {
+                                                        rt.gcols[1].push_null()
+                                                    }
+                                                    rt.group_vals.push(Vec.new())
+                                                    f.counts[0].push(0u64)
+                                                    f.isums[0].push(bd.types.I128.ZERO)
+                                                    gsums.push(0i64)
+                                                    gcounts.push(0u64)
+                                                    gwide.push(0u8)
+                                                    rt.first_rows.push(rt.row_base + slot)
+                                                    ds.dhashes.push(h)
+                                                    ds.dslots[i] = gid + 1u64
+                                                    done = true
+                                                }
+                                            } else {
+                                                let g = v - 1u64
+                                                let eq0 = rt.gcols[0].is_valid(g) == v0 && (!v0 || rt.gcols[0].ints[g] == x0)
+                                                let eq1 = rt.gcols[1].is_valid(g) == v1 && (!v1 || rt.gcols[1].ints[g] == x1)
+                                                if ds.dhashes[g] == h && eq0 && eq1 {
+                                                    gid = g
+                                                    done = true
+                                                } else {
+                                                    i = (i + 1u64) & mask
+                                                }
+                                            }
+                                        }
+                                        let xv: i64 = 0i64
+                                        let wide_dec = false
+                                        let skip_val = false
+                                        let wide_v = bd.types.I128.ZERO
+                                        if ints_mode {
+                                            if !vc.is_valid(row) { continue }
+                                            xv = vc.ints[row]
+                                        } else {
+                                            if !vc.is_valid(row) { continue }
+                                            match vc.vals[row] {
+                                                .Decimal(dv) => match dv.value.to_i64() {
+                                                    .Some(v) => xv = v,
+                                                    .None => {
+                                                        wide_dec = true
+                                                        wide_v = dv.value
+                                                    }
+                                                },
+                                                _ => { skip_val = true }
+                                            }
+                                        }
+                                        if skip_val { continue }
+                                        if wide_dec {
+                                            if gwide[gid] != 0u8 {
+                                                let cur = f.isums[0][gid]
+                                                let nv = try { bd.types.I128.add(cur, wide_v)? } catch {
+                                                    bd.types.DbError { .. } => fail sum_overflow_err(tyname.clone())
+                                                }
+                                                let _chk = try { bd.types.Decimal128.new(nv, 38u8, dscale)? } catch {
+                                                    bd.types.DbError { .. } => fail sum_overflow_err(tyname.clone())
+                                                }
+                                                f.isums[0][gid] = nv
+                                                f.counts[0][gid] += 1u64
+                                                continue
+                                            }
+                                            if gcounts[gid] > 0u64 {
+                                                f.isums[0][gid] = bd.types.I128.from_i64(gsums[gid])
+                                                f.counts[0][gid] += gcounts[gid]
+                                                gcounts[gid] = 0u64
+                                            }
+                                            gwide[gid] = 1u8
+                                            let cur = f.isums[0][gid]
+                                            let nv = try { bd.types.I128.add(cur, wide_v)? } catch {
+                                                bd.types.DbError { .. } => fail sum_overflow_err(tyname.clone())
+                                            }
+                                            let _chk = try { bd.types.Decimal128.new(nv, 38u8, dscale)? } catch {
+                                                bd.types.DbError { .. } => fail sum_overflow_err(tyname.clone())
+                                            }
+                                            f.isums[0][gid] = nv
+                                            f.counts[0][gid] += 1u64
+                                            continue
+                                        }
+                                        if gwide[gid] != 0u8 {
+                                            flat_sum_dec_add_run(mut f, 0u64, gid, xv, 1u64, true, tyname.clone(), dscale)?
+                                            continue
+                                        }
+                                        match try std.i64.checked_add(gsums[gid], xv) {
+                                            .Ok(nv) => {
+                                                gsums[gid] = nv
+                                                gcounts[gid] += 1u64
+                                            },
+                                            .Err(_) => {
+                                                if gcounts[gid] > 0u64 {
+                                                    f.isums[0][gid] = bd.types.I128.from_i64(gsums[gid])
+                                                    f.counts[0][gid] += gcounts[gid]
+                                                    gcounts[gid] = 0u64
+                                                }
+                                                gwide[gid] = 1u8
+                                                flat_sum_dec_add_run(mut f, 0u64, gid, xv, 1u64, true, tyname.clone(), dscale)?
+                                            }
+                                        }
+                                    }
+                                    }
+                                    let ngf = rt.group_vals.len()
+                                    for g in 0..ngf {
+                                        if gwide[g] == 0u8 && gcounts[g] > 0u64 {
+                                            f.isums[0][g] = bd.types.I128.from_i64(gsums[g])
+                                            f.counts[0][g] += gcounts[g]
+                                        }
+                                    }
+                                    rt.flat = .Some(f)
+                                    rt.direct = .Some(ds)
+                                    return
+                                }
+                                rt.flat = .Some(f)
+                            },
+                            .None => {}
+                        }
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+    let row_group: Vec<u64> = Vec.with_capacity(m)
+    if !ds.dense && ds.ncoded == 0u64 && ds.ncol == 2u64 && ds.kinds[0] == KK_INT && ds.kinds[1] == KK_INT && hashes.len() >= m {
+        // Two signed-int keys: reuse precomputed column hashes and compare
+        // int vectors directly, avoiding generic per-column dispatch/boxing.
+        let c0 = cols[ds.cidx[0]]
+        let c1 = cols[ds.cidx[1]]
+        if ds.dslots.len() == 0u64 { direct_resize_slots(mut ds, 64u64) }
+        let new_groups: u64 = 0
+        for slot in 0..m {
+            if (slot & 4095u64) == 0u64 { exec_timeout_check(deadline_ns)? }
+            let row = base + slot
+            let v0 = c0.is_valid(row) && row < c0.ints.len()
+            let v1 = c1.is_valid(row) && row < c1.ints.len()
+            let x0: i64 = if v0 { c0.ints[row] } else { 0i64 }
+            let x1: i64 = if v1 { c1.ints[row] } else { 0i64 }
+            let h = hashes[slot]
+            let mask = ds.dslots.len() - 1u64
+            let i = h & mask
+            let done = false
+            let gid: u64 = 0
+            while !done {
+                let v = ds.dslots[i]
+                if v == 0u64 {
+                    if (ds.dhashes.len() + 1u64) * 10u64 >= ds.dslots.len() * 7u64 {
+                        direct_resize_slots(mut ds, ds.dslots.len() * 2u64)
+                        mask = ds.dslots.len() - 1u64
+                        i = h & mask
+                    } else {
+                        gid = rt.group_vals.len()
+                        let rowvals: Vec<bd.types.Value> = Vec.with_capacity(2u64)
+                        if v0 {
+                            rt.gcols[0].push_int(x0)
+                            rowvals.push(.Int(x0))
+                        } else {
+                            rt.gcols[0].push_null()
+                            rowvals.push(.Null)
+                        }
+                        if v1 {
+                            rt.gcols[1].push_int(x1)
+                            rowvals.push(.Int(x1))
+                        } else {
+                            rt.gcols[1].push_null()
+                            rowvals.push(.Null)
+                        }
+                        rt.group_vals.push(move rowvals)
+                        new_groups += 1u64
+                        rt.first_rows.push(rt.row_base + slot)
+                        ds.dhashes.push(h)
+                        ds.dslots[i] = gid + 1u64
+                        done = true
+                    }
+                } else {
+                    let g = v - 1u64
+                    let eq0 = rt.gcols[0].is_valid(g) == v0 && (!v0 || rt.gcols[0].ints[g] == x0)
+                    let eq1 = rt.gcols[1].is_valid(g) == v1 && (!v1 || rt.gcols[1].ints[g] == x1)
+                    if ds.dhashes[g] == h && eq0 && eq1 {
+                        gid = g
+                        done = true
+                    } else {
+                        i = (i + 1u64) & mask
+                    }
+                }
+            }
+            row_group.push(gid)
+        }
+        if new_groups > 0u64 {
+            let f_opt = std.mem.replace(mut rt.flat, .None)
+            match f_opt {
+                .Some(f) => {
+                    for a in 0..f.kinds.len() {
+                        let k = f.kinds[a]
+                        f.counts[a].reserve(new_groups)
+                        if k == 3u8 || k == 5u8 { f.dsums[a].reserve(new_groups) }
+                        else if k == 4u8 { f.isums[a].reserve(new_groups) }
+                        for gi in 0..new_groups {
+                            f.counts[a].push(0u64)
+                            if k == 3u8 || k == 5u8 { f.dsums[a].push(0.0) }
+                            else if k == 4u8 { f.isums[a].push(bd.types.I128.ZERO) }
+                        }
+                    }
+                    rt.flat = .Some(f)
+                },
+                .None => {
+                    for gi in 0..new_groups { push_group_states(mut rt) }
+                }
+            }
+        }
+    } else if ds.dense {
+        for slot in 0..m {
+            if (slot & 4095u64) == 0u64 { exec_timeout_check(deadline_ns)? }
+            let idx0: u64 = 0
+            for k in 0..ds.ncol {
+                idx0 |= code_cols[k][slot] << ds.shifts[k]
+            }
+            let slotv = ds.gids[idx0]
+            let gid: u64 = 0
+            if slotv == 0u64 {
+                gid = rt.group_vals.len()
+                direct_add_group(mut rt, mut ds, cols, code_cols.view_of(), base, slot)?
+                ds.gids[idx0] = gid + 1u64
+            } else {
+                gid = slotv - 1u64
+            }
+            row_group.push(gid)
+        }
+    } else {
+        if ds.dslots.len() == 0u64 { direct_resize_slots(mut ds, 64u64) }
+        for slot in 0..m {
+            if (slot & 4095u64) == 0u64 { exec_timeout_check(deadline_ns)? }
+            let row = base + slot
+            let h: u64 = AGG_HASH_SEED
+            for k in 0..ds.ncol {
+                if ds.coded[k] {
+                    h = hash_combine(h, agg_hash_u64(code_cols[k][slot]))
+                } else {
+                    let kind = ds.kinds[k]
+                    let col = cols[ds.cidx[k]]
+                    if kind == KK_INT {
+                        let hv: u64 = if col.is_valid(row) && row < col.ints.len() { agg_hash_i64(col.ints[row]) } else { AGG_NULL_KEY_HASH }
+                        h = hash_combine(h, hv)
+                    } else if kind == KK_UINT {
+                        let hv: u64 = if col.is_valid(row) && row < col.uints.len() { agg_hash_u64(col.uints[row]) } else { AGG_NULL_KEY_HASH }
+                        h = hash_combine(h, hv)
+                    } else if kind == KK_DOUBLE {
+                        let hv: u64 = if col.is_valid(row) && row < col.doubles.len() { agg_hash_f64(col.doubles[row]) } else { AGG_NULL_KEY_HASH }
+                        h = hash_combine(h, hv)
+                    } else {
+                        h = hash_combine(h, plain_key_hash(col, kind, row))
+                    }
+                }
+            }
+            let mask = ds.dslots.len() - 1u64
+            let i = h & mask
+            let done = false
+            let gid: u64 = 0
+            while !done {
+                let v = ds.dslots[i]
+                if v == 0u64 {
+                    if (ds.dhashes.len() + 1u64) * 10u64 >= ds.dslots.len() * 7u64 {
+                        direct_resize_slots(mut ds, ds.dslots.len() * 2u64)
+                        mask = ds.dslots.len() - 1u64
+                        i = h & mask
+                    } else {
+                        gid = rt.group_vals.len()
+                        direct_add_group(mut rt, mut ds, cols, code_cols.view_of(), base, slot)?
+                        ds.dhashes.push(h)
+                        ds.dslots[i] = gid + 1u64
+                        done = true
+                    }
+                } else {
+                    let g = v - 1u64
+                    let eq = true
+                    if ds.dhashes[g] == h {
+                        for k in 0..ds.ncol {
+                            if ds.coded[k] {
+                                if ds.gcodes[g * ds.ncoded + ds.code_pos[k]] != code_cols[k][slot] { eq = false; break }
+                            } else {
+                                let col = cols[ds.cidx[k]]
+                                let sv = col.is_valid(row)
+                                let gv = rt.gcols[k].is_valid(g)
+                                if sv != gv { eq = false }
+                                if eq && sv && !plain_key_eq(col, ds.kinds[k], row, rt.gcols[k], g) { eq = false }
+                                if !eq { break }
+                            }
+                        }
+                    } else {
+                        eq = false
+                    }
+                    if eq {
+                        gid = g
+                        done = true
+                    } else {
+                        i = (i + 1u64) & mask
+                    }
+                }
+            }
+            row_group.push(gid)
+        }
+    }
+    rt.direct = .Some(ds)
+    let rg_ref = row_group.view_of()
+    let ag_ref = ags.view_of()
+    for ai in 0..rt.aggs.len() {
+        apply_agg(mut rt, ai, ag_ref, cols, inputs, sel, rg_ref, m, base)?
+        exec_timeout_check(deadline_ns)?
+    }
 }
 
 priv fn run_update(mut rt: AggRuntime, move kv: KeyView, move ags: Vec<AggSpec>, cols: [bd.types.Column], inputs: [ChunkCol], sel: [u32], m: u64, deadline_ns: u64 = 0u64, base: u64 = 0u64) needs { std.sys.Clock } fails { bd.types.DbError } {
@@ -1655,6 +3646,11 @@ priv fn run_update(mut rt: AggRuntime, move kv: KeyView, move ags: Vec<AggSpec>,
         }
     }
     if rt.dense is .Some(_) { dense_flush_to_hash(mut rt) }
+    if rt.gcount > 0 && direct_keys_ok(rt, ks0, ags.view_of(), cols) {
+        run_update_direct(mut rt, ks0, move ags, cols, inputs, sel, kv.hashes.view_of(), m, deadline_ns, base)?
+        return
+    }
+    if rt.direct is .Some(_) { direct_flush_to_hash(mut rt) }
     if rt.gcount > 0 && rt.slots.len() == 0 { resize_slots(mut rt, 64u64) }
     let row_group: Vec<u64> = Vec.with_capacity(m)
     if rt.gcount == 0 {
@@ -1703,7 +3699,835 @@ priv fn run_update(mut rt: AggRuntime, move kv: KeyView, move ags: Vec<AggSpec>,
 // ---------------------------------------------------------------------------
 // Constructors for agg input views
 
-priv fn make_input_src(e: bd.plan.Expr, cat: bd.types.Catalog, outer: [bd.types.Value], cols: [bd.types.Column], n: u64, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> InputSrc needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+priv const DK_COL: u8 = 0
+priv const DK_CONST: u8 = 1
+priv const DK_ADD: u8 = 2
+priv const DK_SUB: u8 = 3
+priv const DK_MUL: u8 = 4
+priv const DK_CAST: u8 = 5
+
+@derive(Copy)
+priv struct DecNode {
+    kind: u8,
+    a: u64,
+    b: u64,
+    width: u8,
+    scale: u8,
+    val: bd.types.Decimal128
+}
+
+priv fn dec_zero() -> bd.types.Decimal128 {
+    bd.types.Decimal128 { value: bd.types.I128.ZERO, width: 0u8, scale: 0u8 }
+}
+
+priv fn dec_lit_to_ty(target: bd.types.LogicalType, v: bd.types.Value) -> Option<bd.types.Decimal128> {
+    if !target.is_decimal() { return .None }
+    let (tw, ts): (u8, u8) = match target {
+        .Decimal { width, scale } => (width, scale),
+        _ => return .None
+    }
+    let base: bd.types.I128 = bd.types.I128.ZERO
+    let exp: u64 = 0u64
+    match v {
+        .Int(x) => {
+            base = bd.types.I128.from_i64(x)
+            exp = ts.to_u64()
+        },
+        .UInt(x) => {
+            base = bd.types.I128.from_u64(x)
+            exp = ts.to_u64()
+        },
+        .Decimal(d) => {
+            if d.scale > ts { return .None }
+            base = d.value
+            exp = (ts - d.scale).to_u64()
+        },
+        _ => return .None
+    }
+    let cur = base
+    for _ in 0..exp {
+        match try bd.types.I128.mul(cur, bd.types.I128.from_i64(10i64)) {
+            .Ok(n) => cur = n,
+            .Err(_) => return .None
+        }
+    }
+    match try bd.types.Decimal128.new(cur, tw, ts) {
+        .Ok(d) => .Some(d),
+        .Err(_) => .None
+    }
+}
+
+priv fn dec_compile_into(e: bd.plan.Expr, cols: [bd.types.Column], mut out: Vec<DecNode>) -> Option<u64> {
+    if !e.ty.is_decimal() { return .None }
+    let (w, s): (u8, u8) = match e.ty.clone() {
+        .Decimal { width, scale } => (width, scale),
+        _ => return .None
+    }
+    match e.kind {
+        .Column(ci) => {
+            if ci >= cols.len() { return .None }
+            let cty = cols[ci].ty()
+            if !cty.is_decimal() || cty != e.ty { return .None }
+            out.push(DecNode { kind: DK_COL, a: ci, b: 0u64, width: w, scale: s, val: dec_zero() })
+            .Some(out.len() - 1u64)
+        },
+        .Literal(v) => {
+            let d = match dec_lit_to_ty(e.ty.clone(), v) {
+                .Some(x) => x,
+                .None => return .None
+            }
+            out.push(DecNode { kind: DK_CONST, a: 0u64, b: 0u64, width: w, scale: s, val: d })
+            .Some(out.len() - 1u64)
+        },
+        .Cast { arg, ty, try_ } => {
+            if try_ { return .None }
+            let target = e.ty.clone()
+            if !target.is_decimal() { return .None }
+            let (tw, ts): (u8, u8) = match target.clone() {
+                .Decimal { width, scale } => (width, scale),
+                _ => return .None
+            }
+            let ae = arg.view().to_owned()
+            match ae.kind {
+                .Literal(v) => {
+                    let d = match dec_lit_to_ty(target.clone(), v) {
+                        .Some(x) => x,
+                        .None => return .None
+                    }
+                    out.push(DecNode { kind: DK_CONST, a: 0u64, b: 0u64, width: tw, scale: ts, val: d })
+                    .Some(out.len() - 1u64)
+                },
+                _ => {
+                    if !ae.ty.is_decimal() { return .None }
+                    if ae.ty.decimal_scale() != ts { return .None }
+                    let aw: u8 = match ae.ty.clone() {
+                        .Decimal { width, .. } => width,
+                        _ => return .None
+                    }
+                    if tw < aw { return .None }
+                    let child = match dec_compile_into(ae, cols, mut out) {
+                        .Some(i) => i,
+                        .None => return .None
+                    }
+                    out.push(DecNode { kind: DK_CAST, a: child, b: 0u64, width: tw, scale: ts, val: dec_zero() })
+                    .Some(out.len() - 1u64)
+                }
+            }
+        },
+        .Binary { op, left, right } => {
+            if !(op is .Add || op is .Sub || op is .Mul) { return .None }
+            let le = left.view().to_owned()
+            let re = right.view().to_owned()
+            if !le.ty.is_decimal() || !re.ty.is_decimal() { return .None }
+            let ls = le.ty.decimal_scale()
+            let rs = re.ty.decimal_scale()
+            if op is .Mul {
+                if ls.to_u64() + rs.to_u64() != s.to_u64() { return .None }
+            } else {
+                if ls != s || rs != s { return .None }
+            }
+            let a = match dec_compile_into(le, cols, mut out) {
+                .Some(i) => i,
+                .None => return .None
+            }
+            let b = match dec_compile_into(re, cols, mut out) {
+                .Some(i) => i,
+                .None => return .None
+            }
+            let kind: u8 = if op is .Add { DK_ADD } else if op is .Sub { DK_SUB } else { DK_MUL }
+            out.push(DecNode { kind: kind, a: a, b: b, width: w, scale: s, val: dec_zero() })
+            .Some(out.len() - 1u64)
+        },
+        _ => .None
+    }
+}
+
+/// Precomputed per-node metadata for the all-i64 DECIMAL tree evaluator.
+@derive(Copy)
+priv struct DecMeta {
+    kind: u8,
+    a: u64,
+    b: u64,
+    lim: i64,
+    cmode: u8,
+    cval: i64
+}
+
+/// Validate one compiled DECIMAL tree against a chunk of `n` rows. None means
+/// the generic path must run (unsupported representation or width).
+priv fn dec_meta_build(nodes: [DecNode], root: u64, cols: [bd.types.Column], n: u64) -> Option<Vec<DecMeta>> {
+    let nn = nodes.len()
+    if root >= nn || nn == 0u64 { return .None }
+    if nodes[root].width == 0u8 { return .None }
+    let metas: Vec<DecMeta> = Vec.with_capacity(nn)
+    for i in 0..nn {
+        let nd = nodes[i]
+        let w = nd.width
+        let lim: i64 = if w <= 18u8 && w > 0u8 {
+            let p: i64 = 1i64
+            let okp = true
+            for _ in 0..w.to_u64() {
+                match try std.i64.checked_mul(p, 10i64) {
+                    .Ok(v) => p = v,
+                    .Err(_) => okp = false
+                }
+            }
+            if okp { p - 1i64 } else { 0i64 }
+        } else { 0i64 }
+        let cmode: u8 = 0u8
+        let cval: i64 = 0i64
+        if nd.kind == DK_CONST {
+            match nd.val.value.to_i64() {
+                .Some(x) => cval = x,
+                .None => return .None
+            }
+        } else if nd.kind == DK_COL {
+            if nd.a >= cols.len() { return .None }
+            let col = cols[nd.a]
+            let cty = col.ty()
+            if !cty.is_decimal() || cty.decimal_scale() != nd.scale { return .None }
+            if col.ints.len() >= n {
+                cmode = 1u8
+            } else if col.vals.len() >= n {
+                cmode = 2u8
+            } else {
+                return .None
+            }
+        }
+        metas.push(DecMeta { kind: nd.kind, a: nd.a, b: nd.b, lim: lim, cmode: cmode, cval: cval })
+    }
+    .Some(metas)
+}
+
+/// Evaluate one row of a compiled DECIMAL tree without intermediate vectors.
+/// None aborts the whole fast path to the exact generic evaluator.
+priv fn dec_eval_node(metas: [DecMeta], cols: [bd.types.Column], idx: u64, row: u64) -> Option<(i64, u8)> {
+    let m = metas[idx]
+    if m.kind == DK_CONST { return .Some((m.cval, 1u8)) }
+    if m.kind == DK_COL {
+        let col = cols[m.a]
+        if !col.is_valid(row) { return .Some((0i64, 0u8)) }
+        if m.cmode == 1u8 { return .Some((col.ints[row], 1u8)) }
+        match col.vals[row] {
+            .Decimal(d) => match d.value.to_i64() {
+                .Some(x) => return .Some((x, 1u8)),
+                .None => return .None
+            },
+            _ => return .None
+        }
+    }
+    if m.kind == DK_CAST {
+        let (a, aok) = dec_eval_node(metas, cols, m.a, row)?
+        if aok == 0u8 { return .Some((0i64, 0u8)) }
+        if m.lim != 0i64 && (a > m.lim || a < -m.lim) { return .None }
+        return .Some((a, 1u8))
+    }
+    let (x, xok) = dec_eval_node(metas, cols, m.a, row)?
+    let (y, yok) = dec_eval_node(metas, cols, m.b, row)?
+    if xok == 0u8 || yok == 0u8 { return .Some((0i64, 0u8)) }
+    let r: i64 = if m.kind == DK_ADD {
+        match try std.i64.checked_add(x, y) {
+            .Ok(v) => v,
+            .Err(_) => return .None
+        }
+    } else if m.kind == DK_SUB {
+        match try std.i64.checked_sub(x, y) {
+            .Ok(v) => v,
+            .Err(_) => return .None
+        }
+    } else {
+        match try std.i64.checked_mul(x, y) {
+            .Ok(v) => v,
+            .Err(_) => return .None
+        }
+    }
+    if m.lim != 0i64 && (r > m.lim || r < -m.lim) { return .None }
+    .Some((r, 1u8))
+}
+
+/// Vectorized all-i64 evaluator for a compiled DECIMAL tree over one chunk.
+/// Returns per-row root values plus 1/0 ok flags; None on any unsupported
+/// column representation, checked overflow, or width violation so callers
+/// fall back to the exact generic path.
+priv fn dec_eval_i64(nodes: [DecNode], root: u64, cols: [bd.types.Column], n: u64) -> Option<(Vec<i64>, Vec<u8>)> {
+    let metas = dec_meta_build(nodes, root, cols, n)?
+    let vals: Vec<i64> = Vec.with_capacity(n)
+    let oks: Vec<u8> = Vec.with_capacity(n)
+    for row in 0..n {
+        match dec_eval_node(metas.view_of(), cols, root, row) {
+            .Some((v, ok)) => {
+                vals.push(v)
+                oks.push(ok)
+            },
+            .None => return .None
+        }
+    }
+    .Some((vals, oks))
+}
+
+/// All-i64 evaluator for compiled DECIMAL agg expressions. Returns None on
+/// any null-external representation, overflow, or width violation so the exact
+/// generic path (and its error text) runs instead.
+priv fn agg_decimal_expr_fast(nodes: [DecNode], root: u64, ty: bd.types.LogicalType, cols: [bd.types.Column], n: u64) -> Option<bd.types.Column> {
+    let nn = nodes.len()
+    if root >= nn || !ty.is_decimal() || nn == 0u64 { return .None }
+    let (sv, okv) = match dec_eval_i64(nodes, root, cols, n) {
+        .Some(x) => x,
+        .None => return .None
+    }
+    let root_w = nodes[root].width
+    let root_s = nodes[root].scale
+    let out = bd.types.Column.with_capacity(ty, n)
+    for row in 0..n {
+        if okv[row] == 1u8 {
+            out.push_nested(.Decimal(bd.types.Decimal128 { value: bd.types.I128.from_i64(sv[row]), width: root_w, scale: root_s }))
+        } else {
+            out.push_null()
+        }
+    }
+    .Some(out)
+}
+
+/// Match eval_arith's DECIMAL overflow error text so fast-path overflow falls
+/// back with the same DbError as the generic aggregate reference.
+priv fn dec_arith_overflow_err(kind: u8, width: u8, a: bd.types.I128, b: bd.types.I128) -> bd.types.DbError {
+    let av = bd.types.I128.format(a)
+    let bv = bd.types.I128.format(b)
+    if kind == DK_MUL {
+        bd.types.DbError.new(.OutOfRange, "Overflow in multiplication of DECIMAL(${width}) (${av} * ${bv}). You might want to add an explicit cast to a decimal with a smaller scale.")
+    } else if kind == DK_SUB {
+        bd.types.DbError.new(.OutOfRange, "Overflow in subtract of DECIMAL(${width}) (${av} - ${bv});")
+    } else {
+        bd.types.DbError.new(.OutOfRange, "Overflow in addition of DECIMAL(${width}) (${av} + ${bv});")
+    }
+}
+
+/// Fused row-wise DECIMAL arithmetic projection for aggregate arg expressions:
+/// one output column, no intermediate columns/boxed literal columns. Returns
+/// None (caller uses project_vec_cols) for any other shape or literal overflow.
+priv fn agg_decimal_expr_col(e: bd.plan.Expr, cols: [bd.types.Column], n: u64) -> Option<bd.types.Column> fails { bd.types.DbError } {
+    let nodes: Vec<DecNode> = Vec.new()
+    let root = match dec_compile_into(e.clone(), cols, mut nodes) {
+        .Some(i) => i,
+        .None => return .None
+    }
+    let nn = nodes.len()
+    match agg_decimal_expr_fast(nodes.view_of(), root, e.ty.clone(), cols, n) {
+        .Some(c) => return .Some(c),
+        .None => {}
+    }
+    let out = bd.types.Column.with_capacity(e.ty.clone(), n)
+    let vals: Vec<bd.types.Decimal128> = Vec.with_capacity(nn)
+    let vok: Vec<bool> = Vec.with_capacity(nn)
+    let v64: Vec<i64> = Vec.with_capacity(nn)
+    let fits: Vec<bool> = Vec.with_capacity(nn)
+    let limits: Vec<i64> = Vec.with_capacity(nn)
+    let zero = dec_zero()
+    for i in 0..nn {
+        vals.push(zero)
+        vok.push(false)
+        v64.push(0i64)
+        fits.push(false)
+        let w = nodes[i].width
+        let lim: i64 = if w <= 18u8 {
+            let p: i64 = 1i64
+            for _ in 0..w.to_u64() { p = p * 10i64 }
+            p - 1i64
+        } else {
+            0i64
+        }
+        limits.push(lim)
+    }
+    for row in 0..n {
+        for i in 0..nn {
+            let node = nodes[i]
+            if node.kind == DK_COL {
+                let col = cols[node.a]
+                vok[i] = false
+                fits[i] = false
+                if col.is_valid(row) {
+                    if row < col.ints.len() {
+                        let (cw, cs): (u8, u8) = match col.ty() {
+                            .Decimal { width, scale } => (width, scale),
+                            _ => (0u8, 0u8)
+                        }
+                        let x = col.ints[row]
+                        vals[i] = bd.types.Decimal128 { value: bd.types.I128.from_i64(x), width: cw, scale: cs }
+                        v64[i] = x
+                        fits[i] = true
+                        vok[i] = true
+                    } else if row < col.vals.len() {
+                        match col.vals[row] {
+                            .Decimal(d) => {
+                                vals[i] = d
+                                match d.value.to_i64() {
+                                    .Some(x) => {
+                                        v64[i] = x
+                                        fits[i] = true
+                                    },
+                                    .None => {}
+                                }
+                                vok[i] = true
+                            },
+                            _ => {}
+                        }
+                    }
+                }
+            } else if node.kind == DK_CONST {
+                vals[i] = node.val
+                vok[i] = true
+                match node.val.value.to_i64() {
+                    .Some(x) => {
+                        v64[i] = x
+                        fits[i] = true
+                    },
+                    .None => { fits[i] = false }
+                }
+            } else if node.kind == DK_CAST {
+                if vok[node.a] {
+                    vals[i] = bd.types.Decimal128 { value: vals[node.a].value, width: node.width, scale: node.scale }
+                    vok[i] = true
+                    fits[i] = fits[node.a]
+                    if fits[node.a] { v64[i] = v64[node.a] }
+                } else {
+                    vok[i] = false
+                    fits[i] = false
+                }
+            } else {
+                fits[i] = false
+                if vok[node.a] && vok[node.b] {
+                    let got64 = false
+                    if fits[node.a] && fits[node.b] {
+                        let x = v64[node.a]
+                        let y = v64[node.b]
+                        let lim = limits[i]
+                        let r_opt: Option<i64> = if node.kind == DK_ADD {
+                            match try std.i64.checked_add(x, y) {
+                                .Ok(v) => .Some(v),
+                                .Err(_) => .None
+                            }
+                        } else if node.kind == DK_SUB {
+                            match try std.i64.checked_sub(x, y) {
+                                .Ok(v) => .Some(v),
+                                .Err(_) => .None
+                            }
+                        } else {
+                            match try std.i64.checked_mul(x, y) {
+                                .Ok(v) => .Some(v),
+                                .Err(_) => .None
+                            }
+                        }
+                        match r_opt {
+                            .Some(r) => {
+                                if lim == 0i64 || (r <= lim && r >= -lim) {
+                                    vals[i] = bd.types.Decimal128 { value: bd.types.I128.from_i64(r), width: node.width, scale: node.scale }
+                                    v64[i] = r
+                                    fits[i] = true
+                                    vok[i] = true
+                                    got64 = true
+                                }
+                            },
+                            .None => {}
+                        }
+                    }
+                    if !got64 {
+                        let a = vals[node.a].value
+                        let b = vals[node.b].value
+                        let r: bd.types.I128 = if node.kind == DK_ADD {
+                            match try bd.types.I128.add(a, b) {
+                                .Ok(v) => v,
+                                .Err(_) => fail dec_arith_overflow_err(node.kind, node.width, a, b)
+                            }
+                        } else if node.kind == DK_SUB {
+                            match try bd.types.I128.sub(a, b) {
+                                .Ok(v) => v,
+                                .Err(_) => fail dec_arith_overflow_err(node.kind, node.width, a, b)
+                            }
+                        } else {
+                            match try bd.types.I128.mul(a, b) {
+                                .Ok(v) => v,
+                                .Err(_) => fail dec_arith_overflow_err(node.kind, node.width, a, b)
+                            }
+                        }
+                        match try bd.types.Decimal128.new(r, node.width, node.scale) {
+                            .Ok(d) => {
+                                vals[i] = d
+                                vok[i] = true
+                            },
+                            .Err(_) => fail dec_arith_overflow_err(node.kind, node.width, a, b)
+                        }
+                    }
+                } else {
+                    vok[i] = false
+                }
+            }
+        }
+        if vok[root] {
+            out.push_nested(.Decimal(vals[root]))
+        } else {
+            out.push_null()
+        }
+    }
+    .Some(out)
+}
+
+priv fn dec_prog_col(prog: DecProg, ty: bd.types.LogicalType, cols: [bd.types.Column], n: u64) -> Option<bd.types.Column> fails { bd.types.DbError } {
+    let nodes = prog.nodes
+    let root = prog.root
+    let ex = prog.expr
+    match agg_decimal_expr_fast(nodes.view_of(), root, ty.clone(), cols, n) {
+        .Some(c) => return .Some(c),
+        .None => {}
+    }
+    agg_decimal_expr_col(ex, cols, n)?
+}
+
+/// Fused DECIMAL expression SUM directly into flat accumulators, skipping the
+/// intermediate Decimal column. False falls back to materialize + flat_apply_col.
+priv fn flat_sum_dec_expr_fast(mut f: FlatAgg, ai: u64, nodes: [DecNode], root: u64, ty: bd.types.LogicalType, cols: [bd.types.Column], m: u64, row_group: [u64]) -> bool fails { bd.types.DbError } {
+    if !ty.is_decimal() { return false }
+    let metas = match dec_meta_build(nodes, root, cols, m) {
+        .Some(x) => x,
+        .None => return false
+    }
+    let ng = f.counts[ai].len()
+    for g in 0..ng {
+        match f.isums[ai][g].to_i64() {
+            .Some(_) => {},
+            .None => return false
+        }
+    }
+    let high = ng > 1024u64
+    let rg: Vec<u64> = if high { Vec.with_capacity(m) } else { Vec.new() }
+    let rs: Vec<i64> = if high { Vec.with_capacity(m) } else { Vec.new() }
+    let rc: Vec<u64> = if high { Vec.with_capacity(m) } else { Vec.new() }
+    let has = false
+    let last_g: u64 = 0u64
+    let run_s: i64 = 0i64
+    let run_c: u64 = 0u64
+    let lsum: Vec<i64> = if high { Vec.new() } else { Vec.with_capacity(ng) }
+    let lcnt: Vec<u64> = if high { Vec.new() } else { Vec.with_capacity(ng) }
+    if !high {
+        for _ in 0..ng {
+            lsum.push(0i64)
+            lcnt.push(0u64)
+        }
+    }
+    for slot in 0..m {
+        let (x, ok) = match dec_eval_node(metas.view_of(), cols, root, slot) {
+            .Some(v) => v,
+            .None => return false
+        }
+        if ok != 1u8 { continue }
+        let g = row_group[slot]
+        if high {
+            if has && g != last_g {
+                rg.push(last_g)
+                rs.push(run_s)
+                rc.push(run_c)
+                run_s = 0i64
+                run_c = 0u64
+            }
+            match try std.i64.checked_add(run_s, x) {
+                .Ok(nv) => { run_s = nv },
+                .Err(_) => return false
+            }
+            run_c += 1u64
+            last_g = g
+            has = true
+        } else {
+            match try std.i64.checked_add(lsum[g], x) {
+                .Ok(nv) => { lsum[g] = nv },
+                .Err(_) => return false
+            }
+            lcnt[g] += 1u64
+        }
+    }
+    if high {
+        if has {
+            rg.push(last_g)
+            rs.push(run_s)
+            rc.push(run_c)
+        }
+        let tyname = ty.name()
+        let dscale = ty.decimal_scale()
+        let is_dec = ty.is_decimal()
+        for i in 0..rg.len() {
+            flat_sum_dec_add_run(mut f, ai, rg[i], rs[i], rc[i], is_dec, tyname.clone(), dscale)?
+        }
+        return true
+    }
+    let nsum: Vec<bd.types.I128> = Vec.with_capacity(ng)
+    for g in 0..ng {
+        if lsum[g] == 0i64 {
+            nsum.push(f.isums[ai][g])
+        } else {
+            let nv = try { bd.types.I128.add(f.isums[ai][g], bd.types.I128.from_i64(lsum[g]))? } catch {
+                bd.types.DbError { .. } => { return false }
+            }
+            nsum.push(nv)
+        }
+    }
+    for g in 0..ng {
+        if lcnt[g] > 0u64 { f.counts[ai][g] += lcnt[g] }
+        f.isums[ai][g] = nsum[g]
+    }
+    true
+}
+
+priv fn agg_side_safe(e: bd.plan.Expr, cols: [bd.types.Column], n: u64) -> bool {
+    match e.kind {
+        .Column(ci) => ci < cols.len() && cols[ci].len() >= n,
+        _ => match try_const(e.clone()) {
+            .Some(_) => true,
+            .None => false
+        }
+    }
+}
+
+/// Typed vector predicate mask for a CASE WHEN condition. None falls back to
+/// the generic project_vec_cols path.
+priv fn agg_cond_mask(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Expr, cols: [bd.types.Column], n: u64) -> Option<Vec<u8>> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    match e.kind {
+        .Binary { op, left, right } => {
+            if op is .And || op is .Or {
+                let lm = match agg_cond_mask(cat.clone(), outer, left.view().to_owned(), cols, n)? {
+                    .Some(m) => m,
+                    .None => return .None
+                }
+                let rm = match agg_cond_mask(cat.clone(), outer, right.view().to_owned(), cols, n)? {
+                    .Some(m) => m,
+                    .None => return .None
+                }
+                if op is .And {
+                    return .Some(sel_and(lm.view_of(), rm.view_of()))
+                }
+                return .Some(sel_or(lm.view_of(), rm.view_of()))
+            }
+            let iscmp = match op {
+                .Eq | .NotEq | .Less | .LessEq | .Greater | .GreaterEq => true,
+                _ => false
+            }
+            if !iscmp { return .None }
+            if !agg_side_safe(left.view().to_owned(), cols, n) || !agg_side_safe(right.view().to_owned(), cols, n) {
+                return .None
+            }
+            return .Some(pred_leaf_mask(cat, outer, left.view().to_owned(), right.view().to_owned(), op, cols, n, Vec.new())?)
+        },
+        .Unary { op, arg } => {
+            if !(op is .Not) { return .None }
+            let m = match agg_cond_mask(cat, outer, arg.view().to_owned(), cols, n)? {
+                .Some(x) => x,
+                .None => return .None
+            }
+            return .Some(sel_not(m.view_of()))
+        },
+        .IsNull { arg, negated } => {
+            let out: Vec<u8> = Vec.with_capacity(n)
+            match arg.view().kind {
+                .Column(ci) => {
+                    if ci >= cols.len() || cols[ci].len() < n { return .None }
+                    for r in 0..n {
+                        let isn = !cols[ci].is_valid(r)
+                        if isn { out.push(if negated { 1u8 } else { 2u8 }) }
+                        else { out.push(if negated { 2u8 } else { 1u8 }) }
+                    }
+                },
+                _ => match try_const(arg.view().to_owned()) {
+                    .Some(v) => {
+                        let isn = v is .Null
+                        let code: u8 = if isn { if negated { 1u8 } else { 2u8 } } else { if negated { 2u8 } else { 1u8 } }
+                        for _ in 0..n { out.push(code) }
+                    },
+                    .None => return .None
+                }
+            }
+            return .Some(out)
+        },
+        .InList { arg, list, negated } => {
+            if !coll_bin_agg(arg.view().collation) { return .None }
+            let ci: u64 = match arg.view().kind {
+                .Column(i) => i,
+                _ => return .None
+            }
+            if ci >= cols.len() || cols[ci].len() < n || list.len() == 0u64 { return .None }
+            let col = cols[ci]
+            let acc: Vec<u8> = Vec.with_capacity(n)
+            for _ in 0..n { acc.push(1u8) }
+            let no_sel: Vec<u32> = Vec.new()
+            let sel_ref: [u32] = no_sel.view_of()
+            for li in 0..list.len() {
+                if !coll_bin_agg(list[li].collation) { return .None }
+                let cv = match try_const(list[li].clone()) {
+                    .Some(v) => v,
+                    .None => return .None
+                }
+                let eqm = match sel_cmp_const(col, sel_ref, n, .Eq, cv) {
+                    .Some(m) => m,
+                    .None => return .None
+                }
+                acc = sel_or(acc.view_of(), eqm.view_of())
+            }
+            if negated { acc = sel_not(acc.view_of()) }
+            return .Some(acc)
+        },
+        .Column(ci) => {
+            if ci >= cols.len() || cols[ci].len() < n || !(cols[ci].ty() is .Boolean) { return .None }
+            let col = cols[ci]
+            if col.bools.len() < n { return .None }
+            let out: Vec<u8> = Vec.with_capacity(n)
+            for r in 0..n {
+                if !col.is_valid(r) {
+                    out.push(0u8)
+                } else if col.bools[r] {
+                    out.push(2u8)
+                } else {
+                    out.push(1u8)
+                }
+            }
+            return .Some(out)
+        },
+        .Literal(v) => {
+            let b = match v {
+                .Bool(x) => x,
+                .Null => return .None,
+                _ => return .None
+            }
+            let out: Vec<u8> = Vec.with_capacity(n)
+            let code: u8 = if b { 2u8 } else { 1u8 }
+            for _ in 0..n { out.push(code) }
+            return .Some(out)
+        },
+        .Cast { .. } => {
+            match try_const(e.clone()) {
+                .Some(.Bool(b)) => {
+                    let out: Vec<u8> = Vec.with_capacity(n)
+                    let code: u8 = if b { 2u8 } else { 1u8 }
+                    for _ in 0..n { out.push(code) }
+                    return .Some(out)
+                },
+                _ => return .None
+            }
+        },
+        _ => return .None
+    }
+}
+
+priv struct AggCaseArm {
+    is_col: bool
+    ci: u64
+    val: bd.types.Value
+}
+
+priv fn agg_case_arm(expr: bd.plan.Expr, ty: bd.types.LogicalType, cols: [bd.types.Column], n: u64) -> Option<AggCaseArm> {
+    if expr.ty != ty { return .None }
+    match try_const(expr.clone()) {
+        .Some(v) => {
+            if v is .Null { return .Some(AggCaseArm { is_col: false, ci: 0u64, val: .Null }) }
+            let ok = match ty {
+                .Boolean => v is .Bool,
+                .Decimal { .. } => v is .Decimal,
+                .TinyInt | .SmallInt | .Integer | .BigInt | .Date | .Time | .Timestamp | .TimestampS | .TimestampMs | .TimestampNs => v is .Int,
+                .UTinyInt | .USmallInt | .UInteger | .UBigInt => v is .UInt,
+                .Float | .Double => v is .Double,
+                .Varchar | .Uuid | .Json => v is .Text,
+                .Blob => v is .Blob,
+                _ => false
+            }
+            if !ok { return .None }
+            return .Some(AggCaseArm { is_col: false, ci: 0u64, val: v })
+        },
+        .None => {}
+    }
+    match expr.kind {
+        .Column(ci) => {
+            if ci >= cols.len() || cols[ci].len() < n || cols[ci].ty() != ty { return .None }
+            return .Some(AggCaseArm { is_col: true, ci: ci, val: .Null })
+        },
+        _ => .None
+    }
+}
+
+priv fn agg_push_const(mut out: bd.types.Column, v: bd.types.Value) {
+    match v {
+        .Null => out.push_null(),
+        .Bool(b) => out.push_bool(b),
+        .Int(x) => out.push_int(x),
+        .UInt(x) => out.push_uint(x),
+        .Double(x) => out.push_double(x),
+        .Decimal(d) => out.push_nested(.Decimal(d)),
+        .Text(s) => out.push_text(s.clone()),
+        .Blob(b) => out.push_blob(b.clone()),
+        _ => out.push_null()
+    }
+}
+
+/// CASE aggregate-arg projection built from typed predicate masks and arm
+/// columns/constants, avoiding per-row Value eval. None falls back to generic.
+priv fn agg_case_expr_col(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Expr, cols: [bd.types.Column], n: u64) -> Option<bd.types.Column> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    if e.collation != 0u8 { return .None }
+    let ty = e.ty.clone()
+    let supported = match ty {
+        .Boolean | .Decimal { .. } | .TinyInt | .SmallInt | .Integer | .BigInt
+        | .UTinyInt | .USmallInt | .UInteger | .UBigInt | .Float | .Double
+        | .Varchar | .Uuid | .Json | .Blob | .Date | .Time | .Timestamp
+        | .TimestampS | .TimestampMs | .TimestampNs => true,
+        _ => false
+    }
+    if !supported { return .None }
+    let whens: Vec<(bd.plan.Expr, bd.plan.Expr)> = match e.kind {
+        .Case { whens, .. } => whens,
+        _ => return .None
+    }
+    let else_opt: Option<Box<bd.plan.Expr>> = match e.kind {
+        .Case { else_, .. } => else_,
+        _ => .None
+    }
+    if whens.len() == 0u64 { return .None }
+    let masks: Vec<Vec<u8>> = Vec.with_capacity(whens.len())
+    let arms: Vec<AggCaseArm> = Vec.with_capacity(whens.len() + 1u64)
+    for i in 0..whens.len() {
+        let cond = whens[i].0.clone()
+        let val = whens[i].1.clone()
+        let m = match agg_cond_mask(cat.clone(), outer, cond, cols, n)? {
+            .Some(x) => x,
+            .None => return .None
+        }
+        let arm = match agg_case_arm(val, ty.clone(), cols, n) {
+            .Some(a) => a,
+            .None => return .None
+        }
+        masks.push(move m)
+        arms.push(move arm)
+    }
+    match else_opt {
+        .Some(el) => match agg_case_arm(el.view().to_owned(), ty.clone(), cols, n) {
+            .Some(a) => arms.push(move a),
+            .None => return .None
+        },
+        .None => arms.push(AggCaseArm { is_col: false, ci: 0u64, val: .Null })
+    }
+    let nw = masks.len()
+    let out = bd.types.Column.with_capacity(ty, n)
+    for r in 0..n {
+        let ai = nw
+        for wi in 0..nw {
+            if masks[wi][r] == 2u8 {
+                ai = wi
+                break
+            }
+        }
+        let arm = arms[ai]
+        if arm.is_col {
+            push_row_typed(mut out, cols[arm.ci], r)
+        } else {
+            agg_push_const(mut out, arm.val.clone())
+        }
+    }
+    .Some(out)
+}
+
+priv fn make_input_src(e: bd.plan.Expr, cat: bd.types.Catalog, outer: [bd.types.Value], cols: [bd.types.Column], n: u64, seqs: Vec<std.cell.Cell<i64>> = Vec.new(), fuse_dec: bool = false) -> InputSrc needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
     match e.kind {
         .Column(ci) => {
             if ci >= cols.len() {
@@ -1711,7 +4535,22 @@ priv fn make_input_src(e: bd.plan.Expr, cat: bd.types.Catalog, outer: [bd.types.
             }
             .Src(ci)
         },
-        _ => .Expr(key_expr_col(cat, outer, e.clone(), cols, n, seqs)?)
+        _ => {
+            if fuse_dec && e.ty.is_decimal() {
+                let nodes: Vec<DecNode> = Vec.new()
+                match dec_compile_into(e.clone(), cols, mut nodes) {
+                    .Some(root) => return .DecExpr(DecProg { nodes: nodes, root: root, expr: e.clone() }),
+                    .None => {}
+                }
+            }
+            match agg_decimal_expr_col(e.clone(), cols, n)? {
+                .Some(col) => .Expr(.Plain(col)),
+                .None => match agg_case_expr_col(cat.clone(), outer, e.clone(), cols, n)? {
+                    .Some(col) => .Expr(.Plain(col)),
+                    .None => .Expr(key_expr_col(cat, outer, e.clone(), cols, n, seqs)?)
+                }
+            }
+        }
     }
 }
 
@@ -1781,10 +4620,68 @@ priv fn typed_int_key_col(g: bd.plan.Expr, cols: [bd.types.Column], n: u64) -> O
     }
 }
 
+/// Typed group-key column for `date_part('year', temporal_col)`: the generic
+/// projection path evaluates this scalar per row, which dominates GROUP BY
+/// queries grouped by calendar year. Other parts/types keep the generic path.
+priv fn date_part_year_key_col(g: bd.plan.Expr, cols: [bd.types.Column], n: u64) -> Option<bd.types.Column> {
+    match g.kind {
+        .Func { name, args } => {
+            if (name != "date_part" && name != "datepart") || args.len() != 2u64 { return .None }
+            let field = match args[0].kind.clone() {
+                .Literal(v) => match v {
+                    .Text(s) => s.clone(),
+                    _ => return .None
+                },
+                _ => return .None
+            }
+            if field != "year" { return .None }
+            let ci = match args[1].kind.clone() {
+                .Column(i) => i,
+                _ => return .None
+            }
+            if ci >= cols.len() || !g.ty.uses_int_storage() { return .None }
+            let col = cols[ci]
+            if col.ints.len() < n { return .None }
+            let ty = col.ty()
+            let kind: u8 = match ty {
+                .Date => 1u8,
+                .Timestamp | .TimestampTz => 2u8,
+                .TimestampS => 3u8,
+                .TimestampMs => 4u8,
+                .TimestampNs | .TimestampTzNs => 5u8,
+                _ => return .None
+            }
+            let out = bd.types.Column.with_capacity(g.ty.clone(), n)
+            for r in 0..n {
+                if !col.is_valid(r) { out.push_null(); continue }
+                let x = col.ints[r]
+                let days: i64 = if kind == 1u8 {
+                    x
+                } else if kind == 2u8 {
+                    bd.types.civil_days_from_timestamp(x)
+                } else if kind == 3u8 {
+                    bd.types.floor_div_i64(x, 86_400i64)
+                } else if kind == 4u8 {
+                    bd.types.floor_div_i64(x, 86_400_000i64)
+                } else {
+                    bd.types.floor_div_i64(x, 86_400_000_000_000i64)
+                }
+                let (y, _, _) = bd.types.civil_from_days(days)
+                out.push_int(y)
+            }
+            .Some(out)
+        },
+        _ => .None
+    }
+}
+
 priv fn key_expr_col(cat: bd.types.Catalog, outer: [bd.types.Value], g: bd.plan.Expr, cols: [bd.types.Column], n: u64, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> ChunkCol needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
     match typed_int_key_col(g.clone(), cols, n) {
         .Some(c) => .Plain(c),
-        .None => project_vec_cols(cat, outer, g, cols, n, seqs)?
+        .None => match date_part_year_key_col(g.clone(), cols, n) {
+            .Some(c) => .Plain(c),
+            .None => project_vec_cols(cat, outer, g, cols, n, seqs)?
+        }
     }
 }
 
@@ -1949,6 +4846,8 @@ priv fn try_dense_key(
                     let fl = ags[a].arg_ty.is_float()
                     let ok_c = if fl {
                         ci < cols.len() && cols[ci].ty() == ags[a].arg_ty && cols[ci].doubles.len() >= base + m
+                    } else if ags[a].arg_ty.is_decimal() {
+                        ci < cols.len() && cols[ci].ty() == ags[a].arg_ty && cols[ci].len() >= base + m
                     } else if ags[a].arg_ty.uses_int_storage() && !ags[a].arg_ty.is_decimal() {
                         ci < cols.len() && cols[ci].ty() == ags[a].arg_ty && cols[ci].ints.len() >= base + m
                     } else { false }
@@ -1985,7 +4884,7 @@ priv fn try_dense_key(
         }
     }
     if rt.dense is .None {
-        if rt.ghashes.len() > 0u64 || min_k < 0i64 || max_k < min_k { return false }
+        if rt.ghashes.len() > 0u64 || rt.group_vals.len() > 0u64 || min_k < 0i64 || max_k < min_k { return false }
         let span = (max_k - min_k).to_u64() + 1u64
         if span > DENSE_MAX_SPAN { return false }
         let init_base = if is_uint { 0i64 } else { min_k }
@@ -2162,21 +5061,34 @@ priv fn try_dense_key(
             }
         } else {
             let vc = cols[cidxs[a]]
-            let fl = is_flt[a]
-            if col_all_valid_range(vc, base, m) {
+            if ags[a].arg_ty.is_decimal() {
                 for slot in 0..m {
                     let row = base + slot
+                    let dv = match col_dec_at(vc, row) {
+                        .Some(x) => x,
+                        .None => continue
+                    }
                     let idx = if is_uint { kcol.uints[row] } else { (kcol.ints[row] - dbase).to_u64() }
                     d.counts[a][idx] += 1u64
-                    d.dsums[a][idx] += if fl { vc.doubles[row] } else { vc.ints[row].to_f64() }
+                    d.dsums[a][idx] += dec_fast_f64(dv)
                 }
             } else {
-                for slot in 0..m {
-                    let row = base + slot
-                    if vc.is_valid(row) {
+                let fl = is_flt[a]
+                if col_all_valid_range(vc, base, m) {
+                    for slot in 0..m {
+                        let row = base + slot
                         let idx = if is_uint { kcol.uints[row] } else { (kcol.ints[row] - dbase).to_u64() }
                         d.counts[a][idx] += 1u64
                         d.dsums[a][idx] += if fl { vc.doubles[row] } else { vc.ints[row].to_f64() }
+                    }
+                } else {
+                    for slot in 0..m {
+                        let row = base + slot
+                        if vc.is_valid(row) {
+                            let idx = if is_uint { kcol.uints[row] } else { (kcol.ints[row] - dbase).to_u64() }
+                            d.counts[a][idx] += 1u64
+                            d.dsums[a][idx] += if fl { vc.doubles[row] } else { vc.ints[row].to_f64() }
+                        }
                     }
                 }
             }
@@ -2188,8 +5100,17 @@ priv fn try_dense_key(
 
 /// Zero-copy single-int-key probe reading the key column at [base, base+m).
 priv fn run_update_int_key_src(mut rt: AggRuntime, kcols: [bd.types.Column], kidx: u64, move ags: Vec<AggSpec>, cols: [bd.types.Column], inputs: [ChunkCol], sel: [u32], m: u64, deadline_ns: u64 = 0u64, base: u64 = 0u64) -> () needs { std.sys.Clock } fails { bd.types.DbError } {
-    if try_dense_key(mut rt, kcols[kidx], false, ags.view_of(), cols, sel, m, base)? {
-        return
+    if rt.dkey is .Some(_) {
+        if try_dense_int_map(mut rt, kcols[kidx], ags.view_of(), cols, inputs, sel, m, base, deadline_ns)? {
+            return
+        }
+    } else {
+        if try_dense_key(mut rt, kcols[kidx], false, ags.view_of(), cols, sel, m, base)? {
+            return
+        }
+        if try_dense_int_map(mut rt, kcols[kidx], ags.view_of(), cols, inputs, sel, m, base, deadline_ns)? {
+            return
+        }
     }
     if rt.slots.len() == 0 { resize_slots(mut rt, 64u64) }
     let row_group: Vec<u64> = Vec.with_capacity(m)
@@ -2335,9 +5256,26 @@ pub fn AggRuntime.update_columns(mut rt: AggRuntime, cat: bd.types.Catalog, oute
     let fallback: Vec<str> = Vec.new()
     let kspec_ref = kspecs.view_of()
     let int_key = rt.gcount == 1 && typed && kspecs.len() == 1 && kspec_ref[0].kind == KK_INT && spec_int_key_ok(kspec_ref[0], cols, base, n)
+    let int_key2 = false
+    let k2i0: u64 = 0
+    let k2i1: u64 = 0
     let fast_text2 = false
     let ti0: u64 = 0
     let ti1: u64 = 0
+    if rt.gcount == 2 && typed && kspecs.len() == 2 && kspec_ref[0].kind == KK_INT && kspec_ref[1].kind == KK_INT
+        && spec_int_key_ok(kspec_ref[0], cols, base, n) && spec_int_key_ok(kspec_ref[1], cols, base, n) {
+        match src_int_idx(kspec_ref[0]) {
+            .Some(a) => match src_int_idx(kspec_ref[1]) {
+                .Some(b) => {
+                    int_key2 = true
+                    k2i0 = a
+                    k2i1 = b
+                },
+                .None => {}
+            },
+            .None => {}
+        }
+    }
     if typed && kspecs.len() == 2 {
         match src_text_idx(kspec_ref[0]) {
             .Some(a) => match src_text_idx(kspec_ref[1]) {
@@ -2351,11 +5289,42 @@ pub fn AggRuntime.update_columns(mut rt: AggRuntime, cat: bd.types.Catalog, oute
             .None => {}
         }
     }
-    let hashes: Vec<u64> = if (typed && fast_text2) || rt.gcount == 0 || int_key { Vec.new() } else { Vec.with_capacity(n) }
+    let fused_dec2 = int_key2 && rt.aggs.len() == 1u64 && (rt.aggs[0].kind is .Sum) && !rt.aggs[0].distinct && (rt.aggs[0].filter is .None) && rt.aggs[0].order_by.len() == 0u64
+    if fused_dec2 {
+        match rt.aggs[0].arg {
+            .Some(ae) => {
+                if !ae.ty.is_decimal() {
+                    fused_dec2 = false
+                } else {
+                    match ae.kind {
+                        .Column(vci) => {
+                            if vci >= cols.len() || cols[vci].ty() != ae.ty || (cols[vci].ints.len() < base + n && cols[vci].vals.len() < base + n) {
+                                fused_dec2 = false
+                            }
+                        },
+                        _ => { fused_dec2 = false }
+                    }
+                }
+            },
+            .None => { fused_dec2 = false }
+        }
+    }
+    let hashes: Vec<u64> = if (typed && fast_text2) || rt.gcount == 0 || int_key || int_key2 || fused_dec2 { Vec.new() } else { Vec.with_capacity(n) }
     if rt.gcount == 0 {
         // Ungrouped aggregates never consult key hashes.
     } else if typed && (fast_text2 || int_key) {
         // hashes are computed fused with the lookup in run_update.
+    } else if int_key2 {
+        if !fused_dec2 {
+            let c0 = cols[k2i0]
+            let c1 = cols[k2i1]
+            for row in 0..n {
+                let r = base + row
+                let h0: u64 = if c0.is_valid(r) { agg_hash_i64(c0.ints[r]) } else { AGG_NULL_KEY_HASH }
+                let h1: u64 = if c1.is_valid(r) { agg_hash_i64(c1.ints[r]) } else { AGG_NULL_KEY_HASH }
+                hashes.push(hash_combine(hash_combine(AGG_HASH_SEED, h0), h1))
+            }
+        }
     } else if typed {
         for row in 0..n {
             let h: u64 = AGG_HASH_SEED
@@ -2378,8 +5347,9 @@ pub fn AggRuntime.update_columns(mut rt: AggRuntime, cat: bd.types.Catalog, oute
     let ags: Vec<AggSpec> = Vec.with_capacity(rt.aggs.len())
     for ai in 0..rt.aggs.len() {
         let ac = rt.aggs[ai]
+        let fuse_dec = rt.flat is .Some(_) && (ac.kind is .Sum || ac.kind is .Avg) && !ac.distinct && ac.filter is .None && ac.order_by.len() == 0u64
         let arg: InputSrc = match ac.arg {
-            .Some(ae) => make_input_src(ae.clone(), cat.clone(), outer, cols, n, seqs)?,
+            .Some(ae) => make_input_src(ae.clone(), cat.clone(), outer, cols, n, seqs, fuse_dec)?,
             .None => InputSrc.None
         }
         let arg2: InputSrc = match ac.arg2 {
@@ -2490,8 +5460,10 @@ pub fn agg_feed_typed(cat: bd.types.Catalog, outer: [bd.types.Value], cols: [bd.
 /// state so the same AggRuntime can continue ingesting later chunks.
 pub fn AggRuntime.spill_detach(mut rt: AggRuntime) -> AggPartials {
     if rt.dense is .Some(_) { dense_flush_to_hash(mut rt) }
+    dense_acc_materialize_rt(mut rt)
     if rt.flat is .Some(_) { flat_flush_to_states(mut rt) }
-    let keys = std.mem.replace(mut rt.group_vals, Vec.new())
+    let keys0 = std.mem.replace(mut rt.group_vals, Vec.new())
+    let keys = materialize_keys(keys0, rt.gcols.view_of(), rt.gcount)
     let states = std.mem.replace(mut rt.states, Vec.new())
     let gcount = rt.gcount
     let acount = rt.aggs.len()
@@ -2502,6 +5474,8 @@ pub fn AggRuntime.spill_detach(mut rt: AggRuntime) -> AggPartials {
     rt.first_rows.clear()
     rt.emit_order.clear()
     rt.fast2_all_valid = true
+    rt.direct = .None
+    rt.dkey = .None
     let gcols: Vec<bd.types.Column> = Vec.with_capacity(rt.groups.len())
     for k in 0..rt.groups.len() {
         gcols.push(bd.types.Column.new(rt.groups[k].ty.clone()))
