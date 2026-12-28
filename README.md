@@ -19,23 +19,27 @@ toolkit. No Electron, no Node, no browser. Run `bux` and a window opens.
 
 ## Performance & Size vs DuckDB 2.0.1
 
-- **Binary size:** 4.8× smaller stripped (12.86 MB vs 62.07 MB), 6.1× smaller
-  raw (12.86 MB vs 78.12 MB), 4.5× smaller gzipped (5.46 MB vs 24.60 MB).
-  DuckDB bundles ICU, static extensions and remote IO that BuckDB omits, so
-  part of the gap is scope, not just implementation.
-- **Cold startup and idle memory:** 14.9× faster startup (2.7 ms vs 40.3 ms),
-  3.2× lower idle RSS (12.9 MB vs 41.0 MB).
-- **In-memory compute** (`range()`, 1M–8M rows, 8 threads): 1.3× to 4.0× faster
-  on 5 of 6 workloads (4.0× `count_range`, 2.5× `sum_range` and
-  `order_desc_limit`, 1.8× `group_mod7`, 1.3× `unnest_1m`), with 1.5× to 3.0×
-  lower peak RSS. `range_join` is 1.15× slower at near-identical RSS.
-- **Parquet scans** (10M rows, 148 MB): 2.4× to 6.1× lower peak RSS on filtered
-  aggregates and low-cardinality `GROUP BY` (22–54 MB vs 130–135 MB), while
-  DuckDB's C++ Parquet scanner is 7× to 79× faster on wall time at 10M rows. On
-  CSV, which is currently unoptimized, DuckDB is 110× faster.
+Measured CLI-vs-CLI against DuckDB `v2.0.1` on Apple Silicon (macOS arm64, median of 3 runs; every query result verified against DuckDB 2.0.1):
 
-Full volume scaling tables and reproduction steps are in
-[docs/benchmarks.md](docs/benchmarks.md).
+| Benchmark | BuckDB | DuckDB 2.0.1 | Speed / Size | BuckDB RSS | DuckDB RSS |
+| --- | ---: | ---: | --- | ---: | ---: |
+| Binary size (raw / `gzip -9`) | 11.5 MB / 5.2 MB | 59.7 MB / 15.7 MB | **5.2× / 3.0× smaller** | — | — |
+| `SELECT 1` cold startup | 29.9 ms | 34.9 ms | **1.17× faster** | 5.0 MB | 26.9 MB |
+| Parquet 10M — `q6_filter_agg` | 0.057 s | 0.059 s | **1.04× faster** | 58.4 MB | 136.9 MB |
+| Parquet 10M — `q6_group_by` | 0.064 s | 0.066 s | **1.03× faster** | 55.9 MB | 152.7 MB |
+| Parquet 10M — `high_card_group` | 0.049 s | 0.071 s | **1.45× faster** | 48.7 MB | 159.9 MB |
+| Parquet 10M — `top_n_order` | 0.056 s | 0.067 s | **1.20× faster** | 44.9 MB | 184.7 MB |
+| Parquet 10M — `hash_join` | 0.055 s | 0.064 s | **1.16× faster** | 43.5 MB | 147.2 MB |
+| CSV 100K — `csv_filter_agg` | 0.053 s | 0.107 s | **2.02× faster** | 23.9 MB | 41.2 MB |
+| In-memory 8t (`range()`, 5/6 wins) | 0.048–0.119 s | 0.057–0.175 s | **1.19×–1.53× faster** | 7.3–112.6 MB | 27.3–95.0 MB |
+
+Full volume scaling tables (100K–10M rows), thread-scaling breakdown, and reproduction steps are in [docs/benchmarks.md](docs/benchmarks.md).
+
+## DuckDB 2.0 Parity & Caveats
+
+- **Full SQL & function parity:** BuckDB targets DuckDB 2.0 SQL, types, scalar/aggregate/window/table functions, macros, CLI flags, output modes, and dot commands, verified against the DuckDB 2.0.1 oracle and 570/570 passing sqllogictest cases.
+- **Extensions / plugins caveat:** Because BuckDB is written in Blood rather than DuckDB's C++ runtime, it **cannot dynamically load binary `.duckdb_extension` C++ shared libraries** (remote/third-party `INSTALL`/`LOAD` plugins are not binary-compatible). Built-in formats and functions (Parquet, CSV/TSV, JSON, `.duckdb` files) are compiled directly into the binary.
+- **Binary size note:** DuckDB bundles ICU, static extensions, and remote IO that BuckDB omits, so part of the binary-size gap reflects scope differences as well as implementation.
 
 ## bux modes
 

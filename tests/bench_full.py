@@ -94,14 +94,19 @@ def cli_cmd(bin_path, sql):
 def run_measured(cmd, timeout=1800):
     """Run cmd; return (stdout, wall_s, peak_rss_mb)."""
     if os.path.exists(TQ):
+        flag = "-l" if sys.platform == "darwin" else "-v"
         t0 = time.monotonic()
-        p = subprocess.run([TQ, "-v"] + cmd, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run([TQ, flag] + cmd, capture_output=True, text=True, timeout=timeout)
         wall = time.monotonic() - t0
         if p.returncode != 0:
             raise RuntimeError(f"command failed ({p.returncode}): {' '.join(cmd)}\n{p.stderr[-2000:]}")
-        m = re.search(r"Maximum resident set size \(kbytes\):\s*(\d+)", p.stderr)
-        rss_kb = int(m.group(1)) if m else 0
-        return p.stdout, wall, rss_kb / 1024.0
+        if sys.platform == "darwin":
+            m = re.search(r"(\d+)\s+maximum resident set size", p.stderr)
+            rss_mb = (int(m.group(1)) / (1024.0 * 1024.0)) if m else 0.0
+        else:
+            m = re.search(r"Maximum resident set size \(kbytes\):\s*(\d+)", p.stderr)
+            rss_mb = (int(m.group(1)) / 1024.0) if m else 0.0
+        return p.stdout, wall, rss_mb
     # Fallback when /usr/bin/time is absent: wall only, RSS is a process-lifetime max.
     t0 = time.monotonic()
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=1200)
@@ -309,7 +314,8 @@ class Bench:
         print(f"{'engine':<8} {'raw_MB':>9} {'stripped_MB':>12} {'gzip9_MB':>10}")
         for engine in ("duckdb", "buckdb"):
             s = sizes[engine]
-            print(f"{engine:<8} {s['raw_mb']:>9.2f} {s['stripped_mb']:>12.2f} {s['gzip9_mb']:>10.2f}")
+            sm = f"{s['stripped_mb']:>12.2f}" if s["stripped_mb"] is not None else f"{'n/a':>12}"
+            print(f"{engine:<8} {s['raw_mb']:>9.2f} {sm} {s['gzip9_mb']:>10.2f}")
 
         print("\n== Startup floor (SELECT 1, 5 runs) ==")
         print(f"{'engine':<8} {'median_ms':>10} {'peak_rss_MB':>12}")

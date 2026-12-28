@@ -72,12 +72,17 @@ def run_measured(cmd, timeout):
     t0 = time.monotonic()
     try:
         if tool:
-            p = subprocess.run(["/usr/bin/time", "-v"] + cmd, capture_output=True,
+            flag = "-l" if sys.platform == "darwin" else "-v"
+            p = subprocess.run(["/usr/bin/time", flag] + cmd, capture_output=True,
                                text=True, timeout=timeout)
             wall = time.monotonic() - t0
             if p.returncode != 0:
                 sys.exit(f"command failed ({p.returncode}): {' '.join(cmd[-1:])}\n"
                          f"{p.stderr[-2000:]}")
+            if sys.platform == "darwin":
+                m = re.search(r"(\d+)\s+maximum resident set size", p.stderr)
+                rss_mb = (int(m.group(1)) / (1024.0 * 1024.0)) if m else 0.0
+                return p.stdout, wall, rss_mb
             tw, rss_kb = parse_time_v(p.stderr)
             return p.stdout, tw if tw is not None else wall, (rss_kb or 0) / 1024.0
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
