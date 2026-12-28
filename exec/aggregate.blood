@@ -399,6 +399,60 @@ pub fn DenseAgg.new(base: i64, span: u64, kinds: Vec<u8>, is_uint: bool = false)
     }
 }
 
+/// Flat typed per-group accumulators for hash-grouped COUNT(*)/COUNT/SUM/AVG.
+/// Avoids allocating 224B AggState structs per group on high-cardinality GROUP BY.
+/// kinds: 1 = COUNT(*), 2 = COUNT(col), 3 = SUM(float), 4 = SUM(signed int), 5 = AVG(int/float)
+pub struct FlatAgg {
+    pub kinds: Vec<u8>
+    pub counts: Vec<Vec<u64>>
+    pub dsums: Vec<Vec<f64>>
+    pub isums: Vec<Vec<bd.types.I128>>
+}
+
+pub fn FlatAgg.new(kinds: Vec<u8>) -> FlatAgg {
+    let na = kinds.len()
+    let counts: Vec<Vec<u64>> = Vec.with_capacity(na)
+    let dsums: Vec<Vec<f64>> = Vec.with_capacity(na)
+    let isums: Vec<Vec<bd.types.I128>> = Vec.with_capacity(na)
+    for _ in 0..na {
+        counts.push(Vec.new())
+        dsums.push(Vec.new())
+        isums.push(Vec.new())
+    }
+    FlatAgg { kinds: kinds.clone(), counts: counts, dsums: dsums, isums: isums }
+}
+
+priv fn flat_agg_kinds(aggs: [bd.plan.AggCall]) -> Option<Vec<u8>> {
+    if aggs.len() == 0u64 { return .None }
+    let ks: Vec<u8> = Vec.with_capacity(aggs.len())
+    for a in 0..aggs.len() {
+        let ac = aggs[a]
+        if ac.distinct || ac.filter is .Some(_) || ac.order_by.len() > 0 { return .None }
+        match ac.kind {
+            .CountStar => if ac.arg is .None { ks.push(1u8) } else { return .None },
+            .Count => if ac.arg is .Some(_) { ks.push(2u8) } else { return .None },
+            .Sum => match ac.arg {
+                .Some(ae) => {
+                    if ae.ty.is_float() { ks.push(3u8) }
+                    else if ae.ty.uses_int_storage() && !ae.ty.is_decimal() && !(ae.ty is .Boolean) { ks.push(4u8) }
+                    else { return .None }
+                },
+                .None => return .None
+            },
+            .Avg => match ac.arg {
+                .Some(ae) => {
+                    if ae.ty.is_float() || (ae.ty.uses_int_storage() && !ae.ty.is_decimal() && !(ae.ty is .Boolean) && !(ae.ty is .Date) && !(ae.ty is .Time) && !(ae.ty is .Timestamp) && !(ae.ty is .TimestampTz)) {
+                        ks.push(5u8)
+                    } else { return .None }
+                },
+                .None => return .None
+            },
+            _ => return .None
+        }
+    }
+    .Some(ks)
+}
+
 pub struct AggRuntime {
     pub schema: bd.types.Schema
     pub groups: Vec<bd.plan.Expr>
@@ -417,6 +471,7 @@ pub struct AggRuntime {
     has_distinct: bool
     pub emit_order: Vec<u64>
     pub dense: Option<DenseAgg> = .None
+    pub flat: Option<FlatAgg> = .None
 }
 
 pub fn AggRuntime.new(schema: bd.types.Schema, groups: Vec<bd.plan.Expr>, aggs: Vec<bd.plan.AggCall>) -> AggRuntime {
@@ -432,6 +487,12 @@ pub fn AggRuntime.new(schema: bd.types.Schema, groups: Vec<bd.plan.Expr>, aggs: 
     for a in 0..aggs.len() {
         if aggs[a].distinct { has_distinct = true }
     }
+    let flat_init: Option<FlatAgg> = if gcount > 0u64 && !has_distinct {
+        match flat_agg_kinds(aggs.view_of()) {
+            .Some(ks) => .Some(FlatAgg.new(ks)),
+            .None => .None
+        }
+    } else { .None }
     let rt0 = AggRuntime {
         schema: schema.clone(),
         groups: groups.clone(),
@@ -448,7 +509,9 @@ pub fn AggRuntime.new(schema: bd.types.Schema, groups: Vec<bd.plan.Expr>, aggs: 
         first_rows: Vec.new(),
         row_base: 0u64,
         has_distinct: has_distinct,
-        emit_order: Vec.new()
+        emit_order: Vec.new(),
+        dense: .None,
+        flat: flat_init
     }
     if gcount == 0 {
         let rt1 = rt0
@@ -461,6 +524,20 @@ pub fn AggRuntime.new(schema: bd.types.Schema, groups: Vec<bd.plan.Expr>, aggs: 
 
 /// Append flat AggState + seen slots for one new group.
 pub fn push_group_states(mut rt: AggRuntime) {
+    let f_opt = std.mem.replace(mut rt.flat, .None)
+    match f_opt {
+        .Some(f) => {
+            for a in 0..f.kinds.len() {
+                f.counts[a].push(0u64)
+                let k = f.kinds[a]
+                if k == 3u8 || k == 5u8 { f.dsums[a].push(0.0) }
+                else if k == 4u8 { f.isums[a].push(bd.types.I128.ZERO) }
+            }
+            rt.flat = .Some(f)
+            return
+        },
+        .None => {}
+    }
     for a in 0..rt.aggs.len() {
         let ac = rt.aggs[a]
         let st = bd.functions.AggState.new(ac.kind, agg_arg_type(ac))
@@ -470,6 +547,33 @@ pub fn push_group_states(mut rt: AggRuntime) {
         }
         rt.states.push(move st)
         if rt.has_distinct { rt.seen.push(Set.new()) }
+    }
+}
+
+/// Materialize `rt.flat` into `rt.states` when falling back to generic AggState paths.
+pub fn flat_flush_to_states(mut rt: AggRuntime) {
+    let f_opt = std.mem.replace(mut rt.flat, .None)
+    let f = match f_opt {
+        .Some(x) => x,
+        .None => return
+    }
+    let ng = rt.group_vals.len()
+    let na = rt.aggs.len()
+    rt.states.reserve(ng * na)
+    for g in 0..ng {
+        for a in 0..na {
+            let ac = rt.aggs[a]
+            let st = bd.functions.AggState.new(ac.kind, agg_arg_type(ac))
+            st.count = f.counts[a][g]
+            let k = f.kinds[a]
+            if k == 3u8 || k == 5u8 {
+                st.dsum = f.dsums[a][g]
+            } else if k == 4u8 {
+                let s128 = f.isums[a][g]
+                st.hsum = bd.types.Value.HugeInt { hi: s128.high_i64(), lo: s128.low_u64() }
+            }
+            rt.states.push(move st)
+        }
     }
 }
 
@@ -548,6 +652,45 @@ pub fn AggRuntime.finalize(mut s: AggRuntime) -> (Vec<bd.types.Column>, u64) fai
     }
     let groups_out = s.group_vals.len()
     let ordered = s.emit_order.len() == groups_out
+    match s.flat {
+        .Some(f) => {
+            let na = f.kinds.len()
+            for g0 in 0..groups_out {
+                let g = if ordered { s.emit_order[g0] } else { g0 }
+                for k in 0..s.gcount {
+                    let v = s.group_vals[g][k].clone()
+                    out[k].push_value(v)?
+                }
+                for a in 0..na {
+                    let fk = f.kinds[a]
+                    if fk == 1u8 || fk == 2u8 {
+                        out[s.gcount + a].push_int(f.counts[a][g].to_i64())
+                    } else if fk == 3u8 {
+                        if f.counts[a][g] > 0u64 {
+                            out[s.gcount + a].push_double(f.dsums[a][g])
+                        } else {
+                            out[s.gcount + a].push_null()
+                        }
+                    } else if fk == 4u8 {
+                        if f.counts[a][g] > 0u64 {
+                            let s128 = f.isums[a][g]
+                            out[s.gcount + a].push_value(bd.types.Value.HugeInt { hi: s128.high_i64(), lo: s128.low_u64() })?
+                        } else {
+                            out[s.gcount + a].push_null()
+                        }
+                    } else {
+                        if f.counts[a][g] > 0u64 {
+                            out[s.gcount + a].push_double(f.dsums[a][g] / f.counts[a][g].to_f64())
+                        } else {
+                            out[s.gcount + a].push_null()
+                        }
+                    }
+                }
+            }
+            return (out, groups_out)
+        },
+        .None => {}
+    }
     for g0 in 0..groups_out {
         let g = if ordered { s.emit_order[g0] } else { g0 }
         for k in 0..s.gcount {
@@ -569,6 +712,36 @@ pub struct AggPartials {
     pub acount: u64
     pub first_rows: Vec<u64> = []
     pub dense: Option<DenseAgg> = .None
+    pub flat: Option<FlatAgg> = .None
+}
+
+/// Convert a DenseAgg into key rows + FlatAgg partials (zero AggState allocations).
+pub fn dense_to_flat_partials(d: DenseAgg) -> AggPartials {
+    let na = d.kinds.len()
+    let keys: Vec<Vec<bd.types.Value>> = Vec.with_capacity(d.ng)
+    let frows: Vec<u64> = Vec.with_capacity(d.ng)
+    let flat = FlatAgg.new(d.kinds.clone())
+    for a in 0..na {
+        flat.counts[a].reserve(d.ng)
+        let k = d.kinds[a]
+        if k == 3u8 || k == 5u8 { flat.dsums[a].reserve(d.ng) }
+        else if k == 4u8 { flat.isums[a].reserve(d.ng) }
+    }
+    for idx in 0..d.span {
+        if d.present[idx] == 0u8 { continue }
+        let kv: Vec<bd.types.Value> = Vec.with_capacity(1u64)
+        if d.is_uint { kv.push(.UInt((d.base + idx.to_i64()).to_u64())) }
+        else { kv.push(.Int(d.base + idx.to_i64())) }
+        keys.push(move kv)
+        frows.push(d.first_rows[idx])
+        for a in 0..na {
+            flat.counts[a].push(d.counts[a][idx])
+            let k = d.kinds[a]
+            if k == 3u8 || k == 5u8 { flat.dsums[a].push(d.dsums[a][idx]) }
+            else if k == 4u8 { flat.isums[a].push(d.isums[a][idx]) }
+        }
+    }
+    AggPartials { keys: keys, states: Vec.new(), gcount: 1u64, acount: na, first_rows: frows, dense: .None, flat: .Some(flat) }
 }
 
 /// Convert a DenseAgg into standard AggPartials (fallback when workers have
@@ -638,14 +811,28 @@ priv fn dense_flush_to_hash(mut rt: AggRuntime) {
         }
         rt.group_vals.push(move rowvals)
         push_group_states(mut rt)
-        for a in 0..na {
-            rt.states[gid * na + a].count = d.counts[a][idx]
-            let dk = d.kinds[a]
-            if dk == 3u8 || dk == 5u8 {
-                rt.states[gid * na + a].dsum = d.dsums[a][idx]
-            } else if dk == 4u8 {
-                let s128 = d.isums[a][idx]
-                rt.states[gid * na + a].hsum = bd.types.Value.HugeInt { hi: s128.high_i64(), lo: s128.low_u64() }
+        let f_opt = std.mem.replace(mut rt.flat, .None)
+        match f_opt {
+            .Some(f) => {
+                for a in 0..na {
+                    f.counts[a][gid] = d.counts[a][idx]
+                    let dk = d.kinds[a]
+                    if dk == 3u8 || dk == 5u8 { f.dsums[a][gid] = d.dsums[a][idx] }
+                    else if dk == 4u8 { f.isums[a][gid] = d.isums[a][idx] }
+                }
+                rt.flat = .Some(f)
+            },
+            .None => {
+                for a in 0..na {
+                    rt.states[gid * na + a].count = d.counts[a][idx]
+                    let dk = d.kinds[a]
+                    if dk == 3u8 || dk == 5u8 {
+                        rt.states[gid * na + a].dsum = d.dsums[a][idx]
+                    } else if dk == 4u8 {
+                        let s128 = d.isums[a][idx]
+                        rt.states[gid * na + a].hsum = bd.types.Value.HugeInt { hi: s128.high_i64(), lo: s128.low_u64() }
+                    }
+                }
             }
         }
         rt.ghashes.push(h)
@@ -660,17 +847,24 @@ pub fn AggRuntime.partials(move s: AggRuntime) -> AggPartials {
         .Some(d) => return dense_to_partials(d, s.aggs.view_of()),
         .None => {}
     }
+    if s.flat is .Some(_) {
+        let rt = s
+        flat_flush_to_states(mut rt)
+        let gcount = rt.gcount
+        let acount = rt.aggs.len()
+        return AggPartials { keys: rt.group_vals, states: rt.states, gcount: gcount, acount: acount, first_rows: rt.first_rows, dense: .None, flat: .None }
+    }
     let gcount = s.gcount
     let acount = s.aggs.len()
-    AggPartials { keys: s.group_vals, states: s.states, gcount: gcount, acount: acount, first_rows: s.first_rows, dense: .None }
+    AggPartials { keys: s.group_vals, states: s.states, gcount: gcount, acount: acount, first_rows: s.first_rows, dense: .None, flat: .None }
 }
 
-/// Internal parallel-worker partials that preserve compact DenseAgg buffers
+/// Internal parallel-worker partials that preserve compact DenseAgg/FlatAgg buffers
 /// directly into merge_partials without materialising Value/AggState structs.
 pub fn AggRuntime.partials_fast(move s: AggRuntime) -> AggPartials {
     let gcount = s.gcount
     let acount = s.aggs.len()
-    AggPartials { keys: s.group_vals, states: s.states, gcount: gcount, acount: acount, first_rows: s.first_rows, dense: s.dense }
+    AggPartials { keys: s.group_vals, states: s.states, gcount: gcount, acount: acount, first_rows: s.first_rows, dense: s.dense, flat: s.flat }
 }
 
 // ---------------------------------------------------------------------------
@@ -1250,7 +1444,140 @@ priv fn fallback_agg(mut rt: AggRuntime, ai: u64, specs: [AggSpec], cols: [bd.ty
     }
 }
 
+priv fn flat_apply_col(mut f: FlatAgg, ai: u64, col: bd.types.Column, arg_ty: bd.types.LogicalType, sel: [u32], row_group: [u64], m: u64, base: u64) -> bool fails { bd.types.DbError } {
+    let fk = f.kinds[ai]
+    if fk == 2u8 {
+        if sel.len() == 0 && col_all_valid_range(col, base, m) {
+            for slot in 0..m { f.counts[ai][row_group[slot]] += 1u64 }
+        } else {
+            for slot in 0..m {
+                let row = base + (if sel.len() == 0 { slot } else { sel_row(sel, slot) })
+                if col.is_valid(row) { f.counts[ai][row_group[slot]] += 1u64 }
+            }
+        }
+        return true
+    }
+    if fk == 3u8 {
+        if !(col.ty() == arg_ty) || col.doubles.len() < base + m { return false }
+        if sel.len() == 0 && col_all_valid_range(col, base, m) {
+            for slot in 0..m {
+                let g = row_group[slot]
+                f.counts[ai][g] += 1u64
+                f.dsums[ai][g] += col.doubles[base + slot]
+            }
+        } else {
+            for slot in 0..m {
+                let row = base + (if sel.len() == 0 { slot } else { sel_row(sel, slot) })
+                if col.is_valid(row) {
+                    let g = row_group[slot]
+                    f.counts[ai][g] += 1u64
+                    f.dsums[ai][g] += col.doubles[row]
+                }
+            }
+        }
+        return true
+    }
+    if fk == 4u8 {
+        if !(col.ty() == arg_ty) || col.ints.len() < base + m { return false }
+        let tyname = arg_ty.name()
+        if sel.len() == 0 && col_all_valid_range(col, base, m) {
+            for slot in 0..m {
+                let g = row_group[slot]
+                f.counts[ai][g] += 1u64
+                let nv = try { bd.types.I128.add(f.isums[ai][g], bd.types.I128.from_i64(col.ints[base + slot]))? } catch {
+                    bd.types.DbError { .. } => fail sum_overflow_err(tyname.clone())
+                }
+                f.isums[ai][g] = nv
+            }
+        } else {
+            for slot in 0..m {
+                let row = base + (if sel.len() == 0 { slot } else { sel_row(sel, slot) })
+                if col.is_valid(row) {
+                    let g = row_group[slot]
+                    f.counts[ai][g] += 1u64
+                    let nv = try { bd.types.I128.add(f.isums[ai][g], bd.types.I128.from_i64(col.ints[row]))? } catch {
+                        bd.types.DbError { .. } => fail sum_overflow_err(tyname.clone())
+                    }
+                    f.isums[ai][g] = nv
+                }
+            }
+        }
+        return true
+    }
+    if fk == 5u8 {
+        let fl = arg_ty.is_float()
+        if fl {
+            if !(col.ty() == arg_ty) || col.doubles.len() < base + m { return false }
+            if sel.len() == 0 && col_all_valid_range(col, base, m) {
+                for slot in 0..m {
+                    let g = row_group[slot]
+                    f.counts[ai][g] += 1u64
+                    f.dsums[ai][g] += col.doubles[base + slot]
+                }
+            } else {
+                for slot in 0..m {
+                    let row = base + (if sel.len() == 0 { slot } else { sel_row(sel, slot) })
+                    if col.is_valid(row) {
+                        let g = row_group[slot]
+                        f.counts[ai][g] += 1u64
+                        f.dsums[ai][g] += col.doubles[row]
+                    }
+                }
+            }
+            return true
+        }
+        if !(col.ty() == arg_ty) || col.ints.len() < base + m { return false }
+        if sel.len() == 0 && col_all_valid_range(col, base, m) {
+            for slot in 0..m {
+                let g = row_group[slot]
+                f.counts[ai][g] += 1u64
+                f.dsums[ai][g] += col.ints[base + slot].to_f64()
+            }
+        } else {
+            for slot in 0..m {
+                let row = base + (if sel.len() == 0 { slot } else { sel_row(sel, slot) })
+                if col.is_valid(row) {
+                    let g = row_group[slot]
+                    f.counts[ai][g] += 1u64
+                    f.dsums[ai][g] += col.ints[row].to_f64()
+                }
+            }
+        }
+        return true
+    }
+    false
+}
+
 priv fn apply_agg(mut rt: AggRuntime, ai: u64, specs: [AggSpec], cols: [bd.types.Column], inputs: [ChunkCol], sel: [u32], row_group: [u64], m: u64, base: u64) fails { bd.types.DbError } {
+    if rt.flat is .Some(_) {
+        let f_opt = std.mem.replace(mut rt.flat, .None)
+        match f_opt {
+            .Some(f) => {
+                let handled = false
+                if f.kinds[ai] == 1u8 {
+                    for slot in 0..m { f.counts[ai][row_group[slot]] += 1u64 }
+                    handled = true
+                } else {
+                    match specs[ai].arg {
+                        .Src(ci) => { handled = flat_apply_col(mut f, ai, cols[ci], specs[ai].arg_ty.clone(), sel, row_group, m, base)? },
+                        .Expr(cc) => match cc {
+                            .Plain(col) => { handled = flat_apply_col(mut f, ai, col, specs[ai].arg_ty.clone(), sel, row_group, m, 0u64)? },
+                            .Dict(_) => {}
+                        },
+                        .In(ii) => match inputs[ii] {
+                            .Plain(col) => { handled = flat_apply_col(mut f, ai, col, specs[ai].arg_ty.clone(), sel, row_group, m, 0u64)? },
+                            .Dict(_) => {}
+                        },
+                        .None => {}
+                    }
+                }
+                rt.flat = .Some(f)
+                if handled { return }
+                flat_flush_to_states(mut rt)
+            },
+            .None => {}
+        }
+    }
     let mode = specs[ai].fast
     if mode == 0 {
         fallback_agg(mut rt, ai, specs, cols, inputs, sel, row_group, m, base)?
@@ -2163,6 +2490,7 @@ pub fn agg_feed_typed(cat: bd.types.Catalog, outer: [bd.types.Value], cols: [bd.
 /// state so the same AggRuntime can continue ingesting later chunks.
 pub fn AggRuntime.spill_detach(mut rt: AggRuntime) -> AggPartials {
     if rt.dense is .Some(_) { dense_flush_to_hash(mut rt) }
+    if rt.flat is .Some(_) { flat_flush_to_states(mut rt) }
     let keys = std.mem.replace(mut rt.group_vals, Vec.new())
     let states = std.mem.replace(mut rt.states, Vec.new())
     let gcount = rt.gcount
