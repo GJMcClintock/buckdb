@@ -647,3 +647,194 @@ test "ask auto-selects a model from /api/tags and trims the endpoint" {
         }
     }
 }
+
+test "sql change helpers detect secrets, catalog changes and files references" {
+    assert sql_affects_secrets("CREATE SECRET s3 (TYPE S3, KEY_ID 'x')")
+    assert sql_affects_secrets("drop secret s3")
+    assert !sql_affects_secrets("SELECT 'secret' AS x")
+    assert sql_may_change_catalog("CREATE TABLE t(a INT)")
+    assert sql_may_change_catalog("ATTACH 'x.db' AS d")
+    assert !sql_may_change_catalog("SELECT * FROM t")
+    assert references_file_views("SELECT * FROM files.birds")
+    assert !references_file_views("SELECT * FROM birds")
+}
+
+test "secret SQL is redacted for persisted snapshots and history" {
+    let secret = "CREATE SECRET api (TYPE http, BEARER_TOKEN 'tok123')"
+    assert redact_secret_sql(secret) == REDACTED_SECRET_SQL
+    assert !redact_secret_sql(secret).contains("tok123")
+    let multi = "SELECT 1; DROP SECRET api; SELECT 2"
+    assert redact_secret_sql(multi) == REDACTED_SECRET_SQL
+    assert redact_secret_sql("SELECT 'secret' AS x") == "SELECT 'secret' AS x"
+    assert redact_secret_sql("DROP TABLE t") == "DROP TABLE t"
+    let r = QueryResult { ok: true, sql: secret, error: "", columns: Vec.new(), rows: Vec.new(), row_count: 0u64, elapsed_ms: 1u64 }
+    let sr = snapshot_result(r)
+    assert sr.sql == REDACTED_SECRET_SQL && !sr.sql.contains("tok123")
+}
+
+test "ask_docs_context injects relevant DuckDB docs and stays empty for unrelated questions" {
+    let csv = ask_docs_context("how do I read a CSV file with semicolons?")
+    assert csv.contains("Reading CSV and TSV files")
+    assert csv.contains("https://duckdb.org/docs/stable/data/csv/overview")
+    assert csv.contains("read_csv")
+    let json = ask_docs_context("extract JSON fields")
+    assert json.contains("https://duckdb.org/docs/stable/data/json/overview")
+    let explain = ask_docs_context("explain analyze query plan")
+    assert explain.contains("https://duckdb.org/docs/stable/guides/meta/explain_analyze")
+    let many = ask_docs_context("csv json parquet select")
+    assert many.contains("DuckDB docs context:")
+    assert many.split("URL:").len() <= 4u64
+    assert ask_docs_context("quantum entanglement").len() == 0u64
+    let hist: Vec<(str, str)> = []
+    let msgs = build_ask_messages("Open tables and views: (none)", hist.clone(), "how do I read a CSV file")
+    assert msgs.len() == 2u64 && msgs[0].0 == "system"
+    assert msgs[0].1.contains("DuckDB docs context:")
+    assert msgs[0].1.contains("https://duckdb.org/docs/stable/data/csv/overview")
+    let plain = build_ask_messages("Open tables and views: (none)", hist, "quantum entanglement")
+    assert !plain[0].1.contains("DuckDB docs context:")
+}
+
+test "sql secrets persist raw value and redact catalog and duckdb_secrets metadata" {
+    let home = "/tmp/bux-backend-test-secrets-sync"
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", home.clone())])?
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        provide { std.tasks.PoolTasks, std.sys.Env.Fixed(move env) } {
+            let _ = try { std.sys.Fs.remove_tree(home.clone())?; true } catch { _ => false }
+            std.sys.Fs.make_dir_all(home.clone())?
+            let s = Session.new()
+            let r = s.run("CREATE SECRET api (TYPE http, BEARER_TOKEN 'tok123')")
+            assert r.len() == 1 && r[0].ok
+            assert s.catalog.secrets.len() == 1
+            let e = s.catalog.secrets[0].clone()
+            assert e.secret_string.contains("bearer_token=redacted")
+            assert !e.secret_string.contains("tok123")
+            assert e.raw_secret.contains("tok123")
+            let q = s.run("SELECT secret_string FROM duckdb_secrets() WHERE name='api'")
+            assert q.len() == 1 && q[0].ok && q[0].rows.len() == 1
+            assert q[0].rows[0][0].contains("bearer_token=redacted")
+            assert !q[0].rows[0][0].contains("tok123")
+            s.secrets_sync()
+            let path = "${home}/.config/bux/secrets.json"
+            let st = std.sys.Fs.stat(path.clone())?
+            assert (st.mode & 511u16) == 384u16
+            match secrets_get(path.clone(), "api") {
+                .Some(rec) => {
+                    assert rec.secret_string.contains("tok123")
+                    let sum = secret_summary(rec)
+                    assert sum.contains("redacted") && !sum.contains("tok123")
+                },
+                .None => assert false,
+            }
+            let s2 = Session.new()
+            s2.load()
+            assert s2.catalog.secrets.len() == 1
+            let e2 = s2.catalog.secrets[0].clone()
+            assert e2.raw_secret.contains("tok123")
+            assert e2.secret_string.contains("bearer_token=redacted")
+            assert !e2.secret_string.contains("tok123")
+            let q2 = s2.run("SELECT secret_string FROM duckdb_secrets() WHERE name='api'")
+            assert q2.len() == 1 && q2[0].ok && q2[0].rows.len() == 1
+            assert q2[0].rows[0][0].contains("bearer_token=redacted")
+            assert !q2[0].rows[0][0].contains("tok123")
+            let d = s2.run("DROP SECRET api")
+            assert d.len() == 1 && d[0].ok
+            s2.secrets_sync()
+            assert secrets_get(path.clone(), "api") is .None
+            let _ = try { std.sys.Fs.remove_tree(home.clone())?; true } catch { _ => false }
+        }
+    }
+}
+
+test "file secrets load with redacted metadata and raw preserved" {
+    let home = "/tmp/bux-backend-test-secrets-file"
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", home.clone())])?
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        provide { std.tasks.PoolTasks, std.sys.Env.Fixed(move env) } {
+            let _ = try { std.sys.Fs.remove_tree(home.clone())?; true } catch { _ => false }
+            std.sys.Fs.make_dir_all(home.clone())?
+            let path = secrets_path_in(home.clone())
+            let r1 = SecretRecord {
+                name: "ui_http".clone()
+                typ: "http".clone()
+                provider: "config".clone()
+                storage: "local_file".clone()
+                scope: []
+                secret_string: "host=db;password=topsecret".clone()
+                persistent: true
+            }
+            let r2 = SecretRecord {
+                name: "ui_bare".clone()
+                typ: "http".clone()
+                provider: "config".clone()
+                storage: "local_file".clone()
+                scope: []
+                secret_string: "tok456".clone()
+                persistent: true
+            }
+            assert secrets_create(path.clone(), r1.clone())
+            assert secrets_create(path.clone(), r2.clone())
+            let s = Session.new()
+            s.load()
+            assert s.catalog.secrets.len() == 2
+            let found_http = false
+            let found_bare = false
+            for e in s.catalog.secrets {
+                if e.name == "ui_http" {
+                    assert e.raw_secret == "host=db;password=topsecret"
+                    assert e.secret_string == "host=db;password=redacted"
+                    assert !e.secret_string.contains("topsecret")
+                    found_http = true
+                }
+                if e.name == "ui_bare" {
+                    assert e.raw_secret == "tok456"
+                    assert e.secret_string == "redacted"
+                    found_bare = true
+                }
+            }
+            assert found_http && found_bare
+            let q = s.run("SELECT name, secret_string FROM duckdb_secrets()")
+            assert q.len() == 1 && q[0].ok && q[0].rows.len() == 2
+            for row in q[0].rows {
+                assert !row[1].contains("topsecret")
+                assert !row[1].contains("tok456")
+                if row[0] == "ui_http" {
+                    assert row[1].contains("host=db")
+                    assert row[1].contains("password=redacted")
+                }
+            }
+            let listing = secrets_summary_text(secrets_list(path.clone()))
+            assert listing.contains("redacted")
+            assert !listing.contains("topsecret") && !listing.contains("tok456")
+            let _ = try { std.sys.Fs.remove_tree(home.clone())?; true } catch { _ => false }
+        }
+    }
+}
+
+test "open_path dispatches new formats and auto-refreshes files views" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let x = Session.new()
+        let xo = x.open_path("tests/fixtures/p3_readers/sample.xlsx")
+        assert xo.ok && xo.message == "Opened sample (3 rows)"
+        let xq = x.run("SELECT count(*) AS n FROM files.sample")
+        assert xq.len() == 1u64 && xq[0].ok && xq[0].rows[0][0] == "3"
+
+        let z = Session.new()
+        let zo = z.open_path("tests/fixtures/p3_readers/sample.zip")
+        assert zo.ok && zo.message.contains("Archive has 3 entries")
+
+        let d = Session.new()
+        let do_ = d.open_path("storage/sqlite_fixtures/p3_types.db")
+        assert do_.ok && do_.message.starts_with("Opened 3 table(s)")
+        let dq = d.run("SELECT count(*) AS n FROM files.items")
+        assert dq.len() == 1u64 && dq[0].ok && dq[0].rows[0][0] == "300"
+        // The files views stay out of the UI catalog listing.
+        let names = d.catalog()
+        let has_files_view = false
+        for t in names {
+            if t.name.starts_with("files.") { has_files_view = true }
+        }
+        assert !has_files_view
+        let dq2 = d.run("SELECT count(*) AS n FROM items")
+        assert dq2.len() == 1u64 && dq2[0].ok && dq2[0].rows[0][0] == "300"
+    }
+}

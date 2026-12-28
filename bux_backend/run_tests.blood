@@ -1,0 +1,193 @@
+/// Tests for stepped runs, cancellation and read-only live preview.
+namespace bux.backend
+
+test "preview_sql wraps read-only statements with LIMIT and rejects writes" {
+    let q1 = match preview_sql("SELECT * FROM t", 25u64) {
+        .Some(q) => q,
+        .None => "",
+    }
+    assert q1.starts_with("SELECT * FROM (")
+    assert q1.contains("SELECT * FROM t")
+    assert q1.contains("LIMIT 25")
+    let q2 = match preview_sql("  select 1 as a; select 2 as b", 5u64) {
+        .Some(q) => q,
+        .None => "",
+    }
+    assert q2.contains("LIMIT 5")
+    assert q2.contains("select 1 as a")
+    assert !q2.contains("select 2")
+    let q3 = match preview_sql("SELECT i FROM t ORDER BY i LIMIT 500", 10u64) {
+        .Some(q) => q,
+        .None => "",
+    }
+    assert q3.contains("LIMIT 500")
+    assert q3.contains("LIMIT 10")
+    let ex = match preview_sql("EXPLAIN SELECT 1", 10u64) {
+        .Some(q) => q,
+        .None => "",
+    }
+    assert ex == "EXPLAIN SELECT 1"
+    assert preview_sql("DELETE FROM t", 10u64) is .None
+    assert preview_sql("SELECT 1; CREATE TABLE x(a INT)", 10u64) is .None
+    assert preview_sql("   ", 10u64) is .None
+
+    let cols: Vec<ColumnInfo> = Vec.new()
+    let rows: Vec<Vec<str>> = Vec.new()
+    for i in 0..5u64 {
+        let row: Vec<str> = Vec.new()
+        row.push("${i}")
+        rows.push(move row)
+    }
+    let r = QueryResult { ok: true, sql: "SELECT 1", error: "", columns: cols, rows: rows, row_count: 5u64, elapsed_ms: 1u64 }
+    let capped = preview_cap_rows(r, 2u64)
+    assert capped.ok && capped.rows.len() == 2u64 && capped.row_count == 5u64
+    assert capped.rows[0][0] == "0" && capped.rows[1][0] == "1"
+    let same = preview_cap_rows(capped, 2u64)
+    assert same.rows.len() == 2u64
+}
+
+test "run_preview caps rows, rewrites LIMIT and rejects writes" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let s = Session.new()
+        let prep = s.run("CREATE TABLE t AS SELECT i FROM range(60) t(i)")
+        assert prep.len() == 1u64 && prep[0].ok
+        let r = s.run_preview("SELECT i FROM t ORDER BY i")
+        assert r.ok
+        assert r.rows.len() == PREVIEW_ROW_LIMIT
+        assert r.row_count == PREVIEW_ROW_LIMIT
+        assert r.rows[0][0] == "0"
+        let rl = s.run_preview("SELECT i FROM t ORDER BY i LIMIT 3")
+        assert rl.ok && rl.rows.len() == 3u64 && rl.row_count == 3u64
+        let wr = s.run_preview("DELETE FROM t")
+        assert !wr.ok && wr.error.contains("read-only")
+        let mixed = s.run_preview("SELECT 1; DROP TABLE t")
+        assert !mixed.ok && mixed.error.contains("read-only")
+        let empty = s.run_preview("  ")
+        assert !empty.ok && empty.error.contains("Type a SQL statement")
+        let bad = s.run_preview("SELECT * FROM nope")
+        assert !bad.ok && bad.error.contains("Catalog Error")
+        let after = s.run("SELECT count(*) AS n FROM t")
+        assert after.len() == 1u64 && after[0].ok && after[0].rows[0][0] == "60"
+    }
+}
+
+test "run_step advances one statement per call and matches run" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let s = Session.new()
+        let h = s.start_run("SELECT 1 AS a; SELECT 2 AS b")
+        assert h.status() is .Running
+        assert h.results().len() == 0u64
+        let st1 = s.run_step(mut h, 0u64)
+        assert st1 is .Running
+        let r1 = h.results()
+        assert r1.len() == 1u64 && r1[0].ok && r1[0].rows[0][0] == "1"
+        match h.last_result() {
+            .Some(x) => assert x.ok && x.rows[0][0] == "1",
+            .None => assert false,
+        }
+        let st2 = s.run_step(mut h, 0u64)
+        assert st2 is .Done && h.is_done() && !h.is_active()
+        let r2 = h.results()
+        assert r2.len() == 2u64 && r2[1].ok && r2[1].rows[0][0] == "2"
+        assert s.run_step(mut h, 0u64) is .Done
+        assert h.results().len() == 2u64
+        let h2 = s.start_run("CREATE TABLE u(a INTEGER); INSERT INTO u VALUES (7); SELECT a FROM u")
+        assert s.run_step(mut h2, 0u64) is .Running
+        assert s.run_step(mut h2, 0u64) is .Running
+        assert s.run_step(mut h2, 0u64) is .Done
+        let ru = h2.results()
+        assert ru.len() == 3u64 && ru[2].ok && ru[2].rows[0][0] == "7"
+    }
+}
+
+test "run_step stops on statement error and reports parse errors" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let s = Session.new()
+        let h = s.start_run("SELECT 1 AS a; SELECT * FROM nope; SELECT 3 AS c")
+        assert s.run_step(mut h, 0u64) is .Running
+        assert s.run_step(mut h, 0u64) is .Done
+        let r = h.results()
+        assert r.len() == 2u64 && r[0].ok && !r[1].ok && r[1].error.contains("Catalog Error")
+        let bad = s.start_run("SELEC 1")
+        assert bad.status() is .Done && !bad.is_active()
+        let br = bad.results()
+        assert br.len() == 1u64 && !br[0].ok && br[0].error.contains("Parser Error")
+    }
+}
+
+test "run_step pauses on a time slice and cancel interrupts cleanly" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let s = Session.new()
+        let h = s.start_run("SELECT i FROM range(2000000) t(i) ORDER BY i OFFSET 1999995")
+        let st = s.run_step(mut h, 1u64)
+        assert st is .Paused
+        assert h.status() is .Paused && h.is_active()
+        assert h.results().len() == 0u64
+        h.cancel()
+        let cst = s.run_step(mut h, 1u64)
+        assert cst is .Cancelled && h.is_done() && h.was_cancelled()
+        let cr = h.results()
+        assert cr.len() == 1u64 && !cr[0].ok && cr[0].error.contains("Query cancelled")
+        let done = s.start_run("SELECT 1")
+        assert s.run_step(mut done, 0u64) is .Done
+        done.cancel()
+        assert done.status() is .Done && !done.was_cancelled()
+    }
+}
+
+test "run_step cancel after a finished statement leaves cancelled as last result" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let s = Session.new()
+        let h = s.start_run("SELECT 1 AS a; SELECT 2 AS b")
+        assert s.run_step(mut h, 0u64) is .Running
+        h.cancel()
+        let st = s.run_step(mut h, 50u64)
+        assert st is .Cancelled && h.was_cancelled()
+        let rs = h.results()
+        assert rs.len() == 2u64 && rs[0].ok && rs[0].rows[0][0] == "1"
+        assert !rs[1].ok && rs[1].error.contains("Query cancelled")
+        match h.last_result() {
+            .Some(x) => assert !x.ok && x.error.contains("Query cancelled"),
+            .None => assert false,
+        }
+        assert s.run_step(mut h, 50u64) is .Cancelled
+        let empty = s.start_run("  -- comment only\n")
+        assert empty.status() is .Done && empty.last_result() is .None
+    }
+}
+
+test "run_step exposes created tables through files views" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let s = Session.new()
+        let h = s.start_run("CREATE TABLE extra AS SELECT 7 AS n; SELECT n FROM files.extra")
+        assert s.run_step(mut h, 0u64) is .Running
+        assert s.run_step(mut h, 0u64) is .Done
+        let rs = h.results()
+        assert rs.len() == 2u64 && rs[0].ok && rs[1].ok && rs[1].rows[0][0] == "7"
+        assert s.run("SELECT n FROM files.extra")[0].ok
+        let h2 = s.start_run("SELECT count(*) AS n FROM files.extra")
+        assert s.run_step(mut h2, 0u64) is .Done
+        let r2 = h2.last_result()
+        match r2 {
+            .Some(x) => assert x.ok && x.rows[0][0] == "1",
+            .None => assert false,
+        }
+    }
+}
+
+test "exec cancel hook interrupts a running query with Query cancelled" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        assert bd.exec.stmt_deadline_ns(bd.types.Settings.new()) == 0u64
+        let settings = bd.types.Settings.new()
+        settings.set_variable(bd.exec.CANCEL_VAR.clone(), bd.types.Value.Bool(true))
+        assert bd.exec.stmt_deadline_ns(settings.clone()) == bd.exec.CANCEL_DEADLINE_NS
+        let cat = bd.types.Catalog.new()
+        let stmts = bd.plan.plan_sql("SELECT i FROM range(2000000) t(i) ORDER BY i OFFSET 1999995", cat)?
+        assert stmts.len() == 1u64
+        let cancelled = try {
+            let _ = bd.exec.execute_with(mut cat, mut settings, stmts[0].clone())?
+            false
+        } catch { bd.types.DbError { kind: k, message: m } => (k is .Interrupt) && m == "Query cancelled" }
+        assert cancelled
+    }
+}

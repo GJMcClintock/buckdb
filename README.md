@@ -45,13 +45,22 @@ it ran. Write statements the model proposes are shown to you and are not
 executed until you press Run This. Ask needs a model: [Ollama](https://ollama.com)
 on `http://127.0.0.1:11434` by default. The endpoint is configurable; if you
 set one that is not on your machine, bux sends your question, the catalog
-schema and recent turns to that endpoint.
+schema and recent turns to that endpoint. Conversations are kept per tab and
+persisted in `~/.config/bux/conversations.json` (new/rename/delete tabs), and
+follow-up questions can be queued to run in order. The model picker also lists
+a small curated GGUF library with Download (8 MiB HTTP Range chunks with
+`.part` resume, SHA-256 + GGUF verified, 2 GiB cap; status text only, no live
+progress bar) and Import buttons. DuckDB docs context (up to three matching sections with
+title, URL and snippet) is searched for each question and injected into the Ask
+system prompt so the model can answer documentation questions from it, and
+citations appear under answers; open files are also queryable as
+`files.<name>` views (for example `SELECT * FROM files.sample`).
 
 **SQL.** Query tabs (up to 8; ⌘T opens a new one; each keeps its own SQL,
 result and history), a selectable results grid (200 rows shown, up to 2000
 retained): click a cell, row number or column header to select (Shift-click
 extends cells, rows or columns; Clear drops the selection) and drag a column
-header to resize it. Results | Execution tabs over the result area,
+header to resize it. Results | Execution | Charts tabs over the result area,
 per-tab result history (up to 20 entries plus older Keep entries, which are
 never evicted; Older/Newer browse, Keep protects an entry from eviction), Copy
 CSV / Copy text / Copy MD / Copy SQL / Copy TSV / Copy JSON and Export CSV; the
@@ -63,23 +72,64 @@ per-column count, nulls, distinct, min, max and mean, an Explain button (or the
 Execution tab) runs the query under `EXPLAIN (ANALYZE, FORMAT JSON)` and shows
 the operator tree with row counts and per-operator timings, and a Columns
 button opens a Column Explorer with per-column null/distinct/min/max/mean
-stats, top-5 frequent values and an 8-bucket histogram for numeric/date columns
-(first 100k rows, SELECT/WITH only). Copy SQL writes `INSERT INTO result VALUES
+stats, top-5 frequent values, an 8-bucket histogram and spark bars for
+numeric/date columns from the stored result (no SQL re-run). The Charts tab
+draws scatter/bar/line/histogram charts of the shown result with column/kind
+controls, hover/selection tooltips and arrow-key navigation. A filter bar above
+the grid supports all-column search, per-column predicates and removable chips;
+the grid, copy/export, Column Explorer, charts and map use the filtered rows,
+and Apply to Query turns the filters into a new query tab. GEOMETRY cells draw
+small WKT sketches; Show on Map overlays selected rows on the offline world
+outline. Format SQL (⌥⌘L or the Format button) formats the editor text, and
+⇧⌘L toggles a debounced read-only Live Preview (50 rows / 500 ms cap). Normal
+Run is time-sliced (~50 ms slices) across event-loop ticks; Cancel (⌘./button)
+stops an active Run and previews/pending ticks. The engine has no resumable
+cursor, so a slice that hits its budget re-runs its pending statement from the
+start, and cancellation is observed at slice boundaries or engine interrupt
+points (not inside a synchronous slice). Copy SQL writes `INSERT INTO result VALUES
 (...)` using displayed text literals; LIST/STRUCT/BLOB values and a VARCHAR
 `'NULL'` may not round-trip. Copy JSON is an array of objects keyed by column
 name using displayed text, so numbers become strings, `NULL` becomes `null`,
 and duplicate column names collapse into one key per object.
 
-**Terminal.** An in-app REPL over the same open files and catalog, with
-`.help`/`.h`, `.tables`, `.schema [name]` and `.mode box|csv|table`.
+**Terminal.** An in-app REPL over the same open files and catalog, backed by
+the buckdb CLI's dot-command parser, output-mode renderers and persistent
+history (`~/.config/bux/history.txt`), with interactive history completion
+helpers. Unsafe file/system dot commands (`.shell`, `.output`, `.read`,
+`.import`, `.excel`, etc.) are refused, and `.open FILE` adds the file rather
+than replacing the catalog.
+
+**Settings.** The Settings mode has General, Ask, SQL Editor, Data, Extensions,
+Secrets, Updates, Diagnostics and PATH panes, with light/dark themes. App
+settings and window/session state live in `~/.config/bux/settings.json` and
+`~/.config/bux/session.json` (atomic writes plus backup); open paths, tabs,
+results, kept history, mode, settings and window size are restored on launch.
+Extensions are listed read-only; secrets raw values are stored only in a local
+plaintext 0600 JSON file (matching DuckDB/dux persistent secrets being
+unencrypted on disk; OS keychain optional/out of scope), while catalog metadata,
+`duckdb_secrets()` and summaries are always redacted. SQL statement text in
+live `current_query()` may still contain secret literals because the engine
+lacks bound `CREATE SECRET` parameters; persisted session snapshots and
+terminal history scrub CREATE/DROP SECRET statements (including multi-statement
+SQL containing one) to a redacted placeholder, and legacy secret history lines
+are dropped on load. Update check queries GitHub releases
+(check only, no install); diagnostics copy/show a version report and append to
+`~/.config/bux/quit.log`; PATH setup installs a launcher and marked block in
+`~/.zshrc` (macOS/Linux; Windows excluded). Known limits that depend on the
+pinned Blood 0.0.25 toolkit and the remaining local tradeoffs are collected in
+[`docs/bux-known-caveats.md`](docs/bux-known-caveats.md).
 
 ## Supported files
 
 - CSV and TSV
 - JSON (arrays or newline-delimited `.jsonl`/`.ndjson`)
 - Parquet
+- Excel `.xlsx` (first sheet or named sheet; cell styles, formulas and merged cells are not interpreted)
+- zip/tar archives (entry listing, read/extract; compressed `.tar.gz` not supported)
+- SQLite databases, read only (common value types, multi-page b-trees; UTF-8, no WAL/WITHOUT ROWID)
 - `.duckdb` databases, read only (tables stored with uncompressed or constant
   segments; compressed tables are skipped with a message)
+- ATTACH SQLite or `.duckdb` databases from the toolbar's Attach… button (single-file picker; alias derived from the file stem)
 - folders: every supported file directly inside the folder (non-recursive);
   top-level symlinks to folders are followed
 - sample data (Try it with the sample data)
@@ -179,9 +229,11 @@ The buckdb CLI accepts the larger DuckDB dot-command set; for example:
 
 Dot commands are not parsed inside `-c "..."`; put them on stdin or in an
 `-f script.sql` file. `docs/cli-dot-commands.md` documents the full DuckDB
-2.0 dot command and output mode surface. bux's built-in Terminal is narrower:
-it supports only `.help`/`.h`, `.tables`, `.schema [name]` and `.mode box|csv|table`
-(`.timer` and the other CLI dot commands are not available there).
+2.0 dot command and output mode surface. bux's built-in Terminal is backed by
+the same CLI dot-command parser and output-mode renderers (with persistent
+history), but refuses unsafe file/system dot commands (`.shell`, `.output`,
+`.read`, `.import`, `.excel`, etc.) and its `.open FILE` adds the file rather
+than replacing the catalog or accepting `:memory:`.
 
 #### Build and run the bux desktop app
 
@@ -241,14 +293,17 @@ ollama serve
 ollama pull llama3.2
 ```
 
-Ask defaults to `http://127.0.0.1:11434`. In the app, open the Ask tab to edit
-the Ask settings: the Endpoint field is always shown; Model shows a row of
-model buttons when Ollama reports models (the active one is highlighted, press
-one to pick it) and a Model text field only when none were detected. The
+Ask defaults to `http://127.0.0.1:11434`. In the app, open the Settings mode
+(or the Ask panel settings) to edit the Ask endpoint and model: Model shows a
+row of Ollama model buttons when Ollama reports models (the active one is
+highlighted, press one to pick it) and a Model text field only when none were
+detected, alongside the curated local GGUF library with Download (chunked
+Range-resumed, verified) / Import. The
 button reads Save when Ask is available and Retry otherwise; both store the
 endpoint and model in `~/.config/bux/settings.txt` and re-check the endpoint,
-and sending a question stores them too. An empty endpoint or model keeps the
-saved value, so a blank model means auto-detect.
+and sending a question stores them too. App settings (including these Ask
+values) also persist in `~/.config/bux/settings.json`; an empty endpoint or
+model keeps the saved value, so a blank model means auto-detect.
 
 ## Testing and benchmarks
 

@@ -1,0 +1,696 @@
+/// Terminal adapter over `bd.cli`: one line in (SQL or dot command), rendered text out.
+namespace bux.backend
+
+/// REPL state: shell settings/renderers from `bd.cli`, persistent input history, and safety flags.
+pub struct Term {
+    cli: bd.cli.CliState
+    history: Vec<str>
+    history_path: str
+    history_cap: u64
+    read_only: bool
+    exit_requested: bool
+    exit_code: u8
+}
+
+pub const TERM_HISTORY_CAP: u64 = 200u64
+
+pub fn Term.new() -> Term {
+    Term {
+        cli: bd.cli.CliState.new()
+        history: Vec.new()
+        history_path: ""
+        history_cap: TERM_HISTORY_CAP
+        read_only: true
+        exit_requested: false
+        exit_code: 0u8
+    }
+}
+
+pub fn Term.mode(t: Term) -> str {
+    t.cli.mode.clone()
+}
+
+pub fn Term.set_history_path(mut t: Term, path: str) {
+    t.history_path = path.clone()
+}
+
+pub fn Term.set_read_only(mut t: Term, ro: bool) {
+    t.read_only = ro
+}
+
+pub fn Term.should_exit(t: Term) -> bool {
+    t.exit_requested
+}
+
+pub fn Term.exit_code(t: Term) -> u8 {
+    t.exit_code
+}
+
+pub fn Term.record_history(mut t: Term, line: str) {
+    let trimmed = line.trim()
+    if trimmed.len() == 0u64 { return }
+    if sql_affects_secrets(trimmed.clone()) { return }
+    t.history.push(trimmed.clone())
+    while t.history.len() > t.history_cap {
+        if t.history.len() == 0u64 { break }
+        let _ = t.history.try_remove(0u64)
+    }
+}
+
+/// Default persistent history file: `$HOME/.config/bux/history.txt`.
+pub fn default_history_path() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(home) => if home.len() > 0u64 { .Some("${home}/.config/bux/history.txt") } else { .None },
+        .None => .None,
+    }
+}
+
+fn resolved_history_path(t: Term) -> str needs { std.sys.Env } {
+    if t.history_path.len() > 0u64 { return t.history_path.clone() }
+    match default_history_path() {
+        .Some(p) => p,
+        .None => ".bux_history".clone(),
+    }
+}
+
+/// Replace in-memory history with non-empty, non-secret lines from the history
+/// file, capped (legacy secret statements are dropped on load and next save).
+pub fn Term.load_history(mut t: Term) needs { std.sys.Env, std.sys.Fs } {
+    let path = resolved_history_path(t)
+    t.history = Vec.new()
+    let content: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    if content is .Some(txt) {
+        for line in txt.lines() {
+            let s = line.trim()
+            if s.len() == 0u64 { continue }
+            if sql_affects_secrets(s.clone()) { continue }
+            t.history.push(s.clone())
+            while t.history.len() > t.history_cap {
+                let _ = t.history.try_remove(0u64)
+            }
+        }
+    }
+}
+
+/// Write the capped in-memory history to the history file (creates the parent directory).
+pub fn Term.save_history(t: Term) needs { std.sys.Env, std.sys.Fs } {
+    let path = resolved_history_path(t)
+    let slash: i64 = -1
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { slash = i.to_i64() }
+    }
+    if slash > 0 {
+        let dir = path[..slash.to_u64()].clone()
+        let mr: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(dir)
+        match mr {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+    let out = ""
+    for line in t.history {
+        out.push(line.clone())
+        out.push("\n")
+    }
+    let wr: Result<(), std.sys.IoError> = try std.sys.write_text(path, out)
+    match wr {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Line handling.
+
+/// Handle one input line: dot commands mutate terminal state/session; SQL renders with `bd.cli`.
+pub fn handle_line(mut t: Term, mut s: Session, line: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let trimmed = line.trim()
+    if trimmed.len() == 0u64 { return "".clone() }
+    t.exit_requested = false
+    t.record_history(trimmed.clone())
+    if trimmed.starts_with(".") {
+        return dispatch_dot(mut t, mut s, trimmed.clone())
+    }
+    if trimmed == "quit" {
+        t.exit_requested = true
+        t.exit_code = 0u8
+        return "".clone()
+    }
+    run_sql(mut t, mut s, trimmed.clone())
+}
+
+fn term_parse_one(text: str) -> Option<bd.parser.Stmt> fails { bd.types.DbError } {
+    let v = bd.parser.parse_sql(text)?
+    v.get_cloned(0)
+}
+
+fn term_rs_count(rs: bd.types.ResultSet) -> u64 {
+    if rs.schema.fields.len() == 0 || rs.batch.len() == 0 { return 0u64 }
+    let v = rs.batch.columns[0].get(0)
+    if v.is_null() { return 0u64 }
+    bd.cli.parse_u64_prefix(v.format(rs.schema.fields[0].ty))
+}
+
+fn run_sql(mut t: Term, mut s: Session, sql: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    if t.read_only && !is_read_only_sql(sql.clone()) {
+        return "bux terminal only runs read-only statements.\n".clone()
+    }
+    let stmts: Vec<bd.parser.Stmt> = try { bd.parser.parse_sql(sql)? } catch {
+        e => return "Error: ${e.format()}\n".clone(),
+    }
+    let texts = bd.functions.split_sql_statements(sql.clone())
+    let settings = s.settings.clone()
+    let out = ""
+    let si: u64 = 0
+    for st0 in move stmts {
+        let raw = texts.get_cloned(si) ?? sql.clone()
+        si += 1
+        let suppress = bd.cli.stmt_suppresses_result(st0.clone()) && !t.cli.legacy_csv
+        let stmt: bd.parser.Stmt = if st0 is .CreateView { .. } {
+            st0
+        } else {
+            let rw = bd.functions.rewrite_current_query_with(raw.clone(), raw.clone())
+            if rw == raw {
+                st0
+            } else {
+                match try term_parse_one(rw) {
+                    .Ok(opt) => match opt {
+                        .Some(s2) => s2,
+                        .None => st0,
+                    },
+                    .Err(_) => st0,
+                }
+            }
+        }
+        let saved = bd.functions.scope_views_current_query(mut s.catalog, raw.clone())
+        let t0 = if t.cli.timer { std.sys.Clock.now() } else { 0u64 }
+        let err_msg = ""
+        let res: Option<bd.types.Outcome> = try {
+            let planned = bd.plan.plan_stmt_with(stmt, s.catalog, settings.clone())?
+            .Some(bd.exec.execute_with(mut s.catalog, mut s.settings, planned)?)
+        } catch {
+            e => {
+                bd.storage.txn_fail(mut s.catalog)
+                err_msg = "Error: ${e.format()}"
+                .None
+            }
+        }
+        bd.functions.unscope_views_current_query(mut s.catalog, saved)
+        let elapsed = if t.cli.timer { std.sys.Clock.now() - t0 } else { 0u64 }
+        if res is .Some(o) {
+            match o {
+                .Done => (),
+                .Rows(rs) => {
+                    if suppress {
+                        let cnt = term_rs_count(rs)
+                        t.cli.last_changes = cnt
+                        t.cli.total_changes += cnt
+                    } else {
+                        out.push(bd.cli.render_result(rs.schema, rs.batch, t.cli))
+                        t.cli.last = .Some(rs.clone())
+                    }
+                }
+            }
+        } else {
+            out.push(err_msg)
+            out.push("\n")
+            if t.cli.changes { out.push(bd.cli.format_changes(t.cli.last_changes, t.cli.total_changes)) }
+            if t.cli.timer { out.push(bd.cli.format_timer_digits(elapsed, t.cli.timer_digits)); out.push("\n") }
+            break
+        }
+        if t.cli.changes { out.push(bd.cli.format_changes(t.cli.last_changes, t.cli.total_changes)) }
+        if t.cli.timer { out.push(bd.cli.format_timer_digits(elapsed, t.cli.timer_digits)); out.push("\n") }
+    }
+    s.settings = settings.clone()
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Dot commands.
+
+struct BoolArg {
+    value: Option<bool>
+    err: str
+}
+
+fn term_usage(name: str, usage: str) -> str {
+    "Invalid Command Error: Invalid usage of command '.${name}'\n\nUsage: '${usage}'\n"
+}
+
+fn term_dot_bool(arg: str, name: str, usage: str) -> BoolArg {
+    let toks = bd.cli.split_args(arg)
+    if toks.len() != 1u64 {
+        return BoolArg { value: .None, err: term_usage(name.clone(), usage.clone()) }
+    }
+    match bd.cli.bool_value(toks[0].clone()) {
+        .Some(v) => BoolArg { value: .Some(v), err: "" },
+        .None => BoolArg {
+            value: .Some(false)
+            err: "ERROR: Not a boolean value: \"${toks[0]}\". Assuming \"no\".\n"
+        },
+    }
+}
+
+fn term_history_text(t: Term, arg: str) -> str {
+    let total = t.history.len()
+    let mut_start: u64 = 0u64
+    let raw = arg.trim()
+    if !raw.is_empty() {
+        let n = bd.cli.parse_u64_prefix(raw.clone())
+        if n < total { mut_start = total - n } else { mut_start = 0u64 }
+    }
+    let out = ""
+    let i = mut_start
+    while i < total {
+        let num = ""
+        std.text.push_u64(mut num, i + 1u64)
+        if num.len() < 5u64 { for _ in 0..(5u64 - num.len()) { out.push(" ") } }
+        out.push(num)
+        out.push("  ")
+        out.push(t.history[i].clone())
+        out.push("\n")
+        i += 1
+    }
+    out
+}
+
+fn term_system_pager() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("DUCKDB_PAGER") {
+        .Some(v) => if !v.is_empty() { return v.clone() },
+        .None => (),
+    }
+    match std.sys.Env.var("PAGER") {
+        .Some(v) => if !v.is_empty() { return v.clone() },
+        .None => (),
+    }
+    "less -SRX".clone()
+}
+
+fn term_unsupported(name: str) -> str {
+    "Unsupported in bux terminal: .${name}\n".clone()
+}
+
+fn dispatch_dot(mut t: Term, mut s: Session, line: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let dc = bd.cli.parse_dot(line.clone())
+    if dc.name.is_empty() { return "".clone() }
+    let name = dc.name.clone()
+    let arg = dc.arg.clone()
+
+    if name == "quit" {
+        t.exit_requested = true
+        t.exit_code = 0u8
+        return "".clone()
+    }
+    if name == "exit" {
+        let toks = bd.cli.split_args(arg.clone())
+        if toks.len() > 1u64 { return term_usage(name.clone(), ".exit ?CODE?") }
+        let code: u8 = if toks.len() == 0u64 { 0u8 } else {
+            (bd.cli.parse_u64_prefix(toks[0].clone()) % 256u64).to_u8()
+        }
+        t.exit_requested = true
+        t.exit_code = code
+        return "".clone()
+    }
+    if name == "help" || name == "h" {
+        return bd.cli.help_text(arg.clone(), t.cli.agent_label.clone())
+    }
+    if name == "mode" {
+        let toks = bd.cli.split_args(arg.clone())
+        if toks.len() == 0u64 {
+            return "current output mode: ${t.cli.mode}\n".clone()
+        }
+        if toks.len() > 2u64 { return term_usage(name.clone(), ".mode MODE ?TABLE?") }
+        let m = toks[0].clone()
+        if !bd.cli.valid_mode_name(m.clone()) {
+            t.cli.errors += 1
+            return "Error: mode should be one of: ascii box column csv duckbox html insert json jsonlines latex line list markdown quote table tabs tcl trash \n".clone()
+        }
+        if toks.len() == 2u64 && m != "insert" {
+            t.cli.errors += 1
+            return bd.cli.MODE_TABLE_ARG_ERROR.clone()
+        }
+        t.cli.legacy_csv = false
+        t.cli.legacy_box = false
+        if m == "csv" {
+            t.cli.mode = "csv".clone()
+            t.cli.colsep = ",".clone()
+            t.cli.rowsep = "\r\n".clone()
+        } else if m == "tabs" {
+            t.cli.mode = "list".clone()
+            t.cli.colsep = "\t".clone()
+        } else if m == "list" {
+            t.cli.mode = "list".clone()
+            t.cli.colsep = "|".clone()
+            t.cli.rowsep = "\n".clone()
+        } else if m == "ascii" {
+            t.cli.mode = "ascii".clone()
+            let cs = ""
+            cs.push_byte(31u8)
+            let rs = ""
+            rs.push_byte(30u8)
+            t.cli.colsep = cs
+            t.cli.rowsep = rs
+        } else if m == "column" {
+            t.cli.mode = "column".clone()
+            t.cli.headers = true
+        } else if m == "quote" {
+            t.cli.mode = "quote".clone()
+            t.cli.colsep = ",".clone()
+            t.cli.rowsep = "\n".clone()
+        } else if m == "tcl" {
+            t.cli.mode = "tcl".clone()
+            t.cli.colsep = " ".clone()
+            t.cli.rowsep = "\n".clone()
+        } else if m == "line" {
+            t.cli.mode = "line".clone()
+            t.cli.rowsep = "\n".clone()
+        } else if m == "insert" {
+            t.cli.mode = "insert".clone()
+            if toks.len() <= 1u64 { t.cli.insert_table = "table".clone() } else { t.cli.insert_table = toks[1].clone() }
+        } else {
+            t.cli.mode = m
+        }
+        return "".clone()
+    }
+    if name == "headers" || name == "bail" || name == "echo" || name == "changes"
+        || name == "highlight" || name == "highlight_errors" || name == "highlight_results" {
+        let usage = ".${name} on|off"
+        let b = term_dot_bool(arg.clone(), name.clone(), usage)
+        if b.err.len() > 0u64 { return b.err }
+        match b.value {
+            .Some(v) => {
+                if name == "headers" { t.cli.headers = v }
+                else if name == "bail" { t.cli.bail = v }
+                else if name == "echo" { t.cli.echo = v }
+                else if name == "changes" { t.cli.changes = v }
+            },
+            .None => (),
+        }
+        return "".clone()
+    }
+    if name == "separator" {
+        let toks = bd.cli.split_args(arg.clone())
+        if toks.len() == 0u64 || toks.len() > 2u64 { return term_usage(name.clone(), ".separator COL ?ROW?") }
+        t.cli.colsep = bd.cli.unescape_arg(toks[0].clone())
+        if toks.len() >= 2u64 { t.cli.rowsep = bd.cli.unescape_arg(toks[1].clone()) }
+        return "".clone()
+    }
+    if name == "nullvalue" {
+        let toks = bd.cli.split_args(arg.clone())
+        if toks.len() != 1u64 { return term_usage(name.clone(), ".nullvalue STRING") }
+        t.cli.nullvalue = toks[0].clone()
+        return "".clone()
+    }
+    if name == "maxrows" {
+        let a = arg.trim()
+        if a.is_empty() {
+            let out = "current max rows: "
+            std.text.push_u64(mut out, t.cli.maxrows)
+            out.push("\n")
+            return out
+        }
+        t.cli.maxrows = bd.cli.parse_u64_prefix(a.clone())
+        return "".clone()
+    }
+    if name == "maxwidth" {
+        let toks = bd.cli.split_args(arg.clone())
+        if toks.len() > 1u64 { return term_usage(name.clone(), ".maxwidth COUNT") }
+        if toks.len() == 0u64 {
+            let out = "current max rows: "
+            std.text.push_u64(mut out, t.cli.maxwidth)
+            out.push("\n")
+            return out
+        }
+        t.cli.maxwidth = bd.cli.parse_u64_prefix(toks[0].clone())
+        return "".clone()
+    }
+    if name == "width" {
+        let toks = bd.cli.split_args(arg.clone())
+        if toks.len() == 0u64 {
+            t.cli.widths = Vec.new()
+            return "".clone()
+        }
+        let ws: Vec<i64> = Vec.new()
+        for tt in toks { ws.push(bd.cli.parse_width(tt)) }
+        t.cli.widths = ws
+        return "".clone()
+    }
+    if name == "show" {
+        if bd.cli.split_args(arg.clone()).len() > 0u64 { return term_usage(name.clone(), ".show ") }
+        return bd.cli.show_text(t.cli)
+    }
+    if name == "databases" {
+        if bd.cli.split_args(arg.clone()).len() > 0u64 { return term_usage(name.clone(), ".databases ") }
+        return bd.cli.databases_text_for(t.cli.opened.clone())
+    }
+    if name == "print" {
+        return bd.cli.print_text(arg.clone())
+    }
+    if name == "tables" {
+        let toks = bd.cli.split_args(arg.clone())
+        if toks.len() > 1u64 { return term_usage(name.clone(), ".tables ?TABLE?") }
+        let pat = if toks.len() == 1u64 { toks[0].clone() } else { "".clone() }
+        let names = bd.types.Catalog.names(s.catalog)
+        let vn = bd.types.Catalog.view_names(s.catalog)
+        for v in vn {
+            let loc = bd.types.catalog_split_stored(v.clone())
+            if bd.types.cat_ident_eq(loc.0.clone(), "files") { continue }
+            names.push(v.clone())
+        }
+        return bd.cli.tables_output(names, pat, t.cli)
+    }
+    if name == "schema" {
+        let toks = bd.cli.split_args(arg.clone())
+        let indent = true
+        let pat = ""
+        let has_pat = false
+        for tt in toks {
+            if tt.starts_with("--") {
+                if tt == "--indent" || tt == "--format" { indent = true }
+                else if tt == "--no-indent" || tt == "--no-format" { indent = false }
+                else {
+                    t.cli.errors += 1
+                    return "Error: unknown option \"${tt}\"\nUsage: .schema ?--indent|--no-indent? ?LIKE-PATTERN?\n".clone()
+                }
+            } else if has_pat {
+                t.cli.errors += 1
+                return "Usage: .schema ?--indent|--no-indent? ?LIKE-PATTERN?\n".clone()
+            } else {
+                pat = tt.clone()
+                has_pat = true
+            }
+        }
+        if has_pat {
+            return bd.cli.schema_like_indent(s.catalog, pat, indent)
+        }
+        return bd.cli.schema_text_indent(s.catalog, indent)
+    }
+    if name == "timer" {
+        let toks = bd.cli.split_args(arg.clone())
+        if toks.len() == 0u64 || toks.len() > 2u64 { return term_usage(name.clone(), ".timer on|off [DIGITS]") }
+        let on = false
+        match bd.cli.bool_value(toks[0].clone()) {
+            .Some(v) => on = v,
+            .None => {
+                on = false
+                let msg = "ERROR: Not a boolean value: \"${toks[0]}\". Assuming \"no\".\n"
+                if toks.len() == 1u64 {
+                    t.cli.timer = false
+                    return msg
+                }
+                t.cli.timer = false
+                return msg
+            },
+        }
+        let digits = t.cli.timer_digits
+        if toks.len() == 2u64 {
+            let d = bd.cli.parse_u64_prefix(toks[1].clone())
+            if d > 9u64 {
+                t.cli.errors += 1
+                return ".timer DIGITS must be between 0 and 9\n".clone()
+            }
+            digits = d
+        }
+        t.cli.timer = on
+        t.cli.timer_digits = digits
+        return "".clone()
+    }
+    if name == "about" {
+        return "DuckDB v2.0.1 (Cyanoptera)\n\nDuckDB is an in-process analytical database management system designed for fast execution of complex SQL queries. It runs embedded within its host process with no external dependencies, and is optimized for OLAP workloads using a columnar, vectorized execution engine.\n\nDeveloped and maintained by the DuckDB Foundation, available under the MIT License.\nFor more information, visit https://duckdb.org or https://github.com/duckdb/duckdb.\n\n".clone()
+    }
+    if name == "version" {
+        return "DuckDB v2.0.1 (Cyanoptera) 8d78114e90\nclang-21.1.8\n".clone()
+    }
+    if name == "columns" {
+        t.cli.columns = true
+        return "".clone()
+    }
+    if name == "rows" {
+        t.cli.columns = false
+        return "".clone()
+    }
+    if name == "multiline" {
+        t.cli.multiline = true
+        return "".clone()
+    }
+    if name == "singleline" {
+        t.cli.multiline = false
+        return "".clone()
+    }
+    if name == "safe_mode" {
+        t.cli.safe_mode = true
+        return "".clone()
+    }
+    if name == "maxbytes" || name == "maxcellwidth" {
+        let toks = bd.cli.split_args(arg.clone())
+        if toks.len() == 0u64 {
+            let out = if name == "maxbytes" { "current max bytes: " } else { "current max cell width: " }
+            if name == "maxbytes" { std.text.push_u64(mut out, t.cli.maxbytes) }
+            else { std.text.push_u64(mut out, t.cli.maxcellwidth) }
+            out.push("\n")
+            return out
+        }
+        if toks.len() > 1u64 { return term_usage(name.clone(), ".${name} COUNT") }
+        let v = bd.cli.parse_u64_prefix(toks[0].clone())
+        if name == "maxbytes" { t.cli.maxbytes = v } else { t.cli.maxcellwidth = v }
+        return "".clone()
+    }
+    if name == "thousand_sep" || name == "decimal_sep" {
+        let toks = bd.cli.split_args(arg.clone())
+        if toks.len() == 0u64 {
+            let out = if name == "thousand_sep" { "current thousand separator: " } else { "current decimal separator: " }
+            if name == "thousand_sep" { out.push(t.cli.thousand_sep.clone()) } else { out.push(t.cli.decimal_sep.clone()) }
+            out.push("\n")
+            return out
+        }
+        if name == "thousand_sep" { t.cli.thousand_sep = toks[0].clone() } else { t.cli.decimal_sep = toks[0].clone() }
+        return "".clone()
+    }
+    if name == "large_number_rendering" {
+        let toks = bd.cli.split_args(arg.clone())
+        if toks.len() != 1u64 { return term_usage(name.clone(), ".large_number_rendering MODE") }
+        let m = toks[0].clone()
+        if m == "all" || m == "footer" || m == "off" {
+            t.cli.large_number = m
+            return "".clone()
+        }
+        t.cli.large_number = "off".clone()
+        return "ERROR: Not a boolean value: \"${m}\". Assuming \"no\".\n".clone()
+    }
+    if name == "highlight_mode" {
+        let toks = bd.cli.split_args(arg.clone())
+        if toks.len() != 1u64 || !(toks[0] == "mixed" || toks[0] == "dark" || toks[0] == "light") {
+            return term_usage(name.clone(), ".highlight_mode mixed|dark|light")
+        }
+        t.cli.highlight_mode = toks[0].clone()
+        return "".clone()
+    }
+    if name == "highlight_colors" {
+        if bd.cli.split_args(arg.clone()).len() == 0u64 { return term_usage(name.clone(), ".highlight_colors OPTIONS") }
+        return "".clone()
+    }
+    if name == "progress_bar" {
+        let toks = bd.cli.split_args(arg.clone())
+        let ok = (toks.len() == 1u64 && toks[0] == "--clear")
+            || (toks.len() == 2u64 && toks[0] == "--add")
+        if !ok { return term_usage(name.clone(), ".progress_bar OPTIONS") }
+        return "".clone()
+    }
+    if name == "pager" {
+        let toks = bd.cli.split_args(arg.clone())
+        if toks.len() == 0u64 {
+            let txt = "Pager mode: ${t.cli.pager_mode}\n"
+            if t.cli.pager_mode == "automatic" {
+                txt.push("Trigger pager when rows exceed ")
+                std.text.push_u64(mut txt, t.cli.pager_row_threshold)
+                txt.push(" or result set is wider than terminal")
+            }
+            if t.cli.pager_mode != "off" || !t.cli.pager_command.is_empty() {
+                txt.push("Pager command: ${t.cli.pager_command}\n")
+            }
+            return txt
+        }
+        let m = toks[0].clone()
+        if m == "on" {
+            t.cli.pager_mode = "on".clone()
+            if t.cli.pager_command.is_empty() { t.cli.pager_command = term_system_pager() }
+        } else if m == "off" {
+            t.cli.pager_mode = "off".clone()
+        } else if m == "automatic" {
+            t.cli.pager_mode = "automatic".clone()
+        } else if m == "set_row_threshold" {
+            if toks.len() != 2u64 { return term_usage(name.clone(), ".pager OPTIONS") }
+            t.cli.pager_row_threshold = bd.cli.parse_u64_prefix(toks[1].clone())
+        } else {
+            if toks.len() != 1u64 { return term_usage(name.clone(), ".pager OPTIONS") }
+            t.cli.pager_command = m
+        }
+        return "".clone()
+    }
+    if name == "prompt" {
+        let toks = bd.cli.split_args(arg.clone())
+        if toks.len() >= 1u64 { t.cli.prompt_main = toks[0].clone() }
+        if toks.len() >= 2u64 { t.cli.prompt_cont = toks[1].clone() }
+        return "".clone()
+    }
+    if name == "indexes" {
+        return "".clone()
+    }
+    if name == "last" {
+        match t.cli.last.clone() {
+            .Some(rs) => return bd.cli.render_result(rs.schema, rs.batch, t.cli),
+            .None => return "".clone(),
+        }
+    }
+    if name == "history" {
+        return term_history_text(t, arg.clone())
+    }
+    // shortcut: .open adds files through Session instead of replacing the catalog; upgrade when databases can be closed/switched.
+    if name == "open" {
+        let toks = bd.cli.split_args(arg.clone())
+        let path = ""
+        let i: u64 = 0
+        while i < toks.len() {
+            let tt = toks[i].clone()
+            if tt == "--readonly" || tt == "--nofollow" {
+                // Session opening never writes; accepted for CLI parity.
+            } else if tt == "--new" {
+                t.cli.errors += 1
+                return "Unsupported in bux terminal: .open --new would create a file\n".clone()
+            } else if tt == "--sql" {
+                i += 1u64
+                if i < toks.len() { }
+            } else if tt.starts_with("--") {
+                t.cli.errors += 1
+                return "Error: unknown option \"${tt}\"\n".clone()
+            } else {
+                path = tt.clone()
+            }
+            i += 1u64
+        }
+        if path.is_empty() || path == ":memory:" {
+            t.cli.errors += 1
+            return "Unsupported in bux terminal: .open without a file keeps the session\n".clone()
+        }
+        let out = s.open_path(path.clone())
+        if out.ok {
+            t.cli.filename = path.clone()
+            t.cli.opened = path.clone()
+            return "${out.message}\n".clone()
+        }
+        t.cli.errors += 1
+        return "Error: ${out.message}\n".clone()
+    }
+    // shortcut: file/system dot commands are refused to keep the desktop terminal side-effect free.
+    if name == "output" || name == "once" || name == "excel" || name == "log" || name == "read"
+        || name == "shell" || name == "system" || name == "cd" || name == "import" || name == "dump"
+        || name == "edit" || name == "manual" || name == "web" {
+        t.cli.errors += 1
+        return term_unsupported(name.clone())
+    }
+    t.cli.errors += 1
+    "Unknown Command Error: Unrecognized command '${name}'\nRun '.help' for more information.\n".clone()
+}

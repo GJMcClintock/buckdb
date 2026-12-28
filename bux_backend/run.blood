@@ -1,0 +1,230 @@
+/// Cancellable, time-sliced runs and read-only live preview for bux.
+namespace bux.backend
+
+/// Preview row cap enforced both by LIMIT rewrite and result truncation.
+pub const PREVIEW_ROW_LIMIT: u64 = 50u64
+/// Per-preview time slice in milliseconds.
+pub const PREVIEW_TIME_LIMIT_MS: u64 = 500u64
+priv const PREVIEW_READ_ONLY_ERROR: str = "bux only previews read-only statements."
+
+@derive(Copy, Eq)
+pub enum RunStatus {
+    Running
+    Paused
+    Done
+    Cancelled
+}
+
+/// State of one stepped run. `run_step` advances at most one statement per call.
+pub struct RunHandle {
+    sql: str
+    stmts: Vec<bd.parser.Stmt>
+    texts: Vec<str>
+    next: u64
+    results: Vec<QueryResult>
+    status: RunStatus
+    cancelled: bool
+}
+
+/// Parse `sql` and prepare a stepped run; parse errors finish immediately.
+pub fn Session.start_run(s: Session, sql: str) -> RunHandle {
+    let _ = s
+    let parsed: Result<Vec<bd.parser.Stmt>, bd.types.DbError> = try bd.parser.parse_sql(sql)
+    match parsed {
+        .Err(e) => {
+            let results: Vec<QueryResult> = Vec.new()
+            results.push(error_result(sql, "Error: ${e.format()}", 0))
+            RunHandle { sql: sql.clone(), stmts: Vec.new(), texts: Vec.new(), next: 0u64, results: results, status: RunStatus.Done, cancelled: false }
+        }
+        .Ok(stmts) => {
+            let texts = bd.functions.split_sql_statements(sql)
+            let status = if stmts.len() == 0u64 { RunStatus.Done } else { RunStatus.Running }
+            RunHandle { sql: sql.clone(), stmts: stmts, texts: texts, next: 0u64, results: Vec.new(), status: status, cancelled: false }
+        }
+    }
+}
+
+/// Ask for cancellation; observed at the next slice or engine interrupt point.
+pub fn RunHandle.cancel(mut h: RunHandle) {
+    if h.status is .Running || h.status is .Paused {
+        h.cancelled = true
+    }
+}
+
+pub fn RunHandle.status(h: RunHandle) -> RunStatus {
+    h.status
+}
+
+pub fn RunHandle.is_active(h: RunHandle) -> bool {
+    h.status is .Running || h.status is .Paused
+}
+
+pub fn RunHandle.is_done(h: RunHandle) -> bool {
+    h.status is .Done || h.status is .Cancelled
+}
+
+pub fn RunHandle.was_cancelled(h: RunHandle) -> bool {
+    h.status is .Cancelled
+}
+
+pub fn RunHandle.results(h: RunHandle) -> Vec<QueryResult> {
+    h.results.clone()
+}
+
+pub fn RunHandle.last_result(h: RunHandle) -> Option<QueryResult> {
+    if h.results.len() == 0u64 { return .None }
+    h.results.get_cloned(h.results.len() - 1u64)
+}
+
+priv fn cancelled_result(sql: str, elapsed: u64) -> QueryResult {
+    error_result(sql, "Error: INTERRUPT Error: Query cancelled", elapsed)
+}
+
+/// Run the next statement (or retry a paused one) under a fresh `budget_ms` slice.
+///
+/// `budget_ms > 0` overrides `max_execution_time` for this slice. A slice that hits
+/// the budget leaves the current statement pending and returns `.Paused`.
+pub fn Session.run_step(mut s: Session, mut h: RunHandle, budget_ms: u64) -> RunStatus needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    if h.status is .Done || h.status is .Cancelled { return h.status }
+    if h.next >= h.stmts.len() {
+        h.status = .Done
+        return h.status
+    }
+    let st0 = match h.stmts.get_cloned(h.next) {
+        .Some(x) => x,
+        .None => {
+            h.status = .Done
+            return h.status
+        },
+    }
+    let raw = h.texts.get_cloned(h.next) ?? h.sql.clone()
+    // CREATE VIEW keeps current_query() unresolved so each outer query re-scopes it.
+    let stmt: bd.parser.Stmt = if st0 is .CreateView { .. } {
+        st0
+    } else {
+        let rw = bd.functions.rewrite_current_query_with(raw.clone(), raw.clone())
+        if rw == raw {
+            st0
+        } else {
+            match try parse_one(rw) {
+                .Ok(opt) => match opt {
+                    .Some(s2) => s2,
+                    .None => st0
+                },
+                .Err(_) => st0
+            }
+        }
+    }
+    let settings = s.settings.clone()
+    if budget_ms > 0u64 {
+        let _: Result<(), bd.types.DbError> = try settings.set("max_execution_time".clone(), "${budget_ms}")
+    }
+    if h.cancelled {
+        settings.set_variable(bd.exec.CANCEL_VAR.clone(), bd.types.Value.Bool(true))
+    }
+    if references_file_views(raw.clone()) { let _ = s.refresh_file_views() }
+    let saved = bd.functions.scope_views_current_query(mut s.catalog, raw.clone())
+    let t0 = std.sys.Clock.now()
+    // shortcut: the engine has no resumable cursor, so a budget timeout leaves the
+    // statement pending and the next slice re-runs it from the start; upgrade when
+    // the engine can checkpoint/iterate a query.
+    let res: Result<bd.types.Outcome, bd.types.DbError> = try {
+        let planned = bd.plan.plan_stmt_with(stmt, s.catalog, s.settings.clone())?
+        Result<bd.types.Outcome, bd.types.DbError>.Ok(bd.exec.execute_with(mut s.catalog, mut settings, planned)?)
+    } catch {
+        e => Result<bd.types.Outcome, bd.types.DbError>.Err(e),
+    }
+    bd.functions.unscope_views_current_query(mut s.catalog, saved)
+    let elapsed = (std.sys.Clock.now() - t0) / 1_000_000u64
+    match res {
+        .Ok(o) => {
+            if h.cancelled {
+                h.next = h.stmts.len()
+                h.status = .Cancelled
+                h.results.push(cancelled_result(h.sql.clone(), elapsed))
+                return h.status
+            }
+            match o {
+                .Rows(rs) => h.results.push(result_from_rows(rs, h.sql.clone(), elapsed)),
+                .Done => h.results.push(blank_ok(h.sql.clone(), elapsed)),
+            }
+            h.next += 1u64
+            if sql_may_change_catalog(raw) { let _ = s.refresh_file_views() }
+            h.status = if h.next >= h.stmts.len() { RunStatus.Done } else { RunStatus.Running }
+            h.status
+        }
+        .Err(e) => {
+            bd.storage.txn_fail(mut s.catalog)
+            if h.cancelled || (e.kind is .Interrupt && e.message == "Query cancelled") {
+                h.next = h.stmts.len()
+                h.status = .Cancelled
+                h.results.push(cancelled_result(h.sql.clone(), elapsed))
+                return h.status
+            }
+            if budget_ms > 0u64 && e.kind is .Interrupt && e.message == "Query exceeded maximum execution time" {
+                h.status = .Paused
+                return h.status
+            }
+            h.next = h.stmts.len()
+            h.status = .Done
+            h.results.push(error_result(h.sql.clone(), "Error: ${e.format()}", elapsed))
+            h.status
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Read-only live preview.
+
+/// Rewrite the first read-only statement under an outer row LIMIT. Returns None for
+/// empty SQL or any write statement.
+pub fn preview_sql(sql: str, row_limit: u64) -> Option<str> {
+    if sql.trim().len() == 0u64 || !is_read_only_sql(sql) { return .None }
+    let parts = split_statements(sql)
+    if parts.len() == 0u64 { return .None }
+    let q = parts[0].clone()
+    match first_keyword(q.clone()) {
+        "select" | "with" | "values" | "table" | "from" => if row_limit > 0u64 {
+            .Some("SELECT * FROM (\n${q}\n) AS __bux_preview LIMIT ${row_limit}")
+        } else {
+            .Some(q)
+        },
+        _ => .Some(q),
+    }
+}
+
+/// Defensively cap result rows at `limit`, keeping the original total in `row_count`.
+pub fn preview_cap_rows(r: QueryResult, limit: u64) -> QueryResult {
+    if r.rows.len() <= limit { return r.clone() }
+    let rows = r.rows.slice(0u64, limit)
+    QueryResult { ok: r.ok, sql: r.sql.clone(), error: r.error.clone(), columns: r.columns.clone(), rows: rows, row_count: r.row_count, elapsed_ms: r.elapsed_ms }
+}
+
+/// Run one read-only preview with a 50-row / 500 ms cap. Never executes writes or
+/// trailing statements; the result is capped even when no LIMIT rewrite applies.
+pub fn Session.run_preview(mut s: Session, sql: str) -> QueryResult needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    if sql.trim().len() == 0u64 {
+        return error_result(sql, "Error: Type a SQL statement to preview.", 0)
+    }
+    let rewritten = match preview_sql(sql, PREVIEW_ROW_LIMIT) {
+        .Some(q) => q,
+        .None => return error_result(sql, PREVIEW_READ_ONLY_ERROR, 0),
+    }
+    let h = s.start_run(rewritten)
+    if !(h.status is .Done) {
+        let t0 = std.sys.Clock.now()
+        let st = s.run_step(mut h, PREVIEW_TIME_LIMIT_MS)
+        let elapsed = (std.sys.Clock.now() - t0) / 1_000_000u64
+        if st is .Paused {
+            return error_result(sql.clone(), "Error: Preview exceeded ${PREVIEW_TIME_LIMIT_MS} ms time limit", elapsed)
+        }
+    }
+    if h.results.len() == 0u64 {
+        return error_result(sql.clone(), "Error: Preview returned no result.", 0)
+    }
+    let last = match h.results.get_cloned(h.results.len() - 1u64) {
+        .Some(x) => x,
+        .None => return error_result(sql.clone(), "Error: Preview returned no result.", 0),
+    }
+    preview_cap_rows(last, PREVIEW_ROW_LIMIT)
+}

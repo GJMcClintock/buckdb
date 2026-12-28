@@ -1,0 +1,672 @@
+/// Minimal read-only XLSX (.xlsx) reader: first worksheet (or named sheet) to a
+/// schema-typed `bd.types.Table` using the ZIP + XML packages.
+/// Header row names columns; numeric/boolean/string cells are inferred.
+/// shortcut: cell styles/date serial formatting, formulas (cached values only),
+/// merged cells and rich-text runs in inline strings are not interpreted.
+namespace bd.storage
+
+pub struct XlsxReadOptions {
+    /// Worksheet name; empty selects the first sheet.
+    pub sheet: str = ""
+}
+
+enum XlsxCell {
+    Empty
+    Str(str)
+    Num(str)
+    Bool(bool)
+}
+
+struct XlsxSheetRef {
+    name: str
+    rid: str
+}
+
+priv fn xlsx_bad(name: str, detail: str) -> bd.types.DbError {
+    bd.types.DbError.new(.InvalidInput, "Malformed XLSX '${name}': ${detail}")
+}
+
+priv fn xlsx_zip(data: [u8], name: str) -> zip.Archive fails { bd.types.DbError } {
+    let r: Result<zip.Archive, zip.Error> = try {
+        .Ok(zip.Archive.from_bytes(data)?)
+    } catch { e => .Err(e) }
+    match r {
+        .Ok(a) => a,
+        .Err(e) => fail xlsx_bad(name, std.text.show(e)),
+    }
+}
+
+priv fn xlsx_zip_bytes(a: zip.Archive, path: str, name: str) -> Option<Vec<u8>> fails { bd.types.DbError } {
+    let idx = match zip.Archive.find(a, path.clone()) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let r: Result<Vec<u8>, zip.Error> = try {
+        .Ok(zip.Archive.bytes_at(a, idx, zip.Options.default())?)
+    } catch { e => .Err(e) }
+    match r {
+        .Ok(v) => .Some(v),
+        .Err(e) => fail xlsx_bad(name, std.text.show(e)),
+    }
+}
+
+priv fn xlsx_token_name(tok: xml.Token, buf: [u8]) -> str {
+    std.text.from_utf8_lossy(tok.local(buf))
+}
+
+priv fn xlsx_attr(tok: xml.Token, buf: [u8], key: str) -> str {
+    match tok.attr(buf, key.clone()) {
+        .Some(a) => a.value(buf),
+        .None => "".clone(),
+    }
+}
+
+// ---------------------------------------------------------- shared strings
+
+priv fn xlsx_parse_shared(data: [u8], name: str) -> Vec<str> fails { bd.types.DbError } {
+    let out: Vec<str> = Vec.new()
+    let s = xml.Scanner.new()
+    s.push(data)
+    s.finish()
+    let in_si = false
+    let in_t = false
+    let cur = ""
+    loop {
+        let step: Result<xml.Step, xml.Error> = try {
+            .Ok(s.next()?)
+        } catch { e => .Err(e) }
+        let st = match step {
+            .Ok(v) => v,
+            .Err(e) => fail xlsx_bad(name.clone(), std.text.show(e)),
+        }
+        match st {
+            .Eof => break,
+            .NeedMore => fail xlsx_bad(name.clone(), "truncated sharedStrings.xml"),
+            .Token { token } => {
+                let buf = s.buffer()
+                let nm = xlsx_token_name(token, buf)
+                match token.kind {
+                    .StartTag => {
+                        if nm == "si" {
+                            in_si = true
+                            cur = ""
+                        } else if nm == "t" && in_si {
+                            in_t = true
+                        }
+                    }
+                    .EmptyTag => {
+                        if nm == "si" {
+                            out.push("")
+                        }
+                    }
+                    .EndTag => {
+                        if nm == "t" {
+                            in_t = false
+                        } else if nm == "si" {
+                            out.push(cur.clone())
+                            cur = ""
+                            in_si = false
+                        }
+                    }
+                    .Text => {
+                        if in_t { cur.push(xml.decode(token.content(buf))) }
+                    }
+                    .Cdata => {
+                        if in_t { cur.push(xml.decode(token.content(buf))) }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------ workbook + rels
+
+priv fn xlsx_parse_sheets(data: [u8], name: str) -> Vec<XlsxSheetRef> fails { bd.types.DbError } {
+    let out: Vec<XlsxSheetRef> = Vec.new()
+    let s = xml.Scanner.new()
+    s.push(data)
+    s.finish()
+    loop {
+        let step: Result<xml.Step, xml.Error> = try {
+            .Ok(s.next()?)
+        } catch { e => .Err(e) }
+        let st = match step {
+            .Ok(v) => v,
+            .Err(e) => fail xlsx_bad(name.clone(), std.text.show(e)),
+        }
+        match st {
+            .Eof => break,
+            .NeedMore => fail xlsx_bad(name.clone(), "truncated workbook.xml"),
+            .Token { token } => {
+                let buf = s.buffer()
+                let nm = xlsx_token_name(token, buf)
+                if (token.kind is .StartTag || token.kind is .EmptyTag) && nm == "sheet" {
+                    let sh = xlsx_attr(token, buf, "name")
+                    let rid = xlsx_attr(token, buf, "id")
+                    if !sh.is_empty() {
+                        out.push(XlsxSheetRef { name: sh, rid: rid })
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn xlsx_parse_rels(data: [u8], name: str) -> Vec<(str, str)> fails { bd.types.DbError } {
+    let out: Vec<(str, str)> = Vec.new()
+    let s = xml.Scanner.new()
+    s.push(data)
+    s.finish()
+    loop {
+        let step: Result<xml.Step, xml.Error> = try {
+            .Ok(s.next()?)
+        } catch { e => .Err(e) }
+        let st = match step {
+            .Ok(v) => v,
+            .Err(e) => fail xlsx_bad(name.clone(), std.text.show(e)),
+        }
+        match st {
+            .Eof => break,
+            .NeedMore => fail xlsx_bad(name.clone(), "truncated workbook.xml.rels"),
+            .Token { token } => {
+                let buf = s.buffer()
+                let nm = xlsx_token_name(token, buf)
+                if (token.kind is .StartTag || token.kind is .EmptyTag) && nm == "Relationship" {
+                    let id = xlsx_attr(token, buf, "Id")
+                    let target = xlsx_attr(token, buf, "Target")
+                    if !id.is_empty() && !target.is_empty() {
+                        out.push((id, target))
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn xlsx_resolve_target(target: str) -> str {
+    let t = target.trim()
+    if t.starts_with("/") {
+        if t.len() > 1 { return t[1..].clone() }
+        return "".clone()
+    }
+    if t.starts_with("xl/") { return t.clone() }
+    let out = "xl/"
+    out.push(t)
+    out
+}
+
+// ------------------------------------------------------------- worksheet parse
+
+/// 0-based column index from an A1-style cell reference ("BC12" -> 54).
+priv fn xlsx_ref_col(ref: str) -> Option<u64> {
+    let col: u64 = 0
+    let any = false
+    for i in 0..ref.len() {
+        let c = ref.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            col = col * 26 + (c - 'A').to_u64() + 1
+            any = true
+        } else if c >= 'a' && c <= 'z' {
+            col = col * 26 + (c - 'a').to_u64() + 1
+            any = true
+        } else {
+            break
+        }
+    }
+    if !any { return .None }
+    .Some(col - 1)
+}
+
+priv fn xlsx_parse_sheet(data: [u8], name: str, shared: Vec<str>) -> (Vec<Vec<(u64, XlsxCell)>>, u64) fails { bd.types.DbError } {
+    let rows: Vec<Vec<(u64, XlsxCell)>> = Vec.new()
+    let max_cols: u64 = 0
+    let row_cells: Vec<(u64, XlsxCell)> = Vec.new()
+    let in_cell = false
+    let cell_col: u64 = 0
+    let next_col: u64 = 0
+    let cell_type = ""
+    let in_value = false
+    let value_text = ""
+    let in_inline = false
+    let in_inline_t = false
+    let inline_text = ""
+    let depth: u64 = 0
+    let s = xml.Scanner.new()
+    s.push(data)
+    s.finish()
+    loop {
+        let step: Result<xml.Step, xml.Error> = try {
+            .Ok(s.next()?)
+        } catch { e => .Err(e) }
+        let st = match step {
+            .Ok(v) => v,
+            .Err(e) => fail xlsx_bad(name.clone(), std.text.show(e)),
+        }
+        match st {
+            .Eof => {
+                if depth != 0 { fail xlsx_bad(name.clone(), "truncated worksheet XML") }
+                break
+            },
+            .NeedMore => fail xlsx_bad(name.clone(), "truncated worksheet XML"),
+            .Token { token } => {
+                let buf = s.buffer()
+                let nm = xlsx_token_name(token, buf)
+                match token.kind {
+                    .StartTag => {
+                        depth += 1
+                        if nm == "row" {
+                            row_cells.clear()
+                            next_col = 0
+                        } else if nm == "c" {
+                            in_cell = true
+                            cell_type = xlsx_attr(token, buf, "t")
+                            let ref = xlsx_attr(token, buf, "r")
+                            if !ref.is_empty() {
+                                match xlsx_ref_col(ref) {
+                                    .Some(c) => cell_col = c,
+                                    .None => cell_col = next_col,
+                                }
+                            } else {
+                                cell_col = next_col
+                            }
+                            next_col = cell_col + 1
+                            value_text = ""
+                            inline_text = ""
+                            in_value = false
+                            in_inline = false
+                            in_inline_t = false
+                        } else if nm == "v" && in_cell {
+                            in_value = true
+                        } else if nm == "is" && in_cell {
+                            in_inline = true
+                        } else if nm == "t" && in_inline {
+                            in_inline_t = true
+                        }
+                    }
+                    .EmptyTag => {
+                        if nm == "c" {
+                            let ref = xlsx_attr(token, buf, "r")
+                            let col = if !ref.is_empty() {
+                                match xlsx_ref_col(ref) {
+                                    .Some(c) => c,
+                                    .None => next_col,
+                                }
+                            } else {
+                                next_col
+                            }
+                            next_col = col + 1
+                            row_cells.push((col, XlsxCell.Empty))
+                            if col + 1 > max_cols { max_cols = col + 1 }
+                        } else if nm == "row" {
+                            // Empty row: skip.
+                        }
+                    }
+                    .EndTag => {
+                        if depth == 0 { fail xlsx_bad(name.clone(), "unexpected closing tag in worksheet XML") }
+                        depth -= 1
+                        if nm == "v" {
+                            in_value = false
+                        } else if nm == "t" {
+                            in_inline_t = false
+                        } else if nm == "is" {
+                            in_inline = false
+                            in_inline_t = false
+                        } else if nm == "c" && in_cell {
+                            let cell: XlsxCell = if cell_type == "s" {
+                                let vt = value_text.trim()
+                                if vt.is_empty() {
+                                    XlsxCell.Empty
+                                } else {
+                                    match bd.types.parse_u64_text(vt) {
+                                        .Some(idx) => {
+                                            if idx >= shared.len() {
+                                                fail xlsx_bad(name.clone(), "shared string index ${idx} out of range")
+                                            }
+                                            XlsxCell.Str(shared[idx].clone())
+                                        }
+                                        .None => fail xlsx_bad(name.clone(), "invalid shared string index '${vt}'"),
+                                    }
+                                }
+                            } else if cell_type == "inlineStr" {
+                                XlsxCell.Str(inline_text.clone())
+                            } else if cell_type == "b" {
+                                let vt = value_text.trim().lower()
+                                if vt == "1" || vt == "true" {
+                                    XlsxCell.Bool(true)
+                                } else if vt == "0" || vt == "false" {
+                                    XlsxCell.Bool(false)
+                                } else if vt.is_empty() {
+                                    XlsxCell.Empty
+                                } else {
+                                    XlsxCell.Str(vt)
+                                }
+                            } else if cell_type == "str" {
+                                XlsxCell.Str(value_text.clone())
+                            } else if cell_type == "e" || cell_type == "d" {
+                                XlsxCell.Str(value_text.clone())
+                            } else {
+                                let vt = value_text.trim()
+                                if vt.is_empty() {
+                                    XlsxCell.Empty
+                                } else {
+                                    XlsxCell.Num(vt.clone())
+                                }
+                            }
+                            row_cells.push((cell_col, move cell))
+                            if cell_col + 1 > max_cols { max_cols = cell_col + 1 }
+                            in_cell = false
+                            in_value = false
+                            in_inline = false
+                            in_inline_t = false
+                        } else if nm == "row" {
+                            if row_cells.len() > 0 {
+                                let has = false
+                                for i in 0..row_cells.len() {
+                                    if !(row_cells[i].1 is .Empty) { has = true; break }
+                                }
+                                if has {
+                                    let rc: Vec<(u64, XlsxCell)> = row_cells.clone()
+                                    rows.push(rc)
+                                }
+                            }
+                            row_cells.clear()
+                            next_col = 0
+                        }
+                    }
+                    .Text => {
+                        if in_value && !in_inline {
+                            value_text.push(xml.decode(token.content(buf)))
+                        } else if in_inline_t {
+                            inline_text.push(xml.decode(token.content(buf)))
+                        }
+                    }
+                    .Cdata => {
+                        if in_value && !in_inline {
+                            value_text.push(xml.decode(token.content(buf)))
+                        } else if in_inline_t {
+                            inline_text.push(xml.decode(token.content(buf)))
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    (rows, max_cols)
+}
+
+// --------------------------------------------------------------- table build
+
+priv fn xlsx_cell_header(cell: XlsxCell) -> str {
+    match cell {
+        XlsxCell.Empty => "".clone(),
+        XlsxCell.Str(s) => s.clone(),
+        XlsxCell.Num(t) => t.clone(),
+        XlsxCell.Bool(b) => if b { "true".clone() } else { "false".clone() },
+    }
+}
+
+priv fn xlsx_unify(a: bd.types.LogicalType, b: bd.types.LogicalType) -> bd.types.LogicalType {
+    if a is .Null { return b.clone() }
+    if b is .Null { return a.clone() }
+    if a == b { return a.clone() }
+    if a is .Varchar || b is .Varchar { return .Varchar }
+    let a_num = a is .BigInt || a is .Double
+    let b_num = b is .BigInt || b is .Double
+    if a_num && b_num {
+        if a is .Double || b is .Double { return .Double }
+        return .BigInt
+    }
+    .Varchar
+}
+
+priv fn xlsx_cell_type(cell: XlsxCell) -> bd.types.LogicalType {
+    match cell {
+        XlsxCell.Empty => .Null,
+        XlsxCell.Str(_) => .Varchar,
+        XlsxCell.Bool(_) => .Boolean,
+        XlsxCell.Num(t) => {
+            match bd.types.parse_i64_text(t.clone()) {
+                .Some(_) => .BigInt,
+                .None => match bd.types.parse_f64_text(t.clone()) {
+                    .Some(_) => .Double,
+                    .None => .Varchar,
+                },
+            }
+        }
+    }
+}
+
+priv fn xlsx_cell_value(cell: XlsxCell, ty: bd.types.LogicalType) -> bd.types.Value {
+    match cell {
+        XlsxCell.Empty => bd.types.Value.Null,
+        XlsxCell.Str(s) => bd.types.Value.Text(s.clone()),
+        XlsxCell.Bool(b) => if ty is .Boolean {
+            bd.types.Value.Bool(b)
+        } else {
+            bd.types.Value.Text(if b { "true".clone() } else { "false".clone() })
+        },
+        XlsxCell.Num(t) => {
+            if ty is .BigInt {
+                match bd.types.parse_i64_text(t.clone()) {
+                    .Some(x) => bd.types.Value.Int(x),
+                    .None => bd.types.Value.Null,
+                }
+            } else if ty is .Double {
+                match bd.types.parse_f64_text(t.clone()) {
+                    .Some(x) => bd.types.Value.Double(x),
+                    .None => bd.types.Value.Null,
+                }
+            } else {
+                bd.types.Value.Text(t.clone())
+            }
+        }
+    }
+}
+
+priv fn xlsx_build_table(name: str, rows: Vec<Vec<(u64, XlsxCell)>>, width: u64) -> bd.types.Table fails { bd.types.DbError } {
+    let fields: Vec<bd.types.Field> = Vec.new()
+    if rows.len() == 0 || width == 0 {
+        return bd.types.Table.new(name.clone(), bd.types.Schema { fields: fields })
+    }
+    let w = width
+    let headers: Vec<str> = Vec.with_capacity(w)
+    for c in 0..w { headers.push("column${c + 1}".clone()) }
+    for i in 0..rows[0].len() {
+        let (col, cell) = rows[0][i]
+        if col < w {
+            let h = xlsx_cell_header(cell).trim()
+            if !h.is_empty() { headers[col] = h.clone() }
+        }
+    }
+    // Deduplicate header names.
+    for c in 0..w {
+        let base = headers[c].clone()
+        let out = base.clone()
+        let n: u64 = 2
+        let dup = true
+        while dup {
+            dup = false
+            for k in 0..c {
+                if headers[k] == out {
+                    out = "${base}_${n}"
+                    n += 1
+                    dup = true
+                    break
+                }
+            }
+        }
+        headers[c] = out
+    }
+    // Dense data rows.
+    let dense: Vec<Vec<XlsxCell>> = Vec.with_capacity(rows.len() - 1)
+    for r in 1..rows.len() {
+        let row: Vec<XlsxCell> = Vec.with_capacity(w)
+        for _ in 0..w { row.push(XlsxCell.Empty) }
+        for i in 0..rows[r].len() {
+            let (col, cell) = rows[r][i]
+            if col < w { row[col] = cell.clone() }
+        }
+        dense.push(move row)
+    }
+    let types: Vec<bd.types.LogicalType> = Vec.with_capacity(w)
+    for _ in 0..w { types.push(bd.types.LogicalType.Null) }
+    for r in 0..dense.len() {
+        for c in 0..w {
+            let ct = xlsx_cell_type(dense[r][c])
+            types[c] = xlsx_unify(types[c].clone(), ct)
+        }
+    }
+    for c in 0..w {
+        let ty = types[c].clone()
+        let final_ty = if ty is .Null { bd.types.LogicalType.Varchar } else { ty }
+        fields.push(bd.types.Field.new(headers[c].clone(), final_ty))
+    }
+    let t = bd.types.Table.new(name.clone(), bd.types.Schema { fields: fields })
+    for r in 0..dense.len() {
+        let row: Vec<bd.types.Value> = Vec.with_capacity(w)
+        for c in 0..w {
+            row.push(xlsx_cell_value(dense[r][c], t.schema.fields[c].ty))
+        }
+        t.push_row(row)?
+    }
+    t
+}
+
+// ---------------------------------------------------------------- public API
+
+/// Worksheet names in workbook order (empty when workbook.xml is absent).
+pub fn xlsx_sheet_names_bytes(data: [u8], name: str) -> Vec<str> fails { bd.types.DbError } {
+    let a = xlsx_zip(data, name.clone())?
+    let wb = match xlsx_zip_bytes(a, "xl/workbook.xml", name.clone())? {
+        .Some(b) => b,
+        .None => return Vec.new(),
+    }
+    let sheets = xlsx_parse_sheets(wb.view_of(), name)?
+    let out: Vec<str> = Vec.with_capacity(sheets.len())
+    for s in sheets { out.push(s.name.clone()) }
+    out
+}
+
+/// Worksheet names from an .xlsx file path.
+pub fn xlsx_sheet_names(path: str) -> Vec<str> needs { std.sys.Fs } fails { bd.types.DbError } {
+    let raw: Result<Vec<u8>, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.read(path.clone())?)
+    } catch { e => .Err(e) }
+    let data = match raw {
+        .Ok(v) => v,
+        .Err(e) => fail bd.types.DbError.new(.Io, "Could not read '${path}': ${std.text.show(e)}"),
+    }
+    xlsx_sheet_names_bytes(data.view_of(), path)?
+}
+
+priv fn xlsx_first_worksheet(a: zip.Archive, name: str) -> Option<str> fails { bd.types.DbError } {
+    if zip.Archive.find(a, "xl/worksheets/sheet1.xml") is .Some(_) {
+        return .Some("xl/worksheets/sheet1.xml".clone())
+    }
+    let es = zip.Archive.entries(a)
+    for i in 0..es.len() {
+        let p = es[i].path.clone()
+        if p.starts_with("xl/worksheets/") && p.ends_with(".xml") {
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+/// Parse .xlsx bytes into a Table: selected `sheet` name, or first worksheet when empty.
+pub fn read_xlsx_bytes(data: [u8], name: str, sheet: str) -> bd.types.Table fails { bd.types.DbError } {
+    let a = xlsx_zip(data, name.clone())?
+    let sheets = match xlsx_zip_bytes(a, "xl/workbook.xml", name.clone())? {
+        .Some(b) => xlsx_parse_sheets(b.view_of(), name.clone())?,
+        .None => Vec.new(),
+    }
+    let rels = match xlsx_zip_bytes(a, "xl/_rels/workbook.xml.rels", name.clone())? {
+        .Some(b) => xlsx_parse_rels(b.view_of(), name.clone())?,
+        .None => Vec.new(),
+    }
+    let want = sheet.trim()
+    let target_path = if want.len() > 0 {
+        let found = false
+        let chosen_rid = ""
+        for i in 0..sheets.len() {
+            if sheets[i].name == want {
+                found = true
+                chosen_rid = sheets[i].rid.clone()
+                break
+            }
+        }
+        if !found {
+            fail bd.types.DbError.new(.InvalidInput, "Worksheet '${want}' not found in '${name}'")
+        }
+        let path = ""
+        for i in 0..rels.len() {
+            if rels[i].0 == chosen_rid {
+                path = xlsx_resolve_target(rels[i].1.clone())
+                break
+            }
+        }
+        if path.len() == 0 {
+            fail xlsx_bad(name.clone(), "worksheet '${want}' has no relationship target")
+        }
+        path
+    } else if sheets.len() > 0 {
+        let rid = sheets[0].rid.clone()
+        let path = ""
+        for i in 0..rels.len() {
+            if rels[i].0 == rid {
+                path = xlsx_resolve_target(rels[i].1.clone())
+                break
+            }
+        }
+        if path.len() == 0 || zip.Archive.find(a, path.clone()) is .None {
+            match xlsx_first_worksheet(a, name.clone())? {
+                .Some(p) => path = p,
+                .None => fail xlsx_bad(name.clone(), "no worksheet found"),
+            }
+        }
+        path
+    } else {
+        match xlsx_first_worksheet(a, name.clone())? {
+            .Some(p) => p,
+            .None => fail xlsx_bad(name.clone(), "no worksheet found"),
+        }
+    }
+    let wsbytes = match xlsx_zip_bytes(a, target_path.clone(), name.clone())? {
+        .Some(b) => b,
+        .None => fail xlsx_bad(name.clone(), "worksheet '${target_path}' not found"),
+    }
+    let shared = match xlsx_zip_bytes(a, "xl/sharedStrings.xml", name.clone())? {
+        .Some(b) => xlsx_parse_shared(b.view_of(), name.clone())?,
+        .None => Vec.new(),
+    }
+    let (rows, width) = xlsx_parse_sheet(wsbytes.view_of(), name.clone(), shared)?
+    xlsx_build_table(name, rows, width)?
+}
+
+/// Read the first worksheet of an .xlsx file.
+pub fn read_xlsx(path: str) -> bd.types.Table needs { std.sys.Fs } fails { bd.types.DbError } {
+    read_xlsx_sheet(path, "")?
+}
+
+/// Read a named worksheet of an .xlsx file (empty name selects the first).
+pub fn read_xlsx_sheet(path: str, sheet: str) -> bd.types.Table needs { std.sys.Fs } fails { bd.types.DbError } {
+    let raw: Result<Vec<u8>, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.read(path.clone())?)
+    } catch { e => .Err(e) }
+    let data = match raw {
+        .Ok(v) => v,
+        .Err(e) => fail bd.types.DbError.new(.Io, "Could not read '${path}': ${std.text.show(e)}"),
+    }
+    read_xlsx_bytes(data.view_of(), path, sheet)?
+}
+
+/// Read an .xlsx file with explicit options.
+pub fn read_xlsx_options(path: str, opts: XlsxReadOptions) -> bd.types.Table needs { std.sys.Fs } fails { bd.types.DbError } {
+    read_xlsx_sheet(path, opts.sheet)?
+}

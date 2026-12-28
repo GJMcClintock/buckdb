@@ -1,0 +1,555 @@
+/// Result filtering for bux: operator model, predicate evaluation over a stored
+/// QueryResult, and the Apply to Query SQL emitter (namespace `bux.backend`).
+///
+/// Values in a stored QueryResult are formatted display text, so `NULL` is the
+/// literal string "NULL" and a VARCHAR cell containing "NULL" is indistinguishable
+/// from SQL NULL. This matches the Copy SQL/JSON/CSV exporters.
+// shortcut: NULL is the displayed text "NULL", not a cell flag; upgrade when QueryResult keeps typed values or null flags.
+namespace bux.backend
+
+/// Comparison/string operator for one column filter.
+@derive(Copy, Eq)
+pub enum FilterOp {
+    Contains
+    StartsWith
+    EndsWith
+    Equals
+    NotEquals
+    Gt
+    Gte
+    Lt
+    Lte
+    IsEmpty
+    IsNull
+    NotNull
+    Between
+    In
+}
+
+/// One filter chip: `column op value [value2]`; `value` is comma-separated for `In`.
+pub struct Filter {
+    column: str
+    op: FilterOp
+    value: str = ""
+    value2: str = ""
+}
+
+/// Filtered copy of a stored result plus match metadata.
+/// `result.rows`/`result.row_count` hold the matching retained rows;
+/// `retained_rows` and `total_rows` keep the source counts.
+pub struct FilteredResult {
+    ok: bool
+    error: str
+    result: QueryResult
+    matched_rows: u64
+    retained_rows: u64
+    total_rows: u64
+    active_filters: u64
+}
+
+/// Result of emitting filtered SQL for Apply to Query.
+pub struct SqlEmit {
+    ok: bool
+    error: str
+    sql: str
+    notes: Vec<str>
+}
+
+// ---------------------------------------------------------------------------
+// Column typing and operator menus.
+
+fn is_numeric_ty(ty: str) -> bool {
+    let t = ty.lower()
+    if t.contains("interval") { return false }
+    t.contains("int") || t.contains("double") || t.contains("float")
+        || t.contains("real") || t.contains("decimal") || t.contains("numeric")
+}
+
+fn is_numeric_col(col: ColumnInfo) -> bool {
+    if col.numeric { return true }
+    is_numeric_ty(col.ty)
+}
+
+fn is_temporal_ty(ty: str) -> bool {
+    let t = ty.lower()
+    t.contains("date") || t.contains("time")
+}
+
+fn is_temporal_col(col: ColumnInfo) -> bool {
+    is_temporal_ty(col.ty)
+}
+
+fn is_bool_ty(ty: str) -> bool {
+    let t = ty.lower()
+    t == "boolean" || t == "bool"
+}
+
+/// Operators offered for a column: text, numeric, temporal, and boolean menus.
+pub fn ops_for_column(column: ColumnInfo) -> Vec<FilterOp> {
+    let out: Vec<FilterOp> = Vec.new()
+    if is_numeric_col(column) || is_temporal_col(column) {
+        out.push(FilterOp.Equals)
+        out.push(FilterOp.NotEquals)
+        out.push(FilterOp.Gt)
+        out.push(FilterOp.Gte)
+        out.push(FilterOp.Lt)
+        out.push(FilterOp.Lte)
+        out.push(FilterOp.Between)
+        out.push(FilterOp.In)
+        out.push(FilterOp.IsNull)
+        out.push(FilterOp.NotNull)
+    } else if is_bool_ty(column.ty) {
+        out.push(FilterOp.Equals)
+        out.push(FilterOp.NotEquals)
+        out.push(FilterOp.In)
+        out.push(FilterOp.IsNull)
+        out.push(FilterOp.NotNull)
+    } else {
+        out.push(FilterOp.Contains)
+        out.push(FilterOp.StartsWith)
+        out.push(FilterOp.EndsWith)
+        out.push(FilterOp.Equals)
+        out.push(FilterOp.NotEquals)
+        out.push(FilterOp.In)
+        out.push(FilterOp.IsEmpty)
+        out.push(FilterOp.IsNull)
+        out.push(FilterOp.NotNull)
+    }
+    out
+}
+
+pub fn op_label(op: FilterOp) -> str {
+    match op {
+        .Contains => "contains",
+        .StartsWith => "starts with",
+        .EndsWith => "ends with",
+        .Equals => "=",
+        .NotEquals => "!=",
+        .Gt => ">",
+        .Gte => ">=",
+        .Lt => "<",
+        .Lte => "<=",
+        .IsEmpty => "is empty",
+        .IsNull => "is null",
+        .NotNull => "is not null",
+        .Between => "between",
+        .In => "in",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Predicate evaluation over a stored result.
+
+fn parse_num(s: str) -> Option<f64> {
+    let t = s.trim()
+    if t.len() == 0u64 { return .None }
+    match try std.num.parse_f64(t) {
+        .Ok(x) => if std.f64.is_finite(x) { .Some(x) } else { .None },
+        .Err(_) => .None,
+    }
+}
+
+fn string_compare(a: str, b: str) -> i64 {
+    match std.text.cmp(a.clone(), b.clone()) {
+        .Less => -1,
+        .Equal => 0,
+        .Greater => 1,
+    }
+}
+
+fn compare_cells(col: ColumnInfo, a: str, b: str) -> i64 {
+    if is_numeric_col(col.clone()) {
+        let na = parse_num(a)
+        let nb = parse_num(b)
+        if na is .Some(x) {
+            if nb is .Some(y) {
+                if x < y { return -1 }
+                if x > y { return 1 }
+                return 0
+            }
+            return string_compare(a, b)
+        }
+        return string_compare(a, b)
+    }
+    if is_temporal_col(col) {
+        // shortcut: date/time ordering assumes engine-formatted ISO text; upgrade when values carry parsed temporals.
+        return string_compare(a.trim(), b.trim())
+    }
+    string_compare(a, b)
+}
+
+fn values_equal(col: ColumnInfo, cell: str, needle: str) -> bool {
+    if is_numeric_col(col) {
+        if parse_num(cell) is .Some(a) {
+            if parse_num(needle) is .Some(b) {
+                return a == b
+            }
+        }
+    }
+    cell.lower() == needle.lower()
+}
+
+fn in_list(col: ColumnInfo, cell: str, raw: str) -> bool {
+    let t = raw.trim()
+    if t.len() == 0u64 { return false }
+    let items = t.split(",")
+    for i in 0..items.len() {
+        let needle = items[i].trim()
+        if needle.len() == 0u64 { continue }
+        if values_equal(col.clone(), cell, needle) { return true }
+    }
+    false
+}
+
+fn column_index(columns: Vec<ColumnInfo>, name: str) -> Option<u64> {
+    for c in 0..columns.len() {
+        if columns[c].name == name { return .Some(c) }
+    }
+    let low = name.lower()
+    for c in 0..columns.len() {
+        if columns[c].name.lower() == low { return .Some(c) }
+    }
+    .None
+}
+
+fn find_column(columns: Vec<ColumnInfo>, name: str) -> Option<ColumnInfo> {
+    match column_index(columns.clone(), name) {
+        .Some(i) => .Some(columns[i].clone()),
+        .None => .None,
+    }
+}
+
+fn eval_filter(r: QueryResult, ri: u64, f: Filter) -> bool {
+    let ci = match column_index(r.columns, f.column) {
+        .Some(i) => i,
+        .None => return false,
+    }
+    let col = r.columns[ci].clone()
+    let row = r.rows[ri]
+    let cell: str = if ci < row.len() { row[ci].clone() } else { "".clone() }
+    match f.op {
+        .IsNull => cell == "NULL",
+        .NotNull => cell != "NULL",
+        .IsEmpty => cell == "NULL" || cell.len() == 0u64,
+        _ => {
+            if cell == "NULL" { return false }
+            match f.op {
+                .Contains => cell.lower().contains(f.value.lower()),
+                .StartsWith => cell.lower().starts_with(f.value.lower()),
+                .EndsWith => cell.lower().ends_with(f.value.lower()),
+                .Equals => values_equal(col, cell, f.value),
+                .NotEquals => !values_equal(col, cell, f.value),
+                .Gt => compare_cells(col, cell, f.value) > 0,
+                .Gte => compare_cells(col, cell, f.value) >= 0,
+                .Lt => compare_cells(col, cell, f.value) < 0,
+                .Lte => compare_cells(col, cell, f.value) <= 0,
+                .Between => compare_cells(col.clone(), cell.clone(), f.value) >= 0
+                    && compare_cells(col, cell, f.value2) <= 0,
+                .In => in_list(col, cell, f.value),
+                _ => false,
+            }
+        }
+    }
+}
+
+fn row_matches(r: QueryResult, ri: u64, filters: Vec<Filter>, search: str) -> bool {
+    for fi in 0..filters.len() {
+        if !eval_filter(r, ri, filters[fi].clone()) { return false }
+    }
+    let q = search.trim().lower()
+    if q.len() == 0u64 { return true }
+    let row = r.rows[ri]
+    for c in 0..r.columns.len() {
+        let cell: str = if c < row.len() { row[c].clone() } else { "".clone() }
+        if cell.lower().contains(q.clone()) { return true }
+    }
+    false
+}
+
+fn active_count(filters: Vec<Filter>, search: str) -> u64 {
+    let n = filters.len()
+    if search.trim().len() > 0u64 { n + 1u64 } else { n }
+}
+
+/// Filter a stored result with ANDed column filters plus an optional all-column,
+/// case-insensitive substring search. NULL cells match only `IsEmpty`, `IsNull`,
+/// and `NotNull`; text contains/starts/ends/equals are case-insensitive.
+pub fn apply_result_filters(r: QueryResult, filters: Vec<Filter>, search: str) -> FilteredResult {
+    let retained = r.rows.len()
+    let active = active_count(filters, search)
+    if !r.ok {
+        return FilteredResult {
+            ok: false
+            error: r.error.clone()
+            result: r.clone()
+            matched_rows: 0u64
+            retained_rows: retained
+            total_rows: r.row_count
+            active_filters: active
+        }
+    }
+    let bad = ""
+    for fi in 0..filters.len() {
+        if column_index(r.columns, filters[fi].column) is .None {
+            bad = "Unknown column: ${filters[fi].column}"
+            break
+        }
+    }
+    if bad.len() > 0u64 {
+        return FilteredResult {
+            ok: false
+            error: bad.clone()
+            result: r.clone()
+            matched_rows: 0u64
+            retained_rows: retained
+            total_rows: r.row_count
+            active_filters: active
+        }
+    }
+    let kept: Vec<Vec<str>> = Vec.new()
+    for ri in 0..retained {
+        if row_matches(r, ri, filters, search) {
+            kept.push(r.rows[ri].clone())
+        }
+    }
+    let matched = kept.len()
+    let out = QueryResult {
+        ok: true
+        sql: r.sql.clone()
+        error: ""
+        columns: r.columns.clone()
+        rows: move kept
+        row_count: matched
+        elapsed_ms: r.elapsed_ms
+    }
+    FilteredResult {
+        ok: true
+        error: ""
+        result: out
+        matched_rows: matched
+        retained_rows: retained
+        total_rows: r.row_count
+        active_filters: active
+    }
+}
+
+pub fn apply_filters(r: QueryResult, filters: Vec<Filter>) -> FilteredResult {
+    apply_result_filters(r, filters, "")
+}
+
+pub fn search_result(r: QueryResult, search: str) -> FilteredResult {
+    let none: Vec<Filter> = Vec.new()
+    apply_result_filters(r, none, search)
+}
+
+// ---------------------------------------------------------------------------
+// Apply to Query SQL emitter.
+
+pub fn quote_ident(name: str) -> str {
+    let out = "\""
+    out.push(name.replace("\"", "\"\""))
+    out.push("\"")
+    out
+}
+
+pub fn sql_string_literal(s: str) -> str {
+    let out = "'"
+    out.push(s.replace("'", "''"))
+    out.push("'")
+    out
+}
+
+fn like_escape(raw: str) -> str {
+    let out = ""
+    for c: u32 in raw.chars() {
+        if c == 92u32 || c == 37u32 || c == 95u32 { out.push("\\") }
+        out.push_char(std.text.Char(c))
+    }
+    out
+}
+
+fn like_pattern(raw: str, leading: bool, trailing: bool) -> str {
+    let out = ""
+    if leading { out.push("%") }
+    out.push(like_escape(raw))
+    if trailing { out.push("%") }
+    out
+}
+
+fn numeric_literal(raw: str) -> Option<str> {
+    let t = raw.trim()
+    if t.len() == 0u64 { return .None }
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        let ok = (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '+'
+            || c == 'e' || c == 'E'
+        if !ok { return .None }
+    }
+    match parse_num(t.clone()) {
+        .Some(_) => .Some(t.clone()),
+        .None => .None,
+    }
+}
+
+fn sql_compare(col: ColumnInfo, qid: str, txt: str, op: str, raw: str) -> str {
+    if is_numeric_col(col.clone()) {
+        if numeric_literal(raw) is .Some(lit) {
+            return "${qid} ${op} ${lit}"
+        }
+    }
+    let val = if is_temporal_col(col) { raw.trim().clone() } else { raw.clone() }
+    "${txt} ${op} ${sql_string_literal(val)}"
+}
+
+fn sql_in(col: ColumnInfo, qid: str, txt: str, raw: str) -> str {
+    let items: Vec<str> = Vec.new()
+    let parts = raw.split(",")
+    for i in 0..parts.len() {
+        let t = parts[i].trim()
+        if t.len() > 0u64 { items.push(t.clone()) }
+    }
+    if items.len() == 0u64 { return "1 = 0".clone() }
+    if is_numeric_col(col) {
+        let all_num = true
+        let nums: Vec<str> = Vec.new()
+        for i in 0..items.len() {
+            match numeric_literal(items[i].clone()) {
+                .Some(lit) => nums.push(lit),
+                .None => {
+                    all_num = false
+                    break
+                }
+            }
+        }
+        if all_num {
+            let joined = ""
+            for i in 0..nums.len() {
+                if i > 0u64 { joined.push(", ") }
+                joined.push(nums[i])
+            }
+            return "${qid} IN (${joined})"
+        }
+    }
+    let joined = ""
+    for i in 0..items.len() {
+        if i > 0u64 { joined.push(", ") }
+        joined.push(sql_string_literal(items[i].lower()))
+    }
+    "lower(${txt}) IN (${joined})"
+}
+
+fn sql_predicate(col: ColumnInfo, f: Filter) -> str {
+    let qid = quote_ident(col.name)
+    let txt = "CAST(${qid} AS VARCHAR)"
+    match f.op {
+        .Contains => "${txt} ILIKE ${sql_string_literal(like_pattern(f.value, true, true))} ESCAPE '\\'",
+        .StartsWith => "${txt} ILIKE ${sql_string_literal(like_pattern(f.value, false, true))} ESCAPE '\\'",
+        .EndsWith => "${txt} ILIKE ${sql_string_literal(like_pattern(f.value, true, false))} ESCAPE '\\'",
+        .Equals => {
+            if is_numeric_col(col.clone()) {
+                if numeric_literal(f.value) is .Some(lit) {
+                    return "${qid} = ${lit}"
+                }
+            }
+            "lower(${txt}) = ${sql_string_literal(f.value.lower())}"
+        }
+        .NotEquals => {
+            if is_numeric_col(col.clone()) {
+                if numeric_literal(f.value) is .Some(lit) {
+                    return "${qid} <> ${lit}"
+                }
+            }
+            "lower(${txt}) <> ${sql_string_literal(f.value.lower())}"
+        }
+        .Gt => sql_compare(col, qid, txt, ">", f.value),
+        .Gte => sql_compare(col, qid, txt, ">=", f.value),
+        .Lt => sql_compare(col, qid, txt, "<", f.value),
+        .Lte => sql_compare(col, qid, txt, "<=", f.value),
+        .IsEmpty => "(${qid} IS NULL OR ${txt} = '')",
+        .IsNull => "${qid} IS NULL",
+        .NotNull => "${qid} IS NOT NULL",
+        .Between => {
+            if is_numeric_col(col.clone()) {
+                let lo = numeric_literal(f.value)
+                let hi = numeric_literal(f.value2)
+                if lo is .Some(a) {
+                    if hi is .Some(b) {
+                        return "(${qid} >= ${a} AND ${qid} <= ${b})"
+                    }
+                }
+            }
+            let lo = if is_temporal_col(col.clone()) { f.value.trim().clone() } else { f.value.clone() }
+            let hi = if is_temporal_col(col) { f.value2.trim().clone() } else { f.value2.clone() }
+            "(${txt} >= ${sql_string_literal(lo)} AND ${txt} <= ${sql_string_literal(hi)})"
+        }
+        .In => sql_in(col, qid, txt, f.value),
+    }
+}
+
+fn has_duplicate_columns(columns: Vec<ColumnInfo>) -> bool {
+    for i in 0..columns.len() {
+        for j in (i + 1u64)..columns.len() {
+            if columns[i].name.lower() == columns[j].name.lower() { return true }
+        }
+    }
+    false
+}
+
+/// Wrap the original SQL as `SELECT * FROM (<sql>) AS "_bux_filtered" WHERE ...`.
+/// Constraints: exactly one SELECT/WITH statement; filters reference output column
+/// names; duplicate output names can be ambiguous; NULL semantics follow SQL WHERE.
+pub fn filtered_sql(sql: str, columns: Vec<ColumnInfo>, filters: Vec<Filter>, search: str) -> SqlEmit {
+    let parts = split_statements(sql)
+    if parts.len() == 0u64 {
+        return SqlEmit { ok: false, error: "No SQL to filter.", sql: "", notes: Vec.new() }
+    }
+    if parts.len() > 1u64 {
+        return SqlEmit { ok: false, error: "Apply to Query needs a single SELECT or WITH statement.", sql: "", notes: Vec.new() }
+    }
+    let body = parts[0].trim().clone()
+    let kw = first_keyword(body.clone())
+    if kw != "select" && kw != "with" {
+        return SqlEmit { ok: false, error: "Apply to Query needs a SELECT or WITH statement.", sql: "", notes: Vec.new() }
+    }
+    let active = active_count(filters, search)
+    if active == 0u64 {
+        return SqlEmit { ok: true, error: "", sql: sql.clone(), notes: Vec.new() }
+    }
+    let preds: Vec<str> = Vec.new()
+    for fi in 0..filters.len() {
+        let f = filters[fi].clone()
+        match find_column(columns.clone(), f.column.clone()) {
+            .Some(col) => preds.push(sql_predicate(col, f)),
+            .None => return SqlEmit { ok: false, error: "Unknown column: ${f.column}", sql: "", notes: Vec.new() },
+        }
+    }
+    let q = search.trim().clone()
+    if q.len() > 0u64 {
+        if columns.len() == 0u64 {
+            return SqlEmit { ok: false, error: "Search needs at least one result column.", sql: "", notes: Vec.new() }
+        }
+        let pattern = sql_string_literal(like_pattern(q, true, true))
+        let any = ""
+        for c in 0..columns.len() {
+            if c > 0u64 { any.push(" OR ") }
+            any.push("CAST(")
+            any.push(quote_ident(columns[c].name))
+            any.push(" AS VARCHAR) ILIKE ")
+            any.push(pattern.clone())
+            any.push(" ESCAPE '\\'")
+        }
+        preds.push("(${any})")
+    }
+    let where = ""
+    for i in 0..preds.len() {
+        if i > 0u64 { where.push(" AND ") }
+        where.push(preds[i])
+    }
+    let notes: Vec<str> = Vec.new()
+    notes.push("Apply to Query filters the full query result, not just the stored rows.")
+    if has_duplicate_columns(columns) {
+        notes.push("Duplicate column names may make the filtered query ambiguous.")
+    }
+    let out = "SELECT * FROM (${body}) AS \"_bux_filtered\" WHERE ${where}"
+    SqlEmit { ok: true, error: "", sql: out, notes: notes }
+}

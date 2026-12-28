@@ -1,0 +1,311 @@
+/// Tests for the Ask model library, GGUF validation and import helpers.
+namespace bux.backend
+
+test "ask_models library and lookup" {
+    let models = library()
+    assert models.len() == 4
+    let seen: Vec<str> = Vec.new()
+    for m in models.clone() {
+        assert m.name.len() > 0
+        assert m.url.starts_with("https://huggingface.co/")
+        assert m.url.ends_with(".gguf")
+        assert m.size_bytes > 0 && m.size_bytes <= MAX_MODEL_BYTES
+        assert m.sha256.len() == 64
+        assert m.sha256 == m.sha256.lower()
+        assert !seen.contains(m.name.clone())
+        seen.push(m.name.clone())
+        assert gguf_basename(m.url.clone()) is .Some(_)
+    }
+    let coder_name = match find_model("qwen2.5-coder") {
+        .Some(m) => m.name.clone()
+        .None => ""
+    }
+    assert coder_name == "Qwen2.5-Coder-0.5B-Instruct-Q4_K_M"
+    assert find_model("qm").is_none()
+    let llama = match find_model("LLAMA-3.2-1B") {
+        .Some(m) => m
+        .None => AskModel { name: "", url: "", size_bytes: 0, sha256: "" }
+    }
+    assert llama.url.contains("Llama-3.2-1B-Instruct-Q4_K_M.gguf")
+    assert find_model("").is_none()
+    assert find_model("missing-model").is_none()
+    let path = model_path(llama, "/models") ?? ""
+    assert path == "/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf"
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/u".clone())])?
+    provide { std.sys.Env.Fixed(move env) } {
+        assert (models_dir() ?? "") == "/home/u/.config/bux/models"
+    }
+}
+
+test "ask_models GGUF filename sanitization" {
+    assert (gguf_basename("https://huggingface.co/a/b/resolve/main/model-q4.gguf") ?? "") == "model-q4.gguf"
+    assert (gguf_basename("https://huggingface.co/a/b/resolve/main/model-q4.gguf?download=true") ?? "") == "model-q4.gguf"
+    assert (gguf_basename("/tmp/dir/model.gguf") ?? "") == "model.gguf"
+    assert (gguf_basename("model.GGUF") ?? "") == "model.GGUF"
+    assert gguf_basename("https://huggingface.co/a/b/model.bin").is_none()
+    assert gguf_basename("https://huggingface.co/a/../model.gguf").is_none()
+    assert gguf_basename("../model.gguf").is_none()
+    assert gguf_basename("a/b/c.gguf").is_some()
+    assert gguf_basename("https://huggingface.co/a/b/.gguf").is_none()
+    assert gguf_basename("model").is_none()
+    assert gguf_basename("").is_none()
+    assert gguf_basename("bad\\model.gguf").is_none()
+    let safe_model = AskModel { name: "", url: "../escape.gguf", size_bytes: 0, sha256: "" }
+    assert model_path(safe_model, "/models").is_none()
+}
+
+priv fn gguf_bytes(version: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push(0x47)
+    out.push(0x47)
+    out.push(0x55)
+    out.push(0x46)
+    for i in 0..4u64 {
+        out.push(((version >> (8 * i)) & 0xff).to_u8())
+    }
+    // tensor_count = 2, metadata_kv_count = 3 (little-endian u64)
+    for i in 0..8u64 {
+        let b = if i == 0 { 2u64 } else { 0u64 }
+        out.push(b.to_u8())
+    }
+    for i in 0..8u64 {
+        let b = if i == 0 { 3u64 } else { 0u64 }
+        out.push(b.to_u8())
+    }
+    out
+}
+
+test "ask_models GGUF header parsing and SHA-256 verification" {
+    let good = gguf_bytes(3)
+    assert good.len() == 24
+    let hd = parse_gguf_header(good.view_of()) ?? GgufHeader { version: 0, tensor_count: 0, metadata_kv_count: 0 }
+    assert hd.version == 3 && hd.tensor_count == 2 && hd.metadata_kv_count == 3
+    let h1 = parse_gguf_header(gguf_bytes(1).view_of()) ?? GgufHeader { version: 0, tensor_count: 0, metadata_kv_count: 0 }
+    assert h1.version == 1
+    assert parse_gguf_header(gguf_bytes(0).view_of()).is_none()
+    assert parse_gguf_header(gguf_bytes(4).view_of()).is_none()
+    let short: Vec<u8> = [0x47, 0x47, 0x55, 0x46]
+    assert parse_gguf_header(short.view_of()).is_none()
+    let bad: Vec<u8> = [0x00, 0x47, 0x55, 0x46, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert parse_gguf_header(bad.view_of()).is_none()
+    let abc: Vec<u8> = [0x61, 0x62, 0x63]
+    let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert verify_gguf(abc.view_of(), hash)
+    assert verify_gguf(abc.view_of(), "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD")
+    assert !verify_gguf(abc.view_of(), "0000000000000000000000000000000000000000000000000000000000000000")
+    assert !verify_gguf(abc.view_of(), "abc")
+}
+
+test "ask_models import verifies GGUF and writes atomically" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/bux-p5-ask-models"
+        let src_dir = "${dir}/src"
+        let dest = "${dir}/models"
+        let _ = try { std.sys.Fs.remove_tree(dir.clone())?; true } catch { _ => false }
+        std.sys.Fs.make_dir_all(src_dir.clone())?
+        let good = gguf_bytes(3)
+        let hash = bd.crypto.sha256_hex(good.view_of())
+        let src = "${src_dir}/tiny.gguf"
+        std.sys.Fs.write_atomic(src.clone(), good.view_of())?
+        let r = import_gguf(src.clone(), dest.clone(), hash.clone())
+        assert r.ok && r.error == ""
+        assert r.path == "${dest}/tiny.gguf"
+        assert r.sha256 == hash && r.size_bytes == 24
+        let back = std.sys.Fs.read_regular_bounded(r.path.clone(), 1024)?
+        assert back.len() == 24
+        assert bd.crypto.sha256_hex(back.view_of()) == hash
+        // Wrong expected hash is refused and leaves no file at the destination.
+        let bad_hash = import_gguf(src.clone(), "${dir}/badhash", "1111111111111111111111111111111111111111111111111111111111111111")
+        assert !bad_hash.ok && bad_hash.error.contains("SHA-256 mismatch")
+        assert !std.sys.Fs.exists("${dir}/badhash/tiny.gguf")?
+        // Bad magic is refused.
+        let junk = "${src_dir}/junk.gguf"
+        std.sys.Fs.write_atomic(junk.clone(), [0u8, 1, 2, 3, 4, 5, 6, 7])?
+        let bad_magic = import_gguf(junk, dest.clone(), "")
+        assert !bad_magic.ok && bad_magic.error.contains("Not a valid GGUF")
+        // Unsafe names and non-.gguf files are refused.
+        let non_gguf = "${src_dir}/data.bin"
+        std.sys.Fs.write_atomic(non_gguf.clone(), good.view_of())?
+        let bad_name = import_gguf(non_gguf, dest.clone(), "")
+        assert !bad_name.ok && bad_name.error.contains(".gguf")
+        let bad_path = import_gguf("${src_dir}/../tiny.gguf", dest.clone(), "")
+        assert !bad_path.ok
+        assert !import_gguf("${src_dir}/missing.gguf", dest.clone(), "").ok
+    }
+}
+
+test "ask_models download rejects oversized model before network" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let big = AskModel {
+            name: "big"
+            url: "https://huggingface.co/x/big.gguf"
+            size_bytes: MAX_MODEL_BYTES + 1
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+        let r = download_model(big, "/tmp/bux-p5-ask-never", 1024)
+        assert !r.ok && r.error.contains("larger than") && r.error.contains("cap")
+    }
+}
+
+test "ask_models download via stub verifies and writes atomically" {
+    let good = gguf_bytes(3)
+    let hash = bd.crypto.sha256_hex(good.view_of())
+    let config = http.ClientStubConfig.empty().with_default_reply(http.StubReply.Ok { status: 200, headers: http.ClientHeaders.new(), body: good.clone() })
+    provide { std.sys.Host, http.Client.Stub(move config) } {
+        let dir = "/tmp/bux-lane-p3b4-ask-download"
+        let _ = try { std.sys.Fs.remove_tree(dir.clone())?; true } catch { _ => false }
+        let model = AskModel { name: "stub", url: "https://example.test/stub.gguf", size_bytes: 24, sha256: hash.clone() }
+        let r = download_model(model, dir.clone(), 1024)
+        assert r.ok && r.error == ""
+        assert r.path == "${dir}/stub.gguf" && r.sha256 == hash && r.size_bytes == 24
+        let back = std.sys.Fs.read_regular_bounded(r.path.clone(), 1024)?
+        assert back.len() == 24 && bd.crypto.sha256_hex(back.view_of()) == hash
+        let bad_model = AskModel { name: "bad", url: "https://example.test/bad.gguf", size_bytes: 24, sha256: "0000000000000000000000000000000000000000000000000000000000000000" }
+        let bad = download_model(bad_model, "${dir}/bad", 1024)
+        assert !bad.ok && bad.error.contains("SHA-256 mismatch")
+        assert !std.sys.Fs.exists("${dir}/bad/bad.gguf")?
+        assert !std.sys.Fs.exists("${dir}/bad/bad.gguf.part")?
+        let _ = try { std.sys.Fs.remove_tree(dir.clone())?; true } catch { _ => false }
+    }
+}
+
+test "ask_models Range chunk math and Content-Range parsing" {
+    let (a0, b0) = chunk_range(0u64, 24u64, 8u64) ?? (99u64, 99u64)
+    assert a0 == 0u64 && b0 == 7u64
+    let (a1, b1) = chunk_range(8u64, 24u64, 8u64) ?? (99u64, 99u64)
+    assert a1 == 8u64 && b1 == 15u64
+    let (a2, b2) = chunk_range(16u64, 24u64, 8u64) ?? (99u64, 99u64)
+    assert a2 == 16u64 && b2 == 23u64
+    let (a3, b3) = chunk_range(20u64, 24u64, 8u64) ?? (99u64, 99u64)
+    assert a3 == 20u64 && b3 == 23u64
+    let (a4, b4) = chunk_range(0u64, 24u64, 100u64) ?? (99u64, 99u64)
+    assert a4 == 0u64 && b4 == 23u64
+    assert chunk_range(24u64, 24u64, 8u64).is_none()
+    assert chunk_range(0u64, 0u64, 8u64).is_none()
+    assert chunk_range(0u64, 24u64, 0u64).is_none()
+
+    let (c0, c1, c2) = parse_content_range("bytes 10-23/24") ?? (99u64, 99u64, 99u64)
+    assert c0 == 10u64 && c1 == 23u64 && c2 == 24u64
+    let (d0, d1, d2) = parse_content_range(" bytes 0-7/24 ") ?? (99u64, 99u64, 99u64)
+    assert d0 == 0u64 && d1 == 7u64 && d2 == 24u64
+    assert parse_content_range("bytes */24").is_none()
+    assert parse_content_range("bytes 10-9/24").is_none()
+    assert parse_content_range("bytes 0-24/24").is_none()
+    assert parse_content_range("items 0-1/2").is_none()
+    assert parse_content_range("bytes 0-1").is_none()
+    assert parse_content_range("bytes a-b/c").is_none()
+    assert parse_content_range("").is_none()
+}
+
+test "ask_models download resumes existing .part via Range 206" {
+    let good = gguf_bytes(3)
+    let hash = bd.crypto.sha256_hex(good.view_of())
+    let prefix: Vec<u8> = Vec.new()
+    for i in 0..10u64 { prefix.push(good[i]) }
+    let tail: Vec<u8> = Vec.new()
+    for i in 10..24u64 { tail.push(good[i]) }
+    let headers = http.ClientHeaders.new()
+    headers.set("Content-Range", "bytes 10-23/24") ?? ()
+    let route = http.StubRoute.ok(http.Method.Get, http.StubMatch.Any, 206u16, move headers, move tail)
+    let config = http.ClientStubConfig.empty().with_route(move route)
+    provide { std.sys.Host, http.Client.Stub(move config) } {
+        let dir = "/tmp/bux-lane-p3b4-ask-resume"
+        let _ = try { std.sys.Fs.remove_tree(dir.clone())?; true } catch { _ => false }
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let part = "${dir}/resume.gguf.part"
+        std.sys.Fs.write_atomic(part.clone(), prefix.view_of())?
+        let model = AskModel { name: "resume", url: "https://example.test/resume.gguf", size_bytes: 24, sha256: hash.clone() }
+        let r = download_model(model, dir.clone(), 1024)
+        assert r.ok && r.path == "${dir}/resume.gguf" && r.size_bytes == 24 && r.sha256 == hash
+        assert !std.sys.Fs.exists(part.clone())?
+        let back = std.sys.Fs.read_regular_bounded(r.path.clone(), 1024)?
+        assert back.len() == 24 && bd.crypto.sha256_hex(back.view_of()) == hash
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        match reqs[0].headers.get("Range") {
+            .Some(v) => assert v == "bytes=10-23",
+            .None => assert false,
+        }
+        let _ = try { std.sys.Fs.remove_tree(dir.clone())?; true } catch { _ => false }
+    }
+}
+
+test "ask_models download restarts when server ignores Range with 200" {
+    let good = gguf_bytes(3)
+    let hash = bd.crypto.sha256_hex(good.view_of())
+    let config = http.ClientStubConfig.empty().with_default_reply(http.StubReply.Ok { status: 200, headers: http.ClientHeaders.new(), body: good.clone() })
+    provide { std.sys.Host, http.Client.Stub(move config) } {
+        let dir = "/tmp/bux-lane-p3b4-ask-fallback"
+        let _ = try { std.sys.Fs.remove_tree(dir.clone())?; true } catch { _ => false }
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let junk: Vec<u8> = Vec.new()
+        for _ in 0..8u64 { junk.push(170u8) }
+        let part = "${dir}/fallback.gguf.part"
+        std.sys.Fs.write_atomic(part.clone(), junk.view_of())?
+        let model = AskModel { name: "fallback", url: "https://example.test/fallback.gguf", size_bytes: 24, sha256: hash.clone() }
+        let r = download_model(model, dir.clone(), 1024)
+        assert r.ok && r.path == "${dir}/fallback.gguf" && r.size_bytes == 24 && r.sha256 == hash
+        assert !std.sys.Fs.exists(part.clone())?
+        let back = std.sys.Fs.read_regular_bounded(r.path.clone(), 1024)?
+        assert back.len() == 24 && bd.crypto.sha256_hex(back.view_of()) == hash
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0].headers.contains("Range")
+        let _ = try { std.sys.Fs.remove_tree(dir.clone())?; true } catch { _ => false }
+    }
+}
+
+test "ask_models download cleans up on hash mismatch" {
+    let good = gguf_bytes(3)
+    let config = http.ClientStubConfig.empty().with_default_reply(http.StubReply.Ok { status: 200, headers: http.ClientHeaders.new(), body: good.clone() })
+    provide { std.sys.Host, http.Client.Stub(move config) } {
+        let dir = "/tmp/bux-lane-p3b4-ask-mismatch"
+        let _ = try { std.sys.Fs.remove_tree(dir.clone())?; true } catch { _ => false }
+        let bad_hash = AskModel { name: "badhash", url: "https://example.test/badhash.gguf", size_bytes: 24, sha256: "0000000000000000000000000000000000000000000000000000000000000000" }
+        let a = download_model(bad_hash, dir.clone(), 1024)
+        assert !a.ok && a.error.contains("SHA-256 mismatch")
+        assert !std.sys.Fs.exists("${dir}/badhash.gguf")?
+        assert !std.sys.Fs.exists("${dir}/badhash.gguf.part")?
+        let _ = try { std.sys.Fs.remove_tree(dir.clone())?; true } catch { _ => false }
+    }
+}
+
+test "ask_models download rejects oversized response body and cleans up" {
+    let good = gguf_bytes(3)
+    let hash = bd.crypto.sha256_hex(good.view_of())
+    let big_body: Vec<u8> = good.clone()
+    big_body.push(0u8)
+    let config = http.ClientStubConfig.empty().with_default_reply(http.StubReply.Ok { status: 200, headers: http.ClientHeaders.new(), body: big_body.clone() })
+    provide { std.sys.Host, http.Client.Stub(move config) } {
+        let dir = "/tmp/bux-lane-p3b4-ask-size-mismatch"
+        let _ = try { std.sys.Fs.remove_tree(dir.clone())?; true } catch { _ => false }
+        let model = AskModel { name: "small", url: "https://example.test/small.gguf", size_bytes: 24, sha256: hash.clone() }
+        let r = download_model(model, dir.clone(), 1024)
+        assert !r.ok && r.error.contains("size mismatch")
+        assert !std.sys.Fs.exists("${dir}/small.gguf")?
+        assert !std.sys.Fs.exists("${dir}/small.gguf.part")?
+        let _ = try { std.sys.Fs.remove_tree(dir.clone())?; true } catch { _ => false }
+    }
+}
+
+test "ask_models download discards oversized partial" {
+    let good = gguf_bytes(3)
+    let hash = bd.crypto.sha256_hex(good.view_of())
+    let config = http.ClientStubConfig.empty().with_default_reply(http.StubReply.Ok { status: 200, headers: http.ClientHeaders.new(), body: good.clone() })
+    provide { std.sys.Host, http.Client.Stub(move config) } {
+        let dir = "/tmp/bux-lane-p3b4-ask-oversized-part"
+        let _ = try { std.sys.Fs.remove_tree(dir.clone())?; true } catch { _ => false }
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let huge: Vec<u8> = Vec.new()
+        for _ in 0..30u64 { huge.push(0u8) }
+        let part = "${dir}/huge.gguf.part"
+        std.sys.Fs.write_atomic(part.clone(), huge.view_of())?
+        let model = AskModel { name: "huge", url: "https://example.test/huge.gguf", size_bytes: 24, sha256: hash.clone() }
+        let r = download_model(model, dir.clone(), 1024)
+        assert r.ok && r.path == "${dir}/huge.gguf" && r.size_bytes == 24 && r.sha256 == hash
+        assert !std.sys.Fs.exists(part.clone())?
+        let back = std.sys.Fs.read_regular_bounded(r.path.clone(), 1024)?
+        assert back.len() == 24 && bd.crypto.sha256_hex(back.view_of()) == hash
+        let _ = try { std.sys.Fs.remove_tree(dir.clone())?; true } catch { _ => false }
+    }
+}

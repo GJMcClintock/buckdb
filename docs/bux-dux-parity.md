@@ -30,7 +30,8 @@ Windows PATH/notifications/keychain parity.
   `select(view,key,placeholder,options,Option<u64>,open,theme,on_toggle,pick)`,
   `menu(view,key,labels,theme,pick)`, `switch`, `button`, `dialog`, `popover`, `tooltip`,
   `toast`, `progress`, `slider`, `checkbox`, `radio`, `segments_of`. All take
-  `ui.tokens.Theme.Dark|Light` (`theme.blood`); `bux`'s `Pal` is hardcoded light only.
+  `ui.tokens.Theme.Dark|Light` (`theme.blood`); `bux` now uses `bux.ThemePal`
+  (`bux/theme.blood`) driven by the active theme.
 - **Commands** (`app.blood`): `Cmds.after(std.time.Duration,Msg)`, `Cmds.send`, `Cmds.focus`,
   `Cmds.quit`, `Cmds.push(ui.Effect)`. `ui.Effect` has only Send/After/Focus/Animate/Quit/
   Fullscreen/Authority — **no async/task effect**.
@@ -50,8 +51,9 @@ Windows PATH/notifications/keychain parity.
   Without it a `SharedDocument` is write-once from the app's view; fallback is `View.field`.
 - B2 file-drop event in `ui.Window` — fallback Open dialog / CLI arg / "Open Recent" (P3).
 - B3 editor styled runs — syntax highlight is not implementable in pinned `ui` (P6).
-- B4 `http` client returns buffered `ClientResponse` (no streaming-to-file / Range resume) —
-  GGUF download must add streaming+resume or cap size (P5).
+- B4 `http` client returns buffered `ClientResponse` (no true streaming-to-file) — GGUF
+  download works around this with bounded 8 MiB Range chunks into `.part` and resume (P5);
+  remaining limit: no live streaming progress bar, and very large files make many requests.
 
 ## Phase 0 — foundation, sequential (owns integration edit)
 **P0 Split state/dispatch + theme tokens (M–L).** Reserve every panel's State struct, nested
@@ -114,8 +116,8 @@ Deps: P0. Files: `bux/terminal.blood` (+ tests), `bux_backend/term.blood`.
 resumable) or import GGUF, keep conversations per tab, answer DuckDB docs questions, SQL can
 `FROM files.<name>`. UI part in P11. Now: Ollama `/api/chat` JSON contract, `ask_status`,
 key=value settings; `http.Client.get/post` buffered; `crypto.sha256_hex` exists; no docs pack;
-`Catalog` supports views. Add: model library (HF URL, size, sha256, Range resume/streaming =
-B4), import via file pick; conversation store; docs pack resource + keyword/BM25 lookup (engine
+`Catalog` supports views. Add: model library (HF URL, size, sha256, Range resume via chunked
+`ClientResponse` requests bounded per chunk; true streaming/live progress still B4), import via file pick; conversation store; docs pack resource + keyword/BM25 lookup (engine
 `fts` is NOT_INSTALLED); expose open files as `files.<name>` views. Deps: P0.
 Files: `bux_backend/ask_models.blood`, `conversations.blood`, `docs_pack.blood`,
 `files_views.blood`, `resources/docs/` (new), tests.
@@ -201,3 +203,101 @@ tests.
 - Suggested order: P0 → P1 ∥ P2 ∥ P3 ∥ P4 ∥ P5 → P6 ∥ P7 ∥ P8 ∥ P9 → P10 → P11 ∥ P12 → P13.
 - B1–B4 are upstream pkg/ui/http changes; without B1/B3 the SQL editor is capped at
   `View.field`, and without B2 drag-drop is dialog-only. Screen tests use `ui.FakeShell`/`Scene`.
+
+## Pass 5 — completed lanes and remaining gaps
+
+Status: every roadmap phase has landed code, tests, and app wiring within the pinned
+toolkit. The planned P0 structural split (`state/main/draw` delegating to per-panel
+files) was not performed as a separate refactor; features live in new modules but are
+still dispatched through `state.blood`/`main.blood`/`draw.blood`.
+
+- **P0 / foundation**: theme tokens live in `bux/theme.blood` (`light_pal`/`dark_pal`/
+  `pal_for`/`ThemePal`, light palette unchanged); `cli` + `crypto` deps added to
+  `bux_backend`; `zip`/`tar`/`xml` added to `storage`; backend extended via separate
+  lane modules in the same namespace.
+- **P1**: results grid, selection, JSON/TSV/CSV/MD/SQL copy, history/Keep already landed
+  in passes 2–4; filtering now uses the same displayed result.
+- **P2**: `bux_backend/run.blood` (`RunHandle`, `start_run`, `run_step`, cancel,
+  `preview_sql`, `run_preview`), `bux/live.blood` debounce/state helpers, cancel sentinel
+  at the existing `exec/exec.blood` interrupt check. UI runs normal Run, PickTable
+  previews and Apply to Query through time-sliced `RunHandle` ticks (50 ms slices with
+  generation-checked `Cmds.after` ticks; pinned run tab; a new Run cancels/replaces the
+  active handle), shows Running…/disabled Run while active, and Cancel ⌘./button calls
+  `RunHandle.cancel` plus cancels live previews/pending ticks. ⇧⌘L keeps a debounced
+  read-only Live Preview (50 rows / 500 ms cap). **Limits/shortcuts:** the engine has no
+  resumable cursor, so a slice that hits its budget re-runs the pending statement from
+  the start; cancellation is observed at slice boundaries/engine interrupt points
+  (responds within one slice, not while a synchronous slice is executing). Ask
+  RunProposal and the terminal remain synchronous.
+- **P3**: `storage/xlsx_reader.blood` (zip+XML first sheet), `archive_reader.blood`
+  (zip/tar list/read/extract), read-only `sqlite_reader.blood` (common types, multi-page
+  b-trees), `bux_backend/readers.blood` (`open_xlsx`, `open_archive`, `open_sqlite`,
+  `Session.attach`), `open_path` dispatch + `.db` SQLite detection, folders/recents,
+  toolbar Attach… single-file picker (sanitized file-stem alias, catalog/recents/session
+  refresh on success). **Limits:** archives list entries in the UI rather than extracting
+  to tables; drag-drop remains blocked by B2; SQLite is UTF-8 only, no WAL or WITHOUT
+  ROWID.
+- **P4**: `bux_backend/term.blood` adapts `bd.cli` dot commands/output modes/renderers
+  with persistent history; `bux/terminal.blood` pure scrollback/history/completion
+  helpers; UI uses `handle_line`, loads/saves history, shows mode label. **Limits:** unsafe
+  file/shell dot commands are refused; `.open` lacks `:memory:`/catalog replacement;
+  `.tables` uses simple output; multi-line input blocked by B1.
+- **P5**: `ask_models.blood` curated GGUF library + SHA-256/GGUF-verified import/download
+  (chunked HTTP Range into `.part` with resume from existing partials, 2 GiB cap, bounded
+  per-chunk memory; 200/ignored-Range restart, oversized/invalid responses rejected,
+  mismatch cleanup); `conversations.blood` persisted store;
+  `docs_pack.blood` embedded DuckDB docs with BM25-ish lookup; `files_views.blood`
+  exposes `FROM files.<name>` views, refreshed automatically. Up to three docs hits
+  are injected into the Ask system prompt as context and also shown as citations.
+- **P6**: `bux_backend/sql.blood` statement spans/at-offset/selection, `sql_to_run`,
+  lexical formatter, completion context/items; `bux/editor_view.blood` pure edit/popup/
+  shortcut helpers. UI wires Format SQL button + ⌥⌘L. **Blocked by B1/B3:** multi-line
+  editor, syntax highlighting, completion popup, and cursor-based run selection remain
+  on single-line `View.field`.
+- **P7**: `inspect.blood` adds stored-result profiling (`profile_query_result`,
+  `profile_rows`, no SQL re-run) and spark helpers; Column Explorer renders canvas
+  spark bars and follows the shown/filtered result. Execution view unchanged.
+- **P8**: `bux_backend/filter.blood` predicate evaluator, all-column search, and
+  `filtered_sql` Apply-to-Query emitter; `bux/filter.blood` chips/editor/state; UI filter
+  bar, chips, counts, Apply to Query, and all grid/copy/export/profile/charts/map paths
+  use the filtered result. **Limits:** text-only `QueryResult` cannot distinguish a
+  VARCHAR literal `"NULL"`; emitter wraps the original query as a subquery and accepts
+  only single-statement SELECT/WITH.
+- **P9**: `bux/charts.blood` scatter/bar/line/histogram builders, nice ticks, domains,
+  layout, hit-testing, tooltips, keyboard nav, canvas + `View.tris` drawing under caps;
+  Charts tab with kind/column controls and palette styling.
+- **P10**: `bux_backend/geo.blood` WKT parsing, bbox/simplify, equirectangular/Mercator
+  projection, overlay collection; `bux/geometry.blood` cell sketches and offline world
+  outline map (`assets/world.txt` mirrored in code), Show on Map + map-row click
+  selection. **Limits:** map fixed-size/equirectangular, polygon outlines only, no zoom;
+  Z/M/SRID ignored.
+- **P11**: `bux/ask.blood` helpers; Ask UI has conversation tabs (new/rename/delete),
+  active-conversation history, FIFO follow-up queue with remove/clear, curated model
+  library chips with Download/Import and SHA/size status, and clickable docs citations.
+  **Shortcut (B4):** downloads are chunked resumable Range requests into `.part` with
+  bounded per-chunk memory, but Blood 0.0.25 `http` is still buffered per response: no
+  true streaming/live progress bar (status text only), and very large files make many
+  requests.
+- **P12**: `bux_backend/session_store.blood` settings + JSON snapshot with atomic
+  temp/rename/backup and corrupt fallback; `bux/settings.blood` 9 panes; `bux/theme.blood`
+  light/dark palettes. UI has Settings mode (General/Ask/SQL Editor/Data + ops panes),
+  live theme switch, restore of open paths/tabs/results/kept history/mode/settings/window
+  size, saved on key actions and exit. **Limits:** snapshot caps result content at 200
+  rows × 256 columns and omits non-kept history/cursor state (B1).
+- **P13**: `ext.blood` registry listing; `secrets.blood` atomic 0600 JSON store with
+  redacted summaries and catalog sync; `update.blood` semver/GitHub release check
+  (check-only), diagnostics report + quit log, marked-line PATH edit + launcher script;
+  UI Settings panes for Extensions/Secrets/Updates/Diagnostics/PATH. **Limits:** raw
+  secret values live only in the plaintext 0600 file (DuckDB/dux persistent secrets are
+  also unencrypted on disk; keychain optional/out of scope); catalog/`duckdb_secrets()`
+  metadata and summaries are redacted. DuckDB parity remains metadata-only: persistent
+  secrets stay `persistent=false`/`storage=memory` with redacted strings for temporary
+  `CREATE SECRET`. Live `current_query()` may contain secret literals (engine lacks
+  bound `CREATE SECRET` parameters); persisted snapshots and terminal history scrub
+  secret statements to a redacted placeholder. Update check needs network;
+  PATH targets macOS/Linux zsh profile only.
+
+Remaining work outside the repo is B1–B4 in pinned `ui`/`http` plus the other
+Blood 0.0.25 toolkit limits and app-level tradeoffs collected in
+[`docs/bux-known-caveats.md`](bux-known-caveats.md). All other exclusions are
+the intentional scope cuts listed at the top of this roadmap.

@@ -122,7 +122,7 @@ priv const ROW_LIMIT: u64 = 2000
 priv const SUMMARY_ROW_LIMIT: u64 = 100000
 priv const READ_ONLY_ERROR: str = "bux only runs read-only statements here."
 priv const OLLAMA_ERROR: str = "Ask needs a local model. Install Ollama (ollama.com) and pull a model, or set the endpoint in Settings."
-priv const ASK_SYS: str = "You are the SQL assistant for bux, a DuckDB-compatible analytical engine. The catalog below lists the open tables and views. Reply with only one JSON object of the form {\"queries\":[...],\"proposals\":[...],\"explanation\":\"...\"}. Put read-only DuckDB SQL queries over the listed tables in queries. Put any INSERT, UPDATE, DELETE, CREATE, DROP or ALTER statements in proposals (never in queries). Keep explanation brief and plain language."
+priv const ASK_SYS: str = "You are the SQL assistant for bux, a DuckDB-compatible analytical engine. The catalog below lists the open tables and views. Reply with only one JSON object of the form {\"queries\":[...],\"proposals\":[...],\"explanation\":\"...\"}. Put read-only DuckDB SQL queries over the listed tables in queries. Put any INSERT, UPDATE, DELETE, CREATE, DROP or ALTER statements in proposals (never in queries). When DuckDB docs context is provided, answer DuckDB documentation questions from it and include a short citation (URL); SQL queries still use the catalog. Keep explanation brief and plain language."
 
 priv fn trim_slash(s: str) -> str {
     let end = s.len()
@@ -262,8 +262,9 @@ pub fn Session.open_path(mut s: Session, path: str) -> OpenOutcome needs { std.s
         let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path.clone()))?
         st.kind is .Dir
     } catch { _ => false }
-    if is_dir { return open_dir_path(mut s, path) }
-    open_file_path(mut s, path)
+    let out = if is_dir { open_dir_path(mut s, path) } else { open_file_path(mut s, path) }
+    if out.ok { let _ = s.refresh_file_views() }
+    out
 }
 
 priv fn open_file_path(mut s: Session, path: str) -> OpenOutcome needs { std.sys.Fs } {
@@ -295,8 +296,15 @@ priv fn open_file_path(mut s: Session, path: str) -> OpenOutcome needs { std.sys
             .Err(e) => return OpenOutcome { ok: false, message: "Could not open ${path}: ${e.format()}" },
         }
     }
-    if ext == "duckdb" || ext == "db" {
+    if ext == "duckdb" {
         return open_duckdb_file(mut s, path)
+    }
+    if ext == "db" {
+        if is_sqlite_file(path.clone()) { return s.open_sqlite(path) }
+        return open_duckdb_file(mut s, path)
+    }
+    if is_new_format_extension(ext.clone()) {
+        return open_new_format(mut s, path)
     }
     if ext.len() == 0 {
         return OpenOutcome { ok: false, message: "Unsupported file type: ${path}" }
@@ -307,6 +315,7 @@ priv fn open_file_path(mut s: Session, path: str) -> OpenOutcome needs { std.sys
 priv fn supported_ext(ext: str) -> bool {
     ext == "csv" || ext == "tsv" || ext == "txt" || ext == "parquet"
         || ext == "duckdb" || ext == "db" || ext == "json" || ext == "jsonl" || ext == "ndjson"
+        || is_new_format_extension(ext)
 }
 
 priv fn join_path(dir: str, name: str) -> str {
@@ -419,7 +428,11 @@ pub fn Session.open_sample(mut s: Session) -> OpenOutcome needs { std.sys.Fs, st
     }
     let tr: Result<bd.types.Table, bd.types.DbError> = try bd.storage.read_csv(path)
     match tr {
-        .Ok(t) => add_loaded_table(mut s, move t, "sample"),
+        .Ok(t) => {
+            let out = add_loaded_table(mut s, move t, "sample")
+            if out.ok { let _ = s.refresh_file_views() }
+            out
+        }
         .Err(e) => OpenOutcome { ok: false, message: "Could not open sample: ${e.format()}" },
     }
 }
@@ -441,6 +454,8 @@ pub fn Session.catalog(s: Session) -> Vec<TableInfo> {
     }
     let vnames = bd.types.Catalog.view_names(s.catalog)
     for vname in vnames {
+        let loc = bd.types.catalog_split_stored(vname.clone())
+        if bd.types.cat_ident_eq(loc.0.clone(), "files") { continue }
         out.push(TableInfo { name: vname.clone(), kind: "view", columns: Vec.new() })
     }
     out
@@ -486,6 +501,7 @@ pub fn Session.run(mut s: Session, sql: str) -> Vec<QueryResult> needs { std.tas
                 }
             }
         }
+        if references_file_views(raw.clone()) { let _ = s.refresh_file_views() }
         let saved = bd.functions.scope_views_current_query(mut s.catalog, raw.clone())
         let t0 = std.sys.Clock.now()
         let res: Result<bd.types.Outcome, bd.types.DbError> = try {
@@ -507,6 +523,7 @@ pub fn Session.run(mut s: Session, sql: str) -> Vec<QueryResult> needs { std.tas
                 break
             }
         }
+        if sql_may_change_catalog(raw) { let _ = s.refresh_file_views() }
     }
     out
 }
@@ -652,6 +669,29 @@ pub fn is_read_only_sql(sql: str) -> bool {
         if !keyword_allowed(first_keyword(ch)) { return false }
     }
     true
+}
+
+/// True when any statement may change the catalog (CREATE/DROP/ALTER/ATTACH/DETACH).
+pub fn sql_may_change_catalog(sql: str) -> bool {
+    for ch in split_statements(sql) {
+        let kw = first_keyword(ch)
+        if kw == "create" || kw == "drop" || kw == "alter" || kw == "attach" || kw == "detach" { return true }
+    }
+    false
+}
+
+/// True when SQL references the virtual `files.` schema.
+pub fn references_file_views(sql: str) -> bool {
+    sql.lower().contains("files.")
+}
+
+/// True when any statement mentions CREATE/DROP around a SECRET statement.
+pub fn sql_affects_secrets(sql: str) -> bool {
+    for ch in split_statements(sql) {
+        let kw = first_keyword(ch.clone())
+        if (kw == "create" || kw == "drop") && ch.lower().contains("secret") { return true }
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -1149,6 +1189,15 @@ priv fn settings_path() -> Option<str> needs { std.sys.Env } {
 
 /// Load persisted Ask settings (`$HOME/.config/bux/settings.txt`) when present.
 pub fn Session.load(mut s: Session) needs { std.sys.Fs, std.sys.Env } {
+    // Raw secret values are stored unencrypted at 0600 in ~/.config/bux/secrets.json
+    // (DuckDB/dux persistent secrets are also unencrypted on disk); catalog metadata is
+    // redacted. Upgrade to the desktop CredentialHost keychain when OS-backed protection is required.
+    // shortcut: live current_query() can still contain secret literals because the engine
+    // lacks bound CREATE SECRET parameters; persisted snapshots/history scrub secret statements.
+    match secrets_default_path() {
+        .Some(sp) => { let _ = secrets_load_catalog(mut s.catalog, sp) },
+        .None => (),
+    }
     let path = match settings_path() {
         .Some(p) => p,
         .None => return,
@@ -1177,6 +1226,22 @@ pub fn Session.load(mut s: Session) needs { std.sys.Fs, std.sys.Env } {
                 s.model = val.clone()
             }
         }
+    }
+}
+
+/// Persist the runtime catalog's secrets to the default secrets file.
+pub fn Session.secrets_sync(mut s: Session) needs { std.sys.Fs, std.sys.Env } {
+    match secrets_default_path() {
+        .Some(sp) => { let _ = secrets_save_catalog(sp, s.catalog.secrets.clone()) },
+        .None => (),
+    }
+}
+
+/// Reload persisted secrets from the default file into the runtime catalog.
+pub fn Session.secrets_reload(mut s: Session) needs { std.sys.Fs, std.sys.Env } {
+    match secrets_default_path() {
+        .Some(sp) => { let _ = secrets_load_catalog(mut s.catalog, sp) },
+        .None => (),
     }
 }
 
@@ -1411,15 +1476,39 @@ priv fn schema_text(catalog: bd.types.Catalog) -> str {
     }
     let vnames = bd.types.Catalog.view_names(catalog)
     for vn in vnames {
+        let loc = bd.types.catalog_split_stored(vn.clone())
+        if bd.types.cat_ident_eq(loc.0.clone(), "files") { continue }
         out.push("\n- view ")
         out.push(vn)
     }
     out
 }
 
+/// Compact DuckDB docs context for Ask system prompts: up to 3 hits with title,
+/// URL and snippet; empty when the question has no matching docs.
+pub fn ask_docs_context(question: str) -> str {
+    let hits = lookup(question.clone(), 3u64)
+    if hits.len() == 0u64 { return "".clone() }
+    let out = "DuckDB docs context:"
+    for h in hits {
+        out.push("\n- ")
+        out.push(h.title.clone())
+        out.push("\n  URL: ")
+        out.push(h.url.clone())
+        out.push("\n  Snippet: ")
+        out.push(h.snippet.clone())
+    }
+    out
+}
+
 priv fn build_ask_messages(schema: str, history: Vec<(str, str)>, question: str) -> Vec<(str, str)> {
     let msgs: Vec<(str, str)> = Vec.new()
-    let sys = "${ASK_SYS}\n\n${schema}"
+    let docs = ask_docs_context(question.clone())
+    let sys = if docs.len() > 0u64 {
+        "${ASK_SYS}\n\n${schema}\n\n${docs}"
+    } else {
+        "${ASK_SYS}\n\n${schema}"
+    }
     msgs.push(("system", sys))
     for h in history {
         msgs.push(("user", h.0.clone()))

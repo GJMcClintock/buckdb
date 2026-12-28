@@ -1,0 +1,702 @@
+/// Read-only SQLite database reader (file format 3): table listing and table rows
+/// from rowid table b-trees, with NULL/integer/float/text/blob values.
+/// shortcut: UTF-16 text encodings, WITHOUT ROWID tables, indexes and views are
+/// not decoded; only plain rowid tables in UTF-8 databases are read.
+namespace bd.storage
+
+enum SqliteValue {
+    SqNull
+    SqInt(i64)
+    SqFloat(f64)
+    SqText(str)
+    SqBlob(Vec<u8>)
+}
+
+priv struct SqRow {
+    rowid: i64
+    vals: Vec<SqliteValue>
+}
+
+priv fn sq_err(file: str, msg: str) -> bd.types.DbError {
+    bd.types.DbError.new(.InvalidInput, "Invalid SQLite database '${file}': ${msg}")
+}
+
+priv fn sq_magic_ok(data: [u8]) -> bool {
+    if data.len < 16 { return false }
+    let m = "SQLite format 3"
+    for i in 0..15 {
+        if data[i] != m.byte(i) { return false }
+    }
+    data[15] == 0u8
+}
+
+/// True when bytes start with the SQLite 3 file header magic.
+pub fn sqlite_bytes_are_database(data: [u8]) -> bool {
+    sq_magic_ok(data)
+}
+
+priv fn sq_u8(data: [u8], at: u64, file: str) -> u8 fails { bd.types.DbError } {
+    if at >= data.len { fail sq_err(file, "unexpected end of file at byte ${at}") }
+    data[at]
+}
+
+priv fn sq_u16(data: [u8], at: u64, file: str) -> u16 fails { bd.types.DbError } {
+    if at > data.len || data.len - at < 2 { fail sq_err(file, "unexpected end of file at byte ${at}") }
+    std.bytes.load_u16_be(data, at)
+}
+
+priv fn sq_u32(data: [u8], at: u64, file: str) -> u32 fails { bd.types.DbError } {
+    if at > data.len || data.len - at < 4 { fail sq_err(file, "unexpected end of file at byte ${at}") }
+    std.bytes.load_u32_be(data, at)
+}
+
+priv fn sq_i16(data: [u8], at: u64, file: str) -> i16 fails { bd.types.DbError } {
+    if at > data.len || data.len - at < 2 { fail sq_err(file, "unexpected end of file at byte ${at}") }
+    std.bytes.load_i16_be(data, at)
+}
+
+priv fn sq_i64(data: [u8], at: u64, file: str) -> i64 fails { bd.types.DbError } {
+    if at > data.len || data.len - at < 8 { fail sq_err(file, "unexpected end of file at byte ${at}") }
+    std.bytes.load_i64_be(data, at)
+}
+
+priv fn sq_u64(data: [u8], at: u64, file: str) -> u64 fails { bd.types.DbError } {
+    if at > data.len || data.len - at < 8 { fail sq_err(file, "unexpected end of file at byte ${at}") }
+    std.bytes.load_u64_be(data, at)
+}
+
+priv fn sq_varint(data: [u8], start: u64, file: str) -> (u64, u64) fails { bd.types.DbError } {
+    let v: u64 = 0
+    let i = start
+    for _ in 0..8 {
+        let b = sq_u8(data, i, file.clone())?
+        v = (v << 7) | (b & 0x7f).to_u64()
+        i += 1
+        if (b & 0x80) == 0 { return (v, i) }
+    }
+    let b = sq_u8(data, i, file.clone())?
+    if v > (std.u64.MAX >> 8) { fail sq_err(file, "varint overflow") }
+    v = (v << 8) | b.to_u64()
+    (v, i + 1)
+}
+
+struct SqHeader {
+    page_size: u64
+    usable: u64
+    reserved: u64
+    file: str
+}
+
+priv fn sq_header(data: [u8], file: str) -> SqHeader fails { bd.types.DbError } {
+    if data.len < 100 { fail sq_err(file, "file is too small to be a SQLite database") }
+    if !sq_magic_ok(data) { fail bd.types.DbError.new(.InvalidInput, "Not a SQLite database: '${file}'") }
+    let raw_ps = sq_u16(data, 16, file.clone())?
+    let page_size: u64 = if raw_ps == 1 { 65536 } else { raw_ps.to_u64() }
+    if page_size < 512 || page_size > 65536 || (page_size & (page_size - 1)) != 0 {
+        fail sq_err(file, "invalid page size ${page_size}")
+    }
+    let reserved = sq_u8(data, 20, file.clone())?.to_u64()
+    if reserved >= page_size - 8 { fail sq_err(file, "invalid reserved page bytes ${reserved}") }
+    let usable = page_size - reserved
+    if usable < 480 { fail sq_err(file, "invalid usable page size ${usable}") }
+    let enc_raw = sq_u32(data, 56, file.clone())?
+    let encoding: u64 = if enc_raw == 0 { 1 } else { enc_raw.to_u64() }
+    if encoding != 1 {
+        fail bd.types.DbError.new(.NotImplemented, "SQLite database '${file}' uses a non-UTF-8 text encoding")
+    }
+    SqHeader { page_size: page_size, usable: usable, reserved: reserved, file: file.clone() }
+}
+
+priv fn sq_page_off(h: SqHeader, pgno: u64, data: [u8]) -> u64 fails { bd.types.DbError } {
+    if pgno == 0 { fail sq_err(h.file, "invalid page number 0") }
+    if pgno > data.len / h.page_size { fail sq_err(h.file, "page ${pgno} is out of range") }
+    (pgno - 1) * h.page_size
+}
+
+priv fn sq_local_len(h: SqHeader, payload_len: u64) -> u64 {
+    let u = h.usable
+    let x = if u > 35 { u - 35 } else { 0 }
+    if payload_len <= x { return payload_len }
+    let m = if u > 12 { ((u - 12) * 32) / 255 } else { 0 }
+    let mm = if m > 23 { m - 23 } else { 0 }
+    if payload_len <= mm { return payload_len }
+    let k = mm + ((payload_len - mm) % (u - 4))
+    if k <= x { k } else { mm }
+}
+
+priv fn sq_serial_len(st: u64, file: str) -> u64 fails { bd.types.DbError } {
+    match st {
+        0 | 8 | 9 => 0,
+        1 => 1,
+        2 => 2,
+        3 => 3,
+        4 => 4,
+        5 => 6,
+        6 | 7 => 8,
+        10 | 11 => fail sq_err(file, "reserved serial type ${st}"),
+        _ => if st % 2 == 0 { (st - 12) / 2 } else { (st - 13) / 2 },
+    }
+}
+
+priv fn sq_serial_value(st: u64, payload: [u8], at: u64, len: u64, h: SqHeader) -> SqliteValue fails { bd.types.DbError } {
+    if st == 1 {
+        let b = sq_u8(payload, at, h.file.clone())?.to_i64()
+        let v = if b >= 128 { b - 256 } else { b }
+        return SqliteValue.SqInt(v)
+    }
+    if st == 2 {
+        return SqliteValue.SqInt(sq_i16(payload, at, h.file.clone())?.to_i64())
+    }
+    if st == 3 {
+        let b0 = sq_u8(payload, at, h.file.clone())?.to_i64()
+        let b1 = sq_u8(payload, at + 1, h.file.clone())?.to_i64()
+        let b2 = sq_u8(payload, at + 2, h.file.clone())?.to_i64()
+        let raw = (b0 << 16) | (b1 << 8) | b2
+        let v = if raw >= 8388608 { raw - 16777216 } else { raw }
+        return SqliteValue.SqInt(v)
+    }
+    if st == 4 {
+        return SqliteValue.SqInt(std.bytes.load_i32_be(payload, at).to_i64())
+    }
+    if st == 5 {
+        let raw: u64 = 0
+        for i in 0..6 {
+            let b = sq_u8(payload, at + i, h.file.clone())?.to_u64()
+            raw = (raw << 8) | b
+        }
+        if raw >= 140737488355328 {
+            return SqliteValue.SqInt(raw.to_i64() - 281474976710656)
+        }
+        return SqliteValue.SqInt(raw.to_i64())
+    }
+    if st == 6 {
+        return SqliteValue.SqInt(sq_i64(payload, at, h.file.clone())?)
+    }
+    if st == 7 {
+        let bits = sq_u64(payload, at, h.file.clone())?
+        return SqliteValue.SqFloat(std.f64.from_bits(bits))
+    }
+    if st == 8 { return SqliteValue.SqInt(0) }
+    if st == 9 { return SqliteValue.SqInt(1) }
+    if st == 0 { return SqliteValue.SqNull }
+    let n = len
+    if at > payload.len || n > payload.len - at { fail sq_err(h.file, "record value out of bounds") }
+    if st % 2 == 0 {
+        return SqliteValue.SqBlob(payload[at..at + n].to_vec())
+    }
+    SqliteValue.SqText(std.text.from_utf8_lossy(payload[at..at + n]))
+}
+
+priv fn sq_parse_record(payload: [u8], h: SqHeader) -> Vec<SqliteValue> fails { bd.types.DbError } {
+    let (hdr_size, p0) = sq_varint(payload, 0, h.file.clone())?
+    if hdr_size < 1 || hdr_size > payload.len { fail sq_err(h.file, "invalid record header size") }
+    let serials: Vec<u64> = Vec.new()
+    let pos = p0
+    while pos < hdr_size {
+        let (st, np) = sq_varint(payload, pos, h.file.clone())?
+        if np > hdr_size { fail sq_err(h.file, "record header overruns header size") }
+        serials.push(st)
+        pos = np
+    }
+    let out: Vec<SqliteValue> = Vec.with_capacity(serials.len())
+    let dpos = hdr_size
+    for i in 0..serials.len() {
+        let st = serials[i]
+        let n = sq_serial_len(st, h.file.clone())?
+        if dpos > payload.len || n > payload.len - dpos { fail sq_err(h.file, "record body is truncated") }
+        out.push(sq_serial_value(st, payload, dpos, n, h)?)
+        dpos += n
+    }
+    out
+}
+
+priv fn sq_leaf_row(data: [u8], h: SqHeader, page_off: u64, cell_abs: u64) -> SqRow fails { bd.types.DbError } {
+    let (payload_len, p1) = sq_varint(data, cell_abs, h.file.clone())?
+    let (rowid, p2) = sq_varint(data, p1, h.file.clone())?
+    let local = sq_local_len(h, payload_len)
+    if local > payload_len { fail sq_err(h.file, "invalid local payload size") }
+    let page_end = page_off + h.usable
+    if p2 > page_end || local > page_end - p2 { fail sq_err(h.file, "cell payload overruns page") }
+    let out: Vec<u8> = Vec.with_capacity(payload_len)
+    if local > 0 { out.push_bytes(data[p2..p2 + local]) }
+    if local < payload_len {
+        let op = p2 + local
+        let first_pg = sq_u32(data, op, h.file.clone())?.to_u64()
+        let remaining0 = payload_len - local
+        let remaining = remaining0
+        let hops: u64 = 0
+        let page_count = data.len / h.page_size
+        while remaining > 0 {
+            if first_pg == 0 { fail sq_err(h.file, "truncated overflow page chain") }
+            let off = sq_page_off(h, first_pg, data)?
+            let next = sq_u32(data, off, h.file.clone())?.to_u64()
+            let avail = h.usable - 4
+            let take = if remaining < avail { remaining } else { avail }
+            let start = off + 4
+            if start > data.len || take > data.len - start {
+                fail sq_err(h.file, "overflow page is truncated")
+            }
+            out.push_bytes(data[start..start + take])
+            remaining -= take
+            first_pg = next
+            hops += 1
+            if hops > page_count + 1 { fail sq_err(h.file, "cycle in overflow page chain") }
+        }
+    }
+    let vals = sq_parse_record(out.view_of(), h)?
+    SqRow { rowid: rowid.to_i64(), vals: move vals }
+}
+
+priv fn sq_collect_rows(data: [u8], h: SqHeader, root: u64) -> Vec<SqRow> fails { bd.types.DbError } {
+    let out: Vec<SqRow> = Vec.new()
+    let stack: Vec<u64> = Vec.new()
+    stack.push(root)
+    let visited: Vec<u64> = Vec.new()
+    let pages = data.len / h.page_size
+    while stack.len() > 0 {
+        let pgno = stack.pop() ?? 0
+        let seen = false
+        for v in visited {
+            if v == pgno { seen = true; break }
+        }
+        if seen { fail sq_err(h.file, "cycle in table b-tree") }
+        visited.push(pgno)
+        let page_off = sq_page_off(h, pgno, data)?
+        let hdr_off = if pgno == 1 { page_off + 100 } else { page_off }
+        let ptype = sq_u8(data, hdr_off, h.file.clone())?
+        let count = sq_u16(data, hdr_off + 3, h.file.clone())?.to_u64()
+        let usable_end = page_off + h.usable
+        if ptype == 0x0d {
+            let ptr_base = hdr_off + 8
+            if ptr_base > usable_end || count > (usable_end - ptr_base) / 2 {
+                fail sq_err(h.file, "leaf cell pointer array overruns page")
+            }
+            for ci in 0..count {
+                let rel = sq_u16(data, ptr_base + ci * 2, h.file.clone())?.to_u64()
+                if rel >= h.usable { fail sq_err(h.file, "cell offset out of range") }
+                let row = sq_leaf_row(data, h, page_off, page_off + rel)?
+                out.push(move row)
+            }
+        } else if ptype == 0x05 {
+            let ptr_base = hdr_off + 12
+            if ptr_base > usable_end || count > (usable_end - ptr_base) / 2 {
+                fail sq_err(h.file, "interior cell pointer array overruns page")
+            }
+            let children: Vec<u64> = Vec.with_capacity(count + 1)
+            for ci in 0..count {
+                let rel = sq_u16(data, ptr_base + ci * 2, h.file.clone())?.to_u64()
+                if rel >= h.usable { fail sq_err(h.file, "cell offset out of range") }
+                let cell = page_off + rel
+                let child = sq_u32(data, cell, h.file.clone())?.to_u64()
+                if child == 0 { fail sq_err(h.file, "invalid child page 0") }
+                let (_rid, _np) = sq_varint(data, cell + 4, h.file.clone())?
+                children.push(child)
+            }
+            let right = sq_u32(data, hdr_off + 8, h.file.clone())?.to_u64()
+            if right == 0 { fail sq_err(h.file, "invalid rightmost child page 0") }
+            children.push(right)
+            let idx = children.len()
+            while idx > 0 {
+                idx -= 1
+                stack.push(children[idx])
+            }
+        } else if ptype == 0x0a || ptype == 0x02 {
+            fail bd.types.DbError.new(.NotImplemented, "SQLite WITHOUT ROWID/index b-tree pages are not supported ('${h.file}')")
+        } else {
+            fail sq_err(h.file, "unknown b-tree page type ${ptype}")
+        }
+        if visited.len() > pages { fail sq_err(h.file, "b-tree visits more pages than exist") }
+    }
+    out
+}
+
+priv fn sq_ascii_lower(s: str) -> str {
+    let v: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' { v.push(c + 32u8) } else { v.push(c) }
+    }
+    std.text.from_utf8_lossy(v.view_of())
+}
+
+priv fn sq_ident_from_segment(seg: str) -> str {
+    let s = seg.trim()
+    if s.len() == 0 { return "" }
+    let c0 = s.byte(0)
+    if c0 == '"' || c0 == '`' {
+        let out = ""
+        let i: u64 = 1
+        while i < s.len() {
+            let c = s.byte(i)
+            if c == c0 {
+                if i + 1 < s.len() && s.byte(i + 1) == c0 {
+                    out.push(s[i..i + 1].clone())
+                    i += 2
+                    continue
+                }
+                break
+            }
+            out.push(s[i..i + 1].clone())
+            i += 1
+        }
+        return out
+    }
+    if c0 == '[' {
+        let out = ""
+        let i: u64 = 1
+        while i < s.len() && s.byte(i) != ']' {
+            out.push(s[i..i + 1].clone())
+            i += 1
+        }
+        return out
+    }
+    // Bare identifier up to whitespace / '('.
+    let end = s.len()
+    let i: u64 = 0
+    let stop = false
+    while i < s.len() && !stop {
+        let c = s.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '(' { break }
+        i += 1
+    }
+    s[0..i].clone()
+}
+
+priv fn sq_is_constraint_word(word: str) -> bool {
+    let w = sq_ascii_lower(word)
+    w == "primary" || w == "unique" || w == "check" || w == "foreign" || w == "constraint"
+}
+
+priv fn sq_columns_from_sql(sql: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    // Locate first '(' and match to its closing ')'.
+    let n = sql.len()
+    let start: i64 = -1
+    let inq = 0u8
+    let depth: u64 = 0
+    let end: i64 = -1
+    for i in 0..n {
+        let c = sql.byte(i)
+        if inq != 0 {
+            if c == inq { inq = 0 }
+            continue
+        }
+        if c == '\'' || c == '"' || c == '`' { inq = c; continue }
+        if c == '[' { inq = ']'; continue }
+        if c == '(' {
+            if start < 0 {
+                start = i.to_i64()
+                depth = 1
+            } else {
+                depth += 1
+            }
+        } else if c == ')' && start >= 0 {
+            depth -= 1
+            if depth == 0 {
+                end = i.to_i64()
+                break
+            }
+        }
+    }
+    if start < 0 || end <= start { return out }
+    let body = sql[(start + 1).to_u64()..end.to_u64()].clone()
+    let seg_start: u64 = 0
+    let pdepth: u64 = 0
+    let q: u8 = 0
+    let i: u64 = 0
+    while i <= body.len() {
+        let at_end = i == body.len()
+        let c = if at_end { 0u8 } else { body.byte(i) }
+        if !at_end && q != 0 {
+            if c == q { q = 0 }
+            i += 1
+            continue
+        }
+        if !at_end && (c == '\'' || c == '"' || c == '`') { q = c; i += 1; continue }
+        if !at_end && c == '[' { q = ']'; i += 1; continue }
+        if !at_end && c == '(' { pdepth += 1; i += 1; continue }
+        if !at_end && c == ')' { if pdepth > 0 { pdepth -= 1 }; i += 1; continue }
+        if at_end || (c == ',' && pdepth == 0) {
+            let seg = body[seg_start..i].trim()
+            if seg.len() > 0 {
+                let ident = sq_ident_from_segment(seg.clone())
+                if ident.len() > 0 && !sq_is_constraint_word(ident.clone()) {
+                    out.push(ident)
+                }
+            }
+            seg_start = i + 1
+            i += 1
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+/// Index (0-based) of an `INTEGER PRIMARY KEY` rowid-alias column, or -1.
+priv fn sq_integer_pk_col(sql: str) -> i64 {
+    let col: i64 = 0
+    let n = sql.len()
+    let start: i64 = -1
+    let depth: u64 = 0
+    for i in 0..n {
+        let c = sql.byte(i)
+        if c == '(' {
+            if start < 0 { start = i.to_i64(); depth = 1 } else { depth += 1 }
+        } else if c == ')' && start >= 0 {
+            depth -= 1
+            if depth == 0 { break }
+        }
+    }
+    if start < 0 { return -1 }
+    let end = sql.len()
+    // Find matching closing paren offset.
+    let depth2: u64 = 0
+    let close: u64 = end
+    for i in start.to_u64()..n {
+        let c = sql.byte(i)
+        if c == '(' { depth2 += 1 }
+        else if c == ')' {
+            depth2 -= 1
+            if depth2 == 0 { close = i; break }
+        }
+    }
+    if close <= start.to_u64() + 1 { return -1 }
+    let body = sql[(start + 1).to_u64()..close].clone()
+    let seg_start: u64 = 0
+    let pdepth: u64 = 0
+    let i: u64 = 0
+    while i <= body.len() {
+        let at_end = i == body.len()
+        let c = if at_end { 0u8 } else { body.byte(i) }
+        if !at_end && c == '(' { pdepth += 1; i += 1; continue }
+        if !at_end && c == ')' { if pdepth > 0 { pdepth -= 1 }; i += 1; continue }
+        if at_end || (c == ',' && pdepth == 0) {
+            let seg = body[seg_start..i].trim()
+            if seg.len() > 0 {
+                let ident = sq_ident_from_segment(seg.clone())
+                if !sq_is_constraint_word(ident) {
+                    let low = sq_ascii_lower(seg.clone())
+                    if low.contains("primary key") {
+                        // First word after the identifier must be exactly INTEGER.
+                        let rest = seg.trim_start()
+                        let idlen = ident.len()
+                        let after = if rest.len() > idlen { rest[idlen..].trim_start() } else { "" }
+                        let wend = after.len()
+                        let k: u64 = 0
+                        while k < after.len() {
+                            let b = after.byte(k)
+                            if b == ' ' || b == '\t' || b == '(' || b == '\n' || b == '\r' { wend = k; break }
+                            k += 1
+                        }
+                        let tyword = sq_ascii_lower(after[0..wend].clone())
+                        if tyword == "integer" { return col }
+                    }
+                    col += 1
+                }
+            }
+            seg_start = i + 1
+            i += 1
+            continue
+        }
+        i += 1
+    }
+    -1
+}
+
+priv fn sq_master_tables(data: [u8], h: SqHeader) -> Vec<(str, u64)> fails { bd.types.DbError } {
+    let out: Vec<(str, u64)> = Vec.new()
+    let rows = sq_collect_rows(data, h, 1)?
+    for row in rows {
+        if row.vals.len() < 5 { continue }
+        let typ = match row.vals[0] {
+            .SqText(s) => s.clone(),
+            _ => continue,
+        }
+        if typ != "table" { continue }
+        let name = match row.vals[1] {
+            .SqText(s) => s.clone(),
+            _ => continue,
+        }
+        if name.starts_with("sqlite_") { continue }
+        let root = match row.vals[3] {
+            .SqInt(x) => {
+                if x <= 0 { continue }
+                x.to_u64()
+            }
+            _ => continue,
+        }
+        out.push((name, root))
+    }
+    out
+}
+
+// -------------------------------------------------------------- public API
+
+/// List user table names in a SQLite file from its bytes.
+pub fn sqlite_list_tables_bytes(data: [u8], file: str) -> Vec<str> fails { bd.types.DbError } {
+    let h = sq_header(data, file.clone())?
+    let tabs = sq_master_tables(data, h)?
+    let out: Vec<str> = Vec.with_capacity(tabs.len())
+    for t in tabs { out.push(t.0.clone()) }
+    out
+}
+
+/// List user table names in a SQLite file.
+pub fn sqlite_list_tables(path: str) -> Vec<str> needs { std.sys.Fs } fails { bd.types.DbError } {
+    let r: Result<Vec<u8>, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.read(path.clone())?)
+    } catch { e => .Err(e) }
+    let data = match r {
+        .Ok(v) => v,
+        .Err(e) => fail bd.types.DbError.new(.Io, "Could not read '${path}': ${std.text.show(e)}"),
+    }
+    sqlite_list_tables_bytes(data.view_of(), path)?
+}
+
+/// Read one table from SQLite bytes into a typed Table.
+pub fn sqlite_read_table_bytes(data: [u8], file: str, table: str) -> bd.types.Table fails { bd.types.DbError } {
+    let h = sq_header(data, file.clone())?
+    let tabs = sq_master_tables(data, h.clone())?
+    let root = 0u64
+    let found = false
+    let sql = ""
+    let tname = table.clone()
+    for i in 0..tabs.len() {
+        if tabs[i].0 == table {
+            root = tabs[i].1
+            found = true
+            break
+        }
+    }
+    if !found {
+        // Case-insensitive fallback (SQLite identifiers are case-insensitive).
+        let low = sq_ascii_lower(table.clone())
+        for i in 0..tabs.len() {
+            if sq_ascii_lower(tabs[i].0.clone()) == low {
+                root = tabs[i].1
+                found = true
+                tname = tabs[i].0.clone()
+                break
+            }
+        }
+    }
+    if !found {
+        fail bd.types.DbError.new(.Catalog, "Table '${table}' not found in SQLite database '${file}'")
+    }
+    // Re-read sqlite_master row for the CREATE TABLE column names.
+    let mrows = sq_collect_rows(data, h.clone(), 1)?
+    for row in mrows {
+        if row.vals.len() < 5 { continue }
+        let typ = match row.vals[0] { .SqText(s) => s.clone(), _ => continue }
+        let nm = match row.vals[1] { .SqText(s) => s.clone(), _ => continue }
+        if typ == "table" && sq_ascii_lower(nm) == sq_ascii_lower(tname.clone()) {
+            match row.vals[4] { .SqText(s) => { sql = s.clone() }, _ => {} }
+            break
+        }
+    }
+    let declared = sq_columns_from_sql(sql.clone())
+    let pk_col = sq_integer_pk_col(sql.clone())
+    let rows0 = sq_collect_rows(data, h.clone(), root)?
+    let rows: Vec<SqRow> = Vec.with_capacity(rows0.len())
+    for r in 0..rows0.len() {
+        let vals = rows0[r].vals.clone()
+        if pk_col >= 0 {
+            let pkc = pk_col.to_u64()
+            if pkc < vals.len() && vals[pkc] is .SqNull {
+                vals[pkc] = SqliteValue.SqInt(rows0[r].rowid)
+            }
+        }
+        rows.push(SqRow { rowid: rows0[r].rowid, vals: move vals })
+    }
+    let width = declared.len()
+    for r in 0..rows.len() {
+        if rows[r].vals.len() > width { width = rows[r].vals.len() }
+    }
+    let names: Vec<str> = Vec.with_capacity(width)
+    for c in 0..width {
+        if c < declared.len() {
+            names.push(declared[c].clone())
+        } else {
+            names.push("column${c + 1}".clone())
+        }
+    }
+    // Column kind flags: bit 1 int, 2 float, 4 text, 8 blob.
+    let flags: Vec<u64> = Vec.with_capacity(width)
+    for _ in 0..width { flags.push(0) }
+    for r in 0..rows.len() {
+        for c in 0..rows[r].vals.len() {
+            match rows[r].vals[c] {
+                .SqNull => {},
+                .SqInt(_) => flags[c] = flags[c] | 1u64,
+                .SqFloat(_) => flags[c] = flags[c] | 2u64,
+                .SqText(_) => flags[c] = flags[c] | 4u64,
+                .SqBlob(_) => flags[c] = flags[c] | 8u64,
+            }
+        }
+    }
+    let fields: Vec<bd.types.Field> = Vec.with_capacity(width)
+    for c in 0..width {
+        let f = flags[c]
+        let ty: bd.types.LogicalType = if (f & 4) != 0 {
+            .Varchar
+        } else if (f & 8) != 0 && ((f & 1) != 0 || (f & 2) != 0) {
+            .Varchar
+        } else if (f & 8) != 0 {
+            .Blob
+        } else if (f & 2) != 0 {
+            .Double
+        } else if (f & 1) != 0 {
+            .BigInt
+        } else {
+            .Varchar
+        }
+        fields.push(bd.types.Field.new(names[c].clone(), ty))
+    }
+    let t = bd.types.Table.new(tname.clone(), bd.types.Schema { fields: fields })
+    for r in 0..rows.len() {
+        let row: Vec<bd.types.Value> = Vec.with_capacity(width)
+        for c in 0..width {
+            let ty = t.schema.fields[c].ty
+            let sv = if c < rows[r].vals.len() { rows[r].vals[c].clone() } else { SqliteValue.SqNull }
+            let val = match sv {
+                .SqNull => bd.types.Value.Null,
+                .SqInt(x) => if ty is .Double {
+                    bd.types.Value.Double(x.to_f64())
+                } else if ty is .Varchar {
+                    bd.types.Value.Text(std.text.show(x))
+                } else if ty is .Blob {
+                    bd.types.Value.Null
+                } else {
+                    bd.types.Value.Int(x)
+                },
+                .SqFloat(x) => if ty is .Varchar {
+                    bd.types.Value.Text(std.text.show(x))
+                } else {
+                    bd.types.Value.Double(x)
+                },
+                .SqText(s) => bd.types.Value.Text(s.clone()),
+                .SqBlob(b) => if ty is .Blob {
+                    bd.types.Value.Blob(b.clone())
+                } else {
+                    bd.types.Value.Text(std.text.to_hex(b.clone()))
+                },
+            }
+            row.push(move val)
+        }
+        t.push_row(row)?
+    }
+    t
+}
+
+/// Read one table from a SQLite file path.
+pub fn sqlite_read_table(path: str, table: str) -> bd.types.Table needs { std.sys.Fs } fails { bd.types.DbError } {
+    let r: Result<Vec<u8>, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.read(path.clone())?)
+    } catch { e => .Err(e) }
+    let data = match r {
+        .Ok(v) => v,
+        .Err(e) => fail bd.types.DbError.new(.Io, "Could not read '${path}': ${std.text.show(e)}"),
+    }
+    sqlite_read_table_bytes(data.view_of(), path, table)?
+}
