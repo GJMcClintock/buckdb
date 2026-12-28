@@ -99,31 +99,31 @@ def catmull_open(points, samples=10):
     return out
 
 
-def head_polygon():
+def head_polygon(samples=8):
     # Right side top -> bottom, then the mirrored left side bottom -> top. Drop
     # the two centreline points so they are not repeated.
     left = list(reversed(mirror(HEAD_RIGHT)))[1:-1]
-    poly = catmull_closed(HEAD_RIGHT + left)
+    poly = catmull_closed(HEAD_RIGHT + left, samples=samples)
     xs = [x for x, _ in poly]
     assert abs((min(xs) + max(xs)) / 2 - 512) < 0.01, "head must be symmetric about x=512"
     return poly
 
 
-def ear_polygon(side):
+def ear_polygon(side, samples=8):
     pts = EAR_RIGHT if side == 1 else mirror(EAR_RIGHT)
-    return catmull_closed(pts)
+    return catmull_closed(pts, samples=samples)
 
 
-def ear_inner_polygon(side):
+def ear_inner_polygon(side, samples=8):
     pts = EAR_INNER_RIGHT if side == 1 else mirror(EAR_INNER_RIGHT)
-    return catmull_closed(pts)
+    return catmull_closed(pts, samples=samples)
 
 
-def antler_strokes(side):
+def antler_strokes(side, samples=10):
     out = []
     for pts, w in ANTLERS_RIGHT:
         p = pts if side == 1 else mirror(pts)
-        out.append((catmull_open(p), w))
+        out.append((catmull_open(p, samples=samples), w))
     return out
 
 
