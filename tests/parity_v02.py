@@ -161,6 +161,13 @@ except ModuleNotFoundError as _exc:
 else:
     CASES_V02.extend(getattr(_modp8, "CASES", []))
 try:
+    _modp8res = importlib.import_module("cases_p8res")
+except ModuleNotFoundError as _exc:
+    if _exc.name != "cases_p8res":
+        raise
+else:
+    CASES_V02.extend(getattr(_modp8res, "CASES", []))
+try:
     _modsqlres = importlib.import_module("cases_sqlres")
 except ModuleNotFoundError as _exc:
     if _exc.name != "cases_sqlres":

@@ -45,6 +45,7 @@ def parse_file(path):
     tests = []
     file_skip = None
     pending_skip = None
+    mode_skip = False
     i = 0
     while i < len(lines):
         raw = lines[i]
@@ -87,7 +88,17 @@ def parse_file(path):
                 file_skip = f"include {arg}".strip()
             i += 1
             continue
-        if first in ("load", "set", "halt", "mode", "hash-threshold", "subtest", "endloop"):
+        if first == "mode":
+            mtoks = s.split()
+            if len(mtoks) > 1 and mtoks[1] == "skip":
+                mode_skip = True
+            elif len(mtoks) > 1 and mtoks[1] == "unskip":
+                mode_skip = False
+            tests.append({"kind": "skip", "line": start, "name": s[:80],
+                          "skip_reason": f"unsupported directive {first}"})
+            i += 1
+            continue
+        if first in ("load", "set", "halt", "hash-threshold", "subtest", "endloop"):
             tests.append({"kind": "skip", "line": start, "name": s[:80],
                           "skip_reason": f"unsupported directive {first}"})
             i += 1
@@ -116,6 +127,8 @@ def parse_file(path):
         t = {"kind": "statement" if first == "statement" else "query",
              "line": start, "sql": sql, "expected": expected,
              "skip_reason": file_skip or pending_skip}
+        if mode_skip and t["kind"] == "query" and not t["skip_reason"]:
+            t["skip_reason"] = "mode skip"
         pending_skip = None
         if t["kind"] == "statement":
             mode = toks[1] if len(toks) > 1 else ""
@@ -280,6 +293,13 @@ def cell_match(exp, act, typecode):
             return be == ba
     if exp == act:
         return True
+    # DuckDB's sqllogictest runner renders DOUBLE result values as C `%f` (six decimals).
+    if typecode == "R":
+        try:
+            if f"{float(act):.6f}" == exp:
+                return True
+        except ValueError:
+            pass
     # Without SQL column types from CSV, approximate DuckDB's numeric TryCast compare.
     try:
         if int(exp) == int(act):
@@ -506,6 +526,7 @@ endloop
         assert compare_rows("II", "nosort", ["4", "3"], [["4", "3"]])
         assert compare_rows("II", "nosort", ["4\t3"], [["4", "3"]])
         assert compare_rows("R", "nosort", ["1.000000"], [["1.0"]])
+        assert compare_rows("R", "nosort", ["4633.333333"], [["4633.333333333333"]])
         assert compare_rows("I", "nosort", ["0"], [["false"]])
         assert compare_rows("TT", "nosort", ["4\t3"], [["4", "true"]]) is False
         assert duckdb_hash([["1", "a"]], "nosort") == (

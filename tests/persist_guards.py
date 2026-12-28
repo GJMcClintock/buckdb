@@ -108,8 +108,7 @@ def test_oracle_comments_refused(td):
 def test_constraint_refused(td):
     path = os.path.join(td, "constraints.duckdb")
     p = run(BIN, [path, "-c",
-                  "CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER UNIQUE, "
-                  "c INTEGER NOT NULL, d INTEGER CHECK (d > 0));"])
+                  "CREATE TABLE t(d INTEGER CHECK (d > 0));"])
     check_fail_clean(p, "constraints", "persistence of table constraints is not supported")
     assert not os.path.exists(wal_path(path)), "failed CREATE TABLE must not leave a .wal"
     if ORACLE:

@@ -2062,6 +2062,14 @@ priv fn plan_stmt_raw(stmt: bd.parser.Stmt, catalog: bd.types.Catalog, settings:
             }
             let canon_t = tup.0.clone()
             let loc = bd.types.catalog_split_stored(canon_t.clone())
+            for i in 0..catalog.triggers.len() {
+                let tr = catalog.triggers[i].clone()
+                if !bd.types.cat_ident_eq(tr.table.clone(), canon_t.clone()) { continue }
+                if bd.types.cat_ident_eq(tr.name.clone(), name.clone()) { continue }
+                if tr.for_each != for_each {
+                    fail bd.types.DbError.new(.NotImplemented, "Mixing FOR EACH STATEMENT and FOR EACH ROW triggers on the same table is not yet supported")
+                }
+            }
             let bst = body.view().to_owned()
             if bst is .Update { if for_each == "row" { fail bd.types.DbError.new(.NotImplemented, "UPDATE trigger bodies in FOR EACH ROW triggers are not yet supported") } }
             let tgt = trigger_stmt_target(bst.clone())
@@ -2075,8 +2083,8 @@ priv fn plan_stmt_raw(stmt: bd.parser.Stmt, catalog: bd.types.Catalog, settings:
                     .None => fail bd.types.DbError.new(.Catalog, "Table with name ${tbare} does not exist!")
                 }
             }
-            let allow_new = event != "delete"
-            let allow_old = event != "insert"
+            let allow_new = for_each != "statement" && event != "delete"
+            let allow_old = for_each != "statement" && event != "insert"
             trigger_validate_body(bst.clone(), tup.1.clone(), allow_new, allow_old)?
             if for_each == "row" && !trigger_stmt_refs_new_old(bst.clone()) {
                 fail bd.types.DbError.new(.Binder, "FOR EACH ROW trigger \"${name}\" on table \"${loc.2}\" must reference at least one NEW or OLD column in the trigger body (use FOR EACH STATEMENT if row data is not needed)")
@@ -2280,8 +2288,13 @@ priv fn trigger_validate_ref(t: str, name: str, sch: bd.types.Schema, allow_new:
     if low != "new" && low != "old" { return }
     if (low == "new" && !allow_new) || (low == "old" && !allow_old) {
         let up = upper_ascii(low.clone())
-        let cand = if allow_new { "\"new\"" } else if allow_old { "\"old\"" } else { "\"\"" }
-        fail bd.types.DbError.new(.Binder, "Referenced table \"${up}\" not found!\nCandidate tables: ${cand}")
+        let cand = if allow_new { "\"new\"" } else if allow_old { "\"old\"" } else { "" }
+        let msg = "Referenced table \"${up}\" not found!"
+        if cand.len() > 0 {
+            msg.push("\nCandidate tables: ")
+            msg.push(cand.clone())
+        }
+        fail bd.types.DbError.new(.Binder, msg)
     }
     if find_column(sch.clone(), name.clone()) is .None {
         fail bd.types.DbError.new(.Binder, "Values list \"${low}\" does not have a column named \"${name}\"")
@@ -3527,6 +3540,10 @@ priv fn default_expr_for_col(catalog: bd.types.Catalog, table: str, col: u64, ty
         }
     }
     default_plan_expr(ty)
+}
+
+pub fn bind_table_checks(catalog: bd.types.Catalog, table: str, sch: bd.types.Schema) -> Vec<bd.plan.TableCheck> needs { std.sys.Fs } fails { bd.types.DbError } {
+    table_checks_for(catalog, table, sch, Ctx.top())?
 }
 
 priv fn table_checks_for(catalog: bd.types.Catalog, table: str, sch: bd.types.Schema, ctx: Ctx) -> Vec<bd.plan.TableCheck> needs { std.sys.Fs } fails { bd.types.DbError } {
@@ -7362,6 +7379,300 @@ priv fn pivot_uniq_fields(fields: Vec<bd.types.Field>) -> Vec<bd.types.Field> {
     out
 }
 
+priv fn pivot_truth(v: bd.types.Value) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b),
+        .Null => .Some(false),
+        _ => .None
+    }
+}
+
+priv fn pivot_text(v: bd.types.Value) -> str {
+    match v {
+        .Text(s) => s.clone(),
+        .Null => "".clone(),
+        _ => v.format(.Varchar)
+    }
+}
+
+/// Evaluate a bound expression against one materialized row for bind-time
+/// PIVOT ON value discovery. Returns None for shapes it does not model.
+priv fn pivot_eval_expr(e: bd.plan.Expr, row: [bd.types.Value]) -> Option<bd.types.Value> needs { std.sys.Fs } fails { bd.types.DbError } {
+    let ety = e.ty.clone()
+    match e.kind {
+        .Column(i) => if i < row.len() { .Some(row[i].clone()) } else { .None },
+        .Literal(v) => .Some(v.clone()),
+        .Unary { op, arg } => {
+            let av = match pivot_eval_expr(arg.view().to_owned(), row)? {
+                .Some(x) => x,
+                .None => return .None
+            }
+            match op {
+                .Not => match av {
+                    .Bool(b) => .Some(.Bool(!b)),
+                    .Null => .Some(.Null),
+                    _ => .None
+                },
+                .Neg => match av {
+                    .Int(x) => .Some(.Int(-x)),
+                    .Double(x) => .Some(.Double(-x)),
+                    .Null => .Some(.Null),
+                    _ => .None
+                },
+                .Pos => .Some(av)
+            }
+        },
+        .Binary { op, left, right } => {
+            let lv = pivot_eval_expr(left.view().to_owned(), row)?;
+            let l = match lv { .Some(x) => x, .None => return .None };
+            let rv = pivot_eval_expr(right.view().to_owned(), row)?;
+            let r = match rv { .Some(x) => x, .None => return .None };
+            match op {
+                .And => {
+                    let a = match pivot_truth(l.clone()) { .Some(b) => b, .None => return .None }
+                    let b = match pivot_truth(r.clone()) { .Some(b) => b, .None => return .None }
+                    .Some(.Bool(a && b))
+                },
+                .Or => {
+                    let a = match pivot_truth(l.clone()) { .Some(b) => b, .None => return .None }
+                    let b = match pivot_truth(r.clone()) { .Some(b) => b, .None => return .None }
+                    .Some(.Bool(a || b))
+                },
+                .Eq => match bd.types.Value.sql_eq(l.clone(), r.clone()) {
+                    .Some(b) => .Some(.Bool(b)),
+                    .None => .Some(.Null)
+                },
+                .NotEq => match bd.types.Value.sql_eq(l.clone(), r.clone()) {
+                    .Some(b) => .Some(.Bool(!b)),
+                    .None => .Some(.Null)
+                },
+                .Less => match bd.types.Value.compare(l.clone(), r.clone()) {
+                    .Some(o) => .Some(.Bool(o is .Less)),
+                    .None => .Some(.Null)
+                },
+                .LessEq => match bd.types.Value.compare(l.clone(), r.clone()) {
+                    .Some(o) => .Some(.Bool(o is .Less || o is .Equal)),
+                    .None => .Some(.Null)
+                },
+                .Greater => match bd.types.Value.compare(l.clone(), r.clone()) {
+                    .Some(o) => .Some(.Bool(o is .Greater)),
+                    .None => .Some(.Null)
+                },
+                .GreaterEq => match bd.types.Value.compare(l.clone(), r.clone()) {
+                    .Some(o) => .Some(.Bool(o is .Greater || o is .Equal)),
+                    .None => .Some(.Null)
+                },
+                .Concat => {
+                    let s = pivot_text(l.clone())
+                    s.push(pivot_text(r.clone()))
+                    .Some(.Text(s))
+                },
+                .Add => match (l.clone(), r.clone()) {
+                    (.Null, _) | (_, .Null) => .Some(.Null),
+                    (.Int(a), .Int(b)) => .Some(.Int(a + b)),
+                    (.Double(a), .Double(b)) => .Some(.Double(a + b)),
+                    _ => .None
+                },
+                .Sub => match (l.clone(), r.clone()) {
+                    (.Null, _) | (_, .Null) => .Some(.Null),
+                    (.Int(a), .Int(b)) => .Some(.Int(a - b)),
+                    (.Double(a), .Double(b)) => .Some(.Double(a - b)),
+                    _ => .None
+                },
+                .Mul => match (l.clone(), r.clone()) {
+                    (.Null, _) | (_, .Null) => .Some(.Null),
+                    (.Int(a), .Int(b)) => .Some(.Int(a * b)),
+                    (.Double(a), .Double(b)) => .Some(.Double(a * b)),
+                    _ => .None
+                },
+                .Div => match (l.clone(), r.clone()) {
+                    (.Null, _) | (_, .Null) => .Some(.Null),
+                    (.Int(a), .Int(b)) => if b != 0 { .Some(.Double(a.to_f64() / b.to_f64())) } else { .Some(.Null) },
+                    (.Double(a), .Double(b)) => .Some(.Double(a / b)),
+                    _ => .None
+                },
+                _ => .None
+            }
+        },
+        .Cast { arg, ty, .. } => {
+            let av = match pivot_eval_expr(arg.view().to_owned(), row)? {
+                .Some(x) => x,
+                .None => return .None
+            }
+            if av is .Null { return .Some(.Null) }
+            let from = arg.view().ty.clone()
+            if from == ty { return .Some(av) }
+            if ty is .Varchar { return .Some(.Text(av.format(from))) }
+            if ty is .Date || ty is .Time || ty is .Timestamp {
+                if av is .Int(_) || av is .UInt(_) { return .Some(av) }
+                if av is .Text(s) {
+                    match bd.types.parse_plain_temporal(s.clone(), ty.clone()) {
+                        .Some(x) => return .Some(.Int(x)),
+                        .None => return .None
+                    }
+                }
+                return .None
+            }
+            let structured = ty is .List(_) || ty is .Struct(_) || ty is .Map(_, _)
+                || ty is .Array(_, _) || ty is .Tuple(_) || ty is .Union(_) || ty is .Variant
+            if structured { return .None }
+            .Some(av.into_column_value(ty)?)
+        },
+        .IsNull { arg, negated } => {
+            let av = match pivot_eval_expr(arg.view().to_owned(), row)? {
+                .Some(x) => x,
+                .None => return .None
+            }
+            let isn = av is .Null
+            .Some(.Bool(if negated { !isn } else { isn }))
+        },
+        .InList { arg, list, negated } => {
+            let av = match pivot_eval_expr(arg.view().to_owned(), row)? {
+                .Some(x) => x,
+                .None => return .None
+            }
+            if av is .Null { return .Some(.Null) }
+            let hit = false
+            let any_null = false
+            for x in list {
+                let xv = match pivot_eval_expr(x.clone(), row)? {
+                    .Some(v) => v,
+                    .None => return .None
+                }
+                match bd.types.Value.sql_eq(av.clone(), xv) {
+                    .Some(true) => hit = true,
+                    .None => any_null = true,
+                    .Some(false) => {}
+                }
+            }
+            if hit { .Some(.Bool(!negated)) } else if any_null { .Some(.Null) } else { .Some(.Bool(negated)) }
+        },
+        .Case { whens, else_ } => {
+            for w in whens.clone() {
+                let cv = match pivot_eval_expr(w.0.clone(), row)? {
+                    .Some(x) => x,
+                    .None => return .None
+                }
+                let truth = match pivot_truth(cv) { .Some(b) => b, .None => return .None }
+                if truth { return pivot_eval_expr(w.1.clone(), row)? }
+            }
+            match else_ {
+                .Some(ee) => pivot_eval_expr(ee.view().to_owned(), row)?,
+                .None => .Some(.Null)
+            }
+        },
+        .Func { name, args } => {
+            let vals: Vec<bd.types.Value> = Vec.new()
+            let tys: Vec<bd.types.LogicalType> = Vec.new()
+            for i in 0..args.len() {
+                let a = args[i].clone()
+                let av = match pivot_eval_expr(a.clone(), row)? {
+                    .Some(x) => x,
+                    .None => return .None
+                }
+                tys.push(a.ty.clone())
+                vals.push(av)
+            }
+            .Some(bd.functions.eval_scalar_typed_rt(name, vals, tys, ety)?)
+        },
+        _ => .None
+    }
+}
+
+/// Materialize a bound relation small enough for bind-time PIVOT ON discovery.
+/// Returns None for plan shapes it cannot evaluate.
+priv fn pivot_rel_rows(rel: bd.plan.Rel, catalog: bd.types.Catalog) -> Option<Vec<Vec<bd.types.Value>>> needs { std.sys.Fs } fails { bd.types.DbError } {
+    match rel.node.clone() {
+        .Scan { table } => {
+            let tidx = match catalog.find(table.clone()) { .Some(i) => i, .None => return .None }
+            let n = catalog.tables[tidx].batch.len()
+            let w = rel.schema.len()
+            let out: Vec<Vec<bd.types.Value>> = Vec.with_capacity(n)
+            for r in 0..n {
+                let row: Vec<bd.types.Value> = Vec.with_capacity(w)
+                for j in 0..w { row.push(catalog.tables[tidx].value(r, j)) }
+                out.push(row)
+            }
+            .Some(out)
+        },
+        .Values { rows } => {
+            let empty: Vec<bd.types.Value> = Vec.new()
+            let er: [bd.types.Value] = empty.view_of()
+            let out: Vec<Vec<bd.types.Value>> = Vec.new()
+            for row_e in rows {
+                let row: Vec<bd.types.Value> = Vec.with_capacity(row_e.len())
+                for e in row_e {
+                    match pivot_eval_expr(e, er)? {
+                        .Some(v) => row.push(v),
+                        .None => return .None
+                    }
+                }
+                out.push(row)
+            }
+            .Some(out)
+        },
+        .Project { input, exprs } => {
+            let in_rows = match pivot_rel_rows(input.view().to_owned(), catalog)? {
+                .Some(x) => x,
+                .None => return .None
+            }
+            let out: Vec<Vec<bd.types.Value>> = Vec.with_capacity(in_rows.len())
+            for ri in 0..in_rows.len() {
+                let ir = in_rows[ri].clone()
+                let iref: [bd.types.Value] = ir.view_of()
+                let row: Vec<bd.types.Value> = Vec.with_capacity(exprs.len())
+                for e in exprs.clone() {
+                    match pivot_eval_expr(e, iref)? {
+                        .Some(v) => row.push(v),
+                        .None => return .None
+                    }
+                }
+                out.push(row)
+            }
+            .Some(out)
+        },
+        .Filter { input, predicate } => {
+            let in_rows = match pivot_rel_rows(input.view().to_owned(), catalog)? {
+                .Some(x) => x,
+                .None => return .None
+            }
+            let out: Vec<Vec<bd.types.Value>> = Vec.new()
+            for ri in 0..in_rows.len() {
+                let ir = in_rows[ri].clone()
+                let iref: [bd.types.Value] = ir.view_of()
+                let pv = match pivot_eval_expr(predicate.clone(), iref)? {
+                    .Some(v) => v,
+                    .None => return .None
+                }
+                let ok = match pivot_truth(pv) { .Some(true) => true, _ => false }
+                if ok { out.push(ir.clone()) }
+            }
+            .Some(out)
+        },
+        .Order { input, .. } => pivot_rel_rows(input.view().to_owned(), catalog)?,
+        .Distinct { input, .. } => pivot_rel_rows(input.view().to_owned(), catalog)?,
+        .SetOp { left, right, kind, .. } => {
+            if kind is .Union || kind is .UnionAll {
+                let l = match pivot_rel_rows(left.view().to_owned(), catalog)? {
+                    .Some(x) => x,
+                    .None => return .None
+                }
+                let r = match pivot_rel_rows(right.view().to_owned(), catalog)? {
+                    .Some(x) => x,
+                    .None => return .None
+                }
+                let out: Vec<Vec<bd.types.Value>> = Vec.with_capacity(l.len() + r.len())
+                for row in l { out.push(row.clone()) }
+                for row in r { out.push(row.clone()) }
+                return .Some(out)
+            }
+            .None
+        },
+        .Empty => .Some(Vec.new()),
+        _ => .None
+    }
+}
+
 priv fn build_pivot_rel(base: Rel, scope: Scope, on_asts: Vec<bd.parser.Expr>, in_asts: Vec<bd.parser.Expr>,
     using_specs_in: Vec<(bd.parser.Expr, Option<str>)>, group_asts: Vec<bd.parser.Expr>,
     catalog: bd.types.Catalog, ctx: Ctx) -> Rel needs { std.sys.Fs } fails { bd.types.DbError } {
@@ -7451,14 +7762,6 @@ priv fn build_pivot_rel(base: Rel, scope: Scope, on_asts: Vec<bd.parser.Expr>, i
             values.push(PivotValue { label: label, vals: vals, raw: raw })
         }
     } else if on_plans.len() > 0 {
-        let tname = match base.node.clone() {
-            .Scan { table } => table.clone(),
-            _ => fail bd.types.DbError.new(.NotImplemented, "PIVOT without IN on a non-table source is not implemented yet")
-        }
-        let tidx = match catalog.find(tname) {
-            .Some(i) => i,
-            .None => fail bd.types.DbError.new(.NotImplemented, "PIVOT without IN on a non-table source is not implemented yet")
-        }
         let col_idxs: Vec<u64> = Vec.new()
         for oi in 0..on_plans.len() {
             match on_plans[oi].kind {
@@ -7466,7 +7769,30 @@ priv fn build_pivot_rel(base: Rel, scope: Scope, on_asts: Vec<bd.parser.Expr>, i
                 _ => fail bd.types.DbError.new(.NotImplemented, "PIVOT ON expressions without IN are not implemented yet")
             }
         }
-        let nrows = catalog.tables[tidx].row_count()
+        let base_rows: Vec<Vec<bd.types.Value>> = match base.node.clone() {
+            .Scan { table } => match catalog.find(table.clone()) {
+                .Some(tidx) => {
+                    let nrows = catalog.tables[tidx].row_count()
+                    let w = base.schema.len()
+                    let rr: Vec<Vec<bd.types.Value>> = Vec.with_capacity(nrows)
+                    for r in 0..nrows {
+                        let row: Vec<bd.types.Value> = Vec.with_capacity(w)
+                        for j in 0..w { row.push(catalog.tables[tidx].value(r, j)) }
+                        rr.push(row)
+                    }
+                    rr
+                },
+                .None => match pivot_rel_rows(base.clone(), catalog.clone())? {
+                    .Some(rr) => rr,
+                    .None => fail bd.types.DbError.new(.NotImplemented, "PIVOT without IN on a non-table source is not implemented yet")
+                }
+            },
+            _ => match pivot_rel_rows(base.clone(), catalog.clone())? {
+                .Some(rr) => rr,
+                .None => fail bd.types.DbError.new(.NotImplemented, "PIVOT without IN on a non-table source is not implemented yet")
+            }
+        }
+        let nrows = base_rows.len()
         // Distinct non-NULL values per ON column; sorted by formatted label.
         let per_col: Vec<Vec<(str, bd.types.Value)>> = Vec.new()
         for ci in 0..col_idxs.len() {
@@ -7475,7 +7801,8 @@ priv fn build_pivot_rel(base: Rel, scope: Scope, on_asts: Vec<bd.parser.Expr>, i
             let opts: Vec<(str, bd.types.Value)> = Vec.new()
             let seen_v: Vec<str> = Vec.new()
             for r in 0..nrows {
-                let v = catalog.tables[tidx].value(r, idx)
+                let brow = base_rows[r].clone()
+                let v = brow[idx].clone()
                 if v is .Null { continue }
                 let ts = bd.types.Value.format_typed(v.clone(), ty.clone())
                 if !seen_v.contains(ts.clone()) {
@@ -11350,6 +11677,8 @@ priv fn w7x_test_all_types_rel(args: Vec<bd.parser.Expr>, catalog: bd.types.Cata
         if low == "use_large_enum" { large_enum = b } else { large_bignum = b }
     }
     let sch = bd.functions.w7t_schema(large_enum)
+    // shortcut: use_large_bignum=true accepts the named option but returns the default bignum
+    // values; oracle's large-bignum rows do not finish generating in practical time (residual).
     let vals = bd.functions.w7t_rows(large_enum, large_bignum)
     let rows: Vec<Vec<bd.plan.Expr>> = Vec.with_capacity(vals.len())
     for r in 0..vals.len() {

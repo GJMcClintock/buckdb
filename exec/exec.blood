@@ -6161,6 +6161,42 @@ priv fn limit_negative_err(e: bd.plan.Expr, x: i64) fails { bd.types.DbError } {
     }
 }
 
+priv fn expr_has_seq_side_effect(e: bd.plan.Expr) -> bool {
+    match e.kind {
+        .Func { name, args } => {
+            let low = lower_ascii(name)
+            if low == "nextval" || low == "currval" || low == "setval" { return true }
+            for i in 0..args.len() {
+                if expr_has_seq_side_effect(args[i].clone()) { return true }
+            }
+            false
+        },
+        .Unary { arg, .. } => expr_has_seq_side_effect(arg.view().to_owned()),
+        .Binary { left, right, .. } => expr_has_seq_side_effect(left.view().to_owned()) || expr_has_seq_side_effect(right.view().to_owned()),
+        .Cast { arg, .. } => expr_has_seq_side_effect(arg.view().to_owned()),
+        .Case { whens, else_ } => {
+            for i in 0..whens.len() {
+                if expr_has_seq_side_effect(whens[i].0.clone()) || expr_has_seq_side_effect(whens[i].1.clone()) { return true }
+            }
+            match else_ {
+                .Some(x) => expr_has_seq_side_effect(x.view().to_owned()),
+                .None => false
+            }
+        },
+        .IsNull { arg, .. } => expr_has_seq_side_effect(arg.view().to_owned()),
+        .InList { arg, list, .. } => {
+            if expr_has_seq_side_effect(arg.view().to_owned()) { return true }
+            for i in 0..list.len() {
+                if expr_has_seq_side_effect(list[i].clone()) { return true }
+            }
+            false
+        },
+        .Like { arg, pattern, .. } => expr_has_seq_side_effect(arg.view().to_owned()) || expr_has_seq_side_effect(pattern.view().to_owned()),
+        .ScalarSubquery { .. } | .InSubquery { .. } | .AnyAll { .. } | .Exists { .. } => true,
+        _ => false
+    }
+}
+
 priv fn run_limit(cat: bd.types.Catalog, input: Box<bd.plan.Rel>, limit: Option<bd.plan.Expr>, offset: Option<bd.plan.Expr>, percent: bool, sample_round: bool, outer: [bd.types.Value], smask: [bool], opts: ParallelOpts, mut prof: Profile, mut spill: SpillSession, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> (Vec<bd.types.Column>, u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
     let lrel = bd.plan.Rel {
         schema: input.view().schema.clone()
@@ -6173,7 +6209,9 @@ priv fn run_limit(cat: bd.types.Catalog, input: Box<bd.plan.Rel>, limit: Option<
     let pre_eval = false
     let pre_lim_v: bd.types.Value = .Null
     let pre_off_v: bd.types.Value = .Null
-    if !percent && !sample_round && !prof.is_enabled() && !prof.memory.is_limited() {
+    let lim_side = match limit.clone() { .Some(le) => expr_has_seq_side_effect(le), .None => false }
+    let off_side = match offset.clone() { .Some(oe) => expr_has_seq_side_effect(oe), .None => false }
+    if !percent && !sample_round && !prof.is_enabled() && !prof.memory.is_limited() && !lim_side && !off_side {
         match input.view().node.clone() {
             .Order { input: oin, keys } => {
                 if limit is .Some(_) {
@@ -7781,7 +7819,7 @@ priv fn key_of_cols(cols: [bd.types.Column], row: u64, key_cols: Vec<u64>) -> (s
 /// constraints before committing a DML mutation (atomicity preserved).
 priv fn enforce_rows(cat: bd.types.Catalog, idx: u64, cols_vec: Vec<bd.types.Column>, n: u64, checks: Vec<bd.plan.TableCheck>, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
     let tsc = cat.tables[idx].schema.clone()
-    let tname = cat.tables[idx].name.clone()
+    let tname = bd.types.catalog_split_stored(cat.tables[idx].name.clone()).2
     let cons = cat.tables[idx].constraints.clone()
     let cols_ref: [bd.types.Column] = cols_vec.view_of()
     let eo: Vec<bd.types.Value> = Vec.new()
@@ -9188,6 +9226,149 @@ priv fn exec_ensure_col_meta(mut catalog: bd.types.Catalog, idx: u64) {
     catalog.tables[idx].col_meta = metas
 }
 
+priv fn exec_triggers_for(cat: bd.types.Catalog, table: str, timing: str, event: str, for_each: str) -> Vec<bd.types.TriggerEntry> {
+    let bare = exec_bare_name(table.clone())
+    let out: Vec<bd.types.TriggerEntry> = Vec.new()
+    for i in 0..cat.triggers.len() {
+        let tr = cat.triggers[i].clone()
+        let tr_t = exec_bare_name(tr.table.clone())
+        if !bd.types.cat_ident_eq(tr_t, bare.clone()) { continue }
+        if timing.len() > 0 && lower_ascii(tr.timing.clone()) != timing { continue }
+        if lower_ascii(tr.event.clone()) != event { continue }
+        if lower_ascii(tr.for_each.clone()) != for_each { continue }
+        out.push(tr)
+    }
+    out.sort_by { a: bd.types.TriggerEntry, b: bd.types.TriggerEntry => std.text.cmp(lower_ascii(a.name.clone()), lower_ascii(b.name.clone())) }
+    out
+}
+
+priv fn trigger_lit_at(s: str, i: u64, lit: str) -> bool {
+    if i + lit.len() > s.len() { return false }
+    for j in 0..lit.len() {
+        if s.byte(i + j) != lit.byte(j) { return false }
+    }
+    true
+}
+
+/// Replace serialized trigger row refs ("NEW".c / "OLD".c) with scalar
+/// subqueries over the temp new/old tables, which bind in every DML position.
+priv fn trigger_rewrite_refs(s: str) -> str {
+    let out = "".clone()
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let tbl = ""
+        if trigger_lit_at(s, i, "\"NEW\".".clone()) { tbl = "new".clone() }
+        else if trigger_lit_at(s, i, "\"OLD\".".clone()) { tbl = "old".clone() }
+        if tbl.len() > 0 {
+            i += 6
+            let ident = "".clone()
+            if i < n && s.byte(i) == '"' {
+                ident.push("\"")
+                i += 1
+                while i < n {
+                    let c = s.byte(i)
+                    ident.push_byte(c)
+                    i += 1
+                    if c == '"' {
+                        if i < n && s.byte(i) == '"' { ident.push("\""); i += 1 } else { break }
+                    }
+                }
+            } else {
+                while i < n {
+                    let c = s.byte(i)
+                    if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' {
+                        ident.push_byte(c)
+                        i += 1
+                    } else { break }
+                }
+            }
+            out.push("(SELECT ")
+            out.push(ident.clone())
+            out.push(" FROM ")
+            out.push(tbl.clone())
+            out.push(")")
+        } else {
+            out.push_byte(s.byte(i))
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn exec_trigger_body(mut catalog: bd.types.Catalog, settings: bd.types.Settings, mut seqs: Vec<std.cell.Cell<i64>>, tr: bd.types.TriggerEntry, old_row: Option<Vec<bd.types.Value>>, new_row: Option<Vec<bd.types.Value>>) -> () needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let stmts = bd.parser.parse_sql(trigger_rewrite_refs(tr.sql.clone()))?
+    let body = match stmts.get_view(0) {
+        .Some(st) => match st {
+            .CreateTrigger { body, .. } => body.view().to_owned(),
+            _ => fail bd.types.DbError.new(.Internal, "invalid stored trigger SQL")
+        },
+        .None => fail bd.types.DbError.new(.Internal, "invalid stored trigger SQL")
+    }
+    let tidx = match catalog.find(tr.table.clone()) {
+        .Some(i) => i,
+        .None => fail bd.types.DbError.new(.Catalog, "Table with name ${tr.table} does not exist!")
+    }
+    let tsc = catalog.tables[tidx].schema.clone()
+    let added: Vec<str> = Vec.new()
+    match new_row.clone() {
+        .Some(row) => {
+            let tt = bd.types.Table.new("new".clone(), tsc.clone())
+            tt.push_row(row)?
+            catalog.add_table(move tt)
+            added.push("new".clone())
+        },
+        .None => {}
+    }
+    match old_row.clone() {
+        .Some(row) => {
+            let tt = bd.types.Table.new("old".clone(), tsc.clone())
+            tt.push_row(row)?
+            catalog.add_table(move tt)
+            added.push("old".clone())
+        },
+        .None => {}
+    }
+    let body_settings = settings.clone()
+    let res: Result<(), bd.types.DbError> = try {
+        let plan = bd.plan.plan_stmt_with(body, catalog.clone(), settings.clone())?
+        let _ = execute_stmt_inner(mut catalog, mut body_settings, plan, mut seqs)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    for i in 0..added.len() {
+        let nm = added[added.len() - 1 - i].clone()
+        let _ = catalog.remove_table(nm)
+    }
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e
+    }
+}
+
+priv fn exec_fire_row_triggers(mut catalog: bd.types.Catalog, settings: bd.types.Settings, mut seqs: Vec<std.cell.Cell<i64>>, table: str, timing: str, event: str, old_row: Option<Vec<bd.types.Value>>, new_row: Option<Vec<bd.types.Value>>) -> () needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let trs = exec_triggers_for(catalog.clone(), table.clone(), timing, event, "row".clone())
+    for i in 0..trs.len() {
+        exec_trigger_body(mut catalog, settings.clone(), mut seqs, trs[i].clone(), old_row.clone(), new_row.clone())?
+    }
+}
+
+priv fn exec_fire_stmt_triggers(mut catalog: bd.types.Catalog, settings: bd.types.Settings, mut seqs: Vec<std.cell.Cell<i64>>, table: str, timing: str, event: str, updated_cols: Vec<str>) -> () needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let trs = exec_triggers_for(catalog.clone(), table.clone(), timing, event, "statement".clone())
+    for i in 0..trs.len() {
+        let tr = trs[i].clone()
+        if event == "update" && tr.columns.len() > 0 {
+            let hit = false
+            for ci in 0..tr.columns.len() {
+                for ui in 0..updated_cols.len() {
+                    if bd.types.cat_ident_eq(tr.columns[ci].clone(), updated_cols[ui].clone()) { hit = true }
+                }
+            }
+            if !hit { continue }
+        }
+        exec_trigger_body(mut catalog, settings.clone(), mut seqs, tr, .None, .None)?
+    }
+}
+
 priv fn trigger_dml_guard(cat: bd.types.Catalog, table: str) -> bool {
     let bare = bd.types.catalog_split_stored(table.clone()).2
     let _ = cat
@@ -9531,7 +9712,6 @@ priv fn execute_stmt_inner(mut catalog: bd.types.Catalog, mut settings: bd.types
         }
         .Insert { table, source, returning, conflict, omitted, checks, generated } => {
             let nm = table.clone()
-            exec_trigger_fire_guard(catalog.clone(), nm.clone())?
             let idx = match catalog.find(nm) {
                 .Some(i) => i,
                 .None => {
@@ -9541,6 +9721,15 @@ priv fn execute_stmt_inner(mut catalog: bd.types.Catalog, mut settings: bd.types
                     fail bd.types.DbError.new(.Catalog, "Table with name $nm does not exist!")
                 }
             }
+            let row_trs = exec_triggers_for(catalog.clone(), nm.clone(), "".clone(), "insert".clone(), "row".clone())
+            if row_trs.len() > 0 && conflict is .Some(_) {
+                fail bd.types.DbError.new(.NotImplemented, "ON CONFLICT is not yet supported on tables with FOR EACH ROW triggers")
+            }
+            if row_trs.len() > 0 && returning.len() > 0 {
+                fail bd.types.DbError.new(.NotImplemented, "RETURNING is not yet supported on tables with FOR EACH ROW triggers")
+            }
+            exec_fire_stmt_triggers(mut catalog, settings.clone(), mut seqs, nm.clone(), "before".clone(), "insert".clone(), Vec.new())?
+            let old_n = catalog.tables[idx].batch.len()
             let tsc = catalog.tables[idx].schema.clone()
             let tw = tsc.len()
             let (scols, sn) = run_rel(catalog, source, mem.clone(), seqs, deadline)?
@@ -9554,37 +9743,47 @@ priv fn execute_stmt_inner(mut catalog: bd.types.Catalog, mut settings: bd.types
                     tmp[j].push_value(v)?
                 }
             }
-            if conflict is .Some(_) || table_has_keys(catalog, nm.clone()) {
-                return run_insert_with_keys(mut catalog, idx, tmp, sn, returning, conflict, omitted, checks, generated, seqs)?
-            }
-            enforce_rows(catalog, idx, tmp.clone(), sn, checks.clone(), seqs)?
-            let allrows = table_rows(catalog.clone(), idx)
-            let inew: Vec<bool> = []
-            let imod: Vec<bool> = []
-            for r in 0..allrows.len() { inew.push(false); imod.push(false) }
-            for r in 0..sn {
-                let row: Vec<bd.types.Value> = Vec.new()
-                for j in 0..tw { row.push(tmp[j].get(r)) }
-                allrows.push(row)
-                inew.push(true)
-                imod.push(false)
-            }
-            check_unique_index_rows(catalog.clone(), idx, allrows, inew, imod, seqs)?
-            let idxs = range_idxs(sn)
-            let ret = returning_outcome(catalog, returning.view_of(), tmp.view_of(), idxs.view_of(), seqs)?
-            let start_row = catalog.tables[idx].batch.len()
-            for r in 0..sn {
-                let row: Vec<bd.types.Value> = Vec.new()
-                for j in 0..tw {
-                    row.push(tmp[j].get(r))
+            let ret: bd.types.Outcome = if conflict is .Some(_) || table_has_keys(catalog.clone(), nm.clone()) {
+                run_insert_with_keys(mut catalog, idx, tmp, sn, returning, conflict, omitted, checks, generated, seqs)?
+            } else {
+                enforce_rows(catalog, idx, tmp.clone(), sn, checks.clone(), seqs)?
+                let allrows = table_rows(catalog.clone(), idx)
+                let inew: Vec<bool> = []
+                let imod: Vec<bool> = []
+                for r in 0..allrows.len() { inew.push(false); imod.push(false) }
+                for r in 0..sn {
+                    let row: Vec<bd.types.Value> = Vec.new()
+                    for j in 0..tw { row.push(tmp[j].get(r)) }
+                    allrows.push(row)
+                    inew.push(true)
+                    imod.push(false)
                 }
-                catalog.tables[idx].push_row(row)?
+                check_unique_index_rows(catalog.clone(), idx, allrows, inew, imod, seqs)?
+                let idxs = range_idxs(sn)
+                let ret0 = returning_outcome(catalog.clone(), returning.view_of(), tmp.view_of(), idxs.view_of(), seqs)?
+                let start_row = catalog.tables[idx].batch.len()
+                for r in 0..sn {
+                    let row: Vec<bd.types.Value> = Vec.new()
+                    for j in 0..tw {
+                        row.push(tmp[j].get(r))
+                    }
+                    catalog.tables[idx].push_row(row)?
+                }
+                bd.storage.txn_stamp_inserted(mut catalog, idx, start_row)
+                ret0
             }
-            bd.storage.txn_stamp_inserted(mut catalog, idx, start_row)
+            if row_trs.len() > 0 {
+                let newn = catalog.tables[idx].batch.len()
+                for r in old_n..newn {
+                    let row: Vec<bd.types.Value> = Vec.new()
+                    for j in 0..tw { row.push(catalog.tables[idx].value(r, j)) }
+                    exec_fire_row_triggers(mut catalog, settings.clone(), mut seqs, nm.clone(), "after".clone(), "insert".clone(), .None, .Some(row))?
+                }
+            }
+            exec_fire_stmt_triggers(mut catalog, settings.clone(), mut seqs, nm.clone(), "after".clone(), "insert".clone(), Vec.new())?
             ret
         }
         .Update { table, assignments, where_, returning, from_, checks, generated } => {
-            exec_trigger_fire_guard(catalog.clone(), table.clone())?
             let nm = table.clone()
             let idx = match catalog.find(nm) {
                 .Some(i) => i,
@@ -9592,6 +9791,12 @@ priv fn execute_stmt_inner(mut catalog: bd.types.Catalog, mut settings: bd.types
             }
             let tsc = catalog.tables[idx].schema.clone()
             let width = tsc.len()
+            let upd_names: Vec<str> = Vec.new()
+            for a in 0..assignments.len() {
+                let ci = assignments[a].col
+                if ci < width { upd_names.push(tsc.fields[ci].name.clone()) }
+            }
+            exec_fire_stmt_triggers(mut catalog, settings.clone(), mut seqs, nm.clone(), "before".clone(), "update".clone(), upd_names.clone())?
             let oldcols: Vec<bd.types.Column> = Vec.new()
             for j in 0..catalog.tables[idx].batch.columns.len() {
                 oldcols.push(catalog.tables[idx].batch.columns[j].clone())
@@ -9726,16 +9931,21 @@ priv fn execute_stmt_inner(mut catalog: bd.types.Catalog, mut settings: bd.types
                 returning_outcome(catalog, returning.view_of(), out.view_of(), matched.view_of(), seqs)?
             }
             catalog.tables[idx].set_batch(make_batch(move out))
+            exec_fire_stmt_triggers(mut catalog, settings.clone(), mut seqs, nm.clone(), "after".clone(), "update".clone(), upd_names)?
             ret
         }
         .Delete { table, where_, returning, using_ } => {
-            exec_trigger_fire_guard(catalog.clone(), table.clone())?
             let nm = table.clone()
             let idx = match catalog.find(nm) {
                 .Some(i) => i,
                 .None => fail bd.types.DbError.new(.Catalog, "Table with name $nm does not exist!")
             }
             let tsc = catalog.tables[idx].schema.clone()
+            let del_row_trs = exec_triggers_for(catalog.clone(), nm.clone(), "".clone(), "delete".clone(), "row".clone())
+            if del_row_trs.len() > 0 && returning.len() > 0 {
+                fail bd.types.DbError.new(.NotImplemented, "RETURNING is not yet supported on tables with FOR EACH ROW triggers")
+            }
+            exec_fire_stmt_triggers(mut catalog, settings.clone(), mut seqs, nm.clone(), "before".clone(), "delete".clone(), Vec.new())?
             let oldcols: Vec<bd.types.Column> = Vec.new()
             for j in 0..catalog.tables[idx].batch.columns.len() {
                 oldcols.push(catalog.tables[idx].batch.columns[j].clone())
@@ -9799,8 +10009,15 @@ priv fn execute_stmt_inner(mut catalog: bd.types.Catalog, mut settings: bd.types
             for _ in 0..n { dzeros.push(false) }
             let no_assigned: Vec<u64> = Vec.new()
             check_parent_refs(catalog, idx, oldcols.clone(), kept.clone(), n, n - dn, dzeros, no_assigned)?
-            let ret = returning_outcome(catalog, returning.view_of(), deleted.view_of(), idxs.view_of(), seqs)?
+            let ret = returning_outcome(catalog.clone(), returning.view_of(), deleted.view_of(), idxs.view_of(), seqs)?
             catalog.tables[idx].set_batch(make_batch(move kept))
+            if del_row_trs.len() > 0 {
+                for r in 0..dn {
+                    let row = row_vals(deleted.view_of(), r)
+                    exec_fire_row_triggers(mut catalog, settings.clone(), mut seqs, nm.clone(), "after".clone(), "delete".clone(), .Some(row), .None)?
+                }
+            }
+            exec_fire_stmt_triggers(mut catalog, settings.clone(), mut seqs, nm.clone(), "after".clone(), "delete".clone(), Vec.new())?
             ret
         }
         .Merge { table, source, on, clauses, returning } => {
@@ -9815,9 +10032,23 @@ priv fn execute_stmt_inner(mut catalog: bd.types.Catalog, mut settings: bd.types
                 .Some(i) => i,
                 .None => fail bd.types.DbError.new(.Catalog, "Table with name $nm does not exist!")
             }
+            let tr_row_trs = exec_triggers_for(catalog.clone(), nm.clone(), "".clone(), "delete".clone(), "row".clone())
+            exec_fire_stmt_triggers(mut catalog, settings.clone(), mut seqs, nm.clone(), "before".clone(), "delete".clone(), Vec.new())?
             let tsc = catalog.tables[idx].schema.clone()
             let count: u64 = catalog.tables[idx].batch.len()
+            let old_rows: Vec<Vec<bd.types.Value>> = Vec.with_capacity(count)
+            for r in 0..count {
+                let row: Vec<bd.types.Value> = Vec.new()
+                for j in 0..tsc.len() { row.push(catalog.tables[idx].value(r, j)) }
+                old_rows.push(row)
+            }
             catalog.tables[idx].set_batch(make_batch(new_cols(tsc)))
+            if tr_row_trs.len() > 0 {
+                for r in 0..old_rows.len() {
+                    exec_fire_row_triggers(mut catalog, settings.clone(), mut seqs, nm.clone(), "after".clone(), "delete".clone(), .Some(old_rows[r].clone()), .None)?
+                }
+            }
+            exec_fire_stmt_triggers(mut catalog, settings.clone(), mut seqs, nm.clone(), "after".clone(), "delete".clone(), Vec.new())?
             count_outcome(catalog, count)?
         }
         .AlterTable { table, action } => {
