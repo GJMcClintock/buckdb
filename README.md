@@ -39,17 +39,21 @@ Full volume scaling tables and reproduction steps are in
 
 ## bux modes
 
-**Ask.** Type a question in plain language. bux asks a local model for SQL,
-runs read-only queries against your data, and shows the answer with the
-statements it ran. Write statements the model proposes are shown to you and
-are not executed until you press Run This. Ask needs a local model:
-[Ollama](https://ollama.com) on `http://127.0.0.1:11434` by default.
+**Ask.** Type a question in plain language. bux asks a model for SQL, runs
+read-only queries against your data, and shows the answer with the statements
+it ran. Write statements the model proposes are shown to you and are not
+executed until you press Run This. Ask needs a model: [Ollama](https://ollama.com)
+on `http://127.0.0.1:11434` by default. The endpoint is configurable; if you
+set one that is not on your machine, bux sends your question, the catalog
+schema and recent turns to that endpoint.
 
-**SQL.** A query line, a results table, per-column statistics (Summarize) and
-the execution plan (Explain).
+**SQL.** A query line, a fixed-width monospace results table (200 rows shown,
+up to 2000 retained), a separate Summarize button that computes per-column
+count, nulls, distinct, min, max and mean, and an Explain button that prints
+the logical plan tree without timings or row counts.
 
 **Terminal.** An in-app REPL over the same open files and catalog, with
-`.help`, `.tables`, `.schema [name]` and `.mode box|csv`.
+`.help`/`.h`, `.tables`, `.schema [name]` and `.mode box|csv|table`.
 
 ## Supported files
 
@@ -139,7 +143,7 @@ explicitly in scripts. The DuckDB 2.0.1 CLI accepts the same `-csv -no-agent
 -c "..."` form and prints the same CSV header and values, so both shells can
 be compared directly.
 
-Dot commands work in the REPL or on stdin:
+The buckdb CLI accepts the larger DuckDB dot-command set; for example:
 
 ```text
 .help
@@ -152,7 +156,9 @@ Dot commands work in the REPL or on stdin:
 
 Dot commands are not parsed inside `-c "..."`; put them on stdin or in an
 `-f script.sql` file. `docs/cli-dot-commands.md` documents the full DuckDB
-2.0 dot command and output mode surface.
+2.0 dot command and output mode surface. bux's built-in Terminal is narrower:
+it supports only `.help`/`.h`, `.tables`, `.schema [name]` and `.mode box|csv|table`
+(`.timer` and the other CLI dot commands are not available there).
 
 #### Build and run the bux desktop app
 
@@ -212,10 +218,14 @@ ollama serve
 ollama pull llama3.2
 ```
 
-Ask defaults to `http://127.0.0.1:11434`. In the app, open the Ask tab and
-use the Endpoint and Model fields in the Ask setup card to point at another
-Ollama endpoint or model, then press Retry to refresh the status. The model
-name is shown under the Ask box once a model is detected.
+Ask defaults to `http://127.0.0.1:11434`. In the app, open the Ask tab to edit
+the Ask settings: the Endpoint field is always shown; Model shows a row of
+model buttons when Ollama reports models (the active one is highlighted, press
+one to pick it) and a Model text field only when none were detected. The
+button reads Save when Ask is available and Retry otherwise; both store the
+endpoint and model in `~/.config/bux/settings.txt` and re-check the endpoint,
+and sending a question stores them too. An empty endpoint or model keeps the
+saved value, so a blank model means auto-detect.
 
 ## Testing and benchmarks
 
@@ -271,9 +281,12 @@ recorded numbers live in `docs/benchmarks.md`; logo and brand rules live in
 
 ## Privacy
 
-Everything is local. bux sends no telemetry and needs no account. Your files
-never leave the machine. Ask mode is the only feature that talks to another
-process, and only to the local endpoint you configure (Ollama on localhost).
+bux sends no telemetry and needs no account. Your files never leave the
+machine. Ask mode is the only feature that talks to another process. It uses
+the endpoint you configure; the default is localhost
+(`http://127.0.0.1:11434`). bux sends the question, the catalog schema and
+recent turns to that endpoint, so a non-local endpoint sends your question
+and schema off the machine.
 
 ## Project layout
 

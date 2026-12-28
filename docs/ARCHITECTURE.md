@@ -18,12 +18,17 @@ This repository is one Blood workspace:
 
 ## UI process
 
-`bux.main` calls `ui.run("bux", 1280, 860, state, draw, on)`. `draw` builds the
-whole interface from state each frame; `on` handles messages and is the only
-place state changes. There is no async task effect in the toolkit, so backend
-work (opening files, running SQL, an Ask round trip) happens synchronously
-inside the event handler. Queries over local files return immediately; a slow
-Ask call blocks the window until the model replies.
+`bux.main` opens the window itself with `ui.Window.open(1280, 860, "bux", …)` and
+runs it with `ui.Window.run_with(sh, scene, state, 16, draw, on)` instead of
+`ui.run`, so it keeps the host handle: `ui.Window.host_handle(sh)` is passed to
+`on_msg`, and Copy CSV / Copy text write the system clipboard through
+`ui.engine.host_clipboard_write`. `draw` builds the whole interface from state
+each frame; `on` handles messages and is the only place state changes. The
+toolkit does provide effects and commands (`ui.Effect` and Cmds such as Send,
+After, Focus, Animate and Quit), but bux does not use them: its `on_msg` handler
+does backend work (opening files, running SQL, an Ask round trip) synchronously
+and so blocks the window during slow calls (for example an Ask round trip).
+Queries over local files return immediately.
 
 Layout: a 52pt toolbar (buck mark, Ask/SQL/Terminal switch, Open, Sample), a
 250pt catalog sidebar, the active mode's panel, and a 24pt status bar. The
@@ -37,10 +42,13 @@ All statements go through `bux.backend.Session`, which holds a
 app never writes to a user file; `.duckdb` files are only read.
 
 SQL mode runs `bd.parser.parse_sql` then `bd.plan.plan_stmt` then
-`bd.exec.execute` against the session catalog, one statement at a time, and
-formats cells with the engine's own `Value.format`. Summarize computes per
-column count, nulls, distinct count, min, max and mean from the result batch.
-Explain renders the bound plan tree.
+`bd.exec.execute` against the session catalog. `Session.run` loops over all
+statements in the input and returns a result for each; the SQL panel shows the
+last one. Cells are formatted with the engine's own `Value.format` and drawn
+as a fixed-width monospace text table (200 rows shown, up to 2000 retained).
+Summarize computes per column count, nulls, distinct count, min, max and mean
+from the result batch. Explain renders the bound plan tree without timings or
+row counts.
 
 ## Ask flow
 
