@@ -17,6 +17,26 @@ Two programs come from this repository:
 bux is a single native desktop program built on Blood's `pkg/ui` window
 toolkit. No Electron, no Node, no browser. Run `bux` and a window opens.
 
+## Performance & Size vs DuckDB 2.0.1
+
+- **Binary size:** 4.8× smaller stripped (12.86 MB vs 62.07 MB), 6.1× smaller
+  raw (12.86 MB vs 78.12 MB), 4.5× smaller gzipped (5.46 MB vs 24.60 MB).
+  DuckDB bundles ICU, static extensions and remote IO that BuckDB omits, so
+  part of the gap is scope, not just implementation.
+- **Cold startup and idle memory:** 14.9× faster startup (2.7 ms vs 40.3 ms),
+  3.2× lower idle RSS (12.9 MB vs 41.0 MB).
+- **In-memory compute** (`range()`, 1M–8M rows, 8 threads): 1.3× to 4.0× faster
+  on 5 of 6 workloads (4.0× `count_range`, 2.5× `sum_range` and
+  `order_desc_limit`, 1.8× `group_mod7`, 1.3× `unnest_1m`), with 1.5× to 3.0×
+  lower peak RSS. `range_join` is 1.15× slower at near-identical RSS.
+- **Parquet scans** (10M rows, 148 MB): 2.4× to 6.1× lower peak RSS on filtered
+  aggregates and low-cardinality `GROUP BY` (22–54 MB vs 130–135 MB), while
+  DuckDB's C++ Parquet scanner is 7× to 79× faster on wall time at 10M rows. On
+  CSV, which is currently unoptimized, DuckDB is 110× faster.
+
+Full volume scaling tables and reproduction steps are in
+[docs/benchmarks.md](docs/benchmarks.md).
+
 ## bux modes
 
 **Ask.** Type a question in plain language. bux asks a local model for SQL,
@@ -131,7 +151,7 @@ Dot commands work in the REPL or on stdin:
 ```
 
 Dot commands are not parsed inside `-c "..."`; put them on stdin or in an
-`-f script.sql` file. `docs/p8-cli-dot-commands.md` documents the full DuckDB
+`-f script.sql` file. `docs/cli-dot-commands.md` documents the full DuckDB
 2.0 dot command and output mode surface.
 
 #### Build and run the bux desktop app
@@ -261,9 +281,9 @@ process, and only to the local endpoint you configure (Ollama on localhost).
 types/ functions/ parser/ planner/ exec/ storage/ cli/   buckdb engine (Blood)
 bux_backend/            session + Ask over the engine (Blood)
 bux/                    the native app: window, modes, rendering (Blood, pkg/ui)
-brand/                  brand guidelines and logo assets
-build/                  deer logo source and generated PNG icons
-docs/                   architecture notes, benchmarks, images
+brand/                  brand kit, guidelines, logo assets and generator
+build/                  deer logo geometry and generated icons
+docs/                   architecture notes, benchmarks, CLI docs, images
 tests/                  engine parity, robustness and benchmark harnesses
 .github/workflows/      CI: tests and native builds for macOS, Linux, Windows
 ```

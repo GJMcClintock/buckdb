@@ -4,13 +4,35 @@
 Run from the repo root: python3 brand/generate.py
 The mark geometry lives in build/icon.py.
 """
+import base64
 import os
+import re
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BRAND = os.path.join(ROOT, "brand")
 sys.path.insert(0, os.path.join(ROOT, "build"))
 import icon  # noqa: E402
+
+
+def inline_html(path):
+    """Embed local SVG/PNG assets as data URIs so the kit works standalone."""
+    html = open(path).read()
+
+    def tag(match):
+        tag = match.group(0)
+        asset = re.search(r'data-asset="([^"]+)"', tag)
+        if not asset:
+            return tag
+        name = asset.group(1)
+        mime = "image/png" if name.endswith(".png") else "image/svg+xml"
+        data = base64.b64encode(
+            open(os.path.join(BRAND, name), "rb").read()
+        ).decode("ascii")
+        uri = f"data:{mime};base64,{data}"
+        return re.sub(r'src="[^"]*"', f'src="{uri}"', tag, count=1)
+
+    open(path, "w").write(re.sub(r"<img\b[^>]*>", tag, html))
 
 
 def main():
@@ -33,6 +55,7 @@ def main():
         "DuckDB-compatible SQL engine",
         "Query Parquet, CSV and .duckdb files locally.",
     ).save(os.path.join(BRAND, "banner-buckdb.png"))
+    inline_html(os.path.join(BRAND, "brand-kit.html"))
     print("wrote brand assets")
 
 
