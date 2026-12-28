@@ -74,10 +74,14 @@ Markdown/SQL, older/newer result per tab, Keep Result. UI: `View.list`+`ui.ListA
 Copy text and Export CSV buttons already shipped). Now: `QueryResult` capped at 2000 rows,
 `logic.blood` has csv/table/status helpers. Add: Session result store (`ResultHandle`: page,
 format, keep), JSON/MD/SQL emitters in `logic.blood`, selection model + per-tab result stack.
-Deps: P0. Files: `bux/results.blood`, `results_tests.blood`, `bux/logic.blood`,
+Deps: P0. Files: `bux/results.blood`, `bux_tests.blood`, `bux/logic.blood`,
 `bux_backend/query.blood` (+ tests).
 Landed (pass 2): per-tab result history (20, Keep never evicted), Copy MD and Copy SQL in
 `logic.blood`; cell/row selection and JSON/TSV copy still open.
+Landed (pass 4): selectable results grid in `bux/results.blood` (cell/row/column selection,
+Shift-click full-row/column extend, header click/drag resize via one gesture) replaces the
+fixed text table; Copy CSV/text/MD/SQL/TSV/JSON and Shift+Cmd/Ctrl+C are selection-aware;
+terminal/Ask keep `table_text`.
 **P2 Run runtime: cancel + non-blocking + Live Preview (L).** Value: Cancel (⌘.) stops a run;
 window stays live; ⇧⌘L preview while typing, read-only, debounced. UI: `View.key`,
 `Cmds.after` tick; no async Effect ⇒ engine time-slice: `Session.run_step(budget_ms)` +

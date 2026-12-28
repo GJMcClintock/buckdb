@@ -48,19 +48,27 @@ set one that is not on your machine, bux sends your question, the catalog
 schema and recent turns to that endpoint.
 
 **SQL.** Query tabs (up to 8; ⌘T opens a new one; each keeps its own SQL,
-result and history), a fixed-width monospace results table (200 rows shown, up
-to 2000 retained), Results | Execution tabs over the result area, per-tab
-result history (up to 20 entries plus older Keep entries, which are never
-evicted; Older/Newer browse, Keep protects an entry from eviction), Copy CSV /
-Copy text / Copy MD / Copy SQL and Export CSV, a separate Summarize button
-that computes per-column count, nulls, distinct, min, max and mean, an Explain
-button (or the Execution tab) that runs the query under `EXPLAIN (ANALYZE,
-FORMAT JSON)` and shows the operator tree with row counts and per-operator
-timings, and a Columns button that opens a Column Explorer with per-column
-null/distinct/min/max/mean stats, top-5 frequent values and an 8-bucket
-histogram for numeric/date columns (first 100k rows, SELECT/WITH only). Copy
-SQL writes `INSERT INTO result VALUES (...)` using displayed text literals;
-LIST/STRUCT/BLOB values and a VARCHAR `'NULL'` may not round-trip.
+result and history), a selectable results grid (200 rows shown, up to 2000
+retained): click a cell, row number or column header to select (Shift-click
+extends cells, rows or columns; Clear drops the selection) and drag a column
+header to resize it. Results | Execution tabs over the result area,
+per-tab result history (up to 20 entries plus older Keep entries, which are
+never evicted; Older/Newer browse, Keep protects an entry from eviction), Copy
+CSV / Copy text / Copy MD / Copy SQL / Copy TSV / Copy JSON and Export CSV; the
+Copy buttons act on the selected rectangle when a selection exists and on the
+whole result otherwise (⇧⌘C/Ctrl+Shift+C copies text when unselected and CSV
+when selected), while Export CSV always writes the whole retained result and
+says so when a selection was ignored. A separate Summarize button computes
+per-column count, nulls, distinct, min, max and mean, an Explain button (or the
+Execution tab) runs the query under `EXPLAIN (ANALYZE, FORMAT JSON)` and shows
+the operator tree with row counts and per-operator timings, and a Columns
+button opens a Column Explorer with per-column null/distinct/min/max/mean
+stats, top-5 frequent values and an 8-bucket histogram for numeric/date columns
+(first 100k rows, SELECT/WITH only). Copy SQL writes `INSERT INTO result VALUES
+(...)` using displayed text literals; LIST/STRUCT/BLOB values and a VARCHAR
+`'NULL'` may not round-trip. Copy JSON is an array of objects keyed by column
+name using displayed text, so numbers become strings, `NULL` becomes `null`,
+and duplicate column names collapse into one key per object.
 
 **Terminal.** An in-app REPL over the same open files and catalog, with
 `.help`/`.h`, `.tables`, `.schema [name]` and `.mode box|csv|table`.
