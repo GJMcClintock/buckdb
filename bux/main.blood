@@ -2,6 +2,298 @@
 namespace bux
 
 const MAX_TERM_LINES: u64 = 500u64
+const MAX_RECENT: u64 = 8u64
+const MAX_HISTORY: u64 = 20u64
+
+@derive(std.Json)
+struct AskHistoryPair {
+    q: str
+    a: str
+}
+
+@derive(std.Json)
+struct AskJobFile {
+    base: str
+    endpoint: str
+    model: str
+    api_key: str
+    schema: str
+    question: str
+    history: Vec<AskHistoryPair>
+}
+
+@derive(std.Json)
+struct AskResultFile {
+    ok: bool
+    content: str
+    error: str
+}
+
+@derive(std.Json)
+struct UpdateResultFile {
+    ok: bool
+    status: str
+    error: str
+    version: str
+    asset: str
+    target: str
+    backup: str
+    verification: str
+    dry_run: bool
+}
+
+fn ask_jobs_dir() -> str needs { std.sys.Env, std.sys.Clock } {
+    let base = match std.sys.Env.var("TMPDIR") {
+        .Some(v) => if v.len() > 0u64 { v } else { "/tmp" },
+        .None => "/tmp",
+    }
+    "${base}/bux-ask-${std.sys.Clock.now()}"
+}
+
+fn ask_worker_process(job_path: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, http.Client } {
+    let txt: str = try { std.sys.Fs.read_text(job_path)? } catch {
+        std.sys.IoError { .. } => return 1u8,
+        std.Malformed { .. } => return 1u8,
+    }
+    let job = try { std.json.decode<AskJobFile>(txt)? } catch {
+        std.json.Bad { .. } => return 1u8,
+    }
+    let cancel_path = "${job.base}.cancel"
+    let cancelled: bool = try { std.sys.Fs.exists(cancel_path)? } catch { std.sys.IoError { .. } => false }
+    if cancelled { return 0u8 }
+    let hist: Vec<(str, str)> = Vec.new()
+    for h in job.history { hist.push((h.q.clone(), h.a.clone())) }
+    let partial_path = "${job.base}.partial"
+    let res = bux.backend.chat_for_ask_stream(job.schema.clone(), job.endpoint.clone(), job.model.clone(), job.api_key.clone(), job.question.clone(), hist, partial_path, cancel_path.clone())
+    let cancelled_after: bool = try { std.sys.Fs.exists(cancel_path.clone())? } catch { std.sys.IoError { .. } => false }
+    if cancelled_after { return 0u8 }
+    let out: AskResultFile = match res {
+        .Ok(c) => AskResultFile { ok: true, content: c, error: "" },
+        .Err(er) => AskResultFile { ok: false, content: "", error: er },
+    }
+    let out_json = std.json.encode(out)
+    let res_path = "${job.base}.res"
+    let wr: Result<(), std.sys.IoError> = try std.sys.write_text(res_path, out_json)
+    match wr {
+        .Ok(_) => 0u8,
+        .Err(_) => 1u8,
+    }
+}
+
+fn detach_child(move child: std.sys.IoChild) needs { std.sys.Process } {
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => ()
+        .Err(e) => {
+            let std.sys.IoDetachError { child: c, error: _ } = e
+            std.sys.IoChild.abort(move c)
+        }
+    }
+}
+
+fn startup_paths(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for a in args {
+        if a.len() > 0u64 && a.byte(0u64) != 45u8 { out.push(a.clone()) }
+    }
+    out
+}
+
+fn spawn_window(path: str) -> bool needs { std.sys.Env, std.sys.Process } {
+    let exe = match std.os.argv0_bytes() {
+        .Some(b) => try { b.to_str()? } catch { std.Malformed { .. } => "bux" },
+        .None => "bux",
+    }
+    let cmd = std.sys.command(exe)
+    cmd.args.push("--new-window")
+    cmd.args.push(path.clone())
+    let opts = std.sys.SpawnOptions.piped()
+    opts.detached = true
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
+    match move spawned {
+        .Ok(child) => {
+            detach_child(move child)
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+fn update_helper_path() -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    match std.sys.Env.var("BUX_UPDATE_SCRIPT") {
+        .Some(p) => if p.len() > 0u64 {
+            let ok: bool = try { std.sys.Fs.exists(p.clone())? } catch { std.sys.IoError { .. } => false }
+            if ok { return .Some(p) }
+        },
+        .None => (),
+    }
+    let exe = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "" }
+    let dir = if exe.len() > 0u64 {
+        let slash: u64 = 0u64
+        for i in 0..exe.len() {
+            if exe.byte(i) == '/' || exe.byte(i) == '\\' { slash = i }
+        }
+        if slash > 0u64 { exe[..slash].clone() } else { "".clone() }
+    } else {
+        "".clone()
+    }
+    let candidates: Vec<str> = ["${dir}/updater/bux_update.py", "${dir}/../Resources/updater/bux_update.py", "${dir}/../lib/bux/updater/bux_update.py", "updater/bux_update.py", "../updater/bux_update.py"]
+    for c in candidates {
+        let ok: bool = try { std.sys.Fs.exists(c.clone())? } catch { std.sys.IoError { .. } => false }
+        if ok { return .Some(c.clone()) }
+    }
+    .None
+}
+
+fn start_update_job(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if s.update_busy { return }
+    let script = match update_helper_path() {
+        .Some(p) => p,
+        .None => {
+            s.update_confirm = false
+            s.update_status = "Update helper not found (expected updater/bux_update.py)."
+            s.status = "Update helper not found"
+            return
+        }
+    }
+    let python = match std.sys.Env.var("BUX_PYTHON") {
+        .Some(v) => if v.len() > 0u64 { v } else { "python3".clone() },
+        .None => "python3".clone(),
+    }
+    s.update_seq += 1u64
+    let base = "${s.ask_dir}/update-${std.sys.Clock.now()}-${s.update_seq}"
+    let res_path = "${base}.res"
+    let exe_path = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "" }
+    let cmd = std.sys.command(python.clone())
+    cmd.args.push(script)
+    cmd.args.push("--yes")
+    cmd.args.push("--result")
+    cmd.args.push(res_path)
+    match std.sys.Env.var("BUX_INSTALL_DIR") {
+        .Some(d) => if d.len() > 0u64 {
+            cmd.args.push("--install-dir")
+            cmd.args.push(d)
+        },
+        .None => (),
+    }
+    if exe_path.len() > 0u64 {
+        cmd.args.push("--current-exe")
+        cmd.args.push(exe_path)
+    }
+    let opts = std.sys.SpawnOptions.piped()
+    opts.detached = true
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
+    match move spawned {
+        .Ok(child) => {
+            detach_child(move child)
+            s.update_busy = true
+            s.update_confirm = false
+            s.update_job_base = move base
+            s.update_status = "Downloading and installing the latest release…"
+            s.status = "Updating bux…"
+        }
+        .Err(_) => {
+            s.update_confirm = false
+            s.update_status = "Could not start update helper (${python})."
+            s.status = "Could not start update helper"
+        }
+    }
+}
+
+fn poll_update_job(mut s: State) needs { std.sys.Fs } {
+    if !s.update_busy { return }
+    let res_path = "${s.update_job_base}.res"
+    let has: bool = try { std.sys.Fs.exists(res_path.clone())? } catch { std.sys.IoError { .. } => false }
+    if !has { return }
+    let txt: str = try { std.sys.Fs.read_text(res_path)? } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    let parsed = try { std.json.decode<UpdateResultFile>(txt)? } catch {
+        std.json.Bad { .. } => UpdateResultFile { ok: false, status: "Update helper returned an unreadable result", error: "unreadable result", version: "", asset: "", target: "", backup: "", verification: "", dry_run: false }
+    }
+    s.update_busy = false
+    if parsed.ok {
+        s.update_status = parsed.status.clone()
+        s.status = parsed.status.clone()
+    } else {
+        let msg = if parsed.error.len() > 0u64 { parsed.error.clone() } else { parsed.status.clone() }
+        s.update_status = "Update failed: ${msg}"
+        s.status = "Update failed: ${msg}"
+    }
+}
+
+fn start_ask_job(mut s: State, question: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if !s.ask_available || s.ask_model.len() == 0u64 {
+        s.status = "Ask unavailable — configure an endpoint and model first."
+        return
+    }
+    let schema = s.session.ask_schema()
+    let hist: Vec<AskHistoryPair> = Vec.new()
+    for h in s.ask_history { hist.push(AskHistoryPair { q: h.0.clone(), a: h.1.clone() }) }
+    s.ask_seq += 1u64
+    let base = "${s.ask_dir}/ask-${std.sys.Clock.now()}-${s.ask_seq}"
+    let job = AskJobFile {
+        base: base.clone()
+        endpoint: s.ask_endpoint.clone()
+        model: s.ask_model.clone()
+        api_key: s.ask_key.clone()
+        schema: schema
+        question: question.clone()
+        history: hist
+    }
+    let txt = std.json.encode(job)
+    let job_path = "${base}.job"
+    let wr: Result<(), std.sys.IoError> = try std.sys.write_text(job_path.clone(), txt)
+    match wr {
+        .Ok(_) => {
+            let exe = match std.os.argv0_bytes() {
+                .Some(b) => try { b.to_str()? } catch { std.Malformed { .. } => "bux" },
+                .None => "bux",
+            }
+            let cmd = std.sys.command(exe)
+            cmd.args.push("--ask-worker")
+            cmd.args.push(job_path.clone())
+            let opts = std.sys.SpawnOptions.piped()
+            opts.detached = true
+            let spawned: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
+            match move spawned {
+                .Ok(child) => {
+                    detach_child(move child)
+                    s.ask_busy = true
+                    s.ask_job_base = move base
+                    s.ask_pending_q = question.clone()
+                    s.ask_pending_history = s.ask_history.clone()
+                    s.ask_partial = ""
+                    s.ask_question = ""
+                    s.status = "Asking ${s.ask_model}…"
+                }
+                .Err(_) => { s.status = "Could not start Ask worker process" }
+            }
+        }
+        .Err(_) => { s.status = "Could not write Ask worker job" }
+    }
+}
+
+fn record_answer(mut s: State, q: str, ans: bux.backend.AskAnswer) needs { std.sys.Fs, std.sys.Env } {
+    s.ask_question = ""
+    s.ask_partial = ""
+    s.proposal_result = Option.None
+    if ans.ok {
+        let answer_text = ans.answer.clone()
+        let n = s.ask_history.len()
+        let from = if n > 3u64 { n - 3u64 } else { 0u64 }
+        let kept = s.ask_history.slice(from, n)
+        let pair: (str, str) = (q.clone(), answer_text)
+        kept.push(move pair)
+        s.ask_history = move kept
+        s.status = "Ask answered"
+    } else {
+        s.status = error_text(ans.error.clone())
+    }
+    s.ask_answer = Option.Some(ans.clone())
+    sync_conv(mut s)
+    save_ui_settings(s)
+}
 
 fn push_terms(mut s: State, text: str) {
     if text.len() == 0u64 { return }
@@ -16,24 +308,196 @@ fn push_terms(mut s: State, text: str) {
     }
 }
 
-fn initial_state() -> State needs { http.Client } {
-    let session = bux.backend.Session.new()
-    let cat = session.catalog()
-    let ast = session.ask_status()
-    let ep = if ast.endpoint.len() > 0u64 { ast.endpoint.clone() } else { "http://127.0.0.1:11434" }
-    State {
-        session: move session
-        catalog: move cat
-        ask_available: ast.available
-        ask_endpoint: move ep
-        ask_model: ast.model.clone()
-        ask_models: ast.models.clone()
-        term_lines: Vec.new()
+fn ui_settings_path() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(home) => if home.len() > 0 { .Some("${home}/.config/bux/ui.txt") } else { .None },
+        .None => .None,
     }
 }
 
-fn run_sql(mut s: State, sql: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
-    let q = sql.trim().clone()
+fn save_ui_settings(s: State) needs { std.sys.Fs, std.sys.Env } {
+    if !s.persist_ui { return }
+    let path = match ui_settings_path() {
+        .Some(p) => p,
+        .None => return,
+    }
+    let slash: u64 = 0u64
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { slash = i }
+    }
+    if slash > 0u64 {
+        let dir = path[..slash].clone()
+        let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => () }
+    }
+    let out = "theme=${if s.dark { "dark" } else { "light" }}\n"
+    out.push("row_limit=")
+    std.text.push_u64(mut out, s.row_limit)
+    out.push("\nlive_preview=${if s.live_preview { "on" } else { "off" }}\n")
+    out.push("load_bars=${if s.show_load { "on" } else { "off" }}\n")
+    for f in s.recent_files {
+        out.push("recent=${f}\n")
+    }
+    for i in 0..s.tabs.len() {
+        let enc = escape_line(s.tabs[i].sql)
+        out.push("tab=${enc}\n")
+    }
+    for c in s.conversations {
+        let ct = escape_line(c.title)
+        out.push("conv_title=${ct}\n")
+        for h in c.history {
+            let q = escape_line(h.0)
+            let a = escape_line(h.1)
+            out.push("conv_q=${q}\n")
+            out.push("conv_a=${a}\n")
+        }
+    }
+    let _ = try { std.sys.write_text(path, out)? } catch { std.sys.IoError { .. } => () }
+}
+
+fn load_ui_settings(mut s: State) needs { std.sys.Fs, std.sys.Env } {
+    let path = match ui_settings_path() {
+        .Some(p) => p,
+        .None => return,
+    }
+    let txt: str = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    let loaded_convs: Vec<Conversation> = Vec.new()
+    let pending_q = ""
+    let have_q = false
+    for line in txt.lines() {
+        let eq = line.find("=") ?? 0u64
+        if eq == 0u64 || eq + 1u64 >= line.len() { continue }
+        let key = line[..eq].trim()
+        let raw_val = line[eq + 1u64..].trim()
+        let val = if key == "tab" || key.starts_with("conv_") { unescape_line(raw_val) } else { raw_val.clone() }
+        if key == "theme" {
+            s.dark = val == "dark"
+        } else if key == "row_limit" {
+            let n = try { std.num.parse_u64(val)? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+            if n >= 50u64 && n <= 5000u64 { s.row_limit = n }
+        } else if key == "live_preview" {
+            s.live_preview = val == "on"
+        } else if key == "load_bars" {
+            s.show_load = val == "on"
+        } else if key == "recent" && val.len() > 0 && s.recent_files.len() < MAX_RECENT {
+            if !s.recent_files.contains(val) { s.recent_files.push(val.clone()) }
+        } else if key == "tab" {
+            s.tabs.push(SqlTab { title: "Query ${s.tabs.len() + 1u64}", sql: val })
+        } else if key == "conv_title" {
+            loaded_convs.push(Conversation { title: val })
+        } else if key == "conv_q" {
+            pending_q = val
+            have_q = true
+        } else if key == "conv_a" {
+            if have_q && loaded_convs.len() > 0u64 {
+                let idx = loaded_convs.len() - 1u64
+                let pair: (str, str) = (pending_q.clone(), val.clone())
+                loaded_convs[idx].history.push(move pair)
+                have_q = false
+            }
+        }
+    }
+    if s.tabs.len() == 0u64 { s.tabs.push(SqlTab {}) }
+    if loaded_convs.len() > 0u64 {
+        s.conversations = move loaded_convs
+        s.active_conv = 0u64
+    }
+}
+
+fn initial_state(ask_dir: str) -> State needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, std.sys.Clock } {
+    let session = bux.backend.Session.new()
+    session.load()
+    let cat = session.catalog()
+    let key = session.api_key()
+    let ep = "http://127.0.0.1:11434"
+    let ask_ep = if session.ask_endpoint().len() > 0u64 { session.ask_endpoint() } else { ep }
+    let ask_model = session.ask_model()
+    let convs: Vec<Conversation> = Vec.new()
+    convs.push(Conversation {})
+    let tabs: Vec<SqlTab> = Vec.new()
+    let st = State {
+        session: move session
+        catalog: move cat
+        ask_available: false
+        ask_endpoint: move ask_ep
+        ask_model: move ask_model
+        ask_key: move key
+        ask_models: Vec.new()
+        term_lines: Vec.new()
+        conversations: move convs
+        active_conv: 0u64
+        tabs: move tabs
+        active_tab: 0u64
+        ask_dir: ask_dir.clone()
+        status: "Ready — connect an LLM endpoint in Ask mode"
+        load: LoadMeter.new()
+    }
+    let out = move st
+    load_ui_settings(mut out)
+    load_active_tab(mut out)
+    load_conv(mut out)
+    out
+}
+
+fn sync_tab(mut s: State) {
+    if s.active_tab < s.tabs.len() {
+        let i = s.active_tab
+        s.tabs[i].sql = s.sql.clone()
+        s.tabs[i].results = s.results.clone()
+        s.tabs[i].result = s.result.clone()
+        s.tabs[i].explain_text = s.explain_text.clone()
+        s.tabs[i].summary = s.summary.clone()
+        s.tabs[i].preview = s.preview_result.clone()
+        s.tabs[i].caret = s.sql_caret
+        s.tabs[i].selected_col = s.selected_col
+    }
+}
+
+fn load_active_tab(mut s: State) {
+    if s.active_tab < s.tabs.len() {
+        let i = s.active_tab
+        s.sql = s.tabs[i].sql.clone()
+        s.results = s.tabs[i].results.clone()
+        s.result = s.tabs[i].result.clone()
+        s.explain_text = s.tabs[i].explain_text.clone()
+        s.summary = s.tabs[i].summary.clone()
+        s.preview_result = s.tabs[i].preview.clone()
+        s.sql_caret = s.tabs[i].caret
+        s.selected_col = s.tabs[i].selected_col
+        if s.sql_caret > s.sql.len() { s.sql_caret = s.sql.len() }
+    }
+}
+
+fn sync_conv(mut s: State) {
+    if s.active_conv < s.conversations.len() {
+        let i = s.active_conv
+        s.conversations[i].title = s.conv_title.clone()
+        s.conversations[i].history = s.ask_history.clone()
+        s.conversations[i].answer = s.ask_answer.clone()
+        s.conversations[i].proposal_result = s.proposal_result.clone()
+    }
+}
+
+fn load_conv(mut s: State) {
+    if s.active_conv < s.conversations.len() {
+        let i = s.active_conv
+        s.conv_title = s.conversations[i].title.clone()
+        s.ask_history = s.conversations[i].history.clone()
+        s.ask_answer = s.conversations[i].answer.clone()
+        s.proposal_result = s.conversations[i].proposal_result.clone()
+    }
+}
+
+fn remember_recent(mut s: State, path: str) {
+    if path.len() == 0u64 || s.recent_files.contains(path) { return }
+    s.recent_files.insert(0u64, path.clone()) catch { NotFound {} => () }
+    while s.recent_files.len() > MAX_RECENT { let _ = s.recent_files.pop() catch { NotFound {} => break } }
+}
+
+fn run_sql(mut s: State, sql: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let q = sql.trim()
     if q.len() == 0u64 {
         s.status = "Type a SQL statement to run."
         return
@@ -41,13 +505,16 @@ fn run_sql(mut s: State, sql: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.
     let results = s.session.run(q)
     s.explain_text = ""
     s.summary = Option.None
+    s.preview_result = Option.None
+    s.show_execution = false
     let last: Option<bux.backend.QueryResult> = Option.None
-    for r in move results {
-        last = Option.Some(r)
+    for r in results {
+        last = Option.Some(r.clone())
     }
+    s.results = move results
     match move last {
         .Some(r) => {
-            let st = if r.ok { status_line(r) } else { error_line(r) }
+            let st = if r.ok { status_line(r.clone()) } else { error_line(r.clone()) }
             s.result = Option.Some(r)
             s.status = move st
         }
@@ -56,23 +523,39 @@ fn run_sql(mut s: State, sql: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.
             s.status = "No statements ran."
         }
     }
+    s.catalog = s.session.catalog()
+    sync_tab(mut s)
+    if s.active_tab < s.tabs.len() && s.result is .Some(r) {
+        let i = s.active_tab
+        s.tabs[i].history.push(r.clone())
+        if s.tabs[i].history.len() > MAX_HISTORY {
+            s.tabs[i].history.drop_front(s.tabs[i].history.len() - MAX_HISTORY)
+        }
+        s.tabs[i].history_pos = s.tabs[i].history.len() - 1u64
+    }
+    save_ui_settings(s)
 }
 
 fn refresh_ask(mut s: State) needs { std.sys.Fs, std.sys.Env, http.Client } {
-    s.session.ask_set(s.ask_endpoint.clone(), s.ask_model.clone())
+    s.session.ask_set(s.ask_endpoint.clone(), s.ask_model.clone(), s.ask_key.clone())
     let st = s.session.ask_status()
     if st.endpoint.len() > 0u64 { s.ask_endpoint = st.endpoint.clone() }
     if st.model.len() > 0u64 { s.ask_model = st.model.clone() }
     s.ask_models = st.models.clone()
     s.ask_available = st.available
-    s.status = if st.available { "Ask is ready" } else { "Ask unavailable — is Ollama running?" }
+    if st.available && st.model.len() > 0u64 {
+        s.session.ask_set(s.ask_endpoint.clone(), s.ask_model.clone(), s.ask_key.clone())
+    }
+    s.status = if st.available { "Ask is ready (${s.ask_model})" } else { "Ask unavailable — check endpoint (Ollama or OpenAI-compatible)" }
 }
 
-fn handle_open(mut s: State) needs { std.sys.Fs, ui.desktop.Host } {
+fn pick_files() -> Option<Vec<str>> needs { ui.desktop.Host } {
     let picked: Option<Vec<str>> = try {
         ui.desktop.open_files(ui.desktop.OpenFileOptions {
-            title: Option.Some("Open data file")
+            title: Option.Some("Open data file or folder")
             prompt: Option.Some("Open")
+            can_choose_files: true
+            can_choose_directories: true
             allows_multiple: true
         })?
     } catch {
@@ -81,23 +564,269 @@ fn handle_open(mut s: State) needs { std.sys.Fs, ui.desktop.Host } {
         ui.desktop.Error.InvalidInput { .. } => Option.None
         ui.desktop.Error.Failed { .. } => Option.None
     }
-    if picked is .Some(paths) {
-        let n = paths.len()
-        let opened: u64 = 0u64
-        for i in 0..n {
-            let path = paths[i].clone()
-            let out = s.session.open_path(path)
-            if out.ok {
-                opened += 1u64
-                s.status = out.message.clone()
+    picked
+}
+
+fn pick_save_path(name: str) -> Option<str> needs { ui.desktop.Host } {
+    let picked: Option<str> = try {
+        ui.desktop.save_file(ui.desktop.SaveFileOptions {
+            title: Option.Some("Save file")
+            prompt: Option.Some("Save")
+            default_name: Option.Some(name.clone())
+        })?
+    } catch {
+        ui.desktop.Error.Unsupported => Option.None
+        ui.desktop.Error.InvalidUrl { .. } => Option.None
+        ui.desktop.Error.InvalidInput { .. } => Option.None
+        ui.desktop.Error.Failed { .. } => Option.None
+    }
+    picked
+}
+
+fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let r: Option<str> = try { .Some(std.sys.Fs.read_text(path.clone())?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    r
+}
+
+fn write_backup(path: str, content: str) -> bool needs { std.sys.Fs } {
+    let r: Result<(), std.sys.IoError> = try std.sys.write_text(path.clone(), content.clone())
+    match r {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+fn app_binary_path() -> Option<str> needs { std.sys.Process } {
+    let r: Result<str, std.sys.IoError> = try std.sys.Process.self_path()
+    match r {
+        .Ok(p) => if p.len() > 0u64 { .Some(p) } else { .None },
+        .Err(_) => .None,
+    }
+}
+
+fn user_rc_path() -> Option<str> needs { std.sys.Env } {
+    let home = match std.sys.Env.var("HOME") {
+        .Some(h) => h,
+        .None => return .None,
+    }
+    if home.len() == 0u64 { return .None }
+    let shell = std.sys.Env.var("SHELL") ?? ""
+    .Some(shell_rc_path(home, shell))
+}
+
+fn check_updates(mut s: State) needs { http.Client } {
+    let url = "https://api.github.com/repos/duckdb/dux/releases/latest"
+    let base = http.ClientRequest.get(url).with_timeout(http.ClientTimeout { connect_ms: 3000, headers_ms: 5000, total_ms: 8000, idle_ms: 5000 })
+    let ar: Result<http.ClientRequest, http.InvalidHeader> = try base.with_header("User-Agent", "bux")
+    let req = match ar {
+        .Ok(r) => r,
+        .Err(_) => {
+            s.update_status = "Could not build update request."
+            s.status = s.update_status.clone()
+            return
+        }
+    }
+    let rr: Result<http.ClientResponse, http.ClientError> = try http.Client.execute(req)
+    let resp = match rr {
+        .Ok(r) => r,
+        .Err(_) => {
+            s.update_status = "Update check failed (network error)."
+            s.status = s.update_status.clone()
+            return
+        }
+    }
+    if !resp.is_ok() {
+        s.update_status = "Update check failed (HTTP ${resp.status})."
+        s.status = s.update_status.clone()
+        return
+    }
+    let tr: Result<str, http.ClientError> = try resp.text()
+    let body = match tr {
+        .Ok(t) => t,
+        .Err(_) => {
+            s.update_status = "Update check failed (unreadable response)."
+            s.status = s.update_status.clone()
+            return
+        }
+    }
+    match release_tag(body) {
+        .Some(tag) => {
+            if version_newer(tag.clone(), BUX_VERSION) {
+                s.update_status = "Update available: ${tag} (installed ${BUX_VERSION})"
             } else {
-                s.status = "Error: ${out.message}"
+                s.update_status = "Up to date: ${tag} (installed ${BUX_VERSION})"
+            }
+            s.status = s.update_status.clone()
+        }
+        .None => {
+            s.update_status = "Update check failed (no release tag in response)."
+            s.status = s.update_status.clone()
+        }
+    }
+}
+
+fn install_path(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let exe = match app_binary_path() {
+        .Some(p) => p,
+        .None => {
+            s.install_status = "Could not determine the bux binary path; no shell changes made."
+            s.status = s.install_status.clone()
+            return
+        }
+    }
+    let rc = match user_rc_path() {
+        .Some(p) => p,
+        .None => {
+            s.install_status = "Could not locate HOME; no shell changes made."
+            s.status = s.install_status.clone()
+            return
+        }
+    }
+    let er: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(rc.clone())
+    let existed = match er {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+    let old = if existed {
+        match read_text_opt(rc.clone()) {
+            .Some(t) => t,
+            .None => {
+                s.install_status = "Could not read ${rc}; no shell changes made."
+                s.status = s.install_status.clone()
+                return
             }
         }
-        s.catalog = s.session.catalog()
-        if opened > 0u64 && n > 1u64 {
-            s.status = "Opened ${opened} of ${n} files."
+    } else {
+        ""
+    }
+    let bak = "${rc}.bux.bak"
+    if existed && !write_backup(bak.clone(), old.clone()) {
+        s.install_status = "Could not write backup ${bak}; no shell changes made."
+        s.status = s.install_status.clone()
+        return
+    }
+    let block = install_block(exe)
+    let next = add_install_block(old, block)
+    let wr: Result<(), std.sys.IoError> = try std.sys.write_text(rc.clone(), next)
+    match wr {
+        .Ok(_) => {
+            if existed {
+                s.install_status = "Added buckdb to ${rc} (backup: ${bak})"
+            } else {
+                s.install_status = "Added buckdb to ${rc}"
+            }
+            s.status = s.install_status.clone()
         }
+        .Err(_) => {
+            s.install_status = "Could not write ${rc}; no shell changes made."
+            s.status = s.install_status.clone()
+        }
+    }
+}
+
+fn remove_path(mut s: State) needs { std.sys.Fs, std.sys.Env } {
+    let rc = match user_rc_path() {
+        .Some(p) => p,
+        .None => {
+            s.install_status = "Could not locate HOME; no shell changes made."
+            s.status = s.install_status.clone()
+            return
+        }
+    }
+    let er: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(rc.clone())
+    let existed = match er {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+    if !existed {
+        s.install_status = "No managed buckdb block found in ${rc}."
+        s.status = s.install_status.clone()
+        return
+    }
+    let old = match read_text_opt(rc.clone()) {
+        .Some(t) => t,
+        .None => {
+            s.install_status = "Could not read ${rc}; no shell changes made."
+            s.status = s.install_status.clone()
+            return
+        }
+    }
+    if !has_install_block(old.clone()) {
+        s.install_status = "No managed buckdb block found in ${rc}."
+        s.status = s.install_status.clone()
+        return
+    }
+    let bak = "${rc}.bux.bak"
+    if !write_backup(bak.clone(), old.clone()) {
+        s.install_status = "Could not write backup ${bak}; no shell changes made."
+        s.status = s.install_status.clone()
+        return
+    }
+    let next = remove_install_block(old)
+    let wr: Result<(), std.sys.IoError> = try std.sys.write_text(rc.clone(), next)
+    match wr {
+        .Ok(_) => {
+            s.install_status = "Removed buckdb from ${rc} (backup: ${bak})"
+            s.status = s.install_status.clone()
+        }
+        .Err(_) => {
+            s.install_status = "Could not write ${rc}; no shell changes made."
+            s.status = s.install_status.clone()
+        }
+    }
+}
+
+fn pick_save_duckdb_path() -> Option<str> needs { ui.desktop.Host } {
+    let picked: Option<str> = try {
+        ui.desktop.save_file(ui.desktop.SaveFileOptions {
+            title: Option.Some("Save DuckDB database")
+            prompt: Option.Some("Save")
+            default_name: Option.Some("database.duckdb")
+            allowed_extensions: ["duckdb"]
+        })?
+    } catch {
+        ui.desktop.Error.Unsupported => Option.None
+        ui.desktop.Error.InvalidUrl { .. } => Option.None
+        ui.desktop.Error.InvalidInput { .. } => Option.None
+        ui.desktop.Error.Failed { .. } => Option.None
+    }
+    picked
+}
+
+fn open_paths(mut s: State, raw_paths: Vec<str>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let (paths, notes) = expand_data_paths(raw_paths)
+    let n = paths.len()
+    let opened: u64 = 0u64
+    for i in 0..n {
+        let path = paths[i].clone()
+        let out = s.session.open_path(path.clone())
+        if out.ok {
+            opened += 1u64
+            s.status = out.message.clone()
+            remember_recent(mut s, path)
+        } else {
+            s.status = error_text(out.message)
+        }
+    }
+    s.catalog = s.session.catalog()
+    if opened > 0u64 && n > 1u64 {
+        s.status = "Opened ${opened} of ${n} files."
+    } else if opened > 0u64 && notes.len() > 0u64 {
+        s.status = "Opened ${opened} file · ${notes[0]}"
+    } else if opened == 0u64 && notes.len() > 0u64 {
+        s.status = notes[0].clone()
+    } else if opened == 0u64 && n == 0u64 {
+        s.status = "No file or folder paths to open."
+    }
+    save_ui_settings(s)
+}
+
+fn handle_open(mut s: State) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock, ui.desktop.Host } {
+    if pick_files() is .Some(paths) {
+        open_paths(mut s, paths)
     }
 }
 
@@ -117,10 +846,11 @@ fn handle_proposal(mut s: State, i: u64) needs { std.tasks.Tasks, std.sys.Fs, st
     }
     match move last {
         .Some(r) => {
-            let st = if r.ok { status_line(r) } else { error_line(r) }
+            let st = if r.ok { status_line(r.clone()) } else { error_line(r.clone()) }
             s.proposal_result = Option.Some(r)
             s.status = move st
             s.catalog = s.session.catalog()
+            sync_conv(mut s)
         }
         .None => {
             s.proposal_result = Option.None
@@ -138,6 +868,10 @@ fn handle_term(mut s: State) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock 
     push_terms(mut s, echo)
     match parse_dot(line) {
         .Help => push_terms(mut s, dot_help_text())
+        .Clear => {
+            s.term_lines.clear()
+            s.term_input = ""
+        }
         .Tables => {
             let txt = tables_text(s.catalog.clone())
             push_terms(mut s, txt)
@@ -164,24 +898,84 @@ fn handle_term(mut s: State) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock 
         }
         .None => {
             let q = line.clone()
-            let results = s.session.run_read_only(q)
+            let results = s.session.run(q)
             let csv = s.term_csv
             for r in move results {
                 let txt = result_text(r, csv)
                 push_terms(mut s, txt)
             }
+            s.catalog = s.session.catalog()
         }
     }
 }
 
-fn on_msg(mut s: State, move msg: Msg) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock, http.Client, ui.desktop.Host } {
+fn on_msg(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, http.Client, ui.desktop.Host
+} {
     match move msg {
         .Mode(m) => { s.mode = m }
         .Open => handle_open(mut s)
+        .OpenInNewWindow => {
+            if pick_files() is .Some(paths) {
+                let n = paths.len()
+                let opened: u64 = 0u64
+                for i in 0..n {
+                    if spawn_window(paths[i].clone()) { opened += 1u64 }
+                }
+                s.status = if opened == n { "Opened ${opened} new window(s)" } else { "Opened ${opened} of ${n} windows" }
+            }
+        }
+        .Attach => handle_open(mut s)
+        .PasteFiles => {
+            let files: Vec<str> = try { ui.desktop.clipboard_read_files()? } catch {
+                ui.desktop.Error.Unsupported => Vec.new()
+                ui.desktop.Error.InvalidUrl { .. } => Vec.new()
+                ui.desktop.Error.InvalidInput { .. } => Vec.new()
+                ui.desktop.Error.Failed { .. } => Vec.new()
+            }
+            if files.len() == 0u64 {
+                s.status = "Clipboard has no files."
+            } else {
+                open_paths(mut s, files)
+            }
+        }
+        .DropPathsChanged(text) => { s.drop_paths = move text }
+        .OpenDroppedPaths => {
+            let raw = s.drop_paths.clone()
+            let paths = parse_paths_text(raw)
+            if paths.len() == 0u64 {
+                s.status = "Paste one or more file or folder paths first."
+            } else {
+                s.drop_paths = ""
+                open_paths(mut s, paths)
+            }
+        }
         .Sample => {
             let out = s.session.open_sample()
             s.catalog = s.session.catalog()
-            s.status = if out.ok { out.message } else { "Error: ${out.message}" }
+            s.status = if out.ok { out.message } else { error_text(out.message) }
+        }
+        .NewSession => {
+            s.session = bux.backend.Session.new()
+            s.catalog = s.session.catalog()
+            s.results.clear()
+            s.result = Option.None
+            s.explain_text = ""
+            s.summary = Option.None
+            s.preview_result = Option.None
+            s.sql = ""
+            s.tabs.clear()
+            s.tabs.push(SqlTab {})
+            s.active_tab = 0u64
+            s.status = "New in-memory session"
+            save_ui_settings(s)
+        }
+        .RecentFile(i) => {
+            if i < s.recent_files.len() {
+                let paths: Vec<str> = Vec.new()
+                paths.push(s.recent_files[i].clone())
+                open_paths(mut s, paths)
+            }
         }
         .PickTable(i) => {
             if i < s.catalog.len() {
@@ -196,10 +990,105 @@ fn on_msg(mut s: State, move msg: Msg) needs { std.tasks.Tasks, std.sys.Fs, std.
             s.catalog = s.session.catalog()
             s.status = "Catalog refreshed"
         }
-        .SqlChanged(text) => { s.sql = move text }
+        .LoadTick => {
+            if s.show_load {
+                s.load.sample()
+                s.load_ticking = true
+                cmds.after(std.time.millis(1000), Msg.LoadTick)
+            } else {
+                s.load_ticking = false
+            }
+        }
+        .LoadToggle => {
+            s.show_load = !s.show_load
+            save_ui_settings(s)
+            if s.show_load {
+                s.load.sample()
+                if !s.load_ticking {
+                    s.load_ticking = true
+                    cmds.after(std.time.millis(1000), Msg.LoadTick)
+                }
+            }
+        }
+        .SqlChanged(text) => {
+            s.sql = move text
+            s.sql_caret = s.sql.len()
+            sync_tab(mut s)
+            if s.live_preview {
+                let q = s.sql.trim()
+                if q.len() > 0u64 {
+                    cmds.after(std.time.millis(300), Msg.LivePreview)
+                }
+            }
+        }
+        .SqlText(text) => {
+            let (t, c) = insert_at(s.sql, s.sql_caret, text)
+            s.sql = move t
+            s.sql_caret = c
+            sync_tab(mut s)
+            if s.live_preview { cmds.after(std.time.millis(300), Msg.LivePreview) }
+        }
+        .SqlNewline => {
+            let (t, c) = insert_at(s.sql, s.sql_caret, "\n")
+            s.sql = move t
+            s.sql_caret = c
+            sync_tab(mut s)
+            if s.live_preview { cmds.after(std.time.millis(300), Msg.LivePreview) }
+        }
+        .SqlBackspace => {
+            let (t, c) = erase_at(s.sql, s.sql_caret, false)
+            s.sql = move t
+            s.sql_caret = c
+            sync_tab(mut s)
+            if s.live_preview { cmds.after(std.time.millis(300), Msg.LivePreview) }
+        }
+        .SqlDelete => {
+            let (t, c) = erase_at(s.sql, s.sql_caret, true)
+            s.sql = move t
+            s.sql_caret = c
+            sync_tab(mut s)
+            if s.live_preview { cmds.after(std.time.millis(300), Msg.LivePreview) }
+        }
+        .SqlLeft => { s.sql_caret = move_caret(s.sql, s.sql_caret, true) }
+        .SqlRight => { s.sql_caret = move_caret(s.sql, s.sql_caret, false) }
+        .SqlHome => { s.sql_caret = 0u64 }
+        .SqlEnd => { s.sql_caret = s.sql.len() }
+        .SqlInsert(word) => {
+            let (t, c) = replace_last_word(s.sql, s.sql_caret, word)
+            s.sql = move t
+            s.sql_caret = c
+            sync_tab(mut s)
+            if s.live_preview { cmds.after(std.time.millis(300), Msg.LivePreview) }
+        }
+        .EditorFocus => ()
+        .FormatSql => {
+            s.sql = format_sql(s.sql)
+            s.sql_caret = s.sql.len()
+            s.status = "SQL formatted"
+            sync_tab(mut s)
+        }
+        .GoToDefinition => {
+            let name = first_table_ref(s.sql)
+            if name.len() == 0u64 {
+                s.status = "No table reference in this SQL"
+            } else {
+                let mut_found = false
+                for t in s.catalog {
+                    if t.name.lower() == name.lower() { mut_found = true; s.highlight_table = t.name.clone() }
+                }
+                if mut_found {
+                    s.status = "Definition: ${name} (highlighted in sidebar)"
+                } else {
+                    s.highlight_table = ""
+                    s.status = "No catalog object named ${name}"
+                }
+            }
+        }
         .Run => {
+            sync_tab(mut s)
             let q = s.sql.clone()
             run_sql(mut s, q)
+            s.sql_caret = s.sql.len()
         }
         .Explain => {
             let q = s.sql.trim().clone()
@@ -208,7 +1097,9 @@ fn on_msg(mut s: State, move msg: Msg) needs { std.tasks.Tasks, std.sys.Fs, std.
             } else {
                 let plan = s.session.explain(q)
                 s.explain_text = move plan
+                s.show_execution = true
                 s.status = "Plan ready"
+                sync_tab(mut s)
             }
         }
         .Summarize => {
@@ -217,9 +1108,187 @@ fn on_msg(mut s: State, move msg: Msg) needs { std.tasks.Tasks, std.sys.Fs, std.
                 s.status = "Type a SQL statement to summarize."
             } else {
                 let r = s.session.summarize(q)
-                let st = if r.ok { "Summary ready" } else { error_line(r) }
+                let st = if r.ok { "Summary ready" } else { error_line(r.clone()) }
                 s.summary = Option.Some(r)
+                s.show_columns = true
                 s.status = move st
+                sync_tab(mut s)
+            }
+        }
+        .LivePreview => {
+            if s.live_preview {
+                let q = s.sql.trim().clone()
+                if q.len() > 0u64 {
+                    let res = s.session.run_read_only(q)
+                    if res.len() > 0u64 {
+                        let r = res[res.len() - 1u64].clone()
+                        s.preview_result = Option.Some(r)
+                        sync_tab(mut s)
+                    }
+                }
+            }
+        }
+        .LivePreviewToggle => {
+            s.live_preview = !s.live_preview
+            s.status = if s.live_preview { "Live preview on" } else { "Live preview off" }
+            save_ui_settings(s)
+        }
+        .LivePreviewOptionToggle => {
+            s.live_preview = !s.live_preview
+            save_ui_settings(s)
+        }
+        .ColumnsToggle => {
+            s.show_columns = !s.show_columns
+            if s.show_columns && s.summary is .None {
+                let q = s.sql.trim().clone()
+                if q.len() > 0u64 {
+                    s.summary = Option.Some(s.session.summarize(q))
+                    sync_tab(mut s)
+                }
+            }
+        }
+        .ExecutionToggle => {
+            s.show_execution = !s.show_execution
+            if s.show_execution {
+                let q = s.sql.trim().clone()
+                if q.len() > 0u64 {
+                    let plan = s.session.explain_analyze(q)
+                    s.explain_text = move plan
+                    sync_tab(mut s)
+                }
+            }
+        }
+        .ChartToggle => { s.show_chart = !s.show_chart }
+        .ChartKind(k) => {
+            s.chart_kind = k
+            s.show_chart = true
+        }
+        .SelectColumn(i) => {
+            s.selected_col = i.to_i64()
+            if s.result is .Some(r) {
+                s.status = column_stats(r.columns.clone(), r.rows.clone(), s.selected_col)
+            }
+            sync_tab(mut s)
+        }
+        .NewTab => {
+            sync_tab(mut s)
+            let title = "Query ${s.tabs.len() + 1u64}"
+            s.tabs.push(SqlTab { title: move title })
+            s.active_tab = s.tabs.len() - 1u64
+            load_active_tab(mut s)
+            s.mode = 1u64
+            save_ui_settings(s)
+        }
+        .SelectTab(i) => {
+            if i < s.tabs.len() && i != s.active_tab {
+                sync_tab(mut s)
+                s.active_tab = i
+                load_active_tab(mut s)
+            }
+        }
+        .CloseTab(i) => {
+            if s.tabs.len() > 1u64 && i < s.tabs.len() {
+                sync_tab(mut s)
+                let _ = s.tabs.remove(i) catch { NotFound {} => SqlTab {} }
+                if s.active_tab >= s.tabs.len() { s.active_tab = s.tabs.len() - 1u64 }
+                else if s.active_tab > i { s.active_tab -= 1u64 }
+                load_active_tab(mut s)
+                save_ui_settings(s)
+            }
+        }
+        .EarlierResult => {
+            sync_tab(mut s)
+            if s.active_tab < s.tabs.len() {
+                let i = s.active_tab
+                if s.tabs[i].history.len() > 0u64 && s.tabs[i].history_pos > 0u64 {
+                    s.tabs[i].history_pos -= 1u64
+                    let r = s.tabs[i].history[s.tabs[i].history_pos].clone()
+                    s.result = Option.Some(r.clone())
+                    let one: Vec<bux.backend.QueryResult> = Vec.new()
+                    one.push(r)
+                    s.results = move one
+                }
+            }
+        }
+        .LaterResult => {
+            sync_tab(mut s)
+            if s.active_tab < s.tabs.len() {
+                let i = s.active_tab
+                if s.tabs[i].history.len() > 0u64 && s.tabs[i].history_pos + 1u64 < s.tabs[i].history.len() {
+                    s.tabs[i].history_pos += 1u64
+                    let r = s.tabs[i].history[s.tabs[i].history_pos].clone()
+                    s.result = Option.Some(r.clone())
+                    let one: Vec<bux.backend.QueryResult> = Vec.new()
+                    one.push(r)
+                    s.results = move one
+                }
+            }
+        }
+        .KeepResult => {
+            sync_tab(mut s)
+            if s.active_tab < s.tabs.len() && s.result is .Some(r) {
+                s.tabs[s.active_tab].kept = Option.Some(r.clone())
+                s.status = "Result kept"
+            }
+        }
+        .ShowKept => {
+            sync_tab(mut s)
+            if s.active_tab < s.tabs.len() {
+                let saved = s.tabs[s.active_tab].kept.clone()
+                match saved {
+                    .Some(r) => {
+                        s.result = Option.Some(r.clone())
+                        let one: Vec<bux.backend.QueryResult> = Vec.new()
+                        one.push(r)
+                        s.results = move one
+                        s.status = "Showing kept result"
+                    }
+                    .None => ()
+                }
+            }
+        }
+        .ExportCsv => {
+            if s.result is .Some(r) {
+                if r.ok && r.columns.len() > 0u64 {
+                    if pick_save_path("result.csv") is .Some(path) {
+                        let txt = csv_text(r.columns.clone(), r.rows.clone(), s.row_limit)
+                        let wr: Result<(), std.sys.IoError> = try std.sys.write_text(path.clone(), txt)
+                        match wr {
+                            .Ok(_) => { s.status = "Exported CSV to ${path}" }
+                            .Err(_) => { s.status = "Could not write ${path}" }
+                        }
+                    }
+                }
+            }
+        }
+        .CopyResult => {
+            match s.result {
+                .Some(r) => {
+                    let txt = result_copy_text(r.clone(), s.row_limit)
+                    match copy_text(txt) {
+                        .Ok(_) => { s.status = "Copied result as CSV to clipboard" }
+                        .Err(e) => { s.status = error_text(e) }
+                    }
+                }
+                .None => { s.status = "No result to copy." }
+            }
+        }
+        .CopyAsk => {
+            match s.ask_answer {
+                .Some(ans) => {
+                    let txt = ask_copy_text(ans.clone())
+                    match copy_text(txt) {
+                        .Ok(_) => { s.status = "Copied Ask answer to clipboard" }
+                        .Err(e) => { s.status = error_text(e) }
+                    }
+                }
+                .None => { s.status = "No Ask answer to copy." }
+            }
+        }
+        .SaveDatabase => {
+            if pick_save_duckdb_path() is .Some(path) {
+                let out = s.session.save_database(path.clone())
+                s.status = if out.ok { out.message } else { error_text(out.message) }
             }
         }
         .TermChanged(text) => { s.term_input = move text }
@@ -227,30 +1296,88 @@ fn on_msg(mut s: State, move msg: Msg) needs { std.tasks.Tasks, std.sys.Fs, std.
         .AskChanged(text) => { s.ask_question = move text }
         .AskEndpointChanged(text) => { s.ask_endpoint = move text }
         .AskModelChanged(text) => { s.ask_model = move text }
+        .AskKeyChanged(text) => { s.ask_key = move text }
+        .AskPickModel(i) => {
+            if i < s.ask_models.len() {
+                s.ask_model = s.ask_models[i].clone()
+                refresh_ask(mut s)
+            }
+        }
         .AskRetry => refresh_ask(mut s)
         .AskSend => {
             let q = s.ask_question.trim().clone()
             if q.len() == 0u64 {
                 s.status = "Ask a question first."
             } else {
-                let history = s.ask_history.clone()
-                let ans = s.session.ask(q.clone(), history)
-                s.ask_question = ""
-                s.proposal_result = Option.None
-                if ans.ok {
-                    let answer_text = ans.answer.clone()
-                    let n = s.ask_history.len()
-                    let from = if n > 3u64 { n - 3u64 } else { 0u64 }
-                    let kept = s.ask_history.slice(from, n)
-                    let pair: (str, str) = (q, answer_text)
-                    kept.push(move pair)
-                    s.ask_history = move kept
-                    s.ask_answer = Option.Some(ans)
-                    s.status = "Ask answered"
+                if !s.ask_available || s.ask_model.len() == 0u64 { refresh_ask(mut s) }
+                if !s.ask_available {
+                    s.status = "Ask unavailable — configure an endpoint and model first."
+                } else if s.ask_busy {
+                    s.ask_queue.push(q.clone())
+                    s.ask_question = ""
+                    s.status = "Queued question (${s.ask_queue.len()} waiting)"
                 } else {
-                    s.status = if ans.error.len() > 0u64 { "Error: ${ans.error}" } else { "Error: Ask failed" }
-                    s.ask_answer = Option.Some(ans)
+                    start_ask_job(mut s, q)
                 }
+            }
+            if s.ask_busy { cmds.after(std.time.millis(120), Msg.AskPoll) }
+        }
+        .AskPoll => {
+            if s.ask_busy {
+                let partial_path = "${s.ask_job_base}.partial"
+                let has_partial: bool = try { std.sys.Fs.exists(partial_path.clone())? } catch { std.sys.IoError { .. } => false }
+                if has_partial {
+                    let ptxt: str = try { std.sys.Fs.read_text(partial_path)? } catch {
+                        std.sys.IoError { .. } => "",
+                        std.Malformed { .. } => "",
+                    }
+                    if ptxt.len() > 0u64 {
+                        s.ask_partial = ptxt
+                        s.status = "Streaming from ${s.ask_model}…"
+                    }
+                }
+                let res_path = "${s.ask_job_base}.res"
+                let has: bool = try { std.sys.Fs.exists(res_path.clone())? } catch { std.sys.IoError { .. } => false }
+                if has {
+                    let txt: str = try { std.sys.Fs.read_text(res_path)? } catch {
+                        std.sys.IoError { .. } => "",
+                        std.Malformed { .. } => "",
+                    }
+                    let parsed = try { std.json.decode<AskResultFile>(txt)? } catch {
+                        std.json.Bad { .. } => AskResultFile { ok: false, content: "", error: "Ask worker returned an unreadable reply" }
+                    }
+                    s.ask_busy = false
+                    s.ask_partial = ""
+                    let pq = s.ask_pending_q.clone()
+                    let phist = s.ask_pending_history.clone()
+                    if parsed.ok {
+                        let schema = s.session.ask_schema()
+                        let ans = s.session.ask_from_content(parsed.content, schema, s.ask_endpoint.clone(), s.ask_model.clone(), s.ask_key.clone(), pq.clone(), phist)
+                        record_answer(mut s, pq, ans)
+                    } else {
+                        let ans = bux.backend.AskAnswer { ok: false, error: parsed.error.clone(), answer: "", steps: Vec.new(), proposals: Vec.new(), chart: "" }
+                        record_answer(mut s, pq, ans)
+                    }
+                    if s.ask_queue.len() > 0u64 {
+                        let nextq = s.ask_queue.remove(0u64) catch { NotFound {} => "" }
+                        if nextq.len() > 0u64 { start_ask_job(mut s, nextq) }
+                    }
+                }
+            }
+            if s.ask_busy { cmds.after(std.time.millis(120), Msg.AskPoll) }
+        }
+        .AskCancel => {
+            if s.ask_busy {
+                let cancel_path = "${s.ask_job_base}.cancel"
+                let _ = try { std.sys.write_text(cancel_path, "cancel")? } catch { std.sys.IoError { .. } => () }
+                s.ask_busy = false
+                s.ask_partial = ""
+                s.status = "Ask cancelled"
+                if s.ask_queue.len() > 0u64 {
+                    let nextq = s.ask_queue.remove(0u64) catch { NotFound {} => "" }
+                    if nextq.len() > 0u64 { start_ask_job(mut s, nextq) }
+                }
+                if s.ask_busy { cmds.after(std.time.millis(120), Msg.AskPoll) }
             }
         }
         .OpenOllama => {
@@ -264,16 +1391,125 @@ fn on_msg(mut s: State, move msg: Msg) needs { std.tasks.Tasks, std.sys.Fs, std.
                 ui.desktop.Error.Failed { .. } => false
             }
         }
-        .RunProposal(i) => handle_proposal(mut s, i)
+        .RunProposal(i) => handle_proposal(mut s, i),
+        .NewConversation => {
+            sync_conv(mut s)
+            let title = "Conversation ${s.conversations.len() + 1u64}"
+            s.conversations.push(Conversation { title: move title })
+            s.active_conv = s.conversations.len() - 1u64
+            load_conv(mut s)
+            s.status = "New conversation"
+            save_ui_settings(s)
+        }
+        .SelectConversation(i) => {
+            if i < s.conversations.len() && i != s.active_conv {
+                sync_conv(mut s)
+                s.active_conv = i
+                load_conv(mut s)
+            }
+        }
+        .DeleteConversation => {
+            if s.conversations.len() > 1u64 && s.active_conv < s.conversations.len() {
+                sync_conv(mut s)
+                let _ = s.conversations.remove(s.active_conv) catch { NotFound {} => Conversation {} }
+                if s.active_conv >= s.conversations.len() { s.active_conv = s.conversations.len() - 1u64 }
+                load_conv(mut s)
+                save_ui_settings(s)
+            }
+        }
+        .MoveConversation(dir) => {
+            sync_conv(mut s)
+            let i = s.active_conv
+            if dir < 0 && i > 0u64 && i < s.conversations.len() {
+                s.conversations.swap(i, i - 1u64)
+                s.active_conv = i - 1u64
+                load_conv(mut s)
+            } else if dir > 0 && i + 1u64 < s.conversations.len() {
+                s.conversations.swap(i, i + 1u64)
+                s.active_conv = i + 1u64
+                load_conv(mut s)
+            }
+            save_ui_settings(s)
+        }
+        .ConvTitleChanged(text) => {
+            s.conv_title = move text
+            if s.active_conv < s.conversations.len() {
+                s.conversations[s.active_conv].title = s.conv_title.clone()
+            }
+            save_ui_settings(s)
+        }
+        .SettingsOpen => { s.settings_open = true }
+        .SettingsClose => { s.settings_open = false }
+        .SettingsPane(p) => { s.settings_pane = p }
+        .UpdateOpen => {
+            if s.update_busy {
+                s.status = "Update already in progress…"
+            } else {
+                s.update_confirm = true
+                s.update_status = "Checks GitHub Releases for this OS/arch, verifies, backs up and replaces bux."
+            }
+        }
+        .UpdateConfirm => {
+            start_update_job(mut s)
+            if s.update_busy { cmds.after(std.time.millis(250), Msg.UpdatePoll) }
+        }
+        .UpdateCancel => {
+            s.update_confirm = false
+            if !s.update_busy { s.update_status = "" }
+            s.status = "Update cancelled"
+        }
+        .UpdatePoll => {
+            poll_update_job(mut s)
+            if s.update_busy { cmds.after(std.time.millis(250), Msg.UpdatePoll) }
+        }
+        .ThemeToggle => {
+            s.dark = !s.dark
+            save_ui_settings(s)
+        }
+        .RowLimitChanged(text) => {
+            let t = text.trim()
+            let n = try { std.num.parse_u64(t)? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+            if n >= 50u64 && n <= 5000u64 {
+                s.row_limit = n
+                save_ui_settings(s)
+                s.status = "Row limit set to ${n}"
+            } else {
+                s.status = "Row limit must be between 50 and 5000"
+            }
+        }
+        .CheckUpdates => check_updates(mut s),
+        .InstallPath => install_path(mut s),
+        .RemovePath => remove_path(mut s),
     }
+    move cmds
 }
 
 pub fn main() -> u8 {
     provide { ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, http.Client.Host } {
-        let initial = initial_state()
-        ui.run("bux", 1280.0, 860.0, move initial, draw, |mut s, move msg, move cmds| {
-            on_msg(mut s, move msg)
-            move cmds
+        let args = std.os.args()
+        if args.len() >= 2u64 && args[0] == "--ask-worker" {
+            return ask_worker_process(args[1].clone())
+        }
+        let marker = "--new-window"
+        let spawned_window = args.contains(marker)
+        let paths = startup_paths(args)
+        let dir = ask_jobs_dir()
+        let _ = try { std.sys.Fs.make_dir_all(dir.clone())? } catch { std.sys.IoError { .. } => () }
+        let initial = initial_state(dir)
+        if spawned_window { initial.persist_ui = false }
+        if paths.len() > 0u64 { open_paths(mut initial, paths) }
+        let w = 1280.0
+        let h = 860.0
+        let sh = ui.Window.open(w, h, "bux", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+        if !sh.is_open() { return 2u8 }
+        let scene = ui.Scene.new<Msg>(w, h)
+        ui.dispatch_with(mut scene, mut initial, Msg.LoadTick, draw, |mut s, move msg, move cmds| {
+            on_msg(mut s, move msg, move cmds)
         })
+        ui.Window.run_with(mut sh, mut scene, mut initial, 16u64, draw, |mut s, move msg, move cmds| {
+            on_msg(mut s, move msg, move cmds)
+        })
+        sh.close()
+        0u8
     }
 }

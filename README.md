@@ -84,6 +84,27 @@ unpack it.
 | Linux (x64) | `bux-linux-x64.tar.gz` | `tar -xzf bux-linux-x64.tar.gz && ./bux-linux-x64/bux`. Needs Wayland or X11 with Vulkan and the usual xkbcommon/FreeType/HarfBuzz/Fontconfig libraries; `lib/libwgpu_native.so` ships next to the binary. |
 | Windows (x64) | `bux-windows-x64.zip` | Unzip and run `bux.exe`. Experimental in Blood; unsigned, so SmartScreen may warn: More info > Run anyway. |
 
+Releases also publish `SHA256SUMS`. In the app, **Settings > General > Install
+Update…** downloads the matching asset for your OS/arch, verifies it (SHA-256,
+plus `codesign`/`spctl` on macOS), backs up the current install, and swaps in
+the new build. See [`updater/README.md`](updater/README.md) for the CLI,
+`--dry-run`, and platform limitations (including unsigned/unverified legacy
+releases and Windows running-executable locks).
+
+### macOS Quick Look previews
+
+A standalone Quick Look extension scaffold previews `.parquet` files (row
+count, columns/types, first 1000 rows) and `.duckdb` databases (tables and row
+counts, columns, first 100 rows) using the `buckdb` CLI. Build and install:
+
+```sh
+blood build cli --release -o buckdb
+./quicklook/build.sh --install --buckdb ./buckdb
+```
+
+See [`quicklook/README.md`](quicklook/README.md) for requirements, embedding
+into `bux.app`, and limitations.
+
 ### Build from source
 
 #### Install the Blood toolchain
