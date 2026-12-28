@@ -240,6 +240,55 @@ priv fn all_valid(c: bd.types.Column, n: u64) -> bool {
 
 /// Typed `column op constant`. Some(mask) only for shapes provably equal to
 /// eval; decimal/int128/text return None so callers use the eval fallback.
+/// Read the raw unboxed scaled I128 value of a valid Decimal cell (supports both
+/// Parquet's `col.ints` storage and `col.vals` boxed Decimal128 storage).
+priv fn dec_cell_i128(col: bd.types.Column, row: u64) -> Option<bd.types.I128> {
+    if row < col.ints.len() {
+        return .Some(bd.types.I128.from_i64(col.ints[row]))
+    }
+    if row < col.vals.len() {
+        match col.vals[row] {
+            .Decimal(d) => return .Some(d.value),
+            _ => return .None
+        }
+    }
+    .None
+}
+
+/// Exact conversion of a constant Value (Int or Decimal with scale <= target scale)
+/// into a scaled I128 for Decimal(tw, ts). Returns None if scaling would round or overflow.
+pub fn dec_const_i128(ty: bd.types.LogicalType, cv: bd.types.Value) -> Option<bd.types.I128> {
+    let cs: u8 = match ty {
+        .Decimal { scale, .. } => scale,
+        _ => return .None
+    }
+    match cv {
+        .Int(x) => {
+            let cur = bd.types.I128.from_i64(x)
+            for _ in 0..cs.to_u64() {
+                match try bd.types.I128.mul(cur, bd.types.I128.from_i64(10i64)) {
+                    .Ok(v) => cur = v,
+                    .Err(_) => return .None
+                }
+            }
+            .Some(cur)
+        },
+        .Decimal(d) => {
+            if d.scale > cs { return .None }
+            let diff: u64 = (cs - d.scale).to_u64()
+            let cur = d.value
+            for _ in 0..diff {
+                match try bd.types.I128.mul(cur, bd.types.I128.from_i64(10i64)) {
+                    .Ok(v) => cur = v,
+                    .Err(_) => return .None
+                }
+            }
+            .Some(cur)
+        },
+        _ => .None
+    }
+}
+
 /// Exact conversion of a constant Value (Int or Decimal with scale <= col scale)
 /// into the scaled i64 representation of a Decimal column (width <= 18).
 /// Returns None if scaling would round or overflow i64.
@@ -442,6 +491,32 @@ pub fn sel_cmp_const(col: bd.types.Column, sel: [u32], n: u64, op: bd.parser.Bin
             for slot in 0..m {
                 let row = sel_row(sel, slot)
                 if !col.is_valid(row) { out.push(0) } else { out.push(cmp_code_i64(col.ints[row], k, op)) }
+            }
+            return .Some(out)
+        }
+        return .None
+    }
+    if ty.is_decimal() && col.vals.len() >= n {
+        if dec_const_i128(ty.clone(), cv.clone()) is .Some(k128) {
+            let out: Vec<u8> = Vec.with_capacity(m)
+            for slot in 0..m {
+                let row = sel_row(sel, slot)
+                if !col.is_valid(row) { out.push(0); continue }
+                match dec_cell_i128(col, row) {
+                    .Some(x128) => {
+                        let o = bd.types.I128.cmp(x128, k128)
+                        let t = match op {
+                            .Eq => o is .Equal,
+                            .NotEq => !(o is .Equal),
+                            .Less => o is .Less,
+                            .LessEq => o is .Less || o is .Equal,
+                            .Greater => o is .Greater,
+                            _ => o is .Greater || o is .Equal
+                        }
+                        out.push(if t { 2 } else { 1 })
+                    },
+                    .None => return .None
+                }
             }
             return .Some(out)
         }
@@ -888,6 +963,33 @@ pub fn arith_const(col: bd.types.Column, sel: [u32], n: u64, op: bd.parser.Binar
         }
         return out
     }
+    if is_arith_op(op) && (op is .Add || op is .Sub || op is .Mul) && ty.is_decimal() && res_ty.is_decimal() {
+        let cs = ty.decimal_scale()
+        let (ow, os): (u8, u8) = match res_ty {
+            .Decimal { width, scale } => (width, scale),
+            _ => (0u8, 0u8)
+        }
+        if ow > 0u8 && (op is .Add || op is .Sub) && cs == os {
+            if dec_const_i128(res_ty.clone(), cv.clone()) is .Some(k128) {
+                for slot in 0..m {
+                    let row = sel_row(sel, slot)
+                    if !col.is_valid(row) { out.push_null(); continue }
+                    match dec_cell_i128(col, row) {
+                        .Some(x128) => {
+                            let r128 = if op is .Add { bd.types.I128.add(x128, k128)? } else { bd.types.I128.sub(x128, k128)? }
+                            let d = bd.types.Decimal128.new(r128, ow, os)?
+                            out.push_value(.Decimal(d))?
+                        },
+                        .None => {
+                            let v = eval_arith(op, col.get(row), cv.clone(), res_ty.clone())?
+                            push_typed(mut out, v)?
+                        }
+                    }
+                }
+                return out
+            }
+        }
+    }
     let fast_int = is_arith_op(op) && (op is .Add || op is .Sub || op is .Mul) && int_arith_fast(ty) && cv is .Int
     let fast_float = is_arith_op(op) && (op is .Add || op is .Sub || op is .Mul) && ty.is_float() && cv is .Double
     if fast_int {
@@ -1021,8 +1123,7 @@ pub fn arith_col_col(left: bd.types.Column, right: bd.types.Column, sel: [u32], 
         }
         return out
     }
-    if is_basic && lty.is_decimal() && rty.is_decimal() && res_ty.is_decimal()
-        && left.ints.len() >= n && right.ints.len() >= n {
+    if is_basic && lty.is_decimal() && rty.is_decimal() && res_ty.is_decimal() {
         let ls = lty.decimal_scale()
         let rs = rty.decimal_scale()
         let (ow, os): (u8, u8) = match res_ty {
@@ -1030,12 +1131,46 @@ pub fn arith_col_col(left: bd.types.Column, right: bd.types.Column, sel: [u32], 
             _ => (0u8, 0u8)
         }
         if op is .Mul && ls + rs == os && ow > 0u8 {
+            let l_ints = left.ints.len() >= n
+            let r_ints = right.ints.len() >= n
             for slot in 0..m {
                 let row = sel_row(sel, slot)
                 if !left.is_valid(row) || !right.is_valid(row) { out.push_null(); continue }
-                let prod = bd.types.I128.mul(bd.types.I128.from_i64(left.ints[row]), bd.types.I128.from_i64(right.ints[row]))?
-                let d = bd.types.Decimal128.new(prod, ow, os)?
-                out.push_value(.Decimal(d))?
+                let lx: Option<bd.types.I128> = if l_ints { .Some(bd.types.I128.from_i64(left.ints[row])) } else { dec_cell_i128(left, row) }
+                let rx: Option<bd.types.I128> = if r_ints { .Some(bd.types.I128.from_i64(right.ints[row])) } else { dec_cell_i128(right, row) }
+                match (lx, rx) {
+                    (.Some(a), .Some(b)) => {
+                        let prod = bd.types.I128.mul(a, b)?
+                        let d = bd.types.Decimal128.new(prod, ow, os)?
+                        out.push_value(.Decimal(d))?
+                    },
+                    _ => {
+                        let v = eval_arith(op, left.get(row), right.get(row), res_ty.clone())?
+                        push_typed(mut out, v)?
+                    }
+                }
+            }
+            return out
+        }
+        if (op is .Add || op is .Sub) && ls == rs && ls == os && ow > 0u8 {
+            let l_ints = left.ints.len() >= n
+            let r_ints = right.ints.len() >= n
+            for slot in 0..m {
+                let row = sel_row(sel, slot)
+                if !left.is_valid(row) || !right.is_valid(row) { out.push_null(); continue }
+                let lx: Option<bd.types.I128> = if l_ints { .Some(bd.types.I128.from_i64(left.ints[row])) } else { dec_cell_i128(left, row) }
+                let rx: Option<bd.types.I128> = if r_ints { .Some(bd.types.I128.from_i64(right.ints[row])) } else { dec_cell_i128(right, row) }
+                match (lx, rx) {
+                    (.Some(a), .Some(b)) => {
+                        let r128 = if op is .Add { bd.types.I128.add(a, b)? } else { bd.types.I128.sub(a, b)? }
+                        let d = bd.types.Decimal128.new(r128, ow, os)?
+                        out.push_value(.Decimal(d))?
+                    },
+                    _ => {
+                        let v = eval_arith(op, left.get(row), right.get(row), res_ty.clone())?
+                        push_typed(mut out, v)?
+                    }
+                }
             }
             return out
         }
@@ -1103,6 +1238,58 @@ pub fn project_vec(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Ex
                                     .Dict(d) => {
                                         let mat = d.to_column()
                                         return .Plain(arith_const(mat, sel_ref, ch.n, op, cv, e.ty.clone())?)
+                                    }
+                                }
+                            },
+                            .None => {}
+                        }
+                    }
+                }
+                if rc is .Some(ri) && lc is .None {
+                    if ri < ch.cols.len() {
+                        match try_const(left.view()) {
+                            .Some(cv) => {
+                                if op is .Add || op is .Mul {
+                                    match ch.cols[ri] {
+                                        .Plain(col) => return .Plain(arith_const(col, sel_ref, ch.n, op, cv, e.ty.clone())?),
+                                        .Dict(d) => {
+                                            let mat = d.to_column()
+                                            return .Plain(arith_const(mat, sel_ref, ch.n, op, cv, e.ty.clone())?)
+                                        }
+                                    }
+                                }
+                                if op is .Sub && e.ty.is_decimal() {
+                                    match ch.cols[ri] {
+                                        .Plain(col) => {
+                                            if col.ty().is_decimal() && col.ty().decimal_scale() == e.ty.decimal_scale() {
+                                                let (ow, os): (u8, u8) = match e.ty {
+                                                    .Decimal { width, scale } => (width, scale),
+                                                    _ => (0u8, 0u8)
+                                                }
+                                                if ow > 0u8 {
+                                                    if dec_const_i128(e.ty.clone(), cv.clone()) is .Some(k128) {
+                                                        let out = bd.types.Column.with_capacity(e.ty.clone(), m)
+                                                        for slot in 0..m {
+                                                            let row = sel_row(sel_ref, slot)
+                                                            if !col.is_valid(row) { out.push_null(); continue }
+                                                            match dec_cell_i128(col, row) {
+                                                                .Some(x128) => {
+                                                                    let r128 = bd.types.I128.sub(k128, x128)?
+                                                                    let d = bd.types.Decimal128.new(r128, ow, os)?
+                                                                    out.push_value(.Decimal(d))?
+                                                                },
+                                                                .None => {
+                                                                    let v = eval_arith(op, cv.clone(), col.get(row), e.ty.clone())?
+                                                                    push_typed(mut out, v)?
+                                                                }
+                                                            }
+                                                        }
+                                                        return .Plain(out)
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        _ => {}
                                     }
                                 }
                             },
