@@ -1823,6 +1823,96 @@ pub fn estimate_with_settings(rel: bd.plan.Rel, catalog: bd.types.Catalog, setti
 // ---------------------------------------------------------------------------
 // Plan transformations.
 
+/// Column-side classification for filter pushdown: Some((has_left, has_right))
+/// or None when the expression is not a simple pushable predicate.
+priv fn expr_side_flags(e: bd.plan.Expr, lw: u64) -> Option<(bool, bool)> {
+    match e.kind.clone() {
+        .Column(i) => .Some((i < lw, i >= lw)),
+        .Literal(_) => .Some((false, false)),
+        .Unary { arg, .. } => expr_side_flags(arg.view().to_owned(), lw),
+        .Binary { left, right, .. } => {
+            match (expr_side_flags(left.view().to_owned(), lw), expr_side_flags(right.view().to_owned(), lw)) {
+                (.Some(a), .Some(b)) => .Some((a.0 || b.0, a.1 || b.1)),
+                _ => .None
+            }
+        },
+        .IsNull { arg, .. } => expr_side_flags(arg.view().to_owned(), lw),
+        .Cast { arg, .. } => match arg.view().kind {
+            .Literal(_) => .Some((false, false)),
+            .Unary { .. } => {
+                match expr_side_flags(arg.view().to_owned(), lw) {
+                    .Some((l, r)) => if l || r { .None } else { .Some((false, false)) },
+                    .None => .None
+                }
+            },
+            _ => .None
+        },
+        _ => .None
+    }
+}
+
+priv fn expr_push_safe(e: bd.plan.Expr) -> bool {
+    match e.kind.clone() {
+        .Column(_) => true,
+        .Literal(_) => true,
+        .Unary { arg, .. } => expr_push_safe(arg.view().to_owned()),
+        .Binary { left, right, .. } => expr_push_safe(left.view().to_owned()) && expr_push_safe(right.view().to_owned()),
+        .IsNull { arg, .. } => expr_push_safe(arg.view().to_owned()),
+        .Cast { arg, .. } => match arg.view().kind {
+            .Literal(_) => true,
+            .Unary { .. } => expr_push_safe(arg.view().to_owned()),
+            _ => false
+        },
+        _ => false
+    }
+}
+
+priv fn sub_expr_cols(e: bd.plan.Expr, base: u64) -> bd.plan.Expr {
+    let ty = e.ty.clone()
+    let coll = e.collation
+    match e.kind.clone() {
+        .Column(i) => bd.plan.Expr { kind: .Column(if i >= base { i - base } else { 0 }), ty: ty, collation: coll },
+        .Literal(v) => bd.plan.Expr { kind: .Literal(v), ty: ty, collation: coll },
+        .Unary { op, arg } => bd.plan.Expr { kind: .Unary { op: op, arg: Box.new(sub_expr_cols(arg.view().to_owned(), base)) }, ty: ty, collation: coll },
+        .Binary { op, left, right } => bd.plan.Expr { kind: .Binary { op: op, left: Box.new(sub_expr_cols(left.view().to_owned(), base)), right: Box.new(sub_expr_cols(right.view().to_owned(), base)) }, ty: ty, collation: coll },
+        .IsNull { arg, negated } => bd.plan.Expr { kind: .IsNull { arg: Box.new(sub_expr_cols(arg.view().to_owned(), base)), negated: negated }, ty: ty, collation: coll },
+        .Cast { arg, ty: cty, try_ } => bd.plan.Expr { kind: .Cast { arg: Box.new(sub_expr_cols(arg.view().to_owned(), base)), ty: cty, try_: try_ }, ty: ty, collation: coll },
+        .Case { whens, else_ } => {
+            let nw: Vec<(bd.plan.Expr, bd.plan.Expr)> = Vec.with_capacity(whens.len())
+            for i in 0..whens.len() {
+                let w = whens[i].clone()
+                nw.push((sub_expr_cols(w.0, base), sub_expr_cols(w.1, base)))
+            }
+            let ne: Option<Box<bd.plan.Expr>> = match else_ {
+                .Some(x) => .Some(Box.new(sub_expr_cols(x.view().to_owned(), base))),
+                .None => .None
+            }
+            bd.plan.Expr { kind: .Case { whens: nw, else_: ne }, ty: ty, collation: coll }
+        },
+        .InList { arg, list, negated } => {
+            let na = sub_expr_cols(arg.view().to_owned(), base)
+            let nl: Vec<bd.plan.Expr> = Vec.with_capacity(list.len())
+            for i in 0..list.len() { nl.push(sub_expr_cols(list[i].clone(), base)) }
+            bd.plan.Expr { kind: .InList { arg: Box.new(na), list: nl, negated: negated }, ty: ty, collation: coll }
+        },
+        .Like { arg, pattern, negated, ilike } => bd.plan.Expr {
+            kind: .Like { arg: Box.new(sub_expr_cols(arg.view().to_owned(), base)), pattern: Box.new(sub_expr_cols(pattern.view().to_owned(), base)), negated: negated, ilike: ilike }
+            ty: ty
+            collation: coll
+        },
+        _ => e.clone()
+    }
+}
+
+priv fn combine_and_conds(preds: Vec<bd.plan.Expr>) -> Option<bd.plan.Expr> {
+    if preds.len() == 0 { return .None }
+    let acc = preds[0].clone()
+    for i in 1..preds.len() {
+        acc = bd.plan.Expr { kind: .Binary { op: .And, left: Box.new(acc), right: Box.new(preds[i].clone()) }, ty: .Boolean }
+    }
+    .Some(acc)
+}
+
 priv fn add_filter(rel: bd.plan.Rel, pred: bd.plan.Expr) -> bd.plan.Rel {
     let sch = rel.schema.clone()
     match rel.node.clone() {
@@ -2154,6 +2244,41 @@ priv fn opt_tree2(rel: bd.plan.Rel, env: StatsEnv, cfg: OptimizerConfig,
                             ty: .Boolean
                         }
                         return bd.plan.Rel { schema: schema, node: .Filter { input: Box.new(inner.view().to_owned()), predicate: both } }
+                    },
+                    .Join { left, right, kind, on } => {
+                        // Push single-side WHERE conjuncts below join keys.
+                        let allow_l = kind is .Inner || kind is .Left || kind is .Semi || kind is .Anti
+                        let allow_r = kind is .Inner || kind is .Right
+                        if allow_l || allow_r {
+                            let nlw = left.view().schema.len()
+                            let conds = split_and_conds(pred.clone(), 0)
+                            let lp: Vec<bd.plan.Expr> = Vec.new()
+                            let rp: Vec<bd.plan.Expr> = Vec.new()
+                            let rest: Vec<bd.plan.Expr> = Vec.new()
+                            for ci in 0..conds.len() {
+                                let c = conds[ci].clone()
+                                if expr_push_safe(c.clone()) {
+                                    match expr_side_flags(c.clone(), nlw) {
+                                        .Some(fl) => {
+                                            if fl.0 && !fl.1 && allow_l { lp.push(c) }
+                                            else if !fl.0 && fl.1 && allow_r { rp.push(sub_expr_cols(c, nlw)) }
+                                            else { rest.push(c) }
+                                        },
+                                        .None => rest.push(c)
+                                    }
+                                } else { rest.push(c) }
+                            }
+                            if lp.len() > 0 || rp.len() > 0 {
+                                let nleft = match combine_and_conds(lp) { .Some(p) => add_filter(left.view().to_owned(), p), .None => left.view().to_owned() }
+                                let nright = match combine_and_conds(rp) { .Some(p) => add_filter(right.view().to_owned(), p), .None => right.view().to_owned() }
+                                let jrel = bd.plan.Rel { schema: schema.clone(), node: .Join { left: Box.new(nleft), right: Box.new(nright), kind: kind, on: on } }
+                                match combine_and_conds(rest) {
+                                    .Some(rp2) => return bd.plan.Rel { schema: schema, node: .Filter { input: Box.new(jrel), predicate: rp2 } },
+                                    .None => return jrel
+                                }
+                            }
+                        }
+                        return bd.plan.Rel { schema: schema, node: .Filter { input: Box.new(ni.clone()), predicate: pred.clone() } }
                     },
                     _ => {
                         return bd.plan.Rel { schema: schema, node: .Filter { input: Box.new(ni.clone()), predicate: pred.clone() } }

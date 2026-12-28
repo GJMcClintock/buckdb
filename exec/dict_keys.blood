@@ -26,28 +26,28 @@ pub fn DictKeys.new(gcount: u64) -> DictKeys {
     DictKeys { gcount: gcount, dicts: dicts, maps: maps }
 }
 
-/// Build a GroupKeyTable for selected rows `sel` (empty = identity) over `n`
-/// input rows from one chunk's DictText key columns. Codes are remapped to the
-/// persistent canonical dictionary so equal text always has an equal u32 code.
-pub fn DictKeys.table(mut s: DictKeys, key_dicts: [bd.storage.DictText], sel: [u32], n: u64) -> GroupKeyTable fails { bd.types.DbError } {
-    if key_dicts.len() != s.gcount {
-        fail bd.types.DbError.new(.Internal, "dict key column count mismatch")
-    }
+/// Remap one chunk's DictText key column to persistent canonical u32 codes,
+/// selecting rows `sel` (empty = identity) over `n` input rows. The per-chunk
+/// dictionary code -> canonical code table is built once per distinct code, so
+/// the per-row loop has no Map string lookup.
+priv fn dict_code_column(mut s: DictKeys, k: u64, d: bd.storage.DictText, sel: [u32], n: u64) -> bd.types.Column fails { bd.types.DbError } {
     let m = sel_len(n, sel)
-    let kcols: Vec<ChunkCol> = Vec.with_capacity(s.gcount)
-    for k in 0..s.gcount {
-        let d = key_dicts[k]
-        let col = bd.types.Column.with_capacity(.UInteger, m)
-        for slot in 0..m {
-            let row = sel_row(sel, slot)
-            if !d.is_valid(row) {
-                col.push_null()
-                continue
-            }
-            let old = d.code(row).to_u64()
-            if old >= d.dict.len() {
-                fail bd.types.DbError.new(.InvalidInput, "parquet: dictionary code out of range")
-            }
+    let col = bd.types.Column.with_capacity(.UInteger, m)
+    let missing: u32 = 4_294_967_295u32
+    let cmap: Vec<u32> = Vec.with_capacity(d.dict.len())
+    for _ in 0..d.dict.len() { cmap.push(missing) }
+    for slot in 0..m {
+        let row = sel_row(sel, slot)
+        if !d.is_valid(row) {
+            col.push_null()
+            continue
+        }
+        let old = d.code(row).to_u64()
+        if old >= d.dict.len() {
+            fail bd.types.DbError.new(.InvalidInput, "parquet: dictionary code out of range")
+        }
+        let c0 = cmap[old]
+        if c0 == missing {
             let val = d.dict[old]
             let canon: u32 = match s.maps[k].lookup(val) {
                 .Some(c) => c,
@@ -58,8 +58,26 @@ pub fn DictKeys.table(mut s: DictKeys, key_dicts: [bd.storage.DictText], sel: [u
                     c
                 }
             }
+            cmap[old] = canon
             col.push_uint(canon.to_u64())
+        } else {
+            col.push_uint(c0.to_u64())
         }
+    }
+    col
+}
+
+/// Build a GroupKeyTable for selected rows `sel` (empty = identity) over `n`
+/// input rows from one chunk's DictText key columns. Codes are remapped to the
+/// persistent canonical dictionary so equal text always has an equal u32 code.
+pub fn DictKeys.table(mut s: DictKeys, key_dicts: [bd.storage.DictText], sel: [u32], n: u64) -> GroupKeyTable fails { bd.types.DbError } {
+    if key_dicts.len() != s.gcount {
+        fail bd.types.DbError.new(.Internal, "dict key column count mismatch")
+    }
+    let m = sel_len(n, sel)
+    let kcols: Vec<ChunkCol> = Vec.with_capacity(s.gcount)
+    for k in 0..s.gcount {
+        let col = dict_code_column(mut s, k, key_dicts[k], sel, n)?
         kcols.push(.Plain(move col))
     }
     GroupKeyTable.from_cols(kcols, m)
@@ -172,6 +190,216 @@ priv fn dict_pred_mask(
         },
         _ => pred_mask(cat, outer, pred, cols, n)?
     }
+}
+
+/// Process one row group for the parallel dict aggregate path and feed it into
+/// a worker-owned AggRuntime. Returns false when a key column is not dictionary
+/// encoded (caller falls back to the materialising path).
+priv fn dict_par_rg(
+    cat: bd.types.Catalog,
+    outer: [bd.types.Value],
+    src: bd.storage.ParquetSource,
+    rg: u64,
+    row_base: u64,
+    filters: [bd.plan.Expr],
+    want_plain: [bool],
+    leaf_schema: bd.types.Schema,
+    agg_need: [bool],
+    filter_need: [bool],
+    gidx: [u64],
+    gcount: u64,
+    mut rt: AggRuntime,
+    mut dk: DictKeys,
+    deadline_ns: u64,
+) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let no_sel_k: Vec<u32> = Vec.new()
+    if filters.len() == 0u64 {
+        let (pcols, nr) = src.read_group(rg, want_plain)?
+        let pcols_ref: [bd.types.Column] = pcols.view_of()
+        let m = nr
+        let cols = pcols
+        let empty_mask: Vec<u8> = Vec.new()
+        for k in 0..gcount {
+            let ci = gidx[k]
+            match src.read_dict_masked(rg, ci, empty_mask.view_of(), m)? {
+                .Some(d) => {
+                    let code_col = dict_code_column(mut dk, k, d, no_sel_k.view_of(), m)?
+                    cols[ci] = code_col
+                },
+                .None => return false
+            }
+        }
+        if m > 0 {
+            let cols_ref: [bd.types.Column] = cols.view_of()
+            rt.update_columns(cat, outer, cols_ref, m, Vec.new(), deadline_ns, row_base)?
+        }
+        return true
+    }
+    let (fcols, nr) = src.read_group(rg, want_plain)?
+    let fcols_ref: [bd.types.Column] = fcols.view_of()
+    let mask = dict_pred_mask(cat.clone(), outer, filters[0].clone(), fcols_ref, nr)?
+    for fi in 1..filters.len() {
+        exec_timeout_check(deadline_ns)?
+        let fm = dict_pred_mask(cat.clone(), outer, filters[fi].clone(), fcols_ref, nr)?
+        mask = sel_and(mask.view_of(), fm.view_of())
+    }
+    let no_sel: Vec<u32> = Vec.new()
+    let sel_vec = mask_to_sel(mask.view_of(), no_sel.view_of())
+    if sel_vec.len() == 0 { return true }
+    let sel: [u32] = sel_vec.view_of()
+    let m = sel_vec.len()
+    let cols: Vec<bd.types.Column> = Vec.with_capacity(leaf_schema.fields.len())
+    for ci in 0..leaf_schema.fields.len() {
+        if ci < agg_need.len() && agg_need[ci] {
+            if ci < filter_need.len() && filter_need[ci] {
+                cols.push(gather(fcols[ci], sel, nr))
+            } else {
+                let c = src.read_col_masked(rg, ci, mask.view_of(), m)?
+                c.validate_temporal()?
+                cols.push(move c)
+            }
+        } else {
+            cols.push(bd.types.Column.new(leaf_schema.fields[ci].ty.clone()))
+        }
+    }
+    for k in 0..gcount {
+        let ci = gidx[k]
+        match src.read_dict_masked(rg, ci, mask.view_of(), m)? {
+            .Some(d) => {
+                let code_col = dict_code_column(mut dk, k, d, no_sel_k.view_of(), m)?
+                cols[ci] = code_col
+            },
+            .None => return false
+        }
+    }
+    let cols_ref: [bd.types.Column] = cols.view_of()
+    rt.update_columns(cat, outer, cols_ref, m, Vec.new(), deadline_ns, row_base)?
+    true
+}
+
+/// Parallel dict-preserving aggregate over Parquet row groups. Workers get
+/// contiguous row-group blocks (so pio=true first_rows stay globally ordered),
+/// keep local canonical UInteger codes, convert only the few group keys to text
+/// before merge_partials, and merge with preserve_insertion_order semantics.
+priv fn dict_agg_par(
+    cat: bd.types.Catalog,
+    outer: [bd.types.Value],
+    src: bd.storage.ParquetSource,
+    leaf_schema: bd.types.Schema,
+    agg_schema: bd.types.Schema,
+    gcount: u64,
+    gidx: Vec<u64>,
+    agg_need: Vec<bool>,
+    filter_need: Vec<bool>,
+    want_plain: Vec<bool>,
+    filters: Vec<bd.plan.Expr>,
+    rgs: Vec<u64>,
+    uschema: bd.types.Schema,
+    ugroups: Vec<bd.plan.Expr>,
+    agg_groups: Vec<bd.plan.Expr>,
+    agg_aggs: Vec<bd.plan.AggCall>,
+    suffix_projs: Vec<Vec<bd.plan.Expr>>,
+    opts: ParallelOpts,
+    deadline_ns: u64,
+) -> Option<(Vec<bd.types.Column>, u64)> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let nrgs = rgs.len()
+    let nrg = src.num_row_groups()
+    let offsets: Vec<u64> = Vec.with_capacity(nrg)
+    let roff: u64 = 0
+    for rg in 0..nrg {
+        offsets.push(roff)
+        roff += src.num_rows_in(rg)
+    }
+    let nworkers = if opts.threads > nrgs { nrgs } else { opts.threads }
+    let slots: Vec<u64> = Vec.with_capacity(nworkers)
+    for si in 0..nworkers { slots.push(si) }
+    let results = std.tasks.par_map(slots.view_of(), |slot| {
+        let r: Result<(u64, Option<AggPartials>), bd.types.DbError> = try {
+            let per = nrgs / nworkers
+            let rem = nrgs % nworkers
+            let start = slot * per + (if slot < rem { slot } else { rem })
+            let count = per + (if slot < rem { 1u64 } else { 0u64 })
+            let end = start + count
+            let rt = AggRuntime.new(uschema.clone(), ugroups.clone(), agg_aggs.clone())
+            let dk = DictKeys.new(gcount)
+            let outer_v: Vec<bd.types.Value> = Vec.with_capacity(outer.len())
+            for oi in 0..outer.len() { outer_v.push(outer[oi].clone()) }
+            let ok = true
+            for ri in start..end {
+                let rg = rgs[ri]
+                exec_timeout_check(deadline_ns)?
+                if !dict_par_rg(cat.clone(), outer_v.view_of(), src, rg, offsets[rg], filters.view_of(), want_plain.view_of(), leaf_schema.clone(), agg_need.view_of(), filter_need.view_of(), gidx.view_of(), gcount, mut rt, mut dk, deadline_ns)? {
+                    ok = false
+                    break
+                }
+            }
+            let out_part: Option<AggPartials> = .None
+            if ok {
+                let p0 = rt.partials()
+                let keys_v = p0.keys
+                let states_v = p0.states
+                let pc_gcount = p0.gcount
+                let pc_acount = p0.acount
+                let pc_firsts = p0.first_rows
+                for gi in 0..keys_v.len() {
+                    for k in 0..pc_gcount {
+                        match keys_v[gi][k] {
+                            .UInt(code) => {
+                                if code >= dk.dicts[k].len() {
+                                    fail bd.types.DbError.new(.Internal, "dict key code out of range")
+                                }
+                                keys_v[gi][k] = .Text(dk.dicts[k][code].clone())
+                            },
+                            .Null => {},
+                            _ => fail bd.types.DbError.new(.Internal, "expected canonical dict key code")
+                        }
+                    }
+                }
+                out_part = .Some(AggPartials { keys: keys_v, states: states_v, gcount: pc_gcount, acount: pc_acount, first_rows: pc_firsts })
+            }
+            .Ok((slot, out_part))
+        } catch { e => .Err(e) }
+        r
+    })
+    let collected: Vec<(u64, Option<AggPartials>)> = Vec.with_capacity(nworkers)
+    for r in move results {
+        match r {
+            .Ok(x) => collected.push(move x),
+            .Err(e) => fail e
+        }
+    }
+    collected.sort_by { a, b =>
+        if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+    }
+    let parts: Vec<AggPartials> = Vec.with_capacity(nworkers)
+    for x in move collected {
+        let part_opt = x.1
+        match part_opt {
+            .Some(p) => parts.push(move p),
+            .None => return .None
+        }
+    }
+    let order: Vec<u64> = Vec.with_capacity(parts.len())
+    for i in 0..parts.len() { order.push(i) }
+    let rt = merge_partials(agg_schema, agg_groups, agg_aggs, parts, order, opts.preserve_order)?
+    let (acols, an) = rt.finalize()?
+    let cur = acols
+    let row_n = an
+    for si in 0..suffix_projs.len() {
+        let exprs = suffix_projs[si].clone()
+        let ch = Chunk.from_columns(cur, row_n)
+        let out: Vec<bd.types.Column> = Vec.with_capacity(exprs.len())
+        for j in 0..exprs.len() {
+            let cc = project_vec(cat.clone(), outer, exprs[j].clone(), ch.clone())?
+            match cc {
+                .Plain(col) => out.push(col),
+                .Dict(d) => out.push(d.to_column())
+            }
+        }
+        cur = out
+        row_n = ch.effective_len()
+    }
+    .Some((cur, row_n))
 }
 
 /// Parquet ScanFile -> Filter(s) -> Aggregate -> Project(s) path that preserves
@@ -342,11 +570,20 @@ pub fn dict_agg_stream(
         }
     }
     let uschema = bd.types.Schema { fields: agfields }
+    let merge_fields: Vec<bd.types.Field> = Vec.with_capacity(agg_rel.schema.fields.len())
+    for fi in 0..agg_rel.schema.fields.len() {
+        if fi < gcount {
+            merge_fields.push(bd.types.Field.new(agg_rel.schema.fields[fi].name.clone(), .Varchar))
+        } else {
+            merge_fields.push(agg_rel.schema.fields[fi].clone())
+        }
+    }
+    let merge_schema = bd.types.Schema { fields: merge_fields }
     let ugroups: Vec<bd.plan.Expr> = Vec.with_capacity(gcount)
     for gi in 0..gcount {
         ugroups.push(bd.plan.Expr { kind: agg_groups[gi].kind.clone(), ty: .UInteger })
     }
-    let rt = AggRuntime.new(uschema, ugroups, agg_aggs.clone())
+    let rt = AggRuntime.new(uschema.clone(), ugroups.clone(), agg_aggs.clone())
     let dk = DictKeys.new(gcount)
 
     let src = bd.storage.ParquetSource.open(scan_path)?
@@ -364,8 +601,19 @@ pub fn dict_agg_stream(
     }
     let want_plain_ref: [bool] = want_plain.view_of()
     let nrg = src.num_row_groups()
-    let scanned_rgs: u64 = 0
     let prof_on = prof.is_enabled()
+    let rgs: Vec<u64> = Vec.with_capacity(nrg)
+    for rg in 0..nrg {
+        if !have_rg_keep || rg_keep[rg] { rgs.push(rg) }
+    }
+    let opts = parallel_opts(cat.settings.clone())
+    if opts.threads > 1u64 && !prof_on && !prof.memory.is_limited() && rgs.len() > 0u64 {
+        match dict_agg_par(cat.clone(), outer, src, leaf.schema.clone(), merge_schema.clone(), gcount, gidx.clone(), agg_need.clone(), filter_need.clone(), want_plain.clone(), filters.clone(), rgs.clone(), uschema.clone(), ugroups.clone(), agg_groups.clone(), agg_aggs.clone(), suffix_projs.clone(), opts, prof.deadline_ns)? {
+            .Some(r) => return .Some(r),
+            .None => return .None
+        }
+    }
+    let scanned_rgs: u64 = 0
     // P3-L+G operator profile: emit the same pre-order operator events the serial
     // path's run_rel_m frames would have entered for every rel this dict path
     // consumes (inner projections, aggregate op, filters, scan), so EXPLAIN
@@ -398,8 +646,9 @@ pub fn dict_agg_stream(
     let p_dec: u64 = 0
     let p_copy: u64 = 0
     let p_agg: u64 = 0
-    for rg in 0..nrg {
-        if have_rg_keep && !rg_keep[rg] { continue }
+    for ri in 0..rgs.len() {
+        let rg = rgs[ri]
+        exec_timeout_check(prof.deadline_ns)?
         scanned_rgs += 1u64
         let t0 = if prof_on { std.sys.Clock.now() } else { 0u64 }
         let (dcols, nr) = src.read_dict_group(rg, want_plain_ref)?

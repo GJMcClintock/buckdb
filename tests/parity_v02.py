@@ -72,7 +72,7 @@ for _name in [f"cases_w{i}" for i in range(1, 10)] + [
     "cases_w9a", "cases_p7", "cases_p7_ddl", "cases_p7_lateral", "cases_w9c",
     "cases_sqltail", "cases_p6_export", "cases_csv_opts", "cases_w7_files",
     "cases_p5_txn", "cases_p5_attach", "cases_p8_set", "cases_p8res",
-    "cases_sqlres", "cases_cli"
+    "cases_sqlres", "cases_cli", "cases_perf_regressions"
 ]:
     _add_module_cases(_name)
 for _fn in sorted(os.listdir(HERE)):
