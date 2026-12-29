@@ -1439,6 +1439,49 @@ priv fn terms_conflict(a: PredTerm, b: PredTerm) -> bool {
     terms_conflict_dir(a.clone(), b.clone()) || terms_conflict_dir(b, a)
 }
 
+priv fn collect_or_eq_terms(e: bd.plan.Expr, schema: bd.types.Schema, mut terms: Vec<PredTerm>) -> bool {
+    match e.kind.clone() {
+        .Binary { op: .Or, left, right } => {
+            if !collect_or_eq_terms(left.view().to_owned(), schema.clone(), mut terms) { return false }
+            collect_or_eq_terms(right.view().to_owned(), schema, mut terms)
+        },
+        _ => match as_col_lit_cmp(e, schema) {
+            .Some(t) => if t.op is .Eq { terms.push(t); true } else { false },
+            .None => false
+        }
+    }
+}
+
+/// Selectivity for a disjunction of equality predicates on one column: the
+/// union of distinct literal values over the column's total domain.
+priv fn or_eq_selectivity(pred: bd.plan.Expr, est: EstData, schema: bd.types.Schema) -> Option<f64> {
+    let is_or = match pred.kind.clone() {
+        .Binary { op: .Or, .. } => true,
+        _ => false
+    }
+    if !is_or { return .None }
+    let terms: Vec<PredTerm> = Vec.new()
+    if !collect_or_eq_terms(pred, schema, mut terms) { return .None }
+    if terms.len() < 2 { return .None }
+    let col = terms[0].col
+    let vals: Vec<bd.types.Value> = Vec.new()
+    for i in 0..terms.len() {
+        if terms[i].col != col { return .None }
+        let v = terms[i].val.clone()
+        if v is .Null { return .None }
+        let dup = false
+        for k in 0..vals.len() {
+            if vals[k].clone().compare(v.clone()) is .Some(.Equal) { dup = true; break }
+        }
+        if !dup { vals.push(v) }
+    }
+    let total: u64 = if col < est.cols.len() { est.cols[col].total } else { 1 }
+    if total == 0 { return .Some(1.0) }
+    let cnt = vals.len()
+    let sel: f64 = if cnt >= total { 1.0 } else { cnt.to_f64() / total.to_f64() }
+    .Some(sel)
+}
+
 priv fn predicate_selectivity(pred: bd.plan.Expr, est: EstData, cs: Vec<Option<ColStats>>, schema: bd.types.Schema) -> FilterSel {
     match pred.kind.clone() {
         .Literal(v) => match v {
@@ -1464,6 +1507,10 @@ priv fn predicate_selectivity(pred: bd.plan.Expr, est: EstData, cs: Vec<Option<C
             }
         },
         _ => {}
+    }
+    match or_eq_selectivity(pred.clone(), est.clone(), schema.clone()) {
+        .Some(sel) => return FilterSel { empty: false, sel: sel, is_eq: false },
+        .None => {}
     }
     let out = PredTerms { terms: Vec.new(), has_unknown: false, ignored_derived: false }
     collect_pred_terms(pred, schema, mut out)
@@ -2097,6 +2144,26 @@ priv fn combine_and_conds(preds: Vec<bd.plan.Expr>) -> Option<bd.plan.Expr> {
     .Some(acc)
 }
 
+priv fn expr_has_conjunct(e: bd.plan.Expr, pred: bd.plan.Expr) -> bool {
+    match e.kind.clone() {
+        .Binary { op: .And, left, right } => {
+            if expr_same(e.clone(), pred.clone()) { return true }
+            expr_has_conjunct(left.view().to_owned(), pred.clone()) || expr_has_conjunct(right.view().to_owned(), pred)
+        },
+        _ => expr_same(e, pred)
+    }
+}
+
+priv fn leaf_has_pred(rel: bd.plan.Rel, pred: bd.plan.Expr) -> bool {
+    match rel.node.clone() {
+        .Filter { input, predicate } => {
+            if expr_has_conjunct(predicate, pred.clone()) { return true }
+            leaf_has_pred(input.view().to_owned(), pred)
+        },
+        _ => false
+    }
+}
+
 priv fn add_filter(rel: bd.plan.Rel, pred: bd.plan.Expr) -> bd.plan.Rel {
     let sch = rel.schema.clone()
     match rel.node.clone() {
@@ -2128,13 +2195,14 @@ priv fn leaf_single_constraints(e: bd.plan.Expr, leaves: Vec<JoinLeaf>, li: u64)
 /// P true implies at least one DNF branch is true, so if every branch
 /// constrains leaf L, the OR of those constraints is necessary for L.
 /// A branch with no constraint makes the disjunction true (no push).
-priv fn derive_or_leaf_filters(cond: bd.plan.Expr, leaves: Vec<JoinLeaf>, mut pushed: Vec<Vec<bd.plan.Expr>>) {
-    if !expr_push_safe(cond.clone()) { return }
+priv fn derive_or_leaf_filters(cond: bd.plan.Expr, leaves: Vec<JoinLeaf>, mut pushed: Vec<Vec<bd.plan.Expr>>) -> bool {
+    if !expr_push_safe(cond.clone()) { return false }
     let lids = cond_leaf_ids(cond.clone(), leaves)
-    if lids.len() < 2u64 { return }
+    if lids.len() < 2u64 { return false }
     let branches: Vec<bd.plan.Expr> = Vec.new()
     collect_or_branches(cond, mut branches)
-    if branches.len() < 2 { return }
+    if branches.len() < 2 { return false }
+    let added = false
     for li in 0..leaves.len() {
         if !lids.contains(li) { continue }
         let cons: Vec<bd.plan.Expr> = Vec.new()
@@ -2157,7 +2225,23 @@ priv fn derive_or_leaf_filters(cond: bd.plan.Expr, leaves: Vec<JoinLeaf>, mut pu
         for pi in 0..pushed[li].len() {
             if expr_same(acc.clone(), pushed[li][pi].clone()) { dup = true; break }
         }
-        if !dup { pushed[li].push(acc) }
+        if !dup {
+            pushed[li].push(acc)
+            added = true
+        }
+    }
+    added
+}
+
+priv fn expr_has_disjunction(e: bd.plan.Expr) -> bool {
+    match e.kind.clone() {
+        .Binary { op, left, right } => {
+            if op is .Or { return true }
+            expr_has_disjunction(left.view().to_owned()) || expr_has_disjunction(right.view().to_owned())
+        },
+        .Unary { arg, .. } => expr_has_disjunction(arg.view().to_owned()),
+        .Cast { arg, .. } => expr_has_disjunction(arg.view().to_owned()),
+        _ => false
     }
 }
 
@@ -2168,7 +2252,7 @@ priv fn order_is_identity(order: Vec<u64>) -> bool {
     true
 }
 
-priv fn sort_order_desc(order: Vec<u64>, rows: Vec<u64>) -> Vec<u64> {
+priv fn sort_order(order: Vec<u64>, rows: Vec<u64>, ascending: bool) -> Vec<u64> {
     let out: Vec<u64> = order.clone()
     let n = out.len()
     for i in 0..n {
@@ -2176,7 +2260,8 @@ priv fn sort_order_desc(order: Vec<u64>, rows: Vec<u64>) -> Vec<u64> {
         for j in (i + 1)..n {
             let rj = rows[out[j]]
             let rb = rows[out[best]]
-            if rj > rb || (rj == rb && out[j] < out[best]) { best = j }
+            let better = if ascending { rj < rb } else { rj > rb }
+            if better || (rj == rb && out[j] < out[best]) { best = j }
         }
         if best != i {
             let tmp = out[i]
@@ -2198,16 +2283,43 @@ priv fn links_joined(leaf: u64, joined: Vec<u64>, lids_all: Vec<Vec<u64>>) -> bo
     false
 }
 
-// Greedy connected ordering over an already row-desc-sorted order: pick the
-// largest leaf linked by a condition to the joined set, falling back to the
-// largest remaining leaf only when no condition can connect (unavoidable cross).
+priv fn cond_has_col_eq(e: bd.plan.Expr) -> bool {
+    match e.kind.clone() {
+        .Binary { op, left, right } => {
+            if op is .Eq {
+                let lcol = match left.view().kind {
+                    .Column(_) => true,
+                    _ => false
+                }
+                let rcol = match right.view().kind {
+                    .Column(_) => true,
+                    _ => false
+                }
+                if lcol && rcol { return true }
+            }
+            if op is .And {
+                return cond_has_col_eq(left.view().to_owned()) || cond_has_col_eq(right.view().to_owned())
+            }
+            false
+        },
+        _ => false
+    }
+}
+
+// Greedy connected ordering over an already row-sorted order: prefer the first
+// leaf linked by an equality join key to the joined set, then any linked leaf,
+// falling back to the first remaining leaf only when no condition can connect
+// (unavoidable cross).
 priv fn connect_order(order: Vec<u64>, conds: Vec<bd.plan.Expr>, leaves: Vec<JoinLeaf>) -> Vec<u64> {
     let n = order.len()
     let out: Vec<u64> = Vec.with_capacity(n)
     if n == 0 { return out }
-    let lids_all: Vec<Vec<u64>> = Vec.with_capacity(conds.len())
+    let all_lids: Vec<Vec<u64>> = Vec.with_capacity(conds.len())
+    let eq_lids: Vec<Vec<u64>> = Vec.with_capacity(conds.len())
     for i in 0..conds.len() {
-        lids_all.push(cond_leaf_ids(conds[i], leaves))
+        let lids = cond_leaf_ids(conds[i].clone(), leaves)
+        if cond_has_col_eq(conds[i].clone()) { eq_lids.push(lids.clone()) }
+        all_lids.push(lids)
     }
     let used: Vec<bool> = Vec.with_capacity(n)
     for _ in 0..n { used.push(false) }
@@ -2219,9 +2331,18 @@ priv fn connect_order(order: Vec<u64>, conds: Vec<bd.plan.Expr>, leaves: Vec<Joi
         let picked: u64 = n
         for j in 0..n {
             if used[j] { continue }
-            if links_joined(order[j], joined, lids_all) {
+            if links_joined(order[j], joined, eq_lids) {
                 picked = j
                 break
+            }
+        }
+        if picked == n {
+            for j in 0..n {
+                if used[j] { continue }
+                if links_joined(order[j], joined, all_lids) {
+                    picked = j
+                    break
+                }
             }
         }
         if picked == n {
@@ -2237,6 +2358,176 @@ priv fn connect_order(order: Vec<u64>, conds: Vec<bd.plan.Expr>, leaves: Vec<Joi
         joined.push(order[picked])
     }
     out
+}
+
+// Equality pairs (leaf_a, col_a, leaf_b, col_b) from col = col conjuncts.
+priv fn collect_eq_pairs(e: bd.plan.Expr, leaves: Vec<JoinLeaf>, mut out: Vec<(u64, u64, u64, u64)>) {
+    match e.kind.clone() {
+        .Binary { op, left, right } => {
+            if op is .And {
+                collect_eq_pairs(left.view().to_owned(), leaves.clone(), mut out)
+                collect_eq_pairs(right.view().to_owned(), leaves.clone(), mut out)
+                return
+            }
+            if op is .Eq {
+                match unwrap_col_expr(left.view().to_owned()) {
+                    .Some(a) => match unwrap_col_expr(right.view().to_owned()) {
+                        .Some(b) => match find_leaf_for_col(leaves.clone(), a) {
+                            .Some(pa) => match find_leaf_for_col(leaves.clone(), b) {
+                                .Some(pb) => if pa.0 != pb.0 {
+                                    // Dedupe: the same equality may appear in
+                                    // both ON and WHERE; estimates divide by
+                                    // each pair's domain once per pair.
+                                    let dup = out.contains((pa.0, pa.1, pb.0, pb.1)) || out.contains((pb.0, pb.1, pa.0, pa.1))
+                                    if !dup { out.push((pa.0, pa.1, pb.0, pb.1)) }
+                                },
+                                .None => {}
+                            },
+                            .None => {}
+                        },
+                        .None => {}
+                    },
+                    .None => {}
+                }
+            }
+        },
+        _ => {}
+    }
+}
+
+// Join denominator for an equality pair: min of both sides' legacy domains.
+// Fact-table FK columns often lack NDV stats and default legacy to the row
+// count, which would make FK joins look hyper-selective from that side;
+// the dimension side's domain is the reliable bound.
+priv fn pair_denom(ests: Vec<EstData>, la: u64, ca: u64, lb: u64, cb: u64) -> u64 {
+    let best: u64 = 0
+    if ca < ests[la].cols.len() && ests[la].cols[ca].legacy > 0 {
+        best = ests[la].cols[ca].legacy
+    }
+    if cb < ests[lb].cols.len() && ests[lb].cols[cb].legacy > 0 {
+        if best == 0 || ests[lb].cols[cb].legacy < best { best = ests[lb].cols[cb].legacy }
+    }
+    if best == 0 { 1 } else { best }
+}
+
+priv struct GreedyOrder {
+    order: Vec<u64>
+    cost: f64
+}
+
+// Estimated output of joining `cand` onto the joined set: cur * cand
+// divided once per DISTINCT joined leaf, by that leaf's largest pair
+// domain. Two equalities to different leaves (Q05's supplier step on
+// suppkey to lineitem AND nationkey to customer) are near-independent and
+// divide twice; two equalities to the SAME leaf on correlated keys
+// (Q09's partsupp step to lineitem on suppkey+partkey) must not — the
+// product would model ~zero rows where the true intermediate is millions.
+// Returns (estimate, any equality connects).
+priv fn step_est(cur_rows: f64, cand: u64, cand_rows: f64, joined: Vec<u64>,
+    eq_pairs: Vec<(u64, u64, u64, u64)>, ests: Vec<EstData>) -> (f64, bool) {
+    let est: f64 = cur_rows * cand_rows
+    let seen_leaves: Vec<u64> = Vec.new()
+    let seen_denoms: Vec<u64> = Vec.new()
+    let connected = false
+    for pi in 0..eq_pairs.len() {
+        let p = eq_pairs[pi]
+        let jl: u64 = 0
+        if p.0 == cand && joined.contains(p.2) {
+            jl = p.2
+        } else if p.2 == cand && joined.contains(p.0) {
+            jl = p.0
+        } else { continue }
+        let denom: u64 = pair_denom(ests.clone(), p.0, p.1, p.2, p.3)
+        let at: u64 = seen_leaves.len()
+        for si in 0..seen_leaves.len() {
+            if seen_leaves[si] == jl { at = si }
+        }
+        if at == seen_leaves.len() {
+            seen_leaves.push(jl)
+            seen_denoms.push(denom)
+            est = est / denom.to_f64()
+        } else if denom > seen_denoms[at] {
+            est = est * seen_denoms[at].to_f64() / denom.to_f64()
+            seen_denoms[at] = denom
+        }
+        connected = true
+    }
+    (est, connected)
+}
+
+// Greedy connected ordering from `seed`: repeatedly add the equality-connected
+// candidate minimizing the estimated intermediate (cur * cand / legacy
+// domain of the joined-side key, mirroring estimate_rel), then any-cond
+// candidates, then cross candidates. Exact ties go to the larger candidate.
+// Cost sums intermediates plus build-side rows (right child is the build).
+priv fn greedy_connected_order(seed: u64, ests: Vec<EstData>,
+    eq_pairs: Vec<(u64, u64, u64, u64)>, all_lids: Vec<Vec<u64>>) -> GreedyOrder {
+    let n = ests.len()
+    let out: Vec<u64> = Vec.with_capacity(n)
+    let used: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { used.push(false) }
+    let joined: Vec<u64> = Vec.new()
+    let cur_rows: f64 = ests[seed].rows
+    let cost: f64 = 0.0
+    used[seed] = true
+    out.push(seed)
+    joined.push(seed)
+    for _ in 1..n {
+        let best_leaf: u64 = n
+        let best_tier: u64 = 3
+        let best_est: f64 = 0.0
+        let best_rows: f64 = 0.0
+        for cand in 0..n {
+            if used[cand] { continue }
+            let cand_rows: f64 = ests[cand].rows
+            let (cur_est, eq_linked) = step_est(cur_rows, cand, cand_rows, joined.clone(), eq_pairs.clone(), ests.clone())
+            let cur_tier: u64 = if eq_linked { 0 } else { 2 }
+            if cur_tier != 0 && links_joined(cand, joined.clone(), all_lids.clone()) {
+                cur_tier = 1
+            }
+            // Exact-estimate ties go to the larger candidate (matching the
+            // previous largest-probe-first connect order); picking the
+            // bigger build this step usually connects more of the remaining
+            // leaves next.
+            let better = best_leaf == n || cur_tier < best_tier ||
+                (cur_tier == best_tier && (cur_est < best_est ||
+                    (cur_est == best_est && (cand_rows > best_rows ||
+                        (cand_rows == best_rows && cand < best_leaf)))))
+            if better {
+                best_leaf = cand
+                best_tier = cur_tier
+                best_est = cur_est
+                best_rows = cand_rows
+            }
+        }
+        used[best_leaf] = true
+        out.push(best_leaf)
+        joined.push(best_leaf)
+        cost += best_est + best_rows
+        cur_rows = best_est
+    }
+    GreedyOrder { order: out, cost: cost }
+}
+
+// Modeled cost (intermediates + build rows) of a fixed order,
+// using the same equality-denominator estimates as greedy_connected_order.
+priv fn order_cost(order: Vec<u64>, ests: Vec<EstData>,
+    eq_pairs: Vec<(u64, u64, u64, u64)>) -> f64 {
+    let n = order.len()
+    if n == 0 { return 0.0 }
+    let joined: Vec<u64> = Vec.new()
+    joined.push(order[0])
+    let cur_rows: f64 = ests[order[0]].rows
+    let cost: f64 = 0.0
+    for step in 1..n {
+        let cand = order[step]
+        let cand_rows: f64 = ests[cand].rows
+        let (mut_est, _) = step_est(cur_rows, cand, cand_rows, joined.clone(), eq_pairs.clone(), ests.clone())
+        cost += mut_est + cand_rows
+        cur_rows = mut_est
+        joined.push(cand)
+    }
+    cost
 }
 
 priv fn orderable_ty(ty: bd.types.LogicalType) -> bool {
@@ -2389,6 +2680,7 @@ priv fn process_join_tree(rel: bd.plan.Rel, env: StatsEnv, cfg: OptimizerConfig,
     for _ in 0..nleaves { pushed.push(Vec.new()) }
     let cond_pushed: Vec<bool> = Vec.with_capacity(conds.len())
     for _ in 0..conds.len() { cond_pushed.push(false) }
+    let derived_or = false
     if push_on {
         for ci in 0..conds.len() {
             if !expr_push_safe(conds[ci].clone()) { continue }
@@ -2402,10 +2694,12 @@ priv fn process_join_tree(rel: bd.plan.Rel, env: StatsEnv, cfg: OptimizerConfig,
         // The original disjunct stays for exact 3VL semantics; the derived
         // per-leaf filter is only needed so joins probe fewer rows.
         for ci in 0..conds.len() {
-            derive_or_leaf_filters(conds[ci].clone(), leaves, mut pushed)
+            if derive_or_leaf_filters(conds[ci].clone(), leaves, mut pushed) { derived_or = true }
         }
     }
-    // Attach derived bounds per leaf.
+    // Attach derived bounds and pushed filters per leaf before ordering so
+    // leaf estimates honor side-local ON and derived OR filters. Skip a pushed
+    // predicate already present on the leaf (process_join_tree may run twice).
     let new_leaves: Vec<bd.plan.Rel> = Vec.with_capacity(nleaves)
     for i in 0..nleaves {
         let lrel = leaves[i].rel.clone()
@@ -2416,6 +2710,11 @@ priv fn process_join_tree(rel: bd.plan.Rel, env: StatsEnv, cfg: OptimizerConfig,
         match build_bound_pred(mine) {
             .Some(p) => { lrel = add_filter(lrel, p) },
             .None => {}
+        }
+        for pi in 0..pushed[i].len() {
+            if !leaf_has_pred(lrel, pushed[i][pi].clone()) {
+                lrel = add_filter(lrel, pushed[i][pi].clone())
+            }
         }
         new_leaves.push(lrel)
     }
@@ -2435,19 +2734,66 @@ priv fn process_join_tree(rel: bd.plan.Rel, env: StatsEnv, cfg: OptimizerConfig,
             }
         }
         if have_all {
-            order = sort_order_desc(order, rows)
-            order = connect_order(order, conds, leaves)
+            // For two leaves the join cardinality is order-independent, so keep
+            // the larger leaf as probe and the smaller as hash build. For a
+            // derived-OR tree with 3+ leaves start from the most selective leaf
+            // so the selective dimension filters shrink intermediates first;
+            // that behavior is pinned by the Q07 tests and stays unchanged.
+            // Otherwise (3+ leaves) run greedy connected ordering from both
+            // the most-selective and the largest-probe seeds and keep the
+            // cheaper estimated plan (ties keep the selective-first seed,
+            // e.g. Q21's nation -> supplier start). Seeding from the largest
+            // leaf avoids forcing the fact table onto the build side when
+            // that is drastically cheaper (e.g. Q08's lineitem probe).
+            if derived_or || nleaves == 2 {
+                order = sort_order(order, rows, derived_or && nleaves >= 3)
+                order = connect_order(order, conds, leaves)
+            } else {
+                let ests: Vec<EstData> = Vec.with_capacity(nleaves)
+                for i in 0..nleaves { ests.push(estimate_rel(new_leaves[i].clone(), env)) }
+                let eq_pairs: Vec<(u64, u64, u64, u64)> = Vec.new()
+                let all_lids: Vec<Vec<u64>> = Vec.with_capacity(conds.len())
+                for ci in 0..conds.len() {
+                    collect_eq_pairs(conds[ci].clone(), leaves.clone(), mut eq_pairs)
+                    all_lids.push(cond_leaf_ids(conds[ci].clone(), leaves.clone()))
+                }
+                let small_seed: u64 = 0
+                let large_seed: u64 = 0
+                for i in 1..nleaves {
+                    if ests[i].rows < ests[small_seed].rows { small_seed = i }
+                    if ests[i].rows > ests[large_seed].rows { large_seed = i }
+                }
+                let g_small = greedy_connected_order(small_seed, ests.clone(), eq_pairs.clone(), all_lids.clone())
+                let greedy_cost: f64 = g_small.cost
+                if large_seed != small_seed {
+                    let g_large = greedy_connected_order(large_seed, ests.clone(), eq_pairs.clone(), all_lids.clone())
+                    // Require a clear (>10%) win to abandon the
+                    // selective-first seed; reversed paths often cost the
+                    // same under this model (Q21 nation-first vs lineitem).
+                    if g_large.cost < g_small.cost * 0.9 {
+                        order = g_large.order
+                        greedy_cost = g_large.cost
+                    } else {
+                        order = g_small.order
+                    }
+                } else {
+                    order = g_small.order
+                }
+                // Estimates miss some selectivities (e.g. __between date
+                // ranges), so only abandon the previous largest-probe-first
+                // connected order when the greedy plan wins by >25% modeled
+                // cost; marginal modeled wins have regressed in practice.
+                let id_order: Vec<u64> = Vec.with_capacity(nleaves)
+                for i in 0..nleaves { id_order.push(i) }
+                let old_order = connect_order(sort_order(id_order, rows.clone(), false), conds.clone(), leaves.clone())
+                let old_cost = order_cost(old_order.clone(), ests.clone(), eq_pairs.clone())
+                if greedy_cost < old_cost * 0.75 {
+                    // keep greedy order chosen above
+                } else {
+                    order = old_order
+                }
+            }
         }
-    }
-    // Side-local ON filters attach after join ordering so they do not perturb
-    // the order heuristic's estimates (and resulting unordered row order).
-    let final_leaves: Vec<bd.plan.Rel> = Vec.with_capacity(nleaves)
-    for i in 0..nleaves {
-        let lrel = new_leaves[i].clone()
-        for pi in 0..pushed[i].len() {
-            lrel = add_filter(lrel, pushed[i][pi].clone())
-        }
-        final_leaves.push(lrel)
     }
     // New offsets per leaf in final order.
     let new_offsets: Vec<u64> = Vec.with_capacity(nleaves)
@@ -2479,9 +2825,9 @@ priv fn process_join_tree(rel: bd.plan.Rel, env: StatsEnv, cfg: OptimizerConfig,
         step_conds[step].push(mapped)
     }
     // Build left-deep tree in chosen order.
-    let cur = final_leaves[order[0]].clone()
+    let cur = new_leaves[order[0]].clone()
     for step in 1..nleaves {
-        let right = final_leaves[order[step]].clone()
+        let right = new_leaves[order[step]].clone()
         let on_expr: Option<bd.plan.Expr> = .None
         for ci in 0..step_conds[step].len() {
             let c = step_conds[step][ci].clone()
@@ -2604,7 +2950,32 @@ priv fn opt_tree2(rel: bd.plan.Rel, env: StatsEnv, cfg: OptimizerConfig,
             return bd.plan.Rel { schema: schema, node: .Join { left: Box.new(nl), right: Box.new(nr), kind: kind.clone(), on: new_on } }
         },
         .Filter { input, predicate } => {
-            let ni = opt_tree2(input.view(), env, cfg, stats_on, jo_on, push_on)
+            // If this predicate can be split below an Inner/Cross join, defer
+            // join ordering in the input subtree: the split below pushes
+            // filters to leaves and runs process_join_tree once on the full
+            // tree. Ordering subtrees first would wrap them in Project
+            // mega-leaves the full-tree pass cannot reorder into.
+            let ni_jo = jo_on
+            if push_on && jo_on {
+                match input.view().node.clone() {
+                    .Join { left, kind, .. } => {
+                        if kind is .Inner || kind is .Cross {
+                            let nlw0 = left.view().schema.len()
+                            let pconds = split_and_conds(predicate.clone(), 0)
+                            for ci in 0..pconds.len() {
+                                if expr_push_safe(pconds[ci].clone()) {
+                                    match expr_side_flags(pconds[ci].clone(), nlw0) {
+                                        .Some(fl) => if fl.0 || fl.1 { ni_jo = false },
+                                        .None => {}
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    _ => {}
+                }
+            }
+            let ni = opt_tree2(input.view(), env, cfg, stats_on, ni_jo, push_on)
             let pred = if pass_on(cfg.clone(), "expression_rewriter") { factor_or_common(fold_pred_expr(predicate.clone())) } else { predicate.clone() }
             match pred.clone().kind {
                 .Literal(.Bool(true)) => return ni,
@@ -2648,13 +3019,19 @@ priv fn opt_tree2(rel: bd.plan.Rel, env: StatsEnv, cfg: OptimizerConfig,
                                 } else { rest.push(c) }
                             }
                             if lp.len() > 0 || rp.len() > 0 || jp.len() > 0 {
+                                // Defer join ordering inside a flattenable tree when
+                                // this level runs the full-tree pass below (disjunction
+                                // needs derived leaf filters first; Inner or promoted
+                                // ON conditions make the new tree Inner), so subtree
+                                // Project mega-leaves cannot block full-tree ordering.
+                                let child_jo = if allow_on && (expr_has_disjunction(pred.clone()) || jp.len() > 0 || kind is .Inner) { false } else { jo_on }
                                 let nleft = match combine_and_conds(lp) {
-                                    .Some(p) => opt_tree2(add_filter(left.view(), p), env, cfg, stats_on, jo_on, push_on),
-                                    .None => opt_tree2(left.view(), env, cfg, stats_on, jo_on, push_on)
+                                    .Some(p) => opt_tree2(add_filter(left.view(), p), env, cfg, stats_on, child_jo, push_on),
+                                    .None => opt_tree2(left.view(), env, cfg, stats_on, child_jo, push_on)
                                 }
                                 let nright = match combine_and_conds(rp) {
-                                    .Some(p) => opt_tree2(add_filter(right.view(), p), env, cfg, stats_on, jo_on, push_on),
-                                    .None => opt_tree2(right.view(), env, cfg, stats_on, jo_on, push_on)
+                                    .Some(p) => opt_tree2(add_filter(right.view(), p), env, cfg, stats_on, child_jo, push_on),
+                                    .None => opt_tree2(right.view(), env, cfg, stats_on, child_jo, push_on)
                                 }
                                 let new_on: Option<bd.plan.Expr> = match combine_and_conds(jp) {
                                     .Some(jc) => match on.clone() {

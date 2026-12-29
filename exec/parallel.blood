@@ -193,6 +193,101 @@ pub fn merge_order(sched: MorselSchedule, preserve_order: bool) -> Vec<u64> {
     out
 }
 
+/// Checked merge of a SUM partial into an I128 accumulator, matching serial:
+/// I128 overflow and DECIMAL(38,scale) range overflow both report the same
+/// "Overflow in sum of <type>" DbError as the serial aggregate path.
+priv fn merge_sum_add(cur: bd.types.I128, add: bd.types.I128, arg_ty: bd.types.LogicalType) -> bd.types.I128 fails { bd.types.DbError } {
+    let nv = try { bd.types.I128.add(cur, add)? } catch {
+        bd.types.DbError { .. } => fail bd.types.DbError.new(.OutOfRange, "Overflow in sum of ${arg_ty.name()}")
+    }
+    if arg_ty.is_decimal() {
+        let _chk = try { bd.types.Decimal128.new(nv, 38u8, arg_ty.decimal_scale())? } catch {
+            bd.types.DbError { .. } => fail bd.types.DbError.new(.OutOfRange, "Overflow in sum of ${arg_ty.name()}")
+        }
+    }
+    nv
+}
+
+/// Post-combine DECIMAL(38,scale) range check for a SUM state merged through
+/// AggState.combine (which only checks I128 overflow).
+priv fn merge_state_sum_check(st: bd.functions.AggState, ac: bd.plan.AggCall) fails { bd.types.DbError } {
+    if ac.kind is .Sum {
+        match ac.arg {
+            .Some(ae) => if ae.ty.is_decimal() {
+                let _chk = try { bd.types.Decimal128.new(st.dsum128, 38u8, ae.ty.decimal_scale())? } catch {
+                    bd.types.DbError { .. } => fail bd.types.DbError.new(.OutOfRange, "Overflow in sum of ${ae.ty.name()}")
+                }
+            },
+            .None => {}
+        }
+    }
+}
+
+/// Merge one partial group row into `rt` (flat buffers or boxed states), with
+/// the same SUM overflow checks as serial execution.
+priv fn merge_partial_group(mut rt: AggRuntime, p: AggPartials, gi: u64, g: u64, all_flat: bool, sum_tys: [bd.types.LogicalType]) fails { bd.types.DbError } {
+    let na = rt.aggs.len()
+    if all_flat {
+        match p.flat {
+            .Some(pf) => {
+                let f_opt = std.mem.replace(mut rt.flat, .None)
+                match f_opt {
+                    .Some(rf) => {
+                        for ai in 0..na {
+                            rf.counts[ai][g] += pf.counts[ai][gi]
+                            let fk = rf.kinds[ai]
+                            if fk == 3u8 || fk == 5u8 {
+                                rf.dsums[ai][g] += pf.dsums[ai][gi]
+                            } else if fk == 4u8 {
+                                rf.isums[ai][g] = merge_sum_add(rf.isums[ai][g], pf.isums[ai][gi], sum_tys[ai])?
+                            }
+                        }
+                        rt.flat = .Some(rf)
+                    },
+                    .None => {}
+                }
+            },
+            .None => {}
+        }
+    } else {
+        for ai in 0..na {
+            let idx = gi * na + ai
+            if p.states.len() > idx {
+                rt.states[g * na + ai].combine(p.states[idx])?
+            } else {
+                // Flat-carrying partial in a states merge (mixed worker
+                // shapes): build the equivalent temp state from its buffers
+                // (same mapping as flat_flush_to_states) instead of indexing
+                // its empty states.
+                match p.flat {
+                    .Some(pf) => {
+                        if ai < pf.kinds.len() && gi < pf.counts[ai].len() {
+                            let ac = rt.aggs[ai]
+                            let aty = match ac.arg { .Some(ae) => ae.ty.clone(), .None => bd.types.LogicalType.BigInt }
+                            let st = bd.functions.AggState.new(ac.kind, aty.clone())
+                            st.count = pf.counts[ai][gi]
+                            let fk = pf.kinds[ai]
+                            if fk == 3u8 || fk == 5u8 {
+                                st.dsum = pf.dsums[ai][gi]
+                            } else if fk == 4u8 {
+                                let s128 = pf.isums[ai][gi]
+                                if aty.is_decimal() {
+                                    st.dsum128 = s128
+                                } else {
+                                    st.hsum = bd.types.Value.HugeInt { hi: s128.high_i64(), lo: s128.low_u64() }
+                                }
+                            }
+                            rt.states[g * na + ai].combine(st)?
+                        }
+                    },
+                    .None => {}
+                }
+            }
+            merge_state_sum_check(rt.states[g * na + ai], rt.aggs[ai])?
+        }
+    }
+}
+
 /// Merge partial states into one AggRuntime. `order` gives the index in
 /// `parts` of each morsel in merge order (morsel order for pio=true).
 pub fn merge_partials(schema: bd.types.Schema, groups: Vec<bd.plan.Expr>, aggs: Vec<bd.plan.AggCall>, parts: Vec<AggPartials>, order: Vec<u64>, use_first_rows: bool = false) -> AggRuntime fails { bd.types.DbError } {
@@ -205,9 +300,18 @@ pub fn merge_partials(schema: bd.types.Schema, groups: Vec<bd.plan.Expr>, aggs: 
             if p.states.len() < rt.aggs.len() { continue }
             for ai in 0..rt.aggs.len() {
                 rt.states[ai].combine(p.states[ai])?
+                merge_state_sum_check(rt.states[ai], rt.aggs[ai])?
             }
         }
         return rt
+    }
+    let sum_tys: Vec<bd.types.LogicalType> = Vec.with_capacity(rt.aggs.len())
+    for ai in 0..rt.aggs.len() {
+        let ac = rt.aggs[ai]
+        match ac.arg {
+            .Some(ae) => sum_tys.push(ae.ty.clone()),
+            .None => sum_tys.push(.BigInt)
+        }
     }
     let firsts: Vec<u64> = Vec.new()
     let now: u64 = 0
@@ -233,7 +337,11 @@ pub fn merge_partials(schema: bd.types.Schema, groups: Vec<bd.plan.Expr>, aggs: 
                     if ref_kinds.len() == 0u64 { ref_kinds = d.kinds.clone() }
                 },
                 .None => {
-                    if p.keys.len() > 0u64 { all_dense = false; break }
+                    // No break: a later dense part must still set any_dense,
+                    // otherwise it falls into the all-flat merge below (its
+                    // keys are empty and its flat buffers are empty) and its
+                    // rows are silently dropped.
+                    if p.keys.len() > 0u64 { all_dense = false }
                 }
             }
         }
@@ -262,10 +370,7 @@ pub fn merge_partials(schema: bd.types.Schema, groups: Vec<bd.plan.Expr>, aggs: 
                                 if rk == 3u8 || rk == 5u8 {
                                     merged.dsums[a][dst] += d.dsums[a][i]
                                 } else if rk == 4u8 {
-                                    let nv = try { bd.types.I128.add(merged.isums[a][dst], d.isums[a][i])? } catch {
-                                        bd.types.DbError { .. } => fail bd.types.DbError.new(.OutOfRange, "Overflow in sum")
-                                    }
-                                    merged.isums[a][dst] = nv
+                                    merged.isums[a][dst] = merge_sum_add(merged.isums[a][dst], d.isums[a][i], sum_tys[a])?
                                 }
                             }
                         }
@@ -305,6 +410,9 @@ pub fn merge_partials(schema: bd.types.Schema, groups: Vec<bd.plan.Expr>, aggs: 
     if all_flat {
         for oi in 0..order.len() {
             let p = parts[order[oi]]
+            // A dense-carrying part has empty keys/flat buffers; never let it
+            // pass as flat (its rows would be dropped).
+            if p.dense is .Some(_) { all_flat = false; break }
             if p.keys.len() > 0u64 && p.flat is .None { all_flat = false; break }
         }
     }
@@ -373,37 +481,7 @@ pub fn merge_partials(schema: bd.types.Schema, groups: Vec<bd.plan.Expr>, aggs: 
                     firsts[g] = p.first_rows[gi]
                 }
                 now += 1u64
-                let na = rt.aggs.len()
-                if all_flat {
-                    match p.flat {
-                        .Some(pf) => {
-                            let f_opt = std.mem.replace(mut rt.flat, .None)
-                            match f_opt {
-                                .Some(rf) => {
-                                    for ai in 0..na {
-                                        rf.counts[ai][g] += pf.counts[ai][gi]
-                                        let fk = rf.kinds[ai]
-                                        if fk == 3u8 || fk == 5u8 {
-                                            rf.dsums[ai][g] += pf.dsums[ai][gi]
-                                        } else if fk == 4u8 {
-                                            let nv = try { bd.types.I128.add(rf.isums[ai][g], pf.isums[ai][gi])? } catch {
-                                                bd.types.DbError { .. } => fail bd.types.DbError.new(.OutOfRange, "Overflow in sum")
-                                            }
-                                            rf.isums[ai][g] = nv
-                                        }
-                                    }
-                                    rt.flat = .Some(rf)
-                                },
-                                .None => {}
-                            }
-                        },
-                        .None => {}
-                    }
-                } else {
-                    for ai in 0..na {
-                        rt.states[g * na + ai].combine(p.states[gi * na + ai])?
-                    }
-                }
+                merge_partial_group(mut rt, p, gi, g, all_flat, sum_tys.view_of())?
             }
         }
     } else if int_key {
@@ -432,37 +510,7 @@ pub fn merge_partials(schema: bd.types.Schema, groups: Vec<bd.plan.Expr>, aggs: 
                     firsts[g] = p.first_rows[gi]
                 }
                 now += 1u64
-                let na = rt.aggs.len()
-                if all_flat {
-                    match p.flat {
-                        .Some(pf) => {
-                            let f_opt = std.mem.replace(mut rt.flat, .None)
-                            match f_opt {
-                                .Some(rf) => {
-                                    for ai in 0..na {
-                                        rf.counts[ai][g] += pf.counts[ai][gi]
-                                        let fk = rf.kinds[ai]
-                                        if fk == 3u8 || fk == 5u8 {
-                                            rf.dsums[ai][g] += pf.dsums[ai][gi]
-                                        } else if fk == 4u8 {
-                                            let nv = try { bd.types.I128.add(rf.isums[ai][g], pf.isums[ai][gi])? } catch {
-                                                bd.types.DbError { .. } => fail bd.types.DbError.new(.OutOfRange, "Overflow in sum")
-                                            }
-                                            rf.isums[ai][g] = nv
-                                        }
-                                    }
-                                    rt.flat = .Some(rf)
-                                },
-                                .None => {}
-                            }
-                        },
-                        .None => {}
-                    }
-                } else {
-                    for ai in 0..na {
-                        rt.states[g * na + ai].combine(p.states[gi * na + ai])?
-                    }
-                }
+                merge_partial_group(mut rt, p, gi, g, all_flat, sum_tys.view_of())?
             }
         }
     } else {
@@ -492,37 +540,7 @@ pub fn merge_partials(schema: bd.types.Schema, groups: Vec<bd.plan.Expr>, aggs: 
                     firsts[g] = p.first_rows[gi]
                 }
                 now += 1u64
-                let na = rt.aggs.len()
-                if all_flat {
-                    match p.flat {
-                        .Some(pf) => {
-                            let f_opt = std.mem.replace(mut rt.flat, .None)
-                            match f_opt {
-                                .Some(rf) => {
-                                    for ai in 0..na {
-                                        rf.counts[ai][g] += pf.counts[ai][gi]
-                                        let fk = rf.kinds[ai]
-                                        if fk == 3u8 || fk == 5u8 {
-                                            rf.dsums[ai][g] += pf.dsums[ai][gi]
-                                        } else if fk == 4u8 {
-                                            let nv = try { bd.types.I128.add(rf.isums[ai][g], pf.isums[ai][gi])? } catch {
-                                                bd.types.DbError { .. } => fail bd.types.DbError.new(.OutOfRange, "Overflow in sum")
-                                            }
-                                            rf.isums[ai][g] = nv
-                                        }
-                                    }
-                                    rt.flat = .Some(rf)
-                                },
-                                .None => {}
-                            }
-                        },
-                        .None => {}
-                    }
-                } else {
-                    for ai in 0..na {
-                        rt.states[g * na + ai].combine(p.states[gi * na + ai])?
-                    }
-                }
+                merge_partial_group(mut rt, p, gi, g, all_flat, sum_tys.view_of())?
             }
         }
     }
@@ -2494,6 +2512,10 @@ priv fn join_emit_col(mut out: bd.types.Column, src: bd.types.Column, pairs: [u6
 /// work to amortize thread scheduling, and falls back to serial for giant
 /// outputs so chunk metadata stays bounded.
 priv const JOIN_EMIT_PARALLEL_MIN: u64 = RANGE_MORSEL_ROWS;
+/// At this output size even cheap typed columns gather in parallel; the
+/// serial append of partials is sequential access and cheaper than the
+/// random-access gather it replaces.
+priv const JOIN_EMIT_PARALLEL_ALL_MIN: u64 = 262144u64;
 priv const JOIN_EMIT_PARALLEL_MAX: u64 = 16_777_216u64;
 /// Multiple of 64 so copied validity words stay word-aligned across chunks.
 priv const JOIN_EMIT_CHUNK_ROWS: u64 = 16384u64;
@@ -2639,6 +2661,8 @@ pub fn try_typed_join(schema: bd.types.Schema, lref: [bd.types.Column], ln: u64,
     for k in 0..nout {
         let par = if !fill_mask[k] {
             false
+        } else if m >= JOIN_EMIT_PARALLEL_ALL_MIN {
+            true
         } else if k < lw {
             !join_col_cheap(schema.fields[k].ty, lref[k], ln, left_may_null)
         } else if !is_semi && k - lw < rw {

@@ -8,6 +8,7 @@ import base64
 import os
 import re
 import sys
+from xml.etree import ElementTree
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BRAND = os.path.join(ROOT, "brand")
@@ -48,13 +49,15 @@ def main():
         "wordmark-bux-dark.svg": icon.wordmark("bux", dark=True),
     }
     for name, text in files.items():
+        ElementTree.fromstring(text)
         with open(os.path.join(BRAND, name), "w") as f:
             f.write(text)
-    icon.banner(
+    icon.png(os.path.join(BRAND, "logo-mark.png"), files["logo-mark.svg"])
+    icon.png(os.path.join(BRAND, "banner-buckdb.png"), icon.banner(
         "BuckDB",
         "DuckDB-compatible SQL engine",
         "Query Parquet, CSV and .duckdb files locally.",
-    ).save(os.path.join(BRAND, "banner-buckdb.png"))
+    ))
     inline_html(os.path.join(BRAND, "brand-kit.html"))
     print("wrote brand assets")
 

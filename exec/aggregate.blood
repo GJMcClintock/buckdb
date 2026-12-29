@@ -787,7 +787,25 @@ pub fn AggRuntime.finalize(mut s: AggRuntime) -> (Vec<bd.types.Column>, u64) fai
                     } else if k == 4u8 {
                         if d.counts[a][idx] > 0u64 {
                             let s128 = d.isums[a][idx]
-                            out[1u64 + a].push_value(bd.types.Value.HugeInt { hi: s128.high_i64(), lo: s128.low_u64() })?
+                            // DenseAgg kind-4 isums hold raw scaled payloads for
+                            // decimal SUMs (e.g. converted DenseKeyMap+flat
+                            // partials); emit them as Decimal128 payloads like
+                            // the flat finalize path, not as HugeInt integers.
+                            let aty = agg_arg_type(s.aggs[a])
+                            if aty.is_decimal() {
+                                let sc = aty.decimal_scale()
+                                if s128.to_i64() is .Some(_) {
+                                    out[1u64 + a].push_nested(.Decimal(bd.types.Decimal128 { value: s128, width: 38u8, scale: sc }))
+                                } else {
+                                    let raw = bd.types.Decimal128 { value: s128, width: 38u8, scale: sc }
+                                    match try bd.types.Decimal128.new(s128, 38u8, sc) {
+                                        .Ok(dv) => out[1u64 + a].push_nested(.Decimal(dv)),
+                                        .Err(_) => out[1u64 + a].push_value(.Decimal(raw))?
+                                    }
+                                }
+                            } else {
+                                out[1u64 + a].push_value(bd.types.Value.HugeInt { hi: s128.high_i64(), lo: s128.low_u64() })?
+                            }
                         } else {
                             out[1u64 + a].push_null()
                         }
@@ -1024,7 +1042,13 @@ pub fn dense_to_partials(d: DenseAgg, aggs: [bd.plan.AggCall]) -> AggPartials {
                 st.dsum = d.dsums[a][idx]
             } else if dk == 4u8 {
                 let s128 = d.isums[a][idx]
-                st.hsum = bd.types.Value.HugeInt { hi: s128.high_i64(), lo: s128.low_u64() }
+                if agg_arg_type(aggs[a]).is_decimal() {
+                    // Decimal SUM states read dsum128 in combine/finish; hsum
+                    // would silently merge as zero (wide-span dense merge).
+                    st.dsum128 = s128
+                } else {
+                    st.hsum = bd.types.Value.HugeInt { hi: s128.high_i64(), lo: s128.low_u64() }
+                }
             }
             states.push(move st)
         }
@@ -1085,7 +1109,11 @@ priv fn dense_flush_to_hash(mut rt: AggRuntime) {
                         rt.states[gid * na + a].dsum = d.dsums[a][idx]
                     } else if dk == 4u8 {
                         let s128 = d.isums[a][idx]
-                        rt.states[gid * na + a].hsum = bd.types.Value.HugeInt { hi: s128.high_i64(), lo: s128.low_u64() }
+                        if agg_arg_type(rt.aggs[a]).is_decimal() {
+                            rt.states[gid * na + a].dsum128 = s128
+                        } else {
+                            rt.states[gid * na + a].hsum = bd.types.Value.HugeInt { hi: s128.high_i64(), lo: s128.low_u64() }
+                        }
                     }
                 }
             }
@@ -1751,6 +1779,51 @@ pub fn AggRuntime.partials(move s: AggRuntime) -> AggPartials {
 /// directly into merge_partials without materialising Value/AggState structs.
 pub fn AggRuntime.partials_fast(move s: AggRuntime) -> AggPartials {
     let rt = s
+    // Convert DenseKeyMap+flat worker state into a DenseAgg partial so
+    // merge_partials takes its dense array-add path instead of per-group
+    // key materialisation + Map merges. Single signed-int key only: the
+    // NULL-key group has no DenseAgg slot, so has_null keeps old shaping.
+    if rt.gcount == 1u64 && rt.dense is .None {
+        let d_opt = std.mem.replace(mut rt.dkey, .None)
+        match d_opt {
+            .Some(d) => {
+                if d.has_null || d.span > DENSE_MAX_SPAN {
+                    rt.dkey = .Some(d)
+                } else {
+                    let f_opt = std.mem.replace(mut rt.flat, .None)
+                    match f_opt {
+                        .Some(f) => {
+                            if d.acc_on {
+                                let ng0 = rt.group_vals.len()
+                                dense_acc_to_flat(d.gids.view_of(), d.acc_cnt.view_of(), d.acc_wsum.view_of(), d.acc_sum.view_of(), d.span, mut f, ng0)
+                            }
+                            let da = DenseAgg.new(d.base, d.span, f.kinds.clone(), false)
+                            let na = f.kinds.len()
+                            let ng = rt.group_vals.len()
+                            for idx in 0..d.span {
+                                let v = d.gids[idx]
+                                if v == 0u32 { continue }
+                                let g = (v - 1u32).to_u64()
+                                if g >= ng { continue }
+                                da.present[idx] = 1u8
+                                da.first_rows[idx] = if g < rt.first_rows.len() { rt.first_rows[g] } else { 0u64 }
+                                da.ng += 1u64
+                                for a in 0..na {
+                                    if g < f.counts[a].len() { da.counts[a][idx] = f.counts[a][g] }
+                                    let k = f.kinds[a]
+                                    if (k == 3u8 || k == 5u8) && g < f.dsums[a].len() { da.dsums[a][idx] = f.dsums[a][g] }
+                                    else if k == 4u8 && g < f.isums[a].len() { da.isums[a][idx] = f.isums[a][g] }
+                                }
+                            }
+                            return AggPartials { keys: Vec.new(), states: Vec.new(), gcount: 1u64, acount: rt.aggs.len(), first_rows: Vec.new(), dense: .Some(da), flat: .None }
+                        },
+                        .None => { rt.dkey = .Some(d) }
+                    }
+                }
+            },
+            .None => {}
+        }
+    }
     dense_acc_materialize_rt(mut rt)
     let gcount = rt.gcount
     let acount = rt.aggs.len()
@@ -2410,6 +2483,7 @@ priv fn flat_sum_dec_fast(mut f: FlatAgg, ai: u64, col: bd.types.Column, base: u
     let vals_mode = col.vals.len() >= base + m
     let ints_mode = !vals_mode && col.ints.len() >= base + m
     if !vals_mode && !ints_mode { return false }
+    let all_valid = col_all_valid_range(col, base, m)
     let ng = f.counts[ai].len()
     for g in 0..ng {
         match f.isums[ai][g].to_i64() {
@@ -2430,7 +2504,7 @@ priv fn flat_sum_dec_fast(mut f: FlatAgg, ai: u64, col: bd.types.Column, base: u
         let run_c: u64 = 0u64
         for slot in 0..m {
             let row = base + slot
-            if !col.is_valid(row) { continue }
+            if !all_valid && !col.is_valid(row) { continue }
             let x: i64 = 0
             if vals_mode {
                 match col.vals[row] {
@@ -2480,7 +2554,7 @@ priv fn flat_sum_dec_fast(mut f: FlatAgg, ai: u64, col: bd.types.Column, base: u
     }
     for slot in 0..m {
         let row = base + slot
-        if !col.is_valid(row) { continue }
+        if !all_valid && !col.is_valid(row) { continue }
         let x: i64 = 0
         if vals_mode {
             match col.vals[row] {
@@ -2676,6 +2750,33 @@ priv fn flat_apply_col(mut f: FlatAgg, ai: u64, col: bd.types.Column, arg_ty: bd
     if fk == 5u8 {
         if arg_ty.is_decimal() {
             if !(col.ty() == arg_ty) { return false }
+            if col.ints.len() >= base + m && sel.len() == 0 && col_all_valid_range(col, base, m) {
+                let dscale = arg_ty.decimal_scale()
+                let (dwidth, _): (u8, u8) = match arg_ty.clone() {
+                    .Decimal { width, scale } => (width, scale),
+                    _ => (18u8, 3u8)
+                }
+                let den10: f64 = 1.0
+                if dscale <= 22u8 {
+                    let di: u8 = 0u8
+                    while di < dscale {
+                        den10 = den10 * 10.0
+                        di += 1u8
+                    }
+                }
+                for slot in 0..m {
+                    let g = row_group[slot]
+                    f.counts[ai][g] += 1u64
+                    let x = col.ints[base + slot]
+                    if dscale <= 22u8 && x >= -9_007_199_254_740_992i64 && x <= 9_007_199_254_740_992i64 {
+                        f.dsums[ai][g] += x.to_f64() / den10
+                    } else {
+                        let dv = bd.types.Decimal128 { value: bd.types.I128.from_i64(x), width: dwidth, scale: dscale }
+                        f.dsums[ai][g] += dec_fast_f64(dv)
+                    }
+                }
+                return true
+            }
             if col.vals.len() >= base + m && sel.len() == 0 && col_all_valid_range(col, base, m) {
                 let dscale = arg_ty.decimal_scale()
                 let den10: f64 = 1.0
@@ -2882,7 +2983,7 @@ priv fn direct_bits_for(max_code: u64) -> u8 {
     b
 }
 
-priv fn direct_encode_text(mut ds: DirectState, k: u64, col: bd.types.Column, base: u64, m: u64) -> Vec<u64> {
+priv fn direct_encode_text(mut ds: DirectState, k: u64, col: bd.types.Column, base: u64, m: u64, all_valid: bool) -> Vec<u64> {
     let out: Vec<u64> = Vec.with_capacity(m)
     let prev_row: u64 = 0
     let prev_code: u64 = 0
@@ -2890,7 +2991,7 @@ priv fn direct_encode_text(mut ds: DirectState, k: u64, col: bd.types.Column, ba
     for slot in 0..m {
         let row = base + slot
         let code: u64 = 0
-        if col.is_valid(row) && row < col.texts.len() {
+        if (all_valid || col.is_valid(row)) && row < col.texts.len() {
             let t = col.texts[row]
             if has_prev && t == col.texts[prev_row] {
                 code = prev_code
@@ -3107,7 +3208,8 @@ priv fn run_update_direct(mut rt: AggRuntime, specs: [KeySpec], move ags: Vec<Ag
     for k in 0..ds.ncol {
         let kind = ds.kinds[k]
         if kind == KK_TEXT {
-            let codes = direct_encode_text(mut ds, k, cols[ds.cidx[k]], base, m)
+            let col = cols[ds.cidx[k]]
+            let codes = direct_encode_text(mut ds, k, col, base, m, col_all_valid_range(col, base, m))
             code_cols.push(move codes)
         } else if kind == KK_BOOL {
             let codes = direct_encode_bool(cols[ds.cidx[k]], base, m)
@@ -3946,23 +4048,108 @@ priv fn dec_eval_node(metas: [DecMeta], cols: [bd.types.Column], idx: u64, row: 
 }
 
 /// Vectorized all-i64 evaluator for a compiled DECIMAL tree over one chunk.
-/// Returns per-row root values plus 1/0 ok flags; None on any unsupported
-/// column representation, checked overflow, or width violation so callers
-/// fall back to the exact generic path.
+/// Evaluates node by node so each source column is read once instead of
+/// re-dispatching through the tree per row. Returns per-row root values plus
+/// 1/0 ok flags; None on any unsupported column representation, checked
+/// overflow, or width violation so callers fall back to the exact generic path.
 priv fn dec_eval_i64(nodes: [DecNode], root: u64, cols: [bd.types.Column], n: u64) -> Option<(Vec<i64>, Vec<u8>)> {
     let metas = dec_meta_build(nodes, root, cols, n)?
-    let vals: Vec<i64> = Vec.with_capacity(n)
-    let oks: Vec<u8> = Vec.with_capacity(n)
-    for row in 0..n {
-        match dec_eval_node(metas.view_of(), cols, root, row) {
-            .Some((v, ok)) => {
-                vals.push(v)
-                oks.push(ok)
-            },
-            .None => return .None
+    let nn = metas.len()
+    let nvals: Vec<Vec<i64>> = Vec.with_capacity(nn)
+    let noks: Vec<Vec<u8>> = Vec.with_capacity(nn)
+    for i in 0..nn {
+        let m = metas[i]
+        let vals: Vec<i64> = Vec.with_capacity(n)
+        let oks: Vec<u8> = Vec.with_capacity(n)
+        if m.kind == DK_CONST {
+            for _ in 0..n {
+                vals.push(m.cval)
+                oks.push(1u8)
+            }
+        } else if m.kind == DK_COL {
+            let col = cols[m.a]
+            let all_valid = col_all_valid_range(col, 0u64, n)
+            if m.cmode == 1u8 {
+                for row in 0..n {
+                    if all_valid || col.is_valid(row) {
+                        vals.push(col.ints[row])
+                        oks.push(1u8)
+                    } else {
+                        vals.push(0i64)
+                        oks.push(0u8)
+                    }
+                }
+            } else {
+                for row in 0..n {
+                    if !all_valid && !col.is_valid(row) {
+                        vals.push(0i64)
+                        oks.push(0u8)
+                        continue
+                    }
+                    match col.vals[row] {
+                        .Decimal(d) => match d.value.to_i64() {
+                            .Some(x) => {
+                                vals.push(x)
+                                oks.push(1u8)
+                            },
+                            .None => return .None
+                        },
+                        _ => return .None
+                    }
+                }
+            }
+        } else if m.kind == DK_CAST {
+            let av = nvals[m.a]
+            let ao = noks[m.a]
+            for row in 0..n {
+                if ao[row] == 0u8 {
+                    vals.push(0i64)
+                    oks.push(0u8)
+                } else {
+                    let a = av[row]
+                    if m.lim != 0i64 && (a > m.lim || a < -m.lim) { return .None }
+                    vals.push(a)
+                    oks.push(1u8)
+                }
+            }
+        } else {
+            let av = nvals[m.a]
+            let bv = nvals[m.b]
+            let ao = noks[m.a]
+            let bo = noks[m.b]
+            for row in 0..n {
+                if ao[row] == 0u8 || bo[row] == 0u8 {
+                    vals.push(0i64)
+                    oks.push(0u8)
+                    continue
+                }
+                let x = av[row]
+                let y = bv[row]
+                let r: i64 = if m.kind == DK_ADD {
+                    match try std.i64.checked_add(x, y) {
+                        .Ok(v) => v,
+                        .Err(_) => return .None
+                    }
+                } else if m.kind == DK_SUB {
+                    match try std.i64.checked_sub(x, y) {
+                        .Ok(v) => v,
+                        .Err(_) => return .None
+                    }
+                } else {
+                    match try std.i64.checked_mul(x, y) {
+                        .Ok(v) => v,
+                        .Err(_) => return .None
+                    }
+                }
+                if m.lim != 0i64 && (r > m.lim || r < -m.lim) { return .None }
+                vals.push(r)
+                oks.push(1u8)
+            }
         }
+        nvals.push(vals)
+        noks.push(oks)
     }
-    .Some((vals, oks))
+    .Some((nvals[root].clone(), noks[root].clone()))
 }
 
 /// All-i64 evaluator for compiled DECIMAL agg expressions. Returns None on
@@ -4186,16 +4373,16 @@ priv fn dec_prog_col(prog: DecProg, ty: bd.types.LogicalType, cols: [bd.types.Co
 /// intermediate Decimal column. False falls back to materialize + flat_apply_col.
 priv fn flat_sum_dec_expr_fast(mut f: FlatAgg, ai: u64, nodes: [DecNode], root: u64, ty: bd.types.LogicalType, cols: [bd.types.Column], m: u64, row_group: [u64]) -> bool fails { bd.types.DbError } {
     if !ty.is_decimal() { return false }
-    let metas = match dec_meta_build(nodes, root, cols, m) {
-        .Some(x) => x,
-        .None => return false
-    }
     let ng = f.counts[ai].len()
     for g in 0..ng {
         match f.isums[ai][g].to_i64() {
             .Some(_) => {},
             .None => return false
         }
+    }
+    let (evals, eoks) = match dec_eval_i64(nodes, root, cols, m) {
+        .Some(x) => x,
+        .None => return false
     }
     let high = ng > 1024u64
     let rg: Vec<u64> = if high { Vec.with_capacity(m) } else { Vec.new() }
@@ -4214,11 +4401,8 @@ priv fn flat_sum_dec_expr_fast(mut f: FlatAgg, ai: u64, nodes: [DecNode], root: 
         }
     }
     for slot in 0..m {
-        let (x, ok) = match dec_eval_node(metas.view_of(), cols, root, slot) {
-            .Some(v) => v,
-            .None => return false
-        }
-        if ok != 1u8 { continue }
+        if eoks[slot] != 1u8 { continue }
+        let x = evals[slot]
         let g = row_group[slot]
         if high {
             if has && g != last_g {
@@ -4313,6 +4497,12 @@ priv fn agg_cond_mask(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan
                 return .None
             }
             return .Some(pred_leaf_mask(cat, outer, left.view().to_owned(), right.view().to_owned(), op, cols, n, Vec.new())?)
+        },
+        .Like { arg, pattern, negated, ilike } => {
+            if !agg_side_safe(arg.view().to_owned(), cols, n) || !agg_side_safe(pattern.view().to_owned(), cols, n) {
+                return .None
+            }
+            return like_mask(cat, arg.view().to_owned(), pattern.view().to_owned(), negated, ilike, cols, n)
         },
         .Unary { op, arg } => {
             if !(op is .Not) { return .None }
@@ -4417,13 +4607,15 @@ priv struct AggCaseArm {
     is_col: bool
     ci: u64
     val: bd.types.Value
+    is_dec: bool
+    dec_root: u64
 }
 
-priv fn agg_case_arm(expr: bd.plan.Expr, ty: bd.types.LogicalType, cols: [bd.types.Column], n: u64) -> Option<AggCaseArm> {
+priv fn agg_case_arm(expr: bd.plan.Expr, ty: bd.types.LogicalType, cols: [bd.types.Column], n: u64, mut nodes: Vec<DecNode>) -> Option<AggCaseArm> {
     if expr.ty != ty { return .None }
     match try_const(expr.clone()) {
         .Some(v) => {
-            if v is .Null { return .Some(AggCaseArm { is_col: false, ci: 0u64, val: .Null }) }
+            if v is .Null { return .Some(AggCaseArm { is_col: false, ci: 0u64, val: .Null, is_dec: false, dec_root: 0u64 }) }
             let ok = match ty {
                 .Boolean => v is .Bool,
                 .Decimal { .. } => v is .Decimal,
@@ -4435,17 +4627,24 @@ priv fn agg_case_arm(expr: bd.plan.Expr, ty: bd.types.LogicalType, cols: [bd.typ
                 _ => false
             }
             if !ok { return .None }
-            return .Some(AggCaseArm { is_col: false, ci: 0u64, val: v })
+            return .Some(AggCaseArm { is_col: false, ci: 0u64, val: v, is_dec: false, dec_root: 0u64 })
         },
         .None => {}
     }
     match expr.kind {
         .Column(ci) => {
             if ci >= cols.len() || cols[ci].len() < n || cols[ci].ty() != ty { return .None }
-            return .Some(AggCaseArm { is_col: true, ci: ci, val: .Null })
+            return .Some(AggCaseArm { is_col: true, ci: ci, val: .Null, is_dec: false, dec_root: 0u64 })
         },
-        _ => .None
+        _ => {}
     }
+    if ty.is_decimal() {
+        match dec_compile_into(expr.clone(), cols, mut nodes) {
+            .Some(root) => return .Some(AggCaseArm { is_col: false, ci: 0u64, val: .Null, is_dec: true, dec_root: root }),
+            .None => {}
+        }
+    }
+    .None
 }
 
 priv fn agg_push_const(mut out: bd.types.Column, v: bd.types.Value) {
@@ -4484,6 +4683,7 @@ priv fn agg_case_expr_col(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.
         _ => .None
     }
     if whens.len() == 0u64 { return .None }
+    let nodes: Vec<DecNode> = Vec.new()
     let masks: Vec<Vec<u8>> = Vec.with_capacity(whens.len())
     let arms: Vec<AggCaseArm> = Vec.with_capacity(whens.len() + 1u64)
     for i in 0..whens.len() {
@@ -4493,7 +4693,7 @@ priv fn agg_case_expr_col(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.
             .Some(x) => x,
             .None => return .None
         }
-        let arm = match agg_case_arm(val, ty.clone(), cols, n) {
+        let arm = match agg_case_arm(val, ty.clone(), cols, n, mut nodes) {
             .Some(a) => a,
             .None => return .None
         }
@@ -4501,11 +4701,30 @@ priv fn agg_case_expr_col(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.
         arms.push(move arm)
     }
     match else_opt {
-        .Some(el) => match agg_case_arm(el.view().to_owned(), ty.clone(), cols, n) {
+        .Some(el) => match agg_case_arm(el.view().to_owned(), ty.clone(), cols, n, mut nodes) {
             .Some(a) => arms.push(move a),
             .None => return .None
         },
-        .None => arms.push(AggCaseArm { is_col: false, ci: 0u64, val: .Null })
+        .None => arms.push(AggCaseArm { is_col: false, ci: 0u64, val: .Null, is_dec: false, dec_root: 0u64 })
+    }
+    let has_dec = false
+    let dec_root: u64 = 0u64
+    for ai in 0..arms.len() {
+        if arms[ai].is_dec {
+            has_dec = true
+            dec_root = arms[ai].dec_root
+            break
+        }
+    }
+    let metas: Vec<DecMeta> = if has_dec {
+        match dec_meta_build(nodes.view_of(), dec_root, cols, n) {
+            .Some(x) => x,
+            .None => return .None
+        }
+    } else { Vec.new() }
+    let (dw, dscale): (u8, u8) = match ty.clone() {
+        .Decimal { width, scale } => (width, scale),
+        _ => (0u8, 0u8)
     }
     let nw = masks.len()
     let out = bd.types.Column.with_capacity(ty, n)
@@ -4520,6 +4739,16 @@ priv fn agg_case_expr_col(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.
         let arm = arms[ai]
         if arm.is_col {
             push_row_typed(mut out, cols[arm.ci], r)
+        } else if arm.is_dec {
+            let (v, ok) = match dec_eval_node(metas.view_of(), cols, arm.dec_root, r) {
+                .Some(x) => x,
+                .None => return .None
+            }
+            if ok == 1u8 {
+                out.push_nested(.Decimal(bd.types.Decimal128 { value: bd.types.I128.from_i64(v), width: dw, scale: dscale }))
+            } else {
+                out.push_null()
+            }
         } else {
             agg_push_const(mut out, arm.val.clone())
         }
@@ -4795,6 +5024,23 @@ priv fn try_dense_key(
         if rt.dense is .Some(_) { dense_flush_to_hash(mut rt) }
         return false
     }
+    // COUNT/COUNT(col)/AVG(decimal)-only signed sets run faster through the
+    // DenseKeyMap+flat path (one slot lookup + vec kernels) than the dense
+    // multi-pass accumulators; measured ~1.6x serial and far better in
+    // parallel (partials convert to DenseAgg shape in partials_fast).
+    if !is_uint {
+        let dkey_better = true
+        for a in 0..na {
+            let md = ags[a].fast
+            if !(md == AM_COUNT_STAR || md == AM_COUNT || (md == AM_AVG && ags[a].arg_ty.is_decimal())) {
+                dkey_better = false
+            }
+        }
+        if dkey_better {
+            if rt.dense is .Some(_) { dense_flush_to_hash(mut rt) }
+            return false
+        }
+    }
     let kinds: Vec<u8> = Vec.with_capacity(na)
     let cidxs: Vec<u64> = Vec.with_capacity(na)
     let is_flt: Vec<bool> = Vec.with_capacity(na)
@@ -5062,15 +5308,70 @@ priv fn try_dense_key(
         } else {
             let vc = cols[cidxs[a]]
             if ags[a].arg_ty.is_decimal() {
-                for slot in 0..m {
-                    let row = base + slot
-                    let dv = match col_dec_at(vc, row) {
-                        .Some(x) => x,
-                        .None => continue
+                // Ints-backed decimals take the hoisted-scale loop; results are
+                // identical to dec_fast_f64 (same den product, same 2^53 gate).
+                let ints_fast = vc.ints.len() >= base + m
+                if ints_fast {
+                    let (dw, dsc): (u8, u8) = match ags[a].arg_ty {
+                        .Decimal { width, scale } => (width, scale),
+                        _ => (18u8, 3u8)
                     }
-                    let idx = if is_uint { kcol.uints[row] } else { (kcol.ints[row] - dbase).to_u64() }
-                    d.counts[a][idx] += 1u64
-                    d.dsums[a][idx] += dec_fast_f64(dv)
+                    if dsc <= 22u8 {
+                        let den: f64 = 1.0
+                        let di: u8 = 0u8
+                        while di < dsc {
+                            den = den * 10.0
+                            di += 1u8
+                        }
+                        if col_all_valid_range(vc, base, m) {
+                            for slot in 0..m {
+                                let row = base + slot
+                                let idx = if is_uint { kcol.uints[row] } else { (kcol.ints[row] - dbase).to_u64() }
+                                let x = vc.ints[row]
+                                d.counts[a][idx] += 1u64
+                                if x >= -9_007_199_254_740_992i64 && x <= 9_007_199_254_740_992i64 {
+                                    d.dsums[a][idx] += x.to_f64() / den
+                                } else {
+                                    d.dsums[a][idx] += dec_fast_f64(bd.types.Decimal128 { value: bd.types.I128.from_i64(x), width: dw, scale: dsc })
+                                }
+                            }
+                        } else {
+                            for slot in 0..m {
+                                let row = base + slot
+                                if !vc.is_valid(row) { continue }
+                                let idx = if is_uint { kcol.uints[row] } else { (kcol.ints[row] - dbase).to_u64() }
+                                let x = vc.ints[row]
+                                d.counts[a][idx] += 1u64
+                                if x >= -9_007_199_254_740_992i64 && x <= 9_007_199_254_740_992i64 {
+                                    d.dsums[a][idx] += x.to_f64() / den
+                                } else {
+                                    d.dsums[a][idx] += dec_fast_f64(bd.types.Decimal128 { value: bd.types.I128.from_i64(x), width: dw, scale: dsc })
+                                }
+                            }
+                        }
+                    } else {
+                        for slot in 0..m {
+                            let row = base + slot
+                            let dv = match col_dec_at(vc, row) {
+                                .Some(x) => x,
+                                .None => continue
+                            }
+                            let idx = if is_uint { kcol.uints[row] } else { (kcol.ints[row] - dbase).to_u64() }
+                            d.counts[a][idx] += 1u64
+                            d.dsums[a][idx] += dec_fast_f64(dv)
+                        }
+                    }
+                } else {
+                    for slot in 0..m {
+                        let row = base + slot
+                        let dv = match col_dec_at(vc, row) {
+                            .Some(x) => x,
+                            .None => continue
+                        }
+                        let idx = if is_uint { kcol.uints[row] } else { (kcol.ints[row] - dbase).to_u64() }
+                        d.counts[a][idx] += 1u64
+                        d.dsums[a][idx] += dec_fast_f64(dv)
+                    }
                 }
             } else {
                 let fl = is_flt[a]

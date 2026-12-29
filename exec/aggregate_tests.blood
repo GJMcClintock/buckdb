@@ -377,13 +377,122 @@ test "p3d decimal avg dense path matches reference" {
         let outer: Vec<bd.types.Value> = Vec.new()
         let rt = AggRuntime.new(sc.clone(), groups.clone(), aggs.clone())
         rt.update_columns(cat, outer.view_of(), cols.view_of(), 6)?
-        match rt.dense { .Some(_) => {}, .None => assert false }
+        // AVG(decimal) on a signed int key routes through DenseKeyMap+flat
+        // (faster than the DenseAgg multi-pass path); results must match.
+        assert rt.dense_int_direct()
         let (out, rows) = rt.finalize()?
         let (want, wn) = ad_ref(sc, groups, aggs, cols.view_of(), 6)?
         assert rows == wn
         for r in 0..rows {
             assert ad_val_eq(out[0].get(r), want[0].get(r))
             assert ad_val_eq(out[1].get(r), want[1].get(r))
+        }
+    }
+}
+
+test "partials_fast converts dkey flat state to dense partial" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dt: bd.types.LogicalType = .Decimal { width: 18u8, scale: 2u8 }
+        // NULL-free keys: partials_fast must emit a DenseAgg (merge dense path).
+        let k = ad_col_i64([2, 1, 2, 1, 3], ad_none(), .Integer)
+        let v = ad_col_dec([100, 250, -125, 3, 1000], ad_none(), dt.clone())
+        let cols: Vec<bd.types.Column> = [k, v]
+        let groups: Vec<bd.plan.Expr> = [ad_col(0, .Integer)]
+        let aggs: Vec<bd.plan.AggCall> = [ad_agg(.Avg, .Some(ad_col(1, dt.clone())), .Double)]
+        let sc = ad_schema([bd.types.Field.new("k", .Integer)], [bd.types.Field.new("avg", .Double)])
+        let cat = bd.types.Catalog.new()
+        let outer: Vec<bd.types.Value> = Vec.new()
+        let rt = AggRuntime.new(sc.clone(), groups.clone(), aggs.clone())
+        rt.update_columns(cat, outer.view_of(), cols.view_of(), 5)?
+        assert rt.dense_int_direct()
+        let p = rt.partials_fast()
+        match p.dense {
+            .Some(d) => {
+                assert d.ng == 3u64
+                assert d.base == 1i64
+                assert d.span == 3u64
+                // key 2: values 1.00, -1.25 -> count 2, dsum -0.25
+                assert d.counts[0][1] == 2u64
+                assert d.dsums[0][1] == -0.25
+                assert d.counts[0][0] == 2u64
+            },
+            .None => assert false
+        }
+        // NULL key present: no DenseAgg slot for it, shaping stays flat.
+        let kn = ad_col_i64([1, 2, 1], [true, true, false], .Integer)
+        let vn = ad_col_dec([100, 250, 300], ad_none(), dt.clone())
+        let colsn: Vec<bd.types.Column> = [kn, vn]
+        let rtn = AggRuntime.new(sc, groups, aggs)
+        rtn.update_columns(cat, outer.view_of(), colsn.view_of(), 3)?
+        let pn = rtn.partials_fast()
+        assert pn.dense is .None
+        assert pn.keys.len() == 3u64
+    }
+}
+
+priv fn ad_sc_check(mut rt_m: AggRuntime, want: [bd.types.Column], wn: u64) -> bool fails { bd.types.DbError } {
+    let (out, rows) = rt_m.finalize()?
+    if rows != wn { return false }
+    for r in 0..rows {
+        for c in 0..want.len() {
+            if !ad_val_eq(out[c].get(r), want[c].get(r)) { return false }
+        }
+    }
+    true
+}
+
+test "partials_fast dense merge preserves decimal SUM scale (acc and flat)" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dt: bd.types.LogicalType = .Decimal { width: 15u8, scale: 2u8 }
+        let cat = bd.types.Catalog.new()
+        let outer: Vec<bd.types.Value> = Vec.new()
+        // Keys ascending so serial first-seen order == merged span order.
+        let kc = ad_col_i64([1i64, 1, 2, 2, 3, 3], ad_none(), .Integer)
+        let vc = ad_col_dec([100i64, 250, 300, 400, 500, 600], ad_none(), dt.clone())
+        let cols: Vec<bd.types.Column> = [kc, vc]
+        let groups: Vec<bd.plan.Expr> = [ad_col(0, .Integer)]
+        let out_ty: bd.types.LogicalType = .Decimal { width: 38u8, scale: 2u8 }
+        // (a) Single SUM(decimal col): workers take the DenseKeyMap acc path;
+        // partials_fast converts acc sums to a DenseAgg. Regression: dense
+        // finalize emitted raw payloads as HugeInt, inflating by 10^scale.
+        // (b) SUM(decimal col) + COUNT(*): non-acc DenseKeyMap+flat path.
+        let agg_sets: Vec<Vec<bd.plan.AggCall>> = [
+            [ad_agg(.Sum, .Some(ad_col(1, dt.clone())), out_ty.clone())],
+            [
+                ad_agg(.Sum, .Some(ad_col(1, dt.clone())), out_ty.clone()),
+                ad_agg(.CountStar, .None, .BigInt)
+            ]
+        ]
+        for variant in 0..2u64 {
+            let aggs = agg_sets[variant].clone()
+            let sc = if variant == 0u64 {
+                ad_schema([bd.types.Field.new("k", .Integer)], [bd.types.Field.new("s", out_ty.clone())])
+            } else {
+                ad_schema([bd.types.Field.new("k", .Integer)],
+                    [bd.types.Field.new("s", out_ty.clone()), bd.types.Field.new("c", .BigInt)])
+            }
+            // Serial reference over all rows.
+            let rt_s = AggRuntime.new(sc.clone(), groups.clone(), aggs.clone())
+            rt_s.update_columns(cat.clone(), outer.view_of(), cols.view_of(), 6)?
+            let (want, wn) = rt_s.finalize()?
+            assert wn == 3u64
+            // Two simulated workers over row halves [0..3) and [3..6).
+            let parts: Vec<AggPartials> = Vec.new()
+            for half in 0..2u64 {
+                let base = half * 3u64
+                let wcols: Vec<bd.types.Column> = Vec.new()
+                for ci in 0..2u64 { wcols.push(cols[ci].slice(base, base + 3u64)) }
+                let rt_w = AggRuntime.new(sc.clone(), groups.clone(), aggs.clone())
+                rt_w.update_columns(cat.clone(), outer.view_of(), wcols.view_of(), 3)?
+                parts.push(rt_w.partials_fast())
+            }
+            // Both workers must have produced converted DenseAgg partials.
+            for pi in 0..parts.len() {
+                match parts[pi].dense { .Some(_) => {}, .None => assert false }
+            }
+            let order: Vec<u64> = [0u64, 1u64]
+            let rt_m = merge_partials(sc.clone(), groups.clone(), aggs.clone(), parts, order)?
+            assert ad_sc_check(mut rt_m, want.view_of(), wn)?
         }
     }
 }
@@ -418,6 +527,20 @@ test "p3d decimal avg vec path with selection matches reference" {
             assert ad_val_eq(out[1].get(r), want[1].get(r))
             assert ad_val_eq(out[2].get(r), want[2].get(r))
         }
+    }
+}
+
+test "p3d decimal avg ints-backed fast path matches reference" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dt: bd.types.LogicalType = .Decimal { width: 18u8, scale: 2u8 }
+        let k = ad_col_text(["a", "a", "a", "b", "b"], [])
+        let v = ad_col_dec_ints([9_007_199_254_740_993, 100, 999, 7, 8],
+            [true, true, false, true, false], dt.clone())
+        let cols: Vec<bd.types.Column> = [k, v]
+        let groups: Vec<bd.plan.Expr> = [ad_col(0, .Varchar)]
+        let aggs: Vec<bd.plan.AggCall> = [ad_agg(.Avg, .Some(ad_col(1, dt.clone())), .Double)]
+        let sc = ad_schema([bd.types.Field.new("k", .Varchar)], [bd.types.Field.new("avg", .Double)])
+        let _ = ad_go(sc, groups, aggs, cols, 5u64)?
     }
 }
 
@@ -948,6 +1071,117 @@ test "CASE aggregate fast paths match generic reference with nulls" {
         }
         assert rt.group_count() == 5u64
         ad_check_runtime(mut rt, sc.clone(), groups.clone(), aggs.clone(), cols.view_of(), 12)?
+    }
+}
+
+test "CASE decimal expression aggregate fast path matches generic reference" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dt15: bd.types.LogicalType = .Decimal { width: 15u8, scale: 2u8 }
+        let dt18_4: bd.types.LogicalType = .Decimal { width: 18u8, scale: 4u8 }
+        let k = ad_col_i64([1, 2, 1, 2, 1, 2], [], .BigInt)
+        let ptype = ad_col_text(["PROMO", "STANDARD", "PROMO_X", "", "PROMO", "OTHER"],
+            [true, true, true, false, true, true])
+        let ep = ad_col_dec_ints([10000, 20000, 15000, 3000, 25000, 9000],
+            [true, true, true, true, false, true], dt15.clone())
+        let disc = ad_col_dec_ints([0, 5, 10, 2, 7, 1],
+            [true, true, false, true, true, true], dt15.clone())
+        let cols: Vec<bd.types.Column> = [k, ptype, ep, disc]
+        let groups: Vec<bd.plan.Expr> = [ad_col(0, .BigInt)]
+        let pat = bd.plan.Expr { kind: .Literal(.Text("PROMO%".clone())), ty: .Varchar }
+        let like_cond = bd.plan.Expr { kind: .Like { arg: Box.new(ad_col(1, .Varchar)),
+            pattern: Box.new(pat.clone()), negated: false, ilike: false }, ty: .Boolean }
+        let not_like_cond = bd.plan.Expr { kind: .Like { arg: Box.new(ad_col(1, .Varchar)),
+            pattern: Box.new(pat), negated: true, ilike: false }, ty: .Boolean }
+        let std_cond = ad_bin(.Eq, ad_col(1, .Varchar),
+            bd.plan.Expr { kind: .Literal(.Text("STANDARD".clone())), ty: .Varchar }, .Boolean)
+        let zero = ad_cast(bd.plan.Expr { kind: .Literal(.Int(0)), ty: .Integer }, dt18_4.clone())
+        let case1 = bd.plan.Expr { kind: .Case { whens: [(like_cond.clone(), ad_q03_expr(2, 3))],
+            else_: .Some(Box.new(zero.clone())) }, ty: dt18_4.clone() }
+        let case2 = bd.plan.Expr { kind: .Case { whens: [(like_cond.clone(), ad_q03_expr(2, 3))],
+            else_: .None }, ty: dt18_4.clone() }
+        let case3 = bd.plan.Expr { kind: .Case { whens: [(like_cond, ad_q03_expr(2, 3)),
+            (std_cond, ad_q03_expr(2, 3))], else_: .Some(Box.new(zero)) }, ty: dt18_4.clone() }
+        let case4 = bd.plan.Expr { kind: .Case { whens: [(not_like_cond, ad_q03_expr(2, 3))],
+            else_: .None }, ty: dt18_4.clone() }
+        let aggs: Vec<bd.plan.AggCall> = [
+            ad_agg(.Sum, .Some(case1.clone()), .Decimal { width: 38u8, scale: 4u8 }),
+            ad_agg(.Sum, .Some(case2), .Decimal { width: 38u8, scale: 4u8 }),
+            ad_agg(.Sum, .Some(case3), .Decimal { width: 38u8, scale: 4u8 }),
+            ad_agg(.Sum, .Some(case4), .Decimal { width: 38u8, scale: 4u8 }),
+            ad_agg(.Avg, .Some(case1), .Double)
+        ]
+        let sc = ad_schema([bd.types.Field.new("k", .BigInt)],
+            [bd.types.Field.new("s1", .Decimal { width: 38u8, scale: 4u8 }),
+             bd.types.Field.new("s2", .Decimal { width: 38u8, scale: 4u8 }),
+             bd.types.Field.new("s3", .Decimal { width: 38u8, scale: 4u8 }),
+             bd.types.Field.new("s4", .Decimal { width: 38u8, scale: 4u8 }),
+             bd.types.Field.new("a1", .Double)])
+        let cat = bd.types.Catalog.new()
+        let outer: Vec<bd.types.Value> = Vec.new()
+        let rt = AggRuntime.new(sc.clone(), groups.clone(), aggs.clone())
+        rt.update_columns(cat, outer.view_of(), cols.view_of(), 6u64)?
+        match rt.flat {
+            .Some(_) => {},
+            .None => assert false
+        }
+        assert rt.group_count() == 2u64
+        ad_check_runtime(mut rt, sc, groups, aggs, cols.view_of(), 6u64)?
+    }
+}
+
+test "CASE decimal expression overflow and wide fallback match generic" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let pat = bd.plan.Expr { kind: .Literal(.Text("PROMO%".clone())), ty: .Varchar }
+        let like_cond = bd.plan.Expr { kind: .Like { arg: Box.new(ad_col(1, .Varchar)),
+            pattern: Box.new(pat), negated: false, ilike: false }, ty: .Boolean }
+        // DECIMAL(18,0) product overflow in a CASE arm: exact error parity.
+        let dt18: bd.types.LogicalType = .Decimal { width: 18u8, scale: 0u8 }
+        let k = ad_col_i64([1, 2], [], .BigInt)
+        let pt = ad_col_text(["PROMO", "OTHER"], [])
+        let a = ad_col_dec_ints([500_000_000_000_000_000, 7], [], dt18.clone())
+        let b = ad_col_dec_ints([3, 2], [], dt18.clone())
+        let cols: Vec<bd.types.Column> = [k, pt, a, b]
+        let zero = ad_cast(bd.plan.Expr { kind: .Literal(.Int(0)), ty: .Integer }, dt18.clone())
+        let prod = ad_bin(.Mul, ad_col(2, dt18.clone()), ad_col(3, dt18.clone()), dt18.clone())
+        let case_ov = bd.plan.Expr { kind: .Case { whens: [(like_cond.clone(), prod)],
+            else_: .Some(Box.new(zero.clone())) }, ty: dt18.clone() }
+        let groups: Vec<bd.plan.Expr> = [ad_col(0, .BigInt)]
+        let aggs: Vec<bd.plan.AggCall> = [
+            ad_agg(.Sum, .Some(case_ov), .Decimal { width: 38u8, scale: 0u8 })
+        ]
+        let sc = ad_schema([bd.types.Field.new("k", .BigInt)],
+            [bd.types.Field.new("s", .Decimal { width: 38u8, scale: 0u8 })])
+        let cat = bd.types.Catalog.new()
+        let outer: Vec<bd.types.Value> = Vec.new()
+        let rt = AggRuntime.new(sc.clone(), groups.clone(), aggs.clone())
+        let err = try {
+            rt.update_columns(cat.clone(), outer.view_of(), cols.view_of(), 2u64)?
+            ""
+        } catch { bd.types.DbError { message: msg, .. } => msg }
+        let rerr = try {
+            let _ = ad_ref(sc.clone(), groups.clone(), aggs.clone(), cols.view_of(), 2u64)?
+            ""
+        } catch { bd.types.DbError { message: msg, .. } => msg }
+        assert err.len() > 0u64
+        assert err == rerr
+
+        // Wide DECIMAL(38,0) arm: exact I128 result beyond i64 falls back to generic.
+        let dt38: bd.types.LogicalType = .Decimal { width: 38u8, scale: 0u8 }
+        let k2 = ad_col_i64([1, 2], [], .BigInt)
+        let pt2 = ad_col_text(["PROMO", "PROMO"], [])
+        let a2 = ad_col_dec([3_000_000_000, 4], [], dt38.clone())
+        let b2 = ad_col_dec([4_000_000_000, 5], [], dt38.clone())
+        let cols2: Vec<bd.types.Column> = [k2, pt2, a2, b2]
+        let zero2 = ad_cast(bd.plan.Expr { kind: .Literal(.Int(0)), ty: .Integer }, dt38.clone())
+        let prod2 = ad_bin(.Mul, ad_col(2, dt38.clone()), ad_col(3, dt38.clone()), dt38.clone())
+        let case_wide = bd.plan.Expr { kind: .Case { whens: [(like_cond, prod2)],
+            else_: .Some(Box.new(zero2)) }, ty: dt38.clone() }
+        let aggs2: Vec<bd.plan.AggCall> = [
+            ad_agg(.Sum, .Some(case_wide), .Decimal { width: 38u8, scale: 0u8 })
+        ]
+        let sc2 = ad_schema([bd.types.Field.new("k", .BigInt)],
+            [bd.types.Field.new("s", .Decimal { width: 38u8, scale: 0u8 })])
+        let _ = ad_go(sc2, groups, aggs2, cols2, 2u64)?
     }
 }
 
