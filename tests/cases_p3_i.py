@@ -2,7 +2,7 @@
 
 All queries read the 4-row-group fixture tests/fixtures/p3/i_multi_rg.parquet so
 the parallel morsel path (threads>1, default 8) is exercised. Run the same cases
-with BLOODDUCK_THREADS=1/2/4/8 to check the thread matrix is serial-equivalent.
+with BUCKDB_THREADS=1/2/4/8 to check the thread matrix is serial-equivalent.
 """
 
 P = "tests/fixtures/p3/i_multi_rg.parquet"

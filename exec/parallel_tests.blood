@@ -649,13 +649,127 @@ test "p3i parallel path selected for multi-rg and excluded for fallback cases" {
         let ag_dist = ag.clone()
         ag_dist[1].distinct = true
         let prof4 = Profile.disabled()
-        let r4 = try_parallel_aggregate(cat, out_sc.clone(), scan.clone(), g.clone(), ag_dist, outer.view_of(), smask.view_of(), ParallelOpts { threads: 4u64, preserve_order: true }, mut prof4)?
-        assert r4 is .None
+        let r4 = try_parallel_aggregate(cat.clone(), out_sc.clone(), scan.clone(), g.clone(), ag_dist, outer.view_of(), smask.view_of(), ParallelOpts { threads: 4u64, preserve_order: true }, mut prof4)?
+        match r4 {
+            .Some((dcols, dn)) => {
+                assert dn == 12
+                assert dcols.len() == 5
+            },
+            .None => assert false
+        }
+        // Ungrouped single DISTINCT agg over the same column matches the
+        // serial SQL oracle exactly (two-stage dedup correctness).
+        let c3name = sc.fields[3].name.clone()
+        let g0: Vec<bd.plan.Expr> = Vec.new()
+        let ag_du: Vec<bd.plan.AggCall> = [pi_agg(.Sum, .Some(pi_col(3, .BigInt)), .HugeInt)]
+        ag_du[0].distinct = true
+        let out_du = bd.types.Schema { fields: [bd.types.Field.new("s", .HugeInt)] }
+        let prof4u = Profile.disabled()
+        let ru = try_parallel_aggregate(cat.clone(), out_du.clone(), scan.clone(), g0.clone(), ag_du.clone(), outer.view_of(), smask.view_of(), ParallelOpts { threads: 4u64, preserve_order: true }, mut prof4u)?
+        let bor = sql_batch(mut cat, "SELECT CAST(sum(DISTINCT ${c3name}) AS BIGINT) FROM read_parquet('${path}')")?
+        match ru {
+            .Some((ucols, un)) => {
+                assert un == 1
+                match (ucols[0].get(0), cell(bor, 0, 0)) {
+                    (.HugeInt { lo, .. }, .Int(x)) => assert lo == x.to_u64(),
+                    (.Int(x), .Int(y)) => assert x == y,
+                    _ => assert false
+                }
+            },
+            .None => assert false
+        }
         let ag_ext = ag.clone()
         ag_ext[0].kind = .Ext(1u64)
         let prof5 = Profile.disabled()
         let r5 = try_parallel_aggregate(cat, out_sc, scan, g, ag_ext, outer.view_of(), smask.view_of(), ParallelOpts { threads: 4u64, preserve_order: true }, mut prof5)?
         assert r5 is .None
+    }
+}
+
+test "p3i parallel join aggregate unwraps renaming CSE project" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let _ = exec_sql(mut cat, "CREATE TABLE pjrk(k BIGINT, w BIGINT)")?
+        let _ = exec_sql(mut cat, "INSERT INTO pjrk VALUES (-1,10),(-1,11),(0,20),(2,30),(NULL,99),(9,40)")?
+        let path = "tests/fixtures/p3/i_multi_rg.parquet"
+        let sc = bd.storage.parquet_schema(path)?
+        let ki: u64 = 999u64
+        for i in 0..sc.fields.len() {
+            if sc.fields[i].name == "k" { ki = i }
+        }
+        assert ki != 999u64
+        let scan = bd.plan.Rel {
+            schema: sc.clone()
+            node: .ScanFile { path: path.clone(), format: .Parquet, cols: Option.None }
+        }
+        let rfields: Vec<bd.types.Field> = [bd.types.Field.new("k", .BigInt), bd.types.Field.new("w", .BigInt)]
+        let right = bd.plan.Rel {
+            schema: bd.types.Schema { fields: rfields.clone() }
+            node: .Scan { table: "pjrk".clone() }
+        }
+        let lw = sc.len()
+        let on = bd.plan.Expr {
+            kind: .Binary { op: .Eq, left: Box.new(pi_col(ki, .BigInt)), right: Box.new(pi_col(lw + 0u64, .BigInt)) }
+            ty: .Boolean
+        }
+        let jfields: Vec<bd.types.Field> = Vec.with_capacity(lw + 2u64)
+        for f in sc.fields.clone() { jfields.push(f.clone()) }
+        for f in rfields.clone() { jfields.push(f.clone()) }
+        let jsch2 = bd.types.Schema { fields: jfields.clone() }
+        let join_rel = bd.plan.Rel {
+            schema: jsch2.clone()
+            node: .Join { left: Box.new(scan.clone()), right: Box.new(right.clone()), kind: .Inner, on: .Some(on.clone()) }
+        }
+        // Reversed renaming Project over the join (CSE shape): project idx0
+        // is join col lw+1 (rk.w), the sum target after remapping.
+        let jw = lw + 2u64
+        let pexprs: Vec<bd.plan.Expr> = Vec.with_capacity(jw)
+        for i in 0..jw {
+            let jc = jw - 1u64 - i
+            pexprs.push(pi_col(jc, jsch2.fields[jc].ty.clone()))
+        }
+        let proj_rel = bd.plan.Rel {
+            schema: jsch2.clone()
+            node: .Project { input: Box.new(join_rel.clone()), exprs: pexprs.clone() }
+        }
+        let out_sc = bd.types.Schema { fields: [
+            bd.types.Field.new("c", .BigInt), bd.types.Field.new("s", .HugeInt)
+        ] }
+        let aggs_pj: Vec<bd.plan.AggCall> = [
+            pi_agg(.CountStar, .None, .BigInt),
+            pi_agg(.Sum, .Some(pi_col(0, .BigInt)), .HugeInt)
+        ]
+        let aggs_direct: Vec<bd.plan.AggCall> = [
+            pi_agg(.CountStar, .None, .BigInt),
+            pi_agg(.Sum, .Some(pi_col(lw + 1u64, .BigInt)), .HugeInt)
+        ]
+        let groups: Vec<bd.plan.Expr> = Vec.new()
+        let outer: Vec<bd.types.Value> = Vec.new()
+        let smask: Vec<bool> = Vec.new()
+        let opts4 = ParallelOpts { threads: 4u64, preserve_order: true }
+        let prof = Profile.disabled()
+        let r_direct = try_parallel_join_aggregate(cat.clone(), out_sc.clone(), join_rel.clone(), groups.clone(), aggs_direct.clone(), outer.view_of(), smask.view_of(), opts4, mut prof)?
+        let prof2 = Profile.disabled()
+        let r_proj = try_parallel_join_aggregate(cat.clone(), out_sc.clone(), proj_rel.clone(), groups.clone(), aggs_pj.clone(), outer.view_of(), smask.view_of(), opts4, mut prof2)?
+        match (r_direct, r_proj) {
+            (.Some((dc, dn)), .Some((pc, pn))) => {
+                assert dn == pn && dn > 0u64
+                assert dc.len() == pc.len()
+                for k in 0..dc.len() {
+                    assert dc[k].len() == pc[k].len()
+                    for r in 0..dc[k].len() {
+                        let a = dc[k].get(r)
+                        let b = pc[k].get(r)
+                        match (a, b) {
+                            (.Int(x), .Int(y)) => assert x == y,
+                            (.HugeInt { lo: x, .. }, .HugeInt { lo: y, .. }) => assert x == y,
+                            _ => assert false
+                        }
+                    }
+                }
+            },
+            _ => assert false
+        }
     }
 }
 
@@ -2426,5 +2540,145 @@ test "typed hash join parallel emit propagates worker errors" {
             .Err(e) => assert e.kind is .Conversion,
             .Ok(_) => assert false
         }
+    }
+}
+
+test "p3i parallel agg cols four-key groups equals serial threads 4" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let outer: Vec<bd.types.Value> = Vec.new()
+        let n: u64 = 300000u64
+        let k1 = bd.types.Column.new(.BigInt)
+        let k2 = bd.types.Column.new(.BigInt)
+        let k3 = bd.types.Column.new(.BigInt)
+        let k4 = bd.types.Column.new(.Varchar)
+        let vcol = bd.types.Column.new(.BigInt)
+        let words: [str] = ["a", "bb", "ccc"]
+        let i: u64 = 0
+        while i < n {
+            k1.push_int((i % 7u64).to_i64())
+            k2.push_int((i % 13u64).to_i64())
+            if i % 11u64 == 0u64 { k3.push_null() } else { k3.push_int((i % 5u64).to_i64()) }
+            k4.push_text(words[i % 3u64].clone())
+            vcol.push_int((i % 97u64).to_i64())
+            i += 1u64
+        }
+        let groups: Vec<bd.plan.Expr> = [
+            pi_col(0, .BigInt), pi_col(1, .BigInt), pi_col(2, .BigInt), pi_col(3, .Varchar)
+        ]
+        let aggs: Vec<bd.plan.AggCall> = [
+            pi_agg(.CountStar, .None, .BigInt),
+            pi_agg(.Sum, .Some(pi_col(4, .BigInt)), .HugeInt),
+            pi_agg(.Avg, .Some(pi_col(4, .BigInt)), .Double)
+        ]
+        let schema = bd.types.Schema { fields: [
+            bd.types.Field.new("k1", .BigInt), bd.types.Field.new("k2", .BigInt),
+            bd.types.Field.new("k3", .BigInt), bd.types.Field.new("k4", .Varchar),
+            bd.types.Field.new("cs", .BigInt), bd.types.Field.new("s", .HugeInt),
+            bd.types.Field.new("av", .Double)
+        ] }
+        let cols: Vec<bd.types.Column> = [k1, k2, k3, k4, vcol]
+        let crefs: [bd.types.Column] = cols.view_of()
+        let whole = AggRuntime.new(schema.clone(), groups.clone(), aggs.clone())
+        whole.update_columns(cat.clone(), outer.view_of(), crefs, n)?
+        let (want, wn) = whole.finalize()?
+        assert wn > 100u64
+        let prof = Profile.disabled()
+        let r = try_parallel_agg_cols(cat, schema.clone(), groups.clone(), aggs.clone(), crefs, n, outer.view_of(), ParallelOpts { threads: 4u64, preserve_order: true }, mut prof)?
+        match r {
+            .Some((got, gn)) => {
+                assert gn == wn
+                for row in 0..wn {
+                    for c in 0..want.len() {
+                        assert pi_col_eq(want[c].get(row), got[c].get(row))
+                    }
+                }
+            },
+            .None => assert false
+        }
+    }
+}
+
+test "p3i parallel agg cols count distinct two-stage equals serial" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let outer: Vec<bd.types.Value> = Vec.new()
+        let n: u64 = 200000u64
+        let k1 = bd.types.Column.new(.BigInt)
+        let k2 = bd.types.Column.new(.Varchar)
+        let vcol = bd.types.Column.new(.BigInt)
+        let i: u64 = 0
+        while i < n {
+            k1.push_int((i % 9u64).to_i64())
+            if i % 3u64 == 0u64 { k2.push_text("x") } else { k2.push_text("y") }
+            if i % 17u64 == 0u64 { vcol.push_null() } else { vcol.push_int((i % 31u64).to_i64()) }
+            i += 1u64
+        }
+        let groups: Vec<bd.plan.Expr> = [pi_col(0, .BigInt), pi_col(1, .Varchar)]
+        let dagg = pi_agg(.Count, .Some(pi_col(2, .BigInt)), .BigInt)
+        dagg.distinct = true
+        let aggs: Vec<bd.plan.AggCall> = [
+            pi_agg(.CountStar, .None, .BigInt),
+            dagg,
+            pi_agg(.Sum, .Some(pi_col(2, .BigInt)), .HugeInt)
+        ]
+        let schema = bd.types.Schema { fields: [
+            bd.types.Field.new("k1", .BigInt), bd.types.Field.new("k2", .Varchar),
+            bd.types.Field.new("cs", .BigInt), bd.types.Field.new("cd", .BigInt),
+            bd.types.Field.new("s", .HugeInt)
+        ] }
+        let cols: Vec<bd.types.Column> = [k1, k2, vcol]
+        let crefs: [bd.types.Column] = cols.view_of()
+        let whole = AggRuntime.new(schema.clone(), groups.clone(), aggs.clone())
+        whole.update_columns(cat.clone(), outer.view_of(), crefs, n)?
+        let (want, wn) = whole.finalize()?
+        assert wn == 9u64
+        let prof = Profile.disabled()
+        let r = try_parallel_agg_cols(cat, schema.clone(), groups.clone(), aggs.clone(), crefs, n, outer.view_of(), ParallelOpts { threads: 4u64, preserve_order: true }, mut prof)?
+        match r {
+            .Some((got, gn)) => {
+                assert gn == wn
+                for row in 0..wn {
+                    for c in 0..want.len() {
+                        assert pi_col_eq(want[c].get(row), got[c].get(row))
+                    }
+                }
+            },
+            .None => assert false
+        }
+    }
+}
+
+test "typed multi-key hash join two int keys matches serial" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let lc1 = pi_make_col([1, 1, 1, 2, -999999, 2, 3, 1], .BigInt)
+        let lc2 = pi_make_col([10, 10, 20, 10, 10, -999999, 10, 10], .BigInt)
+        let lv = pi_make_col([1, 2, 3, 4, 5, 6, 7, 8], .BigInt)
+        let rc1 = pi_make_col([1, 1, 1, 2, -999999, 2, 4], .BigInt)
+        let rc2 = pi_make_col([10, 10, 20, 10, 10, -999999, 10], .BigInt)
+        let rw = pi_make_col([100, 200, 300, 400, 500, 600, 700], .BigInt)
+        let lref: Vec<bd.types.Column> = [lc1, lc2, lv]
+        let rref: Vec<bd.types.Column> = [rc1, rc2, rw]
+        let schema = bd.types.Schema { fields: [
+            bd.types.Field.new("lk1", .BigInt), bd.types.Field.new("lk2", .BigInt),
+            bd.types.Field.new("lv", .BigInt), bd.types.Field.new("rk1", .BigInt),
+            bd.types.Field.new("rk2", .BigInt), bd.types.Field.new("rw", .BigInt)
+        ] }
+        let lks: Vec<bd.plan.Expr> = [pi_col(0u64, .BigInt), pi_col(1u64, .BigInt)]
+        let rks: Vec<bd.plan.Expr> = [pi_col(0u64, .BigInt), pi_col(1u64, .BigInt)]
+        let empty_exprs: Vec<bd.plan.Expr> = Vec.new()
+        let out_mask: Vec<bool> = Vec.new()
+        let mem1 = MemoryManager.new()
+        let (got1, m1) = match try_typed_join(schema.clone(), lref.view_of(), 8u64, rref.view_of(), 7u64, .Inner, lks.view_of(), rks.view_of(), empty_exprs.view_of(), ParallelOpts { threads: 1u64, preserve_order: true }, mut mem1, 0u64, out_mask.view_of())? { .Some(x) => x, .None => assert false }
+        let mem4 = MemoryManager.new()
+        let (got4, m4) = match try_typed_join(schema.clone(), lref.view_of(), 8u64, rref.view_of(), 7u64, .Inner, lks.view_of(), rks.view_of(), empty_exprs.view_of(), ParallelOpts { threads: 4u64, preserve_order: true }, mut mem4, 0u64, out_mask.view_of())? { .Some(x) => x, .None => assert false }
+        assert m1 == 8u64 && m4 == 8u64
+        for row in 0..m1 {
+            for c in 0..got1.len() {
+                assert pi_col_eq(got1[c].get(row), got4[c].get(row))
+            }
+        }
+        assert got1[2].ints[0] == 1i64 && got1[5].ints[0] == 100i64
+        assert got1[2].ints[7] == 8i64 && got1[5].ints[7] == 200i64
     }
 }

@@ -154,12 +154,12 @@ struct BuckDBPreview {
             "/usr/local/bin/buckdb",
             "/usr/bin/buckdb",
             "\(home)/.local/bin/buckdb",
-            "\(home)/.local/bin/bloodduck-bin",
+            "\(home)/.local/bin/buckdb-bin",
             "\(home)/.blood/bin/buckdb",
         ])
 
         let pathValue = env["PATH"] ?? "/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin"
-        let names = ["buckdb", "bloodduck-bin", "bloodduck"]
+        let names = ["buckdb", "buckdb-bin", "buckdb"]
         for dir in pathValue.split(separator: ":") {
             for name in names {
                 candidates.append(URL(fileURLWithPath: String(dir)).appendingPathComponent(name).path)

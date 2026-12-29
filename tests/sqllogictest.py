@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Run DuckDB sqllogictest .test files through `bloodduck-bin --csv -c`.
+"""Run DuckDB sqllogictest .test files through `buckdb-bin --csv -c`.
 
 Usage:
     python tests/sqllogictest.py [--list-shards] [-k SUBSTR] [--shard-dir DIR]
                                  [--json] [--self-test]
-BLOODDUCK_BIN overrides the binary (default: <repo>/bloodduck-bin).
+BUCKDB_BIN overrides the binary (default: <repo>/buckdb-bin).
 Exit codes: 0 ran (or listed), 2 harness/binary problem.
 """
 import argparse
@@ -23,8 +23,8 @@ SORT_MODES = ("nosort", "rowsort", "valuesort")
 TAG_COL = "__slt_marker_col__"
 TAG_VAL = "__slt_marker_val__"
 BENIGN_REQUIRES = {"no_alternative_verify", "skip_reload"}
-ENGINE = "bloodduck"
-STATEMENT_TIMEOUT = 20  # seconds; the nested-BETWEEN shard is exponential in bloodduck
+ENGINE = "buckdb"
+STATEMENT_TIMEOUT = 20  # seconds; the nested-BETWEEN shard is exponential in buckdb
 DIRECTIVES = {"skipif", "onlyif", "require", "foreach", "loop", "concurrentloop",
               "include", "load", "set", "halt", "mode", "hash-threshold", "subtest",
               "endloop"}
@@ -578,10 +578,10 @@ def main(argv=None):
         for shard, files in shards:
             print(f"{shard}\t{len(files)} files")
         return 0
-    bin_path = os.environ.get("BLOODDUCK_BIN") or os.path.join(ROOT, "bloodduck-bin")
+    bin_path = os.environ.get("BUCKDB_BIN") or os.path.join(ROOT, "buckdb-bin")
     if not (os.path.isfile(bin_path) and os.access(bin_path, os.X_OK)):
-        print(f"sqllogictest: bloodduck binary not found or not executable: {bin_path} "
-              f"(set BLOODDUCK_BIN)", file=sys.stderr)
+        print(f"sqllogictest: buckdb binary not found or not executable: {bin_path} "
+              f"(set BUCKDB_BIN)", file=sys.stderr)
         return 2
     summary = run_shards(bin_path, shards, verbose=args.verbose)
     if args.json:

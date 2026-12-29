@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Bloodduck vs DuckDB 2.0.1 parity harness.
+"""BuckDB vs DuckDB 2.0.1 parity harness.
 
-Runs every case in tests/cases.py on duckdb-python (golden) and on the bloodduck
+Runs every case in tests/cases.py on duckdb-python (golden) and on the buckdb
 binary (`BIN --csv -c "<setup...; query>"`), compares VALUES only (headers ignored).
 Exit 0 only if all cases pass.
 
 Known DuckDB 2.0.1 oracle notes (vs 1.4.0 unless noted; see docs/v20-p0-triage.md):
-- `//` and `%` by zero are errors by default (1.4.0 returned NULL); bloodduck still
+- `//` and `%` by zero are errors by default (1.4.0 returned NULL); buckdb still
   returns NULL, so `int_div_mod_by_zero_null` is the only KNOWN_2_0_DELTAS xfail.
 - `1 / 0` is still DOUBLE inf.
 - `round(double, n)` rounds the exact binary value (2.675 -> 2.67, was 2.68).
@@ -72,8 +72,8 @@ def resolve_oracle():
 
 
 DUCKDB_PY = resolve_oracle()
-BLOODDUCK_BIN = os.environ.get(
-    "BLOODDUCK_BIN", os.path.join(os.path.dirname(HERE), "bloodduck-bin"))
+BUCKDB_BIN = os.environ.get(
+    "BUCKDB_BIN", os.path.join(os.path.dirname(HERE), "buckdb-bin"))
 TOL = 1e-9
 
 
@@ -150,11 +150,11 @@ def run_duckdb(case):
     return json.loads(p.stdout)
 
 
-# -------------------------------------------------------------- bloodduck side
+# -------------------------------------------------------------- buckdb side
 
-CSV_SENTINEL = "__bloodduck_parity_end__"
+CSV_SENTINEL = "__buckdb_parity_end__"
 CSV_SENTINEL_SQL = f"SELECT '{CSV_SENTINEL}' AS {CSV_SENTINEL}"
-CSV_START = "__bloodduck_parity_start__"
+CSV_START = "__buckdb_parity_start__"
 CSV_START_SQL = f"SELECT '{CSV_START}' AS {CSV_START}"
 
 
@@ -193,8 +193,8 @@ def split_last_statement(sql):
     return "; ".join(parts[:-1]), parts[-1]
 
 
-def run_bloodduck(bin_path, case):
-    """Return bloodduck result rows (list of rows of str|None) from CSV output."""
+def run_buckdb(bin_path, case):
+    """Return buckdb result rows (list of rows of str|None) from CSV output."""
     prefix, last = split_last_statement(case["query"])
     stmts = list(case.get("setup", []))
     if prefix:
@@ -232,7 +232,7 @@ def parse_last_csv_block(text):
 
 def _fmt_array_cell(x):
     """Fixed-size ARRAY cells arrive from duckdb-python as tuples; render them
-    with the same bracketed display bloodduck uses ([1, NULL])."""
+    with the same bracketed display buckdb uses ([1, NULL])."""
     if x is None:
         return "NULL"
     if isinstance(x, tuple):
@@ -402,9 +402,9 @@ def main():
         print(f"\n{total - failed}/{total} cases valid on duckdb")
         return 1 if failed else 0
 
-    if not (os.path.isfile(BLOODDUCK_BIN) and os.access(BLOODDUCK_BIN, os.X_OK)):
-        print(f"bloodduck binary not found or not executable: {BLOODDUCK_BIN}")
-        print("Set BLOODDUCK_BIN=/path/to/bloodduck-bin, or build the cli package first.")
+    if not (os.path.isfile(BUCKDB_BIN) and os.access(BUCKDB_BIN, os.X_OK)):
+        print(f"buckdb binary not found or not executable: {BUCKDB_BIN}")
+        print("Set BUCKDB_BIN=/path/to/buckdb-bin, or build the cli package first.")
         return 2
 
     failures = []
@@ -415,7 +415,7 @@ def main():
             failures.append((c, None, None, f"duckdb error: {e}"))
             continue
         try:
-            bd_rows = run_bloodduck(BLOODDUCK_BIN, c)
+            bd_rows = run_buckdb(BUCKDB_BIN, c)
         except Exception as e:
             failures.append((c, duck_rows, None, str(e)))
             continue
@@ -440,7 +440,7 @@ def main():
             for line in fmt_rows(duck_rows):
                 print(line)
         if bd_rows is not None:
-            print("  actual (bloodduck):")
+            print("  actual (buckdb):")
             for line in fmt_rows(bd_rows):
                 print(line)
 

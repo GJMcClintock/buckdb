@@ -9,8 +9,8 @@ State: all changes uncommitted in the working tree (review-gated, do not commit 
 
 ```bash
 cd ~/workspace/buckdb-ponytail
-blood build cli --release -o bloodduck-bin          # ~28 s, release
-python3 ~/.hermes/cache/scratch/quick_tpch.py ./bloodduck-bin 1 \
+blood build cli --release -o buckdb-bin          # ~28 s, release
+python3 ~/.hermes/cache/scratch/quick_tpch.py ./buckdb-bin 1 \
   ~/.hermes/cache/scratch/tpch_sf01_after12b.json 20 0.1
 ```
 
@@ -222,7 +222,7 @@ Known non-blocking follow-ups from reviews:
 
 ```bash
 # one query, EXPLAIN ANALYZE via oracle TPC-H SQL
-python3 ~/.hermes/cache/scratch/show_query.py 7 "EXPLAIN ANALYZE" ./bloodduck-bin
+python3 ~/.hermes/cache/scratch/show_query.py 7 "EXPLAIN ANALYZE" ./buckdb-bin
 # scan/microbenchmarks (buck vs duck)
 python3 ~/.hermes/cache/scratch/scan_bench4.py
 python3 ~/.hermes/cache/scratch/scan_bench5.py

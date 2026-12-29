@@ -1,8 +1,8 @@
-# Golden SQL parity cases for bloodduck v0.2 (beyond goose) vs duckdb 1.4.0.
+# Golden SQL parity cases for buckdb v0.2 (beyond goose) vs duckdb 1.4.0.
 # Same shape as tests/cases.py:
 #   {"name": str, "setup": [sql, ...], "query": sql, "order_sensitive": bool (opt)}
 # Optional extras understood by tests/parity_v02.py:
-#   "expect_error": str  -- both engines must fail; bloodduck stderr must contain str
+#   "expect_error": str  -- both engines must fail; buckdb stderr must contain str
 #   "skip_duckdb": bool  -- case cannot run on duckdb-python (none needed currently)
 #   "note": str          -- why the case exists / what semantic trap it guards
 #

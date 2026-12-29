@@ -7,7 +7,7 @@ same -c string. Reps are interleaved so host noise spreads across workloads and 
 Reports median wall time, peak RSS, output row count and a data-row checksum. Pass
 --oracle to run the same matrix on the DuckDB oracle CLI and require identical checksums.
 
-Default mode is the quick profile (all six workloads, 3 reps, bloodduck only). --quick
+Default mode is the quick profile (all six workloads, 3 reps, buckdb only). --quick
 runs 1 rep; --oracle adds the oracle matrix.
 
 Usage:
@@ -27,13 +27,13 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 DUCK_BIN = os.environ.get(
-    "BLOODDUCK_BIN", os.path.join(REPO, "bloodduck-bin"))
+    "BUCKDB_BIN", os.path.join(REPO, "buckdb-bin"))
 ORACLE_BIN = os.environ.get(
     "DUCKDB_ORACLE_CLI",
     os.path.expanduser("~/.hermes/cache/scratch/duckdb-cli/duckdb"))
 
 # range()'s column is named "range", so every query aliases it: t(i).
-# UNNEST of a 1M-row list: baseline bloodduck clones the whole list per output row in the
+# UNNEST of a 1M-row list: baseline buckdb clones the whole list per output row in the
 # Unnest loop (exec/exec.blood), so one 1M-element list is O(n^2) and cannot be timed
 # (100k elements: >60 s, 12 GB RSS). This form unnests 500k two-element lists into the
 # same 1M output rows 0..999999 in order as
@@ -156,8 +156,8 @@ def main():
     reps = args.reps if args.reps is not None else (1 if args.quick else 3)
     threads = [int(x) for x in args.threads.split(",") if x.strip()]
     if not os.path.isfile(DUCK_BIN) or not os.access(DUCK_BIN, os.X_OK):
-        sys.exit(f"bloodduck binary not found or not executable: {DUCK_BIN}")
-    engines = [("bloodduck", [DUCK_BIN, "--csv", "-c"])]
+        sys.exit(f"buckdb binary not found or not executable: {DUCK_BIN}")
+    engines = [("buckdb", [DUCK_BIN, "--csv", "-c"])]
     if args.oracle:
         if not os.path.isfile(args.oracle_bin) or not os.access(args.oracle_bin, os.X_OK):
             sys.exit(f"oracle CLI not found: {args.oracle_bin}")
@@ -179,11 +179,11 @@ def main():
                 print(f"{label:<10} {name:<17} {th:>3} {wall:>9.3f} "
                       f"{rss:>12.1f} {nrows:>8}  {digest[:12]}")
     if args.oracle:
-        print("\nmedian wall ratio bloodduck / oracle (threads=1, threads=8):")
+        print("\nmedian wall ratio buckdb / oracle (threads=1, threads=8):")
         for name, _ in WORKLOADS:
             ratios = []
             for th in threads:
-                bw = summaries["bloodduck"][(name, th)][0]
+                bw = summaries["buckdb"][(name, th)][0]
                 ow = summaries["oracle"][(name, th)][0]
                 ratios.append(f"{bw / ow:.2f}x" if ow > 0 else "n/a")
             print(f"  {name:<17} " + "  ".join(ratios))

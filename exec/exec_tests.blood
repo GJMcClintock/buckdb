@@ -6170,3 +6170,238 @@ test "runtime PRF bloom over-cap keys empty and nulls" {
         assert_int_v(cell(bl, 0, 1), 2000)
     }
 }
+
+// Q14 regression: a saturated Bloom (SF3, build side over the exact cap)
+// accepts ~everything, so pushing it must be a no-op single pass, not a
+// tautological filter that double-reads the probe key column.
+test "runtime PRF saturated bloom tautology is a no-op" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        cat.settings.set("memory_limit", "8MB")?
+        let sc = bd.types.Schema { fields: [bd.types.Field.new("k", .BigInt), bd.types.Field.new("v", .BigInt)] }
+        let scan = mk_rel(sc.clone(), .Scan { table: "pl" })
+        let kc = bd.types.Column.new(.BigInt)
+        for i in 0..100000i64 { kc.push_int(i * 100000) }
+        let bloom = match prf_bloom_from_col(kc.clone(), kc.len(), 1024u64) { .Some(x) => x, .None => fail bd.types.DbError.new(.Internal, "bloom") }
+        assert prf_keys_tautology(scan.clone(), 0u64, bloom)
+        // Over the 8MB exact budget (8192 keys) the bloom path is taken and
+        // then suppressed as tautological: no filter is pushed at all.
+        assert prf_filter_with_key_col(cat.clone(), scan.clone(), 0u64, kc.clone(), 100000u64) is .None
+        // Control: a few keys push an exact filter normally.
+        let kc2 = bd.types.Column.new(.BigInt)
+        kc2.push_int(1)
+        kc2.push_int(2)
+        kc2.push_int(3)
+        assert prf_filter_with_key_col(cat.clone(), scan.clone(), 0u64, kc2.clone(), 3u64) is .Some(_)
+        let few = match prf_bloom_from_col(kc2.clone(), kc2.len(), 65536u64) { .Some(x) => x, .None => fail bd.types.DbError.new(.Internal, "bloom") }
+        assert !prf_keys_tautology(scan.clone(), 0u64, few)
+    }
+}
+
+test "runtime PRF direction uses filtered estimates not raw rows" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let _ = exec_sql(mut cat, "CREATE TABLE dl(k INTEGER, v INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO dl SELECT i % 100, i FROM range(6000) t(i)")?
+        let _ = exec_sql(mut cat, "CREATE TABLE dr(k INTEGER, w INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO dr SELECT i % 100, i FROM range(6000) t(i)")?
+        let lsc = bd.types.Schema { fields: [bd.types.Field.new("k", .Integer), bd.types.Field.new("v", .Integer)] }
+        let rsc = bd.types.Schema { fields: [bd.types.Field.new("k", .Integer), bd.types.Field.new("w", .Integer)] }
+        let left = mk_rel(lsc.clone(), .Scan { table: "dl" })
+        let rscan = mk_rel(rsc.clone(), .Scan { table: "dr" })
+        // Right side is 6000 raw rows but its filter leaves ~10: it must be
+        // the build side, so the left scan is filtered (role 2). The old
+        // raw-count logic tied at 6000 vs 6000 and picked role 1.
+        let rpred = bin(.Less, col(1, .Integer), lit_i(10), .Boolean)
+        let right = mk_rel(rsc.clone(), .Filter { input: Box.new(rscan), predicate: rpred })
+        let on = bin(.Eq, col(0, .Integer), col(2, .Integer), .Boolean)
+        match prf_choose(cat.clone(), left.clone(), right.clone(), .Inner, .Some(on)) {
+            .Some(ch) => {
+                assert ch.role == 2u64
+                assert ch.pairs.len() == 1
+                assert ch.pairs[0] == (0u64, 0u64)
+            },
+            .None => assert false
+        }
+        // Semantic sanity through SQL on the same shape.
+        let b = sql_batch(mut cat, "SELECT count(*) FROM dl JOIN dr ON dl.k = dr.k WHERE dr.w < 10")?
+        assert_int_v(cell(b, 0, 0), 600)
+    }
+}
+
+test "runtime PRF multi-hop chain multi-key choice and inlist pure" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let _ = exec_sql(mut cat, "CREATE TABLE ma(k INTEGER, k2 INTEGER, v INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO ma SELECT i % 100, i % 5, i FROM range(6000) t(i)")?
+        let _ = exec_sql(mut cat, "CREATE TABLE mb(k INTEGER, k2 INTEGER, w INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO mb SELECT i % 100, i % 5, i FROM range(6000) t(i)")?
+        let asc = bd.types.Schema { fields: [bd.types.Field.new("k", .Integer), bd.types.Field.new("k2", .Integer), bd.types.Field.new("v", .Integer)] }
+        let bsc = bd.types.Schema { fields: [bd.types.Field.new("k", .Integer), bd.types.Field.new("k2", .Integer), bd.types.Field.new("w", .Integer)] }
+        let a = mk_rel(asc.clone(), .Scan { table: "ma" })
+        let b = mk_rel(bsc.clone(), .Scan { table: "mb" })
+        let absc = bd.types.Schema { fields: [bd.types.Field.new("k", .Integer), bd.types.Field.new("k2", .Integer), bd.types.Field.new("v", .Integer), bd.types.Field.new("k", .Integer), bd.types.Field.new("k2", .Integer), bd.types.Field.new("w", .Integer)] }
+        let on_ab = bin(.And, bin(.Eq, col(0, .Integer), col(3, .Integer), .Boolean), bin(.Eq, col(1, .Integer), col(4, .Integer), .Boolean), .Boolean)
+        let ab = mk_rel(absc.clone(), .Join { left: Box.new(a.clone()), right: Box.new(b.clone()), kind: .Inner, on: .Some(on_ab.clone()) })
+        // Multi-hop: columns on both join inputs resolve to their scan leaves.
+        assert prf_chain_leaf_col(ab.clone(), 0u64) is .Some(0u64)
+        assert prf_chain_leaf_col(ab.clone(), 1u64) is .Some(1u64)
+        assert prf_chain_leaf_col(ab.clone(), 3u64) is .Some(0u64)
+        assert prf_chain_leaf_col(ab.clone(), 4u64) is .Some(1u64)
+        // Pushing through the Join lands a bare PRF filter above the a scan.
+        let kvals = bd.types.Column.new(.BigInt)
+        kvals.push_int(1)
+        kvals.push_int(3)
+        let keys = match prf_keys_from_col(kvals, 2, 250000) { .Some(x) => x, .None => fail bd.types.DbError.new(.Internal, "pack") }
+        match prf_push_filter(ab.clone(), 0u64, keys.clone()) {
+            .Some(r) => match r.node {
+                .Join { left, .. } => assert prf_is_bare_scan_filter(left.view().to_owned()),
+                _ => assert false
+            },
+            .None => assert false
+        }
+        // Multi-key choice returns both equality pairs.
+        let on2 = bin(.And, bin(.Eq, col(0, .Integer), col(3, .Integer), .Boolean), bin(.Eq, col(1, .Integer), col(4, .Integer), .Boolean), .Boolean)
+        match prf_choose(cat.clone(), a.clone(), b.clone(), .Inner, .Some(on2)) {
+            .Some(ch) => {
+                assert ch.pairs.len() == 2
+                assert ch.pairs[0] == (0u64, 0u64)
+                assert ch.pairs[1] == (1u64, 1u64)
+            },
+            .None => assert false
+        }
+        // IN-list predicates over constant lists are pure (Q16/Q19 shape).
+        let lst: Vec<bd.plan.Expr> = Vec.new()
+        lst.push(lit_i(49))
+        lst.push(lit_i(14))
+        lst.push(lit_i(23))
+        let inl = bd.plan.Expr { kind: .InList { arg: Box.new(col(0, .Integer)), list: lst, negated: false }, ty: .Boolean }
+        assert prf_expr_pure(inl)
+        // Constant-foldable CAST argument is pure; CAST of a column is not.
+        let cast_lit = bd.plan.Expr { kind: .Cast { arg: Box.new(bin(.Add, lit_i(1), lit_i(10), .BigInt)), ty: .Decimal { width: 16, scale: 2 }, try_: false }, ty: .Decimal { width: 16, scale: 2 } }
+        assert prf_expr_pure(cast_lit)
+        let cast_col = bd.plan.Expr { kind: .Cast { arg: Box.new(col(0, .BigInt)), ty: .Decimal { width: 16, scale: 2 }, try_: false }, ty: .Decimal { width: 16, scale: 2 } }
+        assert !prf_expr_pure(cast_col)
+        // End-to-end multi-hop join keeps exact semantics.
+        let bm = sql_batch(mut cat, "SELECT count(*) FROM ma JOIN mb ON ma.k = mb.k AND ma.k2 = mb.k2 WHERE ma.v >= 0")?
+        assert_int_v(cell(bm, 0, 0), 360000)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wave 2: MaterializedCte/CteRef, RightSemi/RightAnti, Mark join.
+// ---------------------------------------------------------------------------
+
+priv fn w2_exec_rel(mut cat: bd.types.Catalog, rel: bd.plan.Rel) -> bd.types.Batch needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let rs = rows_of(execute(mut cat, bd.plan.Statement.Query(rel.clone()))?)
+    rs.batch
+}
+
+priv fn w2_scan(table: str, fields: Vec<bd.types.Field>) -> bd.plan.Rel {
+    mk_rel(bd.types.Schema { fields: fields.clone() }, .Scan { table: table.clone() })
+}
+
+priv fn w2_eq(l: bd.plan.Expr, r: bd.plan.Expr) -> bd.plan.Expr {
+    bd.plan.Expr { kind: .Binary { op: .Eq, left: Box.new(l.clone()), right: Box.new(r.clone()) }, ty: .Boolean }
+}
+
+priv fn w2_ints(b: bd.types.Batch, c: u64) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity(b.len())
+    for r in 0..b.len() {
+        match cell(b, r, c) {
+            .Int(x) => out.push(x),
+            _ => out.push(-99999i64)
+        }
+    }
+    out
+}
+
+test "runtime materialized CTE evaluated once for multi-ref expensive body" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let _ = exec_sql(mut cat, "CREATE TABLE w2m(k INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO w2m VALUES (1),(1),(2),(3)")?
+        let _ = exec_sql(mut cat, "CREATE SEQUENCE w2sq START 1")?
+        // Aggregate body (expensive) referenced twice -> MaterializedCte +
+        // CteRef. nextval makes re-evaluation observable: if the body ran
+        // per reference, a.x = b.x would never hold (count 0); evaluated
+        // once into the shared batch, all 3 groups self-join.
+        let b = sql_batch(mut cat, "WITH t AS (SELECT k, nextval('w2sq') AS x, count(*) AS c FROM w2m GROUP BY k) SELECT count(*) FROM t a JOIN t b ON a.k = b.k AND a.x = b.x")?
+        assert_int_v(cell(b, 0, 0), 3)
+        // Plain multi-ref correctness (no sequence): group counts join.
+        let b2 = sql_batch(mut cat, "WITH t AS (SELECT k, count(*) AS c FROM w2m GROUP BY k) SELECT count(*), CAST(sum(a.c) AS BIGINT) FROM t a JOIN t b ON a.k = b.k")?
+        assert_int_v(cell(b2, 0, 0), 3)
+        assert_int_v(cell(b2, 0, 1), 4)
+    }
+}
+
+test "runtime RightSemi RightAnti output right rows with nulls and duplicates" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let _ = exec_sql(mut cat, "CREATE TABLE w2sm(k INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO w2sm VALUES (1),(1),(2),(NULL)")?
+        let _ = exec_sql(mut cat, "CREATE TABLE w2big(k INTEGER, v INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO w2big VALUES (1,10),(1,11),(3,30),(NULL,99),(2,20)")?
+        let lf: Vec<bd.types.Field> = Vec.with_capacity(1)
+        lf.push(bd.types.Field.new("k", .Integer))
+        let rf: Vec<bd.types.Field> = Vec.with_capacity(2)
+        rf.push(bd.types.Field.new("k", .Integer))
+        rf.push(bd.types.Field.new("v", .Integer))
+        // on over left(sm) ++ right(big): big.k = col1, sm.k = col0.
+        let on = w2_eq(col(1, .Integer), col(0, .Integer))
+        let rel_s = mk_rel(bd.types.Schema { fields: rf.clone() }, .Join { left: Box.new(w2_scan("w2sm", lf.clone())), right: Box.new(w2_scan("w2big", rf.clone())), kind: .RightSemi, on: .Some(on.clone()) })
+        let bs = w2_exec_rel(mut cat, rel_s)?
+        let vs = w2_ints(bs.clone(), 1)
+        assert vs.len() == 3u64 && vs[0] == 10 && vs[1] == 11 && vs[2] == 20
+        // Serial oracle: semi output == big rows whose k IN (sm minus NULLs).
+        let bo = sql_batch(mut cat, "SELECT v FROM w2big WHERE k IN (SELECT k FROM w2sm WHERE k IS NOT NULL)")?
+        let vo = w2_ints(bo, 0)
+        assert vo.len() == vs.len()
+        for i in 0..vs.len() { assert vo[i] == vs[i] }
+        let rel_a = mk_rel(bd.types.Schema { fields: rf.clone() }, .Join { left: Box.new(w2_scan("w2sm", lf.clone())), right: Box.new(w2_scan("w2big", rf.clone())), kind: .RightAnti, on: .Some(on.clone()) })
+        let ba = w2_exec_rel(mut cat, rel_a)?
+        let va = w2_ints(ba, 1)
+        // k=3 unmatched and k=NULL (never matches) are kept, in probe order.
+        assert va.len() == 2u64 && va[0] == 30 && va[1] == 99
+    }
+}
+
+test "runtime Mark join 3VL truth table incl empty right" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let _ = exec_sql(mut cat, "CREATE TABLE w2lm(k INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO w2lm VALUES (1),(2),(3),(NULL)")?
+        let _ = exec_sql(mut cat, "CREATE TABLE w2rm(k INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO w2rm VALUES (1),(NULL),(4)")?
+        let lf: Vec<bd.types.Field> = Vec.with_capacity(1)
+        lf.push(bd.types.Field.new("k", .Integer))
+        let mf: Vec<bd.types.Field> = Vec.with_capacity(2)
+        mf.push(bd.types.Field.new("k", .Integer))
+        mf.push(bd.types.Field.new("__mark", .Boolean))
+        let on = w2_eq(col(0, .Integer), col(1, .Integer))
+        let rel = mk_rel(bd.types.Schema { fields: mf.clone() }, .Join { left: Box.new(w2_scan("w2lm", lf.clone())), right: Box.new(w2_scan("w2rm", lf.clone())), kind: .Mark, on: .Some(on.clone()) })
+        let b = w2_exec_rel(mut cat, rel)?
+        assert b.len() == 4u64
+        // 1 matches -> true; 2,3 unmatched with NULL on right -> NULL; NULL -> NULL.
+        match cell(b, 0, 1) { .Bool(x) => assert x, _ => assert false }
+        match cell(b, 1, 1) { .Null => {}, _ => assert false }
+        match cell(b, 2, 1) { .Null => {}, _ => assert false }
+        match cell(b, 3, 1) { .Null => {}, _ => assert false }
+        // Empty right side: all marks false (incl. NULL left key).
+        let _ = exec_sql(mut cat, "CREATE TABLE w2empty(k INTEGER)")?
+        let rel_e = mk_rel(bd.types.Schema { fields: mf.clone() }, .Join { left: Box.new(w2_scan("w2lm", lf.clone())), right: Box.new(w2_scan("w2empty", lf.clone())), kind: .Mark, on: .Some(on.clone()) })
+        let be = w2_exec_rel(mut cat, rel_e)?
+        assert be.len() == 4u64
+        for r in 0..4u64 {
+            match cell(be, r, 1) { .Bool(x) => assert !x, _ => assert false }
+        }
+        // SQL NOT IN over NULL-bearing set goes through Mark + Filter(false):
+        // no row is NOT IN-true when the set contains NULL.
+        let bn = sql_batch(mut cat, "SELECT count(*) FROM w2lm WHERE k NOT IN (SELECT k FROM w2rm)")?
+        assert_int_v(cell(bn, 0, 0), 0)
+        let _ = exec_sql(mut cat, "CREATE TABLE w2rm2(k INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO w2rm2 VALUES (1),(4)")?
+        let bn2 = sql_batch(mut cat, "SELECT count(*) FROM w2lm WHERE k NOT IN (SELECT k FROM w2rm2)")?
+        assert_int_v(cell(bn2, 0, 0), 2)
+    }
+}

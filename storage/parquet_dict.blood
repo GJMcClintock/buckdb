@@ -39,6 +39,52 @@ pub fn DictText.text_at(d: DictText, i: u64) -> Option<str> {
     .Some(d.dict[c].clone())
 }
 
+/// Predicate decidable per dictionary entry (3B DictionaryDecoder::Filter).
+/// `.All` = no filtering. Null entries never pass (SQL semantics).
+pub enum DictPred {
+    All
+    Eq(str)
+    InList(Vec<str>)
+    Less(str)
+    LessEq(str)
+    Greater(str)
+    GreaterEq(str)
+    Prefix(str)
+    Contains(str)
+}
+
+pub fn dict_pred_eval(pred: DictPred, s: str) -> bool {
+    match pred {
+        .All => true,
+        .Eq(v) => s == v,
+        .InList(vs) => {
+            for i in 0..vs.len() { if s == vs[i] { return true } }
+            false
+        },
+        .Less(v) => std.text.cmp(s.clone(), v) is .Less,
+        .LessEq(v) => std.text.cmp(s.clone(), v) is .Less || s == v,
+        .Greater(v) => std.text.cmp(s.clone(), v) is .Greater,
+        .GreaterEq(v) => std.text.cmp(s.clone(), v) is .Greater || s == v,
+        .Prefix(v) => s.starts_with(v.clone()),
+        .Contains(v) => s.contains(v.clone())
+    }
+}
+
+/// Per-entry pass bytes (2 = pass, 0 = fail) plus pass count, evaluated once.
+priv fn dict_entry_pass(dict: [str], pred: DictPred) -> (Vec<u8>, u64) {
+    let out: Vec<u8> = Vec.with_capacity(dict.len())
+    let npass: u64 = 0
+    for i in 0..dict.len() {
+        if dict_pred_eval(pred.clone(), dict[i].clone()) {
+            out.push(2u8)
+            npass += 1
+        } else {
+            out.push(0u8)
+        }
+    }
+    (out, npass)
+}
+
 pub fn DictText.to_column(d: DictText) -> bd.types.Column {
     let out = bd.types.Column.with_capacity(.Varchar, d.n)
     for i in 0..d.n {
@@ -286,6 +332,9 @@ priv fn append_masked_codes(
 /// Decode a flat BYTE_ARRAY column chunk into DictText. Returns `.None` when
 /// any data page is PLAIN or another encoding (full materialising fallback).
 /// A non-empty `mask` selects rows with mask code 2 into `sel`-length codes.
+/// A non-`.All` `pred` (empty mask only) is evaluated once per dictionary
+/// entry; the returned row mask (2 = survives) covers all `nrows` rows.
+/// When no entry passes, remaining data pages are never decompressed.
 priv fn decode_dict_chunk(
     ch: [u8],
     codec: parquet.CompressionCodec,
@@ -293,16 +342,21 @@ priv fn decode_dict_chunk(
     max_def: u64,
     mask: [u8],
     sel: u64,
-) -> Option<DictText> fails { bd.types.DbError } {
-    if nrows == 0 { return .None }
-    if ch.is_empty() { return .None }
+    pred: DictPred,
+) -> (Option<DictText>, Vec<u8>) fails { bd.types.DbError } {
+    let nomask_out: Vec<u8> = Vec.new()
+    if nrows == 0 { return (.None, nomask_out) }
+    if ch.is_empty() { return (.None, nomask_out) }
     if nrows > parquet.MAX_RG_ROWS { fail dict_err("row group row count out of range") }
+    let has_pred = !(pred is .All) && mask.len() == 0
+    let row_mask: Vec<u8> = if has_pred { Vec.filled(nrows, 0u8) } else { Vec.new() }
     let out_n: u64 = if mask.len() == 0 { nrows } else { sel }
     let words: u64 = (out_n + 63) / 64
     let validity: Vec<u64> = Vec.with_capacity(words)
     for _ in 0..words { validity.push(0u64) }
     let codes: Vec<u32> = Vec.with_capacity(dict_alloc_cap(out_n))
     let dict: Option<Vec<str>> = .None
+    let entry_pass: Vec<u8> = Vec.new()
     let pos: u64 = 0
     let got: u64 = 0
     while got < nrows {
@@ -327,7 +381,39 @@ priv fn decode_dict_chunk(
                 fail dict_unsupported("dictionary page encoding ${std.text.show(dh.enc)} not supported")
             }
             dict = .Some(dict_page_texts(body, codec, hdr.uncomp, dh.nv)?)
+            if has_pred {
+                let (ep, npass) = match dict.clone() {
+                    .Some(d) => dict_entry_pass(d.view_of(), pred.clone()),
+                    .None => {
+                        let ev: Vec<u8> = Vec.new()
+                        (ev, 0u64)
+                    }
+                }
+                entry_pass = move ep
+                if npass == 0 {
+                    // Page skip: no entry can survive, skip all data pages.
+                    let empty_validity: Vec<u64> = Vec.new()
+                    let empty_codes: Vec<u32> = Vec.new()
+                    let dvals0: Vec<str> = match dict { .Some(d) => d, .None => Vec.new() }
+                    return (.Some(DictText { dict: dvals0, codes: empty_codes, validity: empty_validity, n: 0 }), row_mask)
+                }
+            }
         } else if hdr.ptype == 0 || hdr.ptype == 3 {
+            // Masked page skip: no selected row in this page -> no decompress.
+            if mask.len() > 0 {
+                let page_nv: u64 = if hdr.ptype == 3 {
+                    match hdr.v2 { .Some(x) => x.nv, .None => fail dict_err("v2 data page missing header") }
+                } else {
+                    match hdr.v1 { .Some(x) => x.nv, .None => fail dict_err("data page missing header") }
+                }
+                if page_nv > parquet.MAX_PAGE_VALUES { fail dict_err("page num_values out of range") }
+                if page_nv > nrows - got { fail dict_err("page num_values exceeds remaining chunk values") }
+                if mask_count_sel(mask, got, got + page_nv) == 0 {
+                    got += page_nv
+                    pos = body_at + hdr.comp
+                    continue
+                }
+            }
             let pv: u64 = 0
             let enc: i64 = 0
             let dall = true
@@ -340,7 +426,7 @@ priv fn decode_dict_chunk(
                     .Some(x) => x,
                     .None => fail dict_err("v2 data page missing header")
                 }
-                if h2.rep_len > 0 { return .None }
+                if h2.rep_len > 0 { return (.None, nomask_out) }
                 if h2.nrows != h2.nv { fail dict_err("v2 num_rows mismatch") }
                 if h2.num_nulls > h2.nv { fail dict_err("v2 num_nulls exceeds num_values") }
                 if h2.def_len > body.len() || h2.def_len > hdr.uncomp {
@@ -430,7 +516,7 @@ priv fn decode_dict_chunk(
             let rb: [u8] = vals_buf.view_of()
             let vals: [u8] = rb[voff..rb.len()]
             if enc == 0 || (enc != 2 && enc != 8) {
-                return .None
+                return (.None, nomask_out)
             }
             if dall {
                 if nn != pv { fail dict_err("dictionary code count mismatch") }
@@ -442,7 +528,7 @@ priv fn decode_dict_chunk(
             } else {
                 let pcode_res = decode_page_codes(vals, enc, nn, dlen)?
                 match pcode_res {
-                    .None => return .None,
+                    .None => return (.None, nomask_out),
                     .Some(pcodes) => {
                         let ni: u64 = 0
                         for i in 0..pv {
@@ -479,7 +565,27 @@ priv fn decode_dict_chunk(
         .None => Vec.new()
     }
     if codes.len() != out_n { fail dict_err("column chunk value count mismatch") }
-    .Some(DictText { dict: dvals, codes: codes, validity: validity, n: out_n })
+    if has_pred {
+        // Compact to surviving rows via per-entry pass bytes (no string decode).
+        let kept_codes: Vec<u32> = Vec.with_capacity(dict_alloc_cap(out_n))
+        let kept_validity: Vec<u64> = Vec.with_capacity((out_n + 63) / 64)
+        let kn: u64 = 0
+        for i in 0..out_n {
+            let w: u64 = i / 64
+            let valid = w < validity.len() && ((validity[w] >> (i % 64)) & 1) == 1
+            let code: u32 = codes[i]
+            if valid && code.to_u64() < entry_pass.len() && entry_pass[code.to_u64()] == 2 {
+                row_mask[i] = 2u8
+                if kn % 64 == 0 { kept_validity.push(0u64) }
+                let kw: u64 = kept_validity.len() - 1
+                kept_validity[kw] = kept_validity[kw] | (1u64 << (kn % 64))
+                kept_codes.push(code)
+                kn += 1
+            }
+        }
+        return (.Some(DictText { dict: dvals, codes: kept_codes, validity: kept_validity, n: kn }), row_mask)
+    }
+    (.Some(DictText { dict: dvals, codes: codes, validity: validity, n: out_n }), row_mask)
 }
 
 /// Decode one dictionary-encoded BYTE_ARRAY column of a row group, keeping
@@ -521,7 +627,56 @@ pub fn ParquetSource.read_dict_masked_fd(p: ParquetSource, fd: std.os.Fd, rg: u6
     if clen == 0 { return .None }
     let chbytes = read_at_checked(fd, start, clen, p.path)?
     let max_def: u64 = if leaf.repetition == parquet.RepetitionType.Optional { 1u64 } else { 0u64 }
-    decode_dict_chunk(chbytes.view_of(), cm.codec, nrows, max_def, mask, sel)?
+    let (dt, _rm) = decode_dict_chunk(chbytes.view_of(), cm.codec, nrows, max_def, mask, sel, .All)?
+    dt
+}
+
+/// Dictionary-filtered decode (3B): evaluate `pred` once per dictionary
+/// entry, return surviving rows as DictText plus a full-length row mask
+/// (2 = survives). `.None` when not a flat dictionary text column (caller
+/// falls back to full decode + predicate). No entry passing skips every
+/// data page without decompressing it.
+pub fn ParquetSource.read_dict_filtered(p: ParquetSource, rg: u64, ci: u64, pred: DictPred) -> Option<(DictText, Vec<u8>)> needs { std.sys.Fs } fails { bd.types.DbError } {
+    let fd = open_input(p.path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    p.read_dict_filtered_fd(fd, rg, ci, pred)?
+}
+
+pub fn ParquetSource.read_dict_filtered_fd(p: ParquetSource, fd: std.os.Fd, rg: u64, ci: u64, pred: DictPred) -> Option<(DictText, Vec<u8>)> needs { std.sys.Fs } fails { bd.types.DbError } {
+    match p.nested {
+        .Some(_) => return .None,
+        .None => {}
+    }
+    let meta = p.meta
+    if ci >= meta.leaves.len() { fail dict_err("column index out of range") }
+    let nrows: u64 = meta.row_groups[rg].num_rows.to_u64()
+    if nrows > parquet.MAX_RG_ROWS { fail dict_err("row group row count out of range") }
+    let leaf = meta.leaves[ci]
+    let se = meta.schema[ci + 1]
+    let tu: u16 = if ci + 1 < p.time_units.len() { p.time_units[ci + 1] } else { 0 }
+    let ty = leaf_ty(leaf, se, tu)?
+    let eligible = leaf.phys_type == parquet.PhysicalType.ByteArray
+        && (ty is .Varchar || ty is .Json)
+        && leaf.repetition != parquet.RepetitionType.Repeated
+    if !eligible || nrows == 0 { return .None }
+    let chunk = meta.row_groups[rg].columns[ci]
+    let cm: parquet.ColumnMetaData = match chunk.meta_data {
+        .Some(m) => m,
+        .None => fail dict_err("column chunk missing metadata")
+    }
+    let nvals: u64 = cm.num_values.to_u64()
+    if nvals > parquet.MAX_RG_ROWS { fail dict_err("column chunk num_values out of range") }
+    if nvals != nrows { fail dict_err("column chunk num_values mismatch") }
+    let (start, clen) = chunk_span(cm, p.file_len)?
+    if clen == 0 { return .None }
+    let chbytes = read_at_checked(fd, start, clen, p.path)?
+    let max_def: u64 = if leaf.repetition == parquet.RepetitionType.Optional { 1u64 } else { 0u64 }
+    let nomask: Vec<u8> = Vec.new()
+    let (dt, row_mask) = decode_dict_chunk(chbytes.view_of(), cm.codec, nrows, max_def, nomask.view_of(), nrows, pred)?
+    match dt {
+        .Some(d) => .Some((d, row_mask)),
+        .None => .None
+    }
 }
 
 /// Decode one row group into dict-preserving columns. Dictionary-encoded
@@ -571,7 +726,8 @@ pub fn ParquetSource.read_dict_group(p: ParquetSource, rg: u64, want: [bool]) ->
                         let chbytes = read_at_checked(fd, start, clen, p.path)?
                         let max_def: u64 = if leaf.repetition == parquet.RepetitionType.Optional { 1u64 } else { 0u64 }
                         let nomask: Vec<u8> = Vec.new()
-                        match decode_dict_chunk(chbytes.view_of(), cm.codec, nrows, max_def, nomask.view_of(), nrows)? {
+                        let (dres, _rm) = decode_dict_chunk(chbytes.view_of(), cm.codec, nrows, max_def, nomask.view_of(), nrows, .All)?
+                        match dres {
                             .Some(dt) => {
                                 out.push(.Dict(dt))
                                 done = true

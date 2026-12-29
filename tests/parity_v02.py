@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bloodduck v0.2 vs DuckDB 2.0.1 parity harness.
+"""BuckDB v0.2 vs DuckDB 2.0.1 parity harness.
 
 Same contract as tests/parity.py, but runs tests/cases_v02.py (the v0.2 "beyond goose"
 ledger). Compares VALUES only (headers ignored), float tolerance 1e-9, ordered or multiset.
@@ -7,9 +7,9 @@ ledger). Compares VALUES only (headers ignored), float tolerance 1e-9, ordered o
 Extras beyond parity.py:
 - `{TMP}` in a case's setup/query is replaced with a fresh per-run temp dir under /tmp
   (used by COPY TO cases; each engine gets its own dir so file writes never collide).
-- `expect_error` cases: both engines must fail; bloodduck stderr must contain the substring.
+- `expect_error` cases: both engines must fail; buckdb stderr must contain the substring.
 - `skip_duckdb` cases are skipped in --check-duckdb (none currently).
-- `--baseline` tolerates failing bloodduck comparisons (prints failures + summary, exit 0
+- `--baseline` tolerates failing buckdb comparisons (prints failures + summary, exit 0
   when the binary exists) since v0.2 features are not implemented yet.
 - Known 2.0.1 oracle deltas (shared `parity.KNOWN_2_0_DELTAS`, e.g. `fn_date_trunc`) are
   reported as XFAIL and do not fail the run against a 2.0.1 oracle; `--strict` or a
@@ -22,7 +22,7 @@ Usage:
   python3 tests/parity_v02.py --list           # list case names
   python3 tests/parity_v02.py --check-duckdb   # run cases on duckdb only, report pass/fail
   python3 tests/parity_v02.py --summary-only   # failing names + summary only
-  python3 tests/parity_v02.py --baseline       # tolerate bloodduck failures, exit 0
+  python3 tests/parity_v02.py --baseline       # tolerate buckdb failures, exit 0
   python3 tests/parity_v02.py --strict         # no known-2.0.1-delta allowance
 """
 import argparse
@@ -39,7 +39,7 @@ sys.path.insert(0, HERE)
 from cases_v02 import CASES_V02 as _BASE_CASES  # noqa: E402
 import parity  # noqa: E402
 from parity import (  # noqa: E402
-    BLOODDUCK_BIN,
+    BUCKDB_BIN,
     CSV_SENTINEL_SQL,
     CSV_START_SQL,
     KNOWN_2_0_DELTAS,
@@ -136,10 +136,10 @@ def run_duckdb(case):
     return out["rows"], out["error"]
 
 
-# -------------------------------------------------------------- bloodduck side
+# -------------------------------------------------------------- buckdb side
 
-def run_bloodduck(bin_path, case):
-    """Return bloodduck rows, or None for an expect_error case that failed as required.
+def run_buckdb(bin_path, case):
+    """Return buckdb rows, or None for an expect_error case that failed as required.
 
     Raises RuntimeError on unexpected exit status / missing expect_error substring.
     """
@@ -158,7 +158,7 @@ def run_bloodduck(bin_path, case):
         shutil.rmtree(tmpdir, ignore_errors=True)
     if case.get("expect_error"):
         if p.returncode == 0:
-            raise RuntimeError("expected an error, but bloodduck succeeded")
+            raise RuntimeError("expected an error, but buckdb succeeded")
         want = case["expect_error"]
         if want and want not in p.stderr:
             raise RuntimeError(f"stderr missing {want!r}: {p.stderr.strip()}")
@@ -179,7 +179,7 @@ def main():
     ap.add_argument("--summary-only", action="store_true",
                     help="print only failing case names and the summary")
     ap.add_argument("--baseline", action="store_true",
-                    help="tolerate bloodduck failures (exit 0 if binary exists)")
+                    help="tolerate buckdb failures (exit 0 if binary exists)")
     ap.add_argument("--strict", action="store_true",
                     help="exit 1 on any failure, including known 2.0.1 deltas (KNOWN_2_0_DELTAS)")
     ap.add_argument("--duckdb-1.4", dest="duckdb_1_4", action="store_true",
@@ -225,9 +225,9 @@ def main():
         print(f"\n{total - failed}/{total} cases valid on duckdb")
         return 1 if failed else 0
 
-    if not (os.path.isfile(BLOODDUCK_BIN) and os.access(BLOODDUCK_BIN, os.X_OK)):
-        print(f"bloodduck binary not found or not executable: {BLOODDUCK_BIN}")
-        print("Set BLOODDUCK_BIN=/path/to/bloodduck-bin, or build the cli package first.")
+    if not (os.path.isfile(BUCKDB_BIN) and os.access(BUCKDB_BIN, os.X_OK)):
+        print(f"buckdb binary not found or not executable: {BUCKDB_BIN}")
+        print("Set BUCKDB_BIN=/path/to/buckdb-bin, or build the cli package first.")
         return 2
 
     failures = []
@@ -243,7 +243,7 @@ def main():
                                  f"duckdb did not fail (expect_error {c['expect_error']!r})"))
                 continue
             try:
-                run_bloodduck(BLOODDUCK_BIN, c)
+                run_buckdb(BUCKDB_BIN, c)
             except Exception as e:
                 failures.append((c, None, None, str(e)))
             continue
@@ -252,7 +252,7 @@ def main():
             continue
         duck_rows = norm_expected(duck_rows)
         try:
-            bd_rows = run_bloodduck(BLOODDUCK_BIN, c)
+            bd_rows = run_buckdb(BUCKDB_BIN, c)
         except Exception as e:
             failures.append((c, duck_rows, None, str(e)))
             continue
@@ -278,7 +278,7 @@ def main():
                 for line in fmt_rows(duck_rows):
                     print(line)
             if bd_rows is not None:
-                print("  actual (bloodduck):")
+                print("  actual (buckdb):")
                 for line in fmt_rows(bd_rows):
                     print(line)
         for c, _duck_rows, _bd_rows, why in xfails:

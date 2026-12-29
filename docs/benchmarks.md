@@ -167,18 +167,18 @@ over 8M rows, `range_join` 2M×2M, `order_desc_limit` 1M rows, `unnest_1m` 1M ro
 
 | Engine | Workload | Threads | Median s | Peak RSS MB | Rows | Checksum |
 |---|---|---:|---:|---:|---:|---|
-| bloodduck | sum_range | 1 | 0.120 | 13.4 | 1 | f4fa06af1a59 |
-| bloodduck | sum_range | 8 | 0.020 | 14.5 | 1 | f4fa06af1a59 |
-| bloodduck | count_range | 1 | 0.050 | 13.2 | 1 | 60b5792913f4 |
-| bloodduck | count_range | 8 | 0.010 | 14.3 | 1 | 60b5792913f4 |
-| bloodduck | group_mod7 | 1 | 0.220 | 13.2 | 7 | f8ea07d118ed |
-| bloodduck | group_mod7 | 8 | 0.060 | 16.5 | 7 | f8ea07d118ed |
-| bloodduck | range_join | 1 | 0.240 | 105.9 | 1 | 5b9715387b1f |
-| bloodduck | range_join | 8 | 0.230 | 105.9 | 1 | 5b9715387b1f |
-| bloodduck | order_desc_limit | 1 | 0.140 | 13.2 | 5 | e6b65fcd99a0 |
-| bloodduck | order_desc_limit | 8 | 0.040 | 13.7 | 5 | e6b65fcd99a0 |
-| bloodduck | unnest_1m | 1 | 0.130 | 44.5 | 1000000 | 2897788aa4da |
-| bloodduck | unnest_1m | 8 | 0.130 | 44.9 | 1000000 | 2897788aa4da |
+| buckdb | sum_range | 1 | 0.120 | 13.4 | 1 | f4fa06af1a59 |
+| buckdb | sum_range | 8 | 0.020 | 14.5 | 1 | f4fa06af1a59 |
+| buckdb | count_range | 1 | 0.050 | 13.2 | 1 | 60b5792913f4 |
+| buckdb | count_range | 8 | 0.010 | 14.3 | 1 | 60b5792913f4 |
+| buckdb | group_mod7 | 1 | 0.220 | 13.2 | 7 | f8ea07d118ed |
+| buckdb | group_mod7 | 8 | 0.060 | 16.5 | 7 | f8ea07d118ed |
+| buckdb | range_join | 1 | 0.240 | 105.9 | 1 | 5b9715387b1f |
+| buckdb | range_join | 8 | 0.230 | 105.9 | 1 | 5b9715387b1f |
+| buckdb | order_desc_limit | 1 | 0.140 | 13.2 | 5 | e6b65fcd99a0 |
+| buckdb | order_desc_limit | 8 | 0.040 | 13.7 | 5 | e6b65fcd99a0 |
+| buckdb | unnest_1m | 1 | 0.130 | 44.5 | 1000000 | 2897788aa4da |
+| buckdb | unnest_1m | 8 | 0.130 | 44.9 | 1000000 | 2897788aa4da |
 | oracle | sum_range | 1 | 0.050 | 39.7 | 1 | f4fa06af1a59 |
 | oracle | sum_range | 8 | 0.050 | 39.3 | 1 | f4fa06af1a59 |
 | oracle | count_range | 1 | 0.040 | 38.8 | 1 | 60b5792913f4 |
@@ -225,7 +225,7 @@ Build the release CLI from the repo root:
 
 ```sh
 blood pkg fetch
-blood build cli --release -o bloodduck-bin
+blood build cli --release -o buckdb-bin
 ```
 
 Full DuckDB 2.0.1 comparison suite (binary size, startup, Parquet scaling, CSV
@@ -233,7 +233,7 @@ scaling, thread scaling):
 
 ```sh
 python3 tests/bench_full.py \
-  --buckdb-bin ./bloodduck-bin \
+  --buckdb-bin ./buckdb-bin \
   --oracle-bin /home/garrett/.hermes/bin/duckdb-cli-2.0.1 \
   --volumes 100000,1000000,5000000,10000000 \
   --csv-volumes 10000,100000 \

@@ -62,8 +62,8 @@ If you do not use `--buckdb`, the extension searches for the CLI in this order:
 2. `BuckDBQuickLook.app/Contents/Resources/buckdb` (or the embedding app's
    `Contents/Resources/buckdb` / `Contents/MacOS/buckdb`)
 3. `/opt/homebrew/bin/buckdb`, `/usr/local/bin/buckdb`, `/usr/bin/buckdb`
-4. `~/.local/bin/buckdb`, `~/.local/bin/bloodduck-bin`, `~/.blood/bin/buckdb`
-5. `buckdb`, `bloodduck-bin`, `bloodduck` on `PATH`
+4. `~/.local/bin/buckdb`, `~/.local/bin/buckdb-bin`, `~/.blood/bin/buckdb`
+5. `buckdb`, `buckdb-bin`, `buckdb` on `PATH`
 
 Select a `.parquet` or `.duckdb` file in Finder and press Space. If Finder has
 cached the old association, run:

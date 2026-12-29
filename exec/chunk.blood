@@ -1,0 +1,466 @@
+/// Wave 2A chunk-engine core: fixed-capacity 2048-row DataChunk batches over
+/// the existing `Chunk`/`ChunkCol` storage (vector.blood), a u64
+/// SelectionVector facade over Chunk's u32 selection, and a push pipeline
+/// (source adapter -> Filter/Project ops -> collect sink) proven equivalent
+/// to applying the same ops to a full column batch. pipeline.blood's P3-C
+/// Limit-specialized streaming path is unchanged; this file is the generic
+/// core wave 3 wires into run_rel_m / try_stream once storage can emit
+/// chunks without first materializing a full batch.
+///
+/// NOTE on slicing: types.Column.slice(start, end) COPIES rows (per-row
+/// push_value), so extend/source slicing here is a copy, not a zero-copy
+/// view. Zero-copy would need a Column offset/length view type.
+namespace bd.exec
+
+/// Fixed chunk capacity; identical to VECTOR_SIZE (vector.blood).
+pub const CHUNK_CAPACITY: u64 = VECTOR_SIZE
+
+// ---------------------------------------------------------------------------
+// SelectionVector: pub u64 row-id facade over Chunk.sel (Vec<u32>).
+// Empty ids is an explicit empty selection (0 rows), NOT identity;
+// use SelectionVector.identity(n) for the explicit 0..n selection.
+
+pub struct SelectionVector {
+    pub ids: Vec<u64>
+}
+
+pub fn SelectionVector.new() -> SelectionVector {
+    SelectionVector { ids: Vec.new() }
+}
+
+pub fn SelectionVector.identity(n: u64) -> SelectionVector {
+    let ids: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { ids.push(i) }
+    SelectionVector { ids: ids }
+}
+
+pub fn SelectionVector.from_ids(move ids: Vec<u64>) -> SelectionVector {
+    SelectionVector { ids: ids }
+}
+
+pub fn SelectionVector.len(s: SelectionVector) -> u64 {
+    s.ids.len()
+}
+
+pub fn SelectionVector.is_empty(s: SelectionVector) -> bool {
+    s.ids.len() == 0
+}
+
+/// Selection from a 0=NULL/1=false/2=true mask, composing over `base`
+/// (physical row ids) when base is non-empty; mirrors mask_to_sel.
+pub fn SelectionVector.from_mask(mask: [u8], base: [u32]) -> SelectionVector {
+    let sel = mask_to_sel(mask, base)
+    let ids: Vec<u64> = Vec.with_capacity(sel.len())
+    for i in 0..sel.len() { ids.push(sel[i].to_u64()) }
+    SelectionVector { ids: ids }
+}
+
+pub fn SelectionVector.to_u32s(s: SelectionVector) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(s.ids.len())
+    for i in 0..s.ids.len() { out.push(s.ids[i].to_u32()) }
+    out
+}
+
+/// Evaluate `pred` over plain columns (n physical rows) reusing exec's
+/// pred_mask (same package, exec.blood) — no chunk-local eval duplication.
+pub fn SelectionVector.from_predicate(cat: bd.types.Catalog, outer: [bd.types.Value], pred: bd.plan.Expr, cols: [bd.types.Column], n: u64) -> SelectionVector needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let mask = pred_mask(cat, outer, pred, cols, n)?
+    let no_base: Vec<u32> = Vec.new()
+    SelectionVector.from_mask(mask.view_of(), no_base.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// DataChunk: schema-carrying wrapper over Chunk (cols/n/sel).
+
+pub struct DataChunk {
+    pub chunk: Chunk
+    pub schema: bd.types.Schema
+}
+
+pub fn DataChunk.new(schema: bd.types.Schema) -> DataChunk {
+    let cols: Vec<ChunkCol> = Vec.with_capacity(schema.fields.len())
+    for f in schema.fields { cols.push(.Plain(bd.types.Column.new(f.ty))) }
+    DataChunk { chunk: Chunk.new(cols, 0), schema: schema.clone() }
+}
+
+pub fn DataChunk.from_chunk(move chunk: Chunk, schema: bd.types.Schema) -> DataChunk {
+    DataChunk { chunk: chunk, schema: schema.clone() }
+}
+
+pub fn DataChunk.from_columns(move cols: Vec<bd.types.Column>, n: u64, schema: bd.types.Schema) -> DataChunk {
+    DataChunk { chunk: Chunk.from_columns(move cols, n), schema: schema.clone() }
+}
+
+/// Effective (selected) row count.
+pub fn DataChunk.len(dc: DataChunk) -> u64 {
+    dc.chunk.effective_len()
+}
+
+pub fn DataChunk.is_empty(dc: DataChunk) -> bool {
+    dc.chunk.effective_len() == 0
+}
+
+pub fn DataChunk.capacity_left(dc: DataChunk) -> u64 {
+    let m = dc.chunk.effective_len()
+    if m >= CHUNK_CAPACITY { 0 } else { CHUNK_CAPACITY - m }
+}
+
+/// Compacted chunk: selection applied via gather, identity selection, Dict
+/// columns materialized to Plain. Identity chunks pass Dict cols untouched.
+pub fn DataChunk.materialize(dc: DataChunk) -> DataChunk {
+    if dc.chunk.is_identity() { return dc.clone() }
+    let sel = dc.chunk.sel.clone()
+    let sel_ref: [u32] = sel.view_of()
+    let out: Vec<ChunkCol> = Vec.with_capacity(dc.chunk.cols.len())
+    for cc in dc.chunk.cols.clone() {
+        match cc {
+            .Plain(col) => out.push(.Plain(gather(col, sel_ref, dc.chunk.n))),
+            .Dict(d) => out.push(.Plain(gather(d.to_column(), sel_ref, dc.chunk.n)))
+        }
+    }
+    DataChunk { chunk: Chunk.new(out, sel.len()), schema: dc.schema.clone() }
+}
+
+/// Gather rows `sel.ids` into a compacted chunk.
+pub fn DataChunk.apply_selection(dc: DataChunk, sel: SelectionVector) -> DataChunk {
+    let mat = dc.materialize()
+    // Empty selection: Chunk/gather treat empty sel as identity, so use
+    // genuinely empty columns to keep n==col.len()==0 consistent.
+    if sel.is_empty() {
+        let out0: Vec<ChunkCol> = Vec.with_capacity(mat.chunk.cols.len())
+        for cc in mat.chunk.cols.clone() {
+            out0.push(.Plain(chunkcol_plain(cc.clone()).slice(0, 0)))
+        }
+        return DataChunk { chunk: Chunk.new(out0, 0), schema: mat.schema }
+    }
+    let sel32 = sel.to_u32s()
+    let sel_ref: [u32] = sel32.view_of()
+    let out: Vec<ChunkCol> = Vec.with_capacity(mat.chunk.cols.len())
+    for cc in mat.chunk.cols.clone() {
+        match cc {
+            .Plain(col) => out.push(.Plain(gather(col, sel_ref, mat.chunk.n))),
+            .Dict(d) => out.push(.Plain(gather(d.to_column(), sel_ref, mat.chunk.n)))
+        }
+    }
+    DataChunk { chunk: Chunk.new(out, sel32.len()), schema: mat.schema }
+}
+
+/// Append one row (missing entries = NULL, extras ignored). False when full.
+pub fn DataChunk.append_row(mut dc: DataChunk, row: Vec<bd.types.Value>) -> bool fails { bd.types.DbError } {
+    if dc.chunk.effective_len() >= CHUNK_CAPACITY { return false }
+    let mat = dc.materialize()
+    let cols: Vec<ChunkCol> = Vec.with_capacity(mat.chunk.cols.len())
+    for cc in move mat.chunk.cols { cols.push(.Plain(chunkcol_plain(cc))) }
+    for k in 0..cols.len() {
+        let v: bd.types.Value = if k < row.len() { row[k].clone() } else { .Null }
+        // push into a temp plain column then swap back (no move-from-index)
+        let cur = match cols[k].clone() { .Plain(c) => c, .Dict(d) => d.to_column() }
+        push_elem_typed(mut cur, v)?
+        cols[k] = .Plain(move cur)
+    }
+    dc = DataChunk { chunk: Chunk.new(cols, mat.chunk.n + 1), schema: mat.schema }
+    true
+}
+
+/// Append a slice [start, start+count) of a full column batch (copy via
+/// push_row_typed; Column.slice is also a copy — see header). Returns rows
+/// appended; stops at capacity. Empty dc.cols is initialized from src tys.
+pub fn DataChunk.extend_from_columns(mut dc: DataChunk, cols: [bd.types.Column], start: u64, count: u64) -> u64 {
+    if cols.len() == 0 { return 0 }
+    let mat = dc.materialize()
+    let work: Vec<bd.types.Column> = Vec.with_capacity(cols.len())
+    if mat.chunk.cols.len() == cols.len() {
+        for cc in move mat.chunk.cols { work.push(chunkcol_plain(cc)) }
+    } else {
+        for k in 0..cols.len() { work.push(bd.types.Column.new(cols[k].ty())) }
+        if mat.schema.fields.len() == 0 {
+            let fields: Vec<bd.types.Field> = Vec.with_capacity(cols.len())
+            for k in 0..cols.len() { fields.push(bd.types.Field.new("c${k}", cols[k].ty())) }
+            mat = DataChunk { chunk: mat.chunk, schema: bd.types.Schema { fields: fields } }
+        }
+    }
+    let src_n = cols[0].len()
+    let appended: u64 = 0
+    let r: u64 = start
+    while appended < count && r < src_n && mat.chunk.n + appended < CHUNK_CAPACITY {
+        for k in 0..work.len() {
+            if k < cols.len() { push_row_typed(mut work[k], cols[k], r) }
+        }
+        appended += 1
+        r += 1
+    }
+    let out: Vec<ChunkCol> = Vec.with_capacity(work.len())
+    for c in move work { out.push(.Plain(move c)) }
+    dc = DataChunk { chunk: Chunk.new(out, mat.chunk.n + appended), schema: mat.schema }
+    appended
+}
+
+/// Subrange [start, start+len) over effective rows (clamped). Copies.
+pub fn DataChunk.slice(dc: DataChunk, start: u64, len: u64) -> DataChunk {
+    let mat = dc.materialize()
+    let avail = if start >= mat.chunk.n { 0 } else { mat.chunk.n - start }
+    let take = if len > avail { avail } else { len }
+    let end = start + take
+    let out: Vec<ChunkCol> = Vec.with_capacity(mat.chunk.cols.len())
+    for cc in mat.chunk.cols.clone() {
+        out.push(.Plain(chunkcol_plain(cc.clone()).slice(start, end)))
+    }
+    DataChunk { chunk: Chunk.new(out, take), schema: mat.schema }
+}
+
+/// Filter by predicate expression: returns (lazily-selected chunk, the
+/// SelectionVector). Reuses pred_mask over materialized plain columns.
+pub fn DataChunk.filter(dc: DataChunk, cat: bd.types.Catalog, outer: [bd.types.Value], pred: bd.plan.Expr) -> (DataChunk, SelectionVector) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let mat = dc.materialize()
+    let plain = mat.chunk.plain_columns()
+    let plain_ref: [bd.types.Column] = plain.view_of()
+    let sel = SelectionVector.from_predicate(cat, outer, pred, plain_ref, mat.chunk.n)?
+    let cols: Vec<ChunkCol> = Vec.with_capacity(plain.len())
+    for c in move plain { cols.push(.Plain(move c)) }
+    if sel.is_empty() {
+        // Empty Chunk.sel means identity; return a zeroed chunk instead.
+        let zcols: Vec<ChunkCol> = Vec.with_capacity(cols.len())
+        for cc in cols.clone() { zcols.push(.Plain(chunkcol_plain(cc.clone()).slice(0, 0))) }
+        return (DataChunk { chunk: Chunk.new(zcols, 0), schema: mat.schema }, sel)
+    }
+    let sel32 = sel.to_u32s()
+    (DataChunk { chunk: Chunk.with_sel(cols, mat.chunk.n, sel32), schema: mat.schema }, sel)
+}
+
+/// Project expressions over the chunk via project_vec (vector.blood), which
+/// applies any existing selection. Output schema is caller-supplied.
+pub fn DataChunk.project(dc: DataChunk, cat: bd.types.Catalog, outer: [bd.types.Value], exprs: Vec<bd.plan.Expr>, schema: bd.types.Schema) -> DataChunk needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let out: Vec<ChunkCol> = Vec.with_capacity(exprs.len())
+    for e in exprs.clone() {
+        out.push(project_vec(cat, outer, e, dc.chunk.clone())?)
+    }
+    DataChunk { chunk: Chunk.new(out, dc.chunk.effective_len()), schema: schema.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Morsel splitting (wave-3 parallel scheduling granularity).
+
+pub fn morsel_ranges(total_rows: u64, chunk: u64) -> Vec<(u64, u64)> {
+    let size = if chunk == 0 { CHUNK_CAPACITY } else { chunk }
+    let out: Vec<(u64, u64)> = Vec.new()
+    let start: u64 = 0
+    while start < total_rows {
+        let len = if total_rows - start > size { size } else { total_rows - start }
+        out.push((start, len))
+        start += len
+    }
+    out
+}
+
+pub struct MorselIter {
+    pub total: u64
+    pub size: u64
+    pub start: u64
+}
+
+pub fn MorselIter.new(total: u64, chunk: u64) -> MorselIter {
+    MorselIter { total: total, size: if chunk == 0 { CHUNK_CAPACITY } else { chunk }, start: 0 }
+}
+
+pub fn MorselIter.next(mut it: MorselIter) -> Option<(u64, u64)> {
+    if it.start >= it.total { return .None }
+    let len = if it.total - it.start > it.size { it.size } else { it.total - it.start }
+    let r = (it.start, len)
+    it.start += len
+    .Some(r)
+}
+
+// ---------------------------------------------------------------------------
+// Push pipeline: enum-dispatched ops (house style follows PipeStage kind
+// dispatch in pipeline.blood, but typed). Source is an ADAPTER over an
+// already-materialized column batch until storage emits chunks natively.
+
+pub enum ChunkOp {
+    Filter(bd.plan.Expr)
+    Project(Vec<bd.plan.Expr>, bd.types.Schema)
+}
+
+pub fn chunk_op_schema(schema: bd.types.Schema, ops: [ChunkOp]) -> bd.types.Schema {
+    let cur = schema.clone()
+    for op in ops.clone() {
+        match op {
+            .Project(_, sc) => { cur = sc.clone() },
+            .Filter(_) => {}
+        }
+    }
+    cur
+}
+
+/// Adapter source: yields <=2048-row DataChunks sliced (copied) from a full
+/// materialized Vec<Column> batch.
+pub struct ChunkSourceAdapter {
+    pub cols: Vec<bd.types.Column>
+    pub schema: bd.types.Schema
+    pub total: u64
+    pub offset: u64
+}
+
+pub fn ChunkSourceAdapter.new(move cols: Vec<bd.types.Column>, total: u64, schema: bd.types.Schema) -> ChunkSourceAdapter {
+    ChunkSourceAdapter { cols: cols, schema: schema.clone(), total: total, offset: 0 }
+}
+
+pub fn ChunkSourceAdapter.next_chunk(mut src: ChunkSourceAdapter) -> Option<DataChunk> {
+    if src.offset >= src.total { return .None }
+    let end = if src.total - src.offset > CHUNK_CAPACITY { src.offset + CHUNK_CAPACITY } else { src.total }
+    let dc = DataChunk.new(src.schema.clone())
+    dc.extend_from_columns(src.cols.view_of(), src.offset, end - src.offset)
+    src.offset = end
+    .Some(dc)
+}
+
+pub struct FilterSink {
+    pub pred: bd.plan.Expr
+}
+
+pub fn FilterSink.apply(sink: FilterSink, cat: bd.types.Catalog, outer: [bd.types.Value], dc: DataChunk) -> DataChunk needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let (out, _sel) = dc.filter(cat, outer, sink.pred)?
+    out
+}
+
+pub struct ProjectSink {
+    pub exprs: Vec<bd.plan.Expr>
+    pub schema: bd.types.Schema
+}
+
+pub fn ProjectSink.apply(sink: ProjectSink, cat: bd.types.Catalog, outer: [bd.types.Value], dc: DataChunk) -> DataChunk needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    dc.project(cat, outer, sink.exprs, sink.schema)?
+}
+
+/// Materializes chunks back into full Vec<Column> batch.
+pub struct CollectSink {
+    pub cols: Vec<bd.types.Column>
+    pub rows: u64
+}
+
+pub fn CollectSink.new(schema: bd.types.Schema) -> CollectSink {
+    let cols: Vec<bd.types.Column> = Vec.with_capacity(schema.fields.len())
+    for f in schema.fields { cols.push(bd.types.Column.new(f.ty)) }
+    CollectSink { cols: cols, rows: 0 }
+}
+
+pub fn CollectSink.push(mut sink: CollectSink, dc: DataChunk) {
+    let mat = dc.materialize()
+    let src = mat.chunk.plain_columns()
+    let m = mat.chunk.n
+    if m == 0 { return }
+    for k in 0..sink.cols.len() {
+        if k >= src.len() { break }
+        for r in 0..m { push_row_typed(mut sink.cols[k], src[k], r) }
+    }
+    sink.rows += m
+}
+
+pub fn CollectSink.finish(move sink: CollectSink) -> (Vec<bd.types.Column>, u64) {
+    (sink.cols, sink.rows)
+}
+
+pub fn apply_chunk_op(cat: bd.types.Catalog, outer: [bd.types.Value], move op: ChunkOp, dc: DataChunk) -> DataChunk needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    match op {
+        .Filter(pred) => {
+            let sink = FilterSink { pred: pred }
+            sink.apply(cat, outer, dc)?
+        },
+        .Project(exprs, schema) => {
+            let sink = ProjectSink { exprs: exprs, schema: schema }
+            sink.apply(cat, outer, dc)?
+        }
+    }
+}
+
+/// Serial push pipeline over the adapter source.
+pub fn run_pipeline_source(cat: bd.types.Catalog, outer: [bd.types.Value], mut src: ChunkSourceAdapter, ops: [ChunkOp]) -> (Vec<bd.types.Column>, u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let out_schema = chunk_op_schema(src.schema.clone(), ops)
+    let sink0 = CollectSink.new(out_schema)
+    loop {
+        match src.next_chunk() {
+            .Some(dc0) => {
+                let cur = dc0
+                for op in ops.clone() {
+                    let owned_op = op.clone()
+                    cur = apply_chunk_op(cat, outer, move owned_op, cur)?
+                }
+                sink0.push(cur)
+            },
+            .None => break
+        }
+    }
+    sink0.finish()
+}
+
+pub fn run_pipeline_columns(cat: bd.types.Catalog, outer: [bd.types.Value], move cols: Vec<bd.types.Column>, total: u64, schema: bd.types.Schema, ops: [ChunkOp]) -> (Vec<bd.types.Column>, u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let src = ChunkSourceAdapter.new(move cols, total, schema)
+    run_pipeline_source(cat, outer, mut src, ops)?
+}
+
+/// Parallel chunk-map: one 2048-row morsel per task via std.tasks.par_map
+/// (pattern mirrors pipeline.blood parallel_values_agg), merged in morsel
+/// order so results equal the serial pipeline. Falls back to serial for
+/// threads<=1 or a single morsel. ParallelOpts/parallel_opts are pub in
+/// parallel.blood; no private parallel helper is needed.
+pub fn run_pipeline_parallel(cat: bd.types.Catalog, outer: [bd.types.Value], cols: Vec<bd.types.Column>, total: u64, schema: bd.types.Schema, ops: [ChunkOp], opts: ParallelOpts) -> (Vec<bd.types.Column>, u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let ranges = morsel_ranges(total, CHUNK_CAPACITY)
+    if opts.threads <= 1 || ranges.len() <= 1 {
+        return run_pipeline_columns(cat, outer, cols.clone(), total, schema, ops)?
+    }
+    let out_schema = chunk_op_schema(schema.clone(), ops)
+    let outer_v: Vec<bd.types.Value> = Vec.with_capacity(outer.len())
+    for i in 0..outer.len() { outer_v.push(outer[i].clone()) }
+    let starts: Vec<u64> = Vec.with_capacity(ranges.len())
+    for rg in ranges.clone() { starts.push(rg.0) }
+    let results = std.tasks.par_map(starts.view_of(), |st| {
+        let r: Result<(u64, Vec<bd.types.Column>, u64), bd.types.DbError> = try {
+            let len = if total - st > CHUNK_CAPACITY { CHUNK_CAPACITY } else { total - st }
+            let dc = DataChunk.new(schema.clone())
+            dc.extend_from_columns(cols.view_of(), st, len)
+            let cur = dc
+            for op in ops.clone() {
+                let owned_op = op.clone()
+                cur = apply_chunk_op(cat.clone(), outer_v.view_of(), move owned_op, cur)?
+            }
+            let csink = CollectSink.new(out_schema.clone())
+            csink.push(cur)
+            let (ocols, on) = csink.finish()
+            .Ok((st, ocols, on))
+        } catch { e => .Err(e) }
+        r
+    })
+    // Merge in morsel (start) order regardless of completion order: slot
+    // per morsel index, filled by matching each result's start offset.
+    let nmors = ranges.len()
+    let slot_cols: Vec<Vec<bd.types.Column>> = Vec.with_capacity(nmors)
+    let slot_n: Vec<u64> = Vec.with_capacity(nmors)
+    for _ in 0..nmors {
+        slot_cols.push(Vec.new())
+        slot_n.push(0u64)
+    }
+    for r in move results {
+        match r {
+            .Ok((st, ocols, on)) => {
+                let idx: u64 = 0
+                let found = false
+                for i in 0..nmors {
+                    if ranges[i].0 == st { idx = i; found = true; break }
+                }
+                if !found { fail bd.types.DbError.new(.Internal, "parallel pipeline unknown morsel at ${st}") }
+                slot_cols[idx] = move ocols
+                slot_n[idx] = on
+            },
+            .Err(e) => fail e
+        }
+    }
+    let final_schema = chunk_op_schema(schema, ops)
+    let sink = CollectSink.new(final_schema.clone())
+    for i in 0..nmors {
+        let on = slot_n[i]
+        if on > 0 {
+            let dc = DataChunk.from_columns(slot_cols[i].clone(), on, final_schema.clone())
+            sink.push(dc)
+        }
+    }
+    sink.finish()
+}

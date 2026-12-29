@@ -46,9 +46,9 @@ Three exploratory lanes were stopped at handoff; their partial work was **revert
 
 ```bash
 cd ~/workspace/buckdb-ponytail
-blood build cli --release -o bloodduck-bin
-python3 ~/.hermes/cache/scratch/quick_tpch.py ./bloodduck-bin 1 \
+blood build cli --release -o buckdb-bin
+python3 ~/.hermes/cache/scratch/quick_tpch.py ./buckdb-bin 1 \
   ~/.hermes/cache/scratch/tpch_now.json 20 0.1
 # EXPLAIN ANALYZE a query with oracle SQL:
-python3 ~/.hermes/cache/scratch/show_query.py 7 "EXPLAIN ANALYZE" ./bloodduck-bin
+python3 ~/.hermes/cache/scratch/show_query.py 7 "EXPLAIN ANALYZE" ./buckdb-bin
 ```

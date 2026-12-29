@@ -1,4 +1,4 @@
-"""CLI regression cases for bloodduck.
+"""CLI regression cases for buckdb.
 
 `CASES` holds ordinary SQL-level cases loaded by tests/parity_v02.py (the same loader
 pattern as cases_w*/cases_p*): DML/DDL and RETURNING behaviour through `--csv -c`.
@@ -900,9 +900,9 @@ def _run_agent_help_claims(bin_path):
 
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
-    bin_path = os.environ.get("BLOODDUCK_BIN", os.path.join(os.path.dirname(here), "bloodduck-bin"))
+    bin_path = os.environ.get("BUCKDB_BIN", os.path.join(os.path.dirname(here), "buckdb-bin"))
     if not os.path.isfile(bin_path):
-        print(f"bloodduck binary not found: {bin_path}")
+        print(f"buckdb binary not found: {bin_path}")
         return 2
     failures = _run_goldens(bin_path)
     claim_passed, claim_total, claim_failures = _run_agent_help_claims(bin_path)

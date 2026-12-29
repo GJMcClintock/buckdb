@@ -10,7 +10,7 @@ Conventions forced by the oracle/harness pair:
   (sorts keys, dedupes, rewrites numbers) while ours keeps the stored text.
 - BLOB outputs are compared via roundtrips/equality, never displayed (python
   bytes repr vs our \\x text). Blob literals like '\\x00' are avoided: the
-  bloodduck parser does not support \\xHH escapes in literals.
+  buckdb parser does not support \\xHH escapes in literals.
 """
 
 CASES = [

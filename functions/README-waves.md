@@ -68,7 +68,7 @@ python3 tests/parity_v02.py                        # full 387+ suite (needs buil
 ```
 
 Full workspace gates (only when siblings are green): `blood check`,
-`blood build cli -o bloodduck-bin`, then the parity harnesses.
+`blood build cli -o buckdb-bin`, then the parity harnesses.
 
 ## Limits of the hook chain
 

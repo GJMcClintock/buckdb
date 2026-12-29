@@ -4,6 +4,14 @@ namespace bd.plan
 pub struct CteBinding {
     name: str
     rel: Rel
+    // True when the body is expensive enough that re-evaluating it per
+    // reference is wasteful (see cte_should_materialize). bind_table_ref
+    // then emits CteRef{mat_name}; bind_query/bind_one_cte rewrite the
+    // bound tree (cte_materialize_pass): >1 refs keep one
+    // MaterializedCte definition at the first ref site, <=1 ref inlines.
+    materialize: bool = false
+    // Binder-uniquified registry name for CteRef/MaterializedCte nodes.
+    mat_name: str = ""
 }
 
 priv struct ProjItem {
@@ -5244,6 +5252,15 @@ priv fn prune_rel(rel: bd.plan.Rel, need_out: Vec<bool>) -> (bd.plan.Rel, Vec<bo
             need_merge(mut outer, rreqs)
             Node.RecursiveCte { name: name.clone(), anchor: Box.new(na), recursive: Box.new(nr), union_all: union_all }
         },
+        // Body must stay whole: sibling CteRefs read every column from the
+        // registered batch, so prune with need_all, not this site's needs.
+        .MaterializedCte { name, body } => {
+            let bw = body.view().schema.len()
+            let (nb, reqs) = prune_rel(body.view().to_owned(), need_all(bw))
+            need_merge(mut outer, reqs)
+            Node.MaterializedCte { name: name.clone(), body: Box.new(nb) }
+        },
+        .CteRef { name } => Node.CteRef { name: name.clone() },
         .WorkTable { name } => Node.WorkTable { name: name.clone() },
         .Empty => Node.Empty
     }
@@ -5331,6 +5348,11 @@ priv fn strip_identity_projects(rel: Rel) -> Rel {
             let nr = strip_identity_projects(recursive.view().to_owned())
             Node.RecursiveCte { name: name.clone(), anchor: Box.new(na), recursive: Box.new(nr), union_all: union_all }
         },
+        .MaterializedCte { name, body } => {
+            let nb = strip_identity_projects(body.view().to_owned())
+            Node.MaterializedCte { name: name.clone(), body: Box.new(nb) }
+        },
+        .CteRef { name } => Node.CteRef { name: name.clone() },
         .WorkTable { name } => Node.WorkTable { name: name.clone() },
         .Empty => Node.Empty
     }
@@ -5377,9 +5399,11 @@ priv fn prune_stmt(move stmt: Statement) -> Statement {
 // Queries, CTEs, set operations, ORDER/LIMIT
 
 pub fn bind_query(q: bd.parser.Query, catalog: bd.types.Catalog, ctx: Ctx) -> Rel needs { std.sys.Fs } fails { bd.types.DbError } {
+    let base = ctx.env.len()
     let env = bind_ctes(q.ctes.clone(), q.recursive, catalog, ctx.env.clone(), ctx)?
-    let lctx = Ctx { env: env, active: ctx.active.clone(), outer: ctx.outer.clone(), outer_lat: ctx.outer_lat.clone(), corr_blocked: ctx.corr_blocked, flag_cols: 0, settings: ctx.settings.clone() }
-    bind_query_body(q, catalog, lctx)?
+    let lctx = Ctx { env: env.clone(), active: ctx.active.clone(), outer: ctx.outer.clone(), outer_lat: ctx.outer_lat.clone(), corr_blocked: ctx.corr_blocked, flag_cols: 0, settings: ctx.settings.clone() }
+    let bound = bind_query_body(q, catalog, lctx)?
+    cte_materialize_pass(bound, env, base)
 }
 
 priv fn bind_ctes(ctes: Vec<bd.parser.Cte>, recursive_allowed: bool, catalog: bd.types.Catalog, env_in: Vec<CteBinding>, ctx: Ctx) -> Vec<CteBinding> needs { std.sys.Fs } fails { bd.types.DbError } {
@@ -5388,10 +5412,234 @@ priv fn bind_ctes(ctes: Vec<bd.parser.Cte>, recursive_allowed: bool, catalog: bd
         let cv = ctes.get_view(i)
         if cv is .Some(ct) {
             let brel = bind_one_cte(ct.clone(), recursive_allowed, catalog, env.clone(), ctx.clone())?
-            env.push(CteBinding { name: ct.name.clone(), rel: brel })
+            // Recursive CTEs stay inlined (RecursiveCte/WorkTable untouched).
+            let is_rec = match brel.node { .RecursiveCte { .. } => true, _ => false }
+            let matn = "${ct.name}\u{1f}${env.len()}\u{1f}${brel.schema.len()}"
+            env.push(CteBinding { name: ct.name.clone(), rel: brel.clone(), materialize: cte_rel_is_expensive(brel.clone()) && !is_rec, mat_name: matn })
         }
     }
     env
+}
+
+// Body contains an operator whose re-evaluation per reference is costly or
+// whose result a second evaluation might not reproduce identically.
+pub fn cte_rel_is_expensive(rel: Rel) -> bool {
+    match rel.node {
+        .Aggregate { .. } => true,
+        .Join { .. } => true,
+        .Lateral { .. } => true,
+        .SetOp { .. } => true,
+        .Distinct { .. } => true,
+        .Window { .. } => true,
+        .Limit { .. } => true,
+        .RecursiveCte { .. } => true,
+        .Filter { input, .. } => cte_rel_is_expensive(input.view().to_owned()),
+        .Project { input, .. } => cte_rel_is_expensive(input.view().to_owned()),
+        .Unnest { input, .. } => cte_rel_is_expensive(input.view().to_owned()),
+        .Order { input, .. } => cte_rel_is_expensive(input.view().to_owned()),
+        _ => false
+    }
+}
+
+// Cost-based CTE inlining decision (DuckDB cte_inlining analogue): inline
+// trivial bodies and single references; keep multi-reference expensive
+// bodies (aggregates/joins/set-ops/...) materialized so each reference
+// does not re-scan and re-aggregate (Q15 double lineitem scan). Wave 2:
+// plan.blood gains Node.MaterializedCte/CteRef; bind_table_ref emits
+// CteRef when this returns true and exec evaluates the body once.
+pub fn cte_should_materialize(rel: Rel, refs: u64) -> bool {
+    if refs <= 1 { return false }
+    cte_rel_is_expensive(rel)
+}
+
+// One traversal, two modes: mode 0 counts CteRef{name} occurrences
+// (seen), mode 1 rewrites them — total<=1 inlines the stored body,
+// total>1 makes the first ref the MaterializedCte definition site and
+// leaves the rest as CteRef. Replacement keeps the CteRef Rel's schema
+// (column aliases at the ref site only rename fields; types are positional).
+priv fn cte_pass_rel(rel: Rel, name: str, body: Rel, total: u64, mut seen: u64, mode: u8) -> Rel {
+    let schema = rel.schema.clone()
+    match rel.node.clone() {
+        .CteRef { name: rn } => {
+            if rn != name { return rel.clone() }
+            seen += 1
+            if mode == 0u8 { return rel.clone() }
+            if total <= 1 {
+                return Rel { schema: schema, node: body.node.clone() }
+            }
+            if seen == 1 {
+                return Rel { schema: schema, node: Node.MaterializedCte { name: rn.clone(), body: Box.new(body.clone()) } }
+            }
+            rel.clone()
+        },
+        .MaterializedCte { name: mn, body: mb } => {
+            let nb = cte_pass_rel(mb.view().to_owned(), name.clone(), body.clone(), total, mut seen, mode)
+            Rel { schema: schema, node: Node.MaterializedCte { name: mn, body: Box.new(nb) } }
+        },
+        .Scan { table } => Rel { schema: schema, node: Node.Scan { table: table } },
+        .ScanFile { path, format, cols, read_opts, json_opts } => Rel { schema: schema, node: Node.ScanFile { path: path, format: format, cols: cols, read_opts: read_opts, json_opts: json_opts } },
+        .TableFunction { name: fnm, args, inclusive } => {
+            let na: Vec<bd.plan.Expr> = Vec.with_capacity(args.len())
+            for a in args { na.push(cte_pass_expr(a, name.clone(), body.clone(), total, mut seen, mode)) }
+            Rel { schema: schema, node: Node.TableFunction { name: fnm, args: na, inclusive: inclusive } }
+        },
+        .Values { rows } => {
+            let nrows: Vec<Vec<bd.plan.Expr>> = Vec.with_capacity(rows.len())
+            for row in rows {
+                let nr: Vec<bd.plan.Expr> = Vec.with_capacity(row.len())
+                for c in row { nr.push(cte_pass_expr(c, name.clone(), body.clone(), total, mut seen, mode)) }
+                nrows.push(nr)
+            }
+            Rel { schema: schema, node: Node.Values { rows: nrows } }
+        },
+        .Filter { input, predicate } => Rel { schema: schema, node: Node.Filter { input: Box.new(cte_pass_rel(input.view().to_owned(), name.clone(), body.clone(), total, mut seen, mode)), predicate: cte_pass_expr(predicate, name.clone(), body.clone(), total, mut seen, mode) } },
+        .Project { input, exprs } => {
+            let nin = cte_pass_rel(input.view().to_owned(), name.clone(), body.clone(), total, mut seen, mode)
+            let ne: Vec<bd.plan.Expr> = Vec.with_capacity(exprs.len())
+            for e in exprs { ne.push(cte_pass_expr(e, name.clone(), body.clone(), total, mut seen, mode)) }
+            Rel { schema: schema, node: Node.Project { input: Box.new(nin), exprs: ne } }
+        },
+        .Unnest { input, lists } => {
+            let nin = cte_pass_rel(input.view().to_owned(), name.clone(), body.clone(), total, mut seen, mode)
+            let nl: Vec<bd.plan.Expr> = Vec.with_capacity(lists.len())
+            for l in lists { nl.push(cte_pass_expr(l, name.clone(), body.clone(), total, mut seen, mode)) }
+            Rel { schema: schema, node: Node.Unnest { input: Box.new(nin), lists: nl } }
+        },
+        .Aggregate { input, groups, aggs } => {
+            let nin = cte_pass_rel(input.view().to_owned(), name.clone(), body.clone(), total, mut seen, mode)
+            let ng: Vec<bd.plan.Expr> = Vec.with_capacity(groups.len())
+            for g in groups { ng.push(cte_pass_expr(g, name.clone(), body.clone(), total, mut seen, mode)) }
+            let na: Vec<bd.plan.AggCall> = Vec.with_capacity(aggs.len())
+            for a in aggs { na.push(cte_pass_agg(a, name.clone(), body.clone(), total, mut seen, mode)) }
+            Rel { schema: schema, node: Node.Aggregate { input: Box.new(nin), groups: ng, aggs: na } }
+        },
+        .Join { left, right, kind, on } => {
+            let nl = cte_pass_rel(left.view().to_owned(), name.clone(), body.clone(), total, mut seen, mode)
+            let nr = cte_pass_rel(right.view().to_owned(), name.clone(), body.clone(), total, mut seen, mode)
+            let non: Option<bd.plan.Expr> = match on { .Some(e) => .Some(cte_pass_expr(e, name.clone(), body.clone(), total, mut seen, mode)), .None => .None }
+            Rel { schema: schema, node: Node.Join { left: Box.new(nl), right: Box.new(nr), kind: kind, on: non } }
+        },
+        .Lateral { left, right, kind, on } => {
+            let nl = cte_pass_rel(left.view().to_owned(), name.clone(), body.clone(), total, mut seen, mode)
+            let nr = cte_pass_rel(right.view().to_owned(), name.clone(), body.clone(), total, mut seen, mode)
+            let non: Option<bd.plan.Expr> = match on { .Some(e) => .Some(cte_pass_expr(e, name.clone(), body.clone(), total, mut seen, mode)), .None => .None }
+            Rel { schema: schema, node: Node.Lateral { left: Box.new(nl), right: Box.new(nr), kind: kind, on: non } }
+        },
+        .Order { input, keys } => {
+            let nin = cte_pass_rel(input.view().to_owned(), name.clone(), body.clone(), total, mut seen, mode)
+            let nk: Vec<bd.plan.OrderKey> = Vec.with_capacity(keys.len())
+            for k in keys { nk.push(bd.plan.OrderKey { expr: cte_pass_expr(k.expr, name.clone(), body.clone(), total, mut seen, mode), desc: k.desc, nulls_first: k.nulls_first }) }
+            Rel { schema: schema, node: Node.Order { input: Box.new(nin), keys: nk } }
+        },
+        .Limit { input, limit, offset, percent, sample_round } => {
+            let nin = cte_pass_rel(input.view().to_owned(), name.clone(), body.clone(), total, mut seen, mode)
+            let nlim: Option<bd.plan.Expr> = match limit { .Some(e) => .Some(cte_pass_expr(e, name.clone(), body.clone(), total, mut seen, mode)), .None => .None }
+            let noff: Option<bd.plan.Expr> = match offset { .Some(e) => .Some(cte_pass_expr(e, name.clone(), body.clone(), total, mut seen, mode)), .None => .None }
+            Rel { schema: schema, node: Node.Limit { input: Box.new(nin), limit: nlim, offset: noff, percent: percent, sample_round: sample_round } }
+        },
+        .Distinct { input, keys } => Rel { schema: schema, node: Node.Distinct { input: Box.new(cte_pass_rel(input.view().to_owned(), name.clone(), body.clone(), total, mut seen, mode)), keys: keys } },
+        .SetOp { left, right, kind, keys } => {
+            let nl = cte_pass_rel(left.view().to_owned(), name.clone(), body.clone(), total, mut seen, mode)
+            let nr = cte_pass_rel(right.view().to_owned(), name.clone(), body.clone(), total, mut seen, mode)
+            Rel { schema: schema, node: Node.SetOp { left: Box.new(nl), right: Box.new(nr), kind: kind, keys: keys } }
+        },
+        .Window { input, funcs } => {
+            let nin = cte_pass_rel(input.view().to_owned(), name.clone(), body.clone(), total, mut seen, mode)
+            let nf: Vec<bd.plan.WindowCall> = Vec.with_capacity(funcs.len())
+            for f in funcs { nf.push(cte_pass_window(f, name.clone(), body.clone(), total, mut seen, mode)) }
+            Rel { schema: schema, node: Node.Window { input: Box.new(nin), funcs: nf } }
+        },
+        .RecursiveCte { name: rn2, anchor, recursive, union_all } => {
+            let na = cte_pass_rel(anchor.view().to_owned(), name.clone(), body.clone(), total, mut seen, mode)
+            let nr = cte_pass_rel(recursive.view().to_owned(), name.clone(), body.clone(), total, mut seen, mode)
+            Rel { schema: schema, node: Node.RecursiveCte { name: rn2, anchor: Box.new(na), recursive: Box.new(nr), union_all: union_all } }
+        },
+        .WorkTable { name: wn } => Rel { schema: schema, node: Node.WorkTable { name: wn } },
+        .Empty => Rel { schema: schema, node: Node.Empty }
+    }
+}
+
+priv fn cte_pass_expr(e: bd.plan.Expr, name: str, body: Rel, total: u64, mut seen: u64, mode: u8) -> bd.plan.Expr {
+    let ty = e.ty.clone()
+    let coll = e.collation
+    match e.kind.clone() {
+        .Column(i) => bd.plan.Expr { kind: .Column(i), ty: ty, collation: coll },
+        .Literal(v) => bd.plan.Expr { kind: .Literal(v), ty: ty, collation: coll },
+        .OuterRef(i) => bd.plan.Expr { kind: .OuterRef(i), ty: ty, collation: coll },
+        .WindowRef(i) => bd.plan.Expr { kind: .WindowRef(i), ty: ty, collation: coll },
+        .Unary { op, arg } => bd.plan.Expr { kind: .Unary { op: op, arg: Box.new(cte_pass_expr(arg.view().to_owned(), name.clone(), body.clone(), total, mut seen, mode)) }, ty: ty, collation: coll },
+        .Binary { op, left, right } => bd.plan.Expr { kind: .Binary { op: op, left: Box.new(cte_pass_expr(left.view().to_owned(), name.clone(), body.clone(), total, mut seen, mode)), right: Box.new(cte_pass_expr(right.view().to_owned(), name.clone(), body.clone(), total, mut seen, mode)) }, ty: ty, collation: coll },
+        .Func { name: fnm, args } => {
+            let na: Vec<bd.plan.Expr> = Vec.with_capacity(args.len())
+            for a in args { na.push(cte_pass_expr(a, name.clone(), body.clone(), total, mut seen, mode)) }
+            bd.plan.Expr { kind: .Func { name: fnm, args: na }, ty: ty, collation: coll }
+        },
+        .Cast { arg, ty: cty, try_ } => bd.plan.Expr { kind: .Cast { arg: Box.new(cte_pass_expr(arg.view().to_owned(), name.clone(), body.clone(), total, mut seen, mode)), ty: cty, try_: try_ }, ty: ty, collation: coll },
+        .Case { whens, else_ } => {
+            let nw: Vec<(bd.plan.Expr, bd.plan.Expr)> = Vec.with_capacity(whens.len())
+            for w in whens { nw.push((cte_pass_expr(w.0, name.clone(), body.clone(), total, mut seen, mode), cte_pass_expr(w.1, name.clone(), body.clone(), total, mut seen, mode))) }
+            let ne: Option<Box<bd.plan.Expr>> = match else_ { .Some(ee) => .Some(Box.new(cte_pass_expr(ee.view().to_owned(), name.clone(), body.clone(), total, mut seen, mode))), .None => .None }
+            bd.plan.Expr { kind: .Case { whens: nw, else_: ne }, ty: ty, collation: coll }
+        },
+        .IsNull { arg, negated } => bd.plan.Expr { kind: .IsNull { arg: Box.new(cte_pass_expr(arg.view().to_owned(), name.clone(), body.clone(), total, mut seen, mode)), negated: negated }, ty: ty, collation: coll },
+        .InList { arg, list, negated } => {
+            let na = cte_pass_expr(arg.view().to_owned(), name.clone(), body.clone(), total, mut seen, mode)
+            let nl: Vec<bd.plan.Expr> = Vec.with_capacity(list.len())
+            for x in list { nl.push(cte_pass_expr(x, name.clone(), body.clone(), total, mut seen, mode)) }
+            bd.plan.Expr { kind: .InList { arg: Box.new(na), list: nl, negated: negated }, ty: ty, collation: coll }
+        },
+        .Like { arg, pattern, negated, ilike } => bd.plan.Expr { kind: .Like { arg: Box.new(cte_pass_expr(arg.view().to_owned(), name.clone(), body.clone(), total, mut seen, mode)), pattern: Box.new(cte_pass_expr(pattern.view().to_owned(), name.clone(), body.clone(), total, mut seen, mode)), negated: negated, ilike: ilike }, ty: ty, collation: coll },
+        .ScalarSubquery { rel } => bd.plan.Expr { kind: .ScalarSubquery { rel: Box.new(cte_pass_rel(rel.view().to_owned(), name.clone(), body.clone(), total, mut seen, mode)) }, ty: ty, collation: coll },
+        .InSubquery { arg, rel, negated } => bd.plan.Expr { kind: .InSubquery { arg: Box.new(cte_pass_expr(arg.view().to_owned(), name.clone(), body.clone(), total, mut seen, mode)), rel: Box.new(cte_pass_rel(rel.view().to_owned(), name.clone(), body.clone(), total, mut seen, mode)), negated: negated }, ty: ty, collation: coll },
+        .Exists { rel, negated } => bd.plan.Expr { kind: .Exists { rel: Box.new(cte_pass_rel(rel.view().to_owned(), name.clone(), body.clone(), total, mut seen, mode)), negated: negated }, ty: ty, collation: coll },
+        .AnyAll { op, quant, left, rel } => bd.plan.Expr { kind: .AnyAll { op: op, quant: quant, left: Box.new(cte_pass_expr(left.view().to_owned(), name.clone(), body.clone(), total, mut seen, mode)), rel: Box.new(cte_pass_rel(rel.view().to_owned(), name.clone(), body.clone(), total, mut seen, mode)) }, ty: ty, collation: coll }
+    }
+}
+
+priv fn cte_pass_agg(ac: bd.plan.AggCall, name: str, body: Rel, total: u64, mut seen: u64, mode: u8) -> bd.plan.AggCall {
+    let arg: Option<bd.plan.Expr> = match ac.arg { .Some(e) => .Some(cte_pass_expr(e, name.clone(), body.clone(), total, mut seen, mode)), .None => .None }
+    let arg2: Option<bd.plan.Expr> = match ac.arg2 { .Some(e) => .Some(cte_pass_expr(e, name.clone(), body.clone(), total, mut seen, mode)), .None => .None }
+    let filter: Option<bd.plan.Expr> = match ac.filter { .Some(e) => .Some(cte_pass_expr(e, name.clone(), body.clone(), total, mut seen, mode)), .None => .None }
+    let out_ord: Vec<bd.plan.OrderKey> = Vec.with_capacity(ac.order_by.len())
+    for k in ac.order_by { out_ord.push(bd.plan.OrderKey { expr: cte_pass_expr(k.expr, name.clone(), body.clone(), total, mut seen, mode), desc: k.desc, nulls_first: k.nulls_first }) }
+    bd.plan.AggCall { kind: ac.kind, arg: arg, arg2: arg2, distinct: ac.distinct, filter: filter, order_by: out_ord, ty: ac.ty.clone(), name: ac.name.clone() }
+}
+
+priv fn cte_pass_window(wc: bd.plan.WindowCall, name: str, body: Rel, total: u64, mut seen: u64, mode: u8) -> bd.plan.WindowCall {
+    let na: Vec<bd.plan.Expr> = Vec.with_capacity(wc.args.len())
+    for a in wc.args { na.push(cte_pass_expr(a, name.clone(), body.clone(), total, mut seen, mode)) }
+    let np: Vec<bd.plan.Expr> = Vec.with_capacity(wc.partition_by.len())
+    for a in wc.partition_by { np.push(cte_pass_expr(a, name.clone(), body.clone(), total, mut seen, mode)) }
+    let no: Vec<bd.plan.OrderKey> = Vec.with_capacity(wc.order_by.len())
+    for k in wc.order_by { no.push(bd.plan.OrderKey { expr: cte_pass_expr(k.expr, name.clone(), body.clone(), total, mut seen, mode), desc: k.desc, nulls_first: k.nulls_first }) }
+    let nao: Vec<bd.plan.OrderKey> = Vec.with_capacity(wc.arg_order_by.len())
+    for k in wc.arg_order_by { nao.push(bd.plan.OrderKey { expr: cte_pass_expr(k.expr, name.clone(), body.clone(), total, mut seen, mode), desc: k.desc, nulls_first: k.nulls_first }) }
+    let nf: Option<bd.plan.Expr> = match wc.filter { .Some(e) => .Some(cte_pass_expr(e, name.clone(), body.clone(), total, mut seen, mode)), .None => .None }
+    bd.plan.WindowCall { name: wc.name.clone(), args: na, star: wc.star, partition_by: np, order_by: no, frame: wc.frame.clone(), arg_order_by: nao, null_treatment: wc.null_treatment.clone(), ty: wc.ty.clone(), filter: nf }
+}
+
+// Resolve CteRefs for the bindings env[base..] (introduced at this query
+// level): dedupe by mat_name keeping the latest (shadowing) binding.
+priv fn cte_materialize_pass(rel: Rel, env: Vec<CteBinding>, base: u64) -> Rel {
+    let out = rel.clone()
+    let done: Vec<str> = Vec.new()
+    let idxs: Vec<u64> = Vec.new()
+    for i in base..env.len() { idxs.push(env.len() - 1 - (i - base)) }
+    for idx in idxs {
+        let b = env[idx].clone()
+        if !b.materialize || b.mat_name.len() == 0 { continue }
+        let dup = false
+        for d in done.clone() { if d == b.mat_name { dup = true } }
+        if dup { continue }
+        done.push(b.mat_name.clone())
+        let seen0: u64 = 0
+        let _counted = cte_pass_rel(out.clone(), b.mat_name.clone(), b.rel.clone(), 0, mut seen0, 0u8)
+        let total = seen0
+        if total == 0 { continue }
+        let seen1: u64 = 0
+        out = cte_pass_rel(out.clone(), b.mat_name.clone(), b.rel.clone(), total, mut seen1, 1u8)
+    }
+    out
 }
 
 priv fn rename_cte_columns(bound: Rel, columns: Vec<str>) -> Rel {
@@ -5463,7 +5711,7 @@ priv fn bind_one_cte(ct: bd.parser.Cte, recursive_allowed: bool, catalog: bd.typ
     act_anchor.push(ct.name.clone())
     let anchor_ctx = Ctx { env: env.clone(), active: act_anchor.clone(), outer: ctx.outer.clone(), outer_lat: ctx.outer_lat.clone(), corr_blocked: ctx.corr_blocked, flag_cols: 0, settings: ctx.settings.clone() }
     let body = q.body.clone()
-    match body {
+    let bound0 = match body {
         .SetOp { op, all, by_name, left, right } => {
             let use_rec = recursive_allowed && !by_name && (op is .Union)
             if use_rec {
@@ -5472,7 +5720,7 @@ priv fn bind_one_cte(ct: bd.parser.Cte, recursive_allowed: bool, catalog: bd.typ
                 let tag = "${ct.name}\u{1f}${env.len()}"
                 let ph = Rel { schema: anchor_schema.clone(), node: Node.WorkTable { name: tag.clone() } }
                 let renv: Vec<CteBinding> = env.clone()
-                renv.push(CteBinding { name: ct.name.clone(), rel: ph })
+                renv.push(CteBinding { name: ct.name.clone(), rel: ph, materialize: false })
                 let rec_ctx = Ctx { env: renv, active: act_anchor.clone(), outer: ctx.outer.clone(), outer_lat: ctx.outer_lat.clone(), corr_blocked: ctx.corr_blocked, flag_cols: 0, settings: ctx.settings.clone() }
                 let right_raw = bind_set_expr(right.view(), catalog, rec_ctx.clone())?
                 if rel_has_work(right_raw.clone(), tag.clone()) {
@@ -5534,7 +5782,8 @@ priv fn bind_one_cte(ct: bd.parser.Cte, recursive_allowed: bool, catalog: bd.typ
             let bound = bind_query_body(q, catalog, anchor_ctx)?
             rename_cte_columns(bound, ct.columns.clone())
         }
-    }
+    };
+    cte_materialize_pass(bound0, env, env_in.len())
 }
 
 priv fn bind_query_body(q: bd.parser.Query, catalog: bd.types.Catalog, ctx: Ctx) -> Rel needs { std.sys.Fs } fails { bd.types.DbError } {
@@ -5794,6 +6043,8 @@ priv fn rel_has_work(rel: bd.plan.Rel, tag: str) -> bool {
             if rel_has_work(anchor.view().to_owned(), tag.clone()) { return true }
             rel_has_work(recursive.view().to_owned(), tag)
         }
+        .MaterializedCte { body, .. } => rel_has_work(body.view().to_owned(), tag),
+        .CteRef { .. } => false,
         .Empty => false
     }
 }
@@ -6494,6 +6745,8 @@ priv fn rel_refs_outer(rel: bd.plan.Rel) -> bool {
         .Scan { .. } => false,
         .ScanFile { .. } => false,
         .WorkTable { .. } => false,
+        .CteRef { .. } => false,
+        .MaterializedCte { body, .. } => rel_refs_outer(body.view().to_owned()),
         .Empty => false,
         .TableFunction { args, .. } => any_expr_refs_outer(args),
         .Values { rows } => {
@@ -6613,6 +6866,8 @@ priv fn dec_rel_has_limit(rel: bd.plan.Rel) -> bool {
         .Scan { .. } => false,
         .ScanFile { .. } => false,
         .WorkTable { .. } => false,
+        .CteRef { .. } => false,
+        .MaterializedCte { body, .. } => dec_rel_has_limit(body.view().to_owned()),
         .Empty => false,
         .TableFunction { .. } => false,
         .Values { .. } => false,
@@ -6837,6 +7092,9 @@ priv fn dec_peel_filters(rel: bd.plan.Rel) -> (Vec<bd.plan.Expr>, bd.plan.Rel) {
 
 priv fn dec_try_exists(cur: bd.plan.Rel, rel: bd.plan.Rel, negated: bool, lw0: u64) -> (bd.plan.Rel, bool) {
     if dec_rel_has_limit(rel.clone()) { return (cur.clone(), false) }
+    // Uncorrelated EXISTS/NOT EXISTS: whole rel refs no outer row, so a
+    // Semi/Anti join with ON true tests exactly "right is non-empty".
+    let uncorrelated = !rel_refs_outer(rel.clone())
     let (core, _out, _have) = dec_flat_projects(rel)
     let (conds, base) = dec_peel_filters(core)
     if rel_refs_outer(base.clone()) { return (cur.clone(), false) }
@@ -6845,7 +7103,7 @@ priv fn dec_try_exists(cur: bd.plan.Rel, rel: bd.plan.Rel, negated: bool, lw0: u
     for c in conds {
         if expr_refs_outer(c.clone()) { outer.push(c.clone()) } else { local.push(c.clone()) }
     }
-    if outer.len() == 0 { return (cur.clone(), false) }
+    if outer.len() == 0 && !uncorrelated { return (cur.clone(), false) }
     let cw = cur.schema.len()
     let lifted: Vec<bd.plan.Expr> = Vec.new()
     for c in outer {
@@ -6863,19 +7121,91 @@ priv fn dec_try_exists(cur: bd.plan.Rel, rel: bd.plan.Rel, negated: bool, lw0: u
     } else { base }
     let on = match dec_combine_and(lifted) {
         .Some(p) => p,
-        .None => return (cur.clone(), false)
+        .None => bd.plan.Expr { kind: .Literal(.Bool(true)), ty: .Boolean }
     }
     let kind = if negated { bd.plan.JoinKind.Anti } else { bd.plan.JoinKind.Semi }
     let sch = cur.schema.clone()
     (Rel { schema: sch, node: Node.Join { left: Box.new(cur.clone()), right: Box.new(right), kind: kind, on: .Some(on) } }, true)
 }
 
-priv fn dec_try_in(cur: bd.plan.Rel, arg: bd.plan.Expr, rel: bd.plan.Rel, lw0: u64) -> (bd.plan.Rel, bool) {
+// Provably non-NULL over `schema` columns: NOT NULL field, an IS NOT NULL
+// conjunct in `local`, or a composite of non-NULL parts. Conservative on
+// purpose: anything unlisted is nullable. Used to gate NOT IN -> Anti,
+// where a NULL on either side must not silently keep the row (3VL).
+priv fn dec_expr_nonnull(e: bd.plan.Expr, schema: bd.types.Schema, local: Vec<bd.plan.Expr>) -> bool {
+    match e.kind.clone() {
+        .Literal(v) => match v { .Null => false, _ => true },
+        .Column(i) => {
+            if i < schema.fields.len() && !schema.fields[i].nullable { return true }
+            for c in local.clone() {
+                match c.kind.clone() {
+                    .IsNull { arg, negated } => {
+                        if negated {
+                            match arg.view().kind.clone() {
+                                .Column(ci) => { if ci == i { return true } },
+                                _ => {}
+                            }
+                        }
+                    },
+                    _ => {}
+                }
+            }
+            false
+        },
+        .OuterRef(_) => false,
+        .WindowRef(_) => false,
+        .IsNull { .. } => true,
+        .Exists { .. } => true,
+        .Unary { arg, .. } => dec_expr_nonnull(arg.view().to_owned(), schema, local),
+        .Cast { arg, .. } => dec_expr_nonnull(arg.view().to_owned(), schema, local),
+        .Binary { left, right, .. } => dec_expr_nonnull(left.view().to_owned(), schema.clone(), local.clone()) && dec_expr_nonnull(right.view().to_owned(), schema, local),
+        .Case { whens, else_ } => {
+            let ok = match else_ {
+                .Some(ee) => dec_expr_nonnull(ee.view().to_owned(), schema.clone(), local.clone()),
+                .None => false
+            }
+            if !ok { return false }
+            for w in whens {
+                if !dec_expr_nonnull(w.1, schema.clone(), local.clone()) { return false }
+            }
+            true
+        },
+        .Func { name, args } => {
+            let low = lower_ascii(name.clone())
+            if low == "coalesce" || low == "ifnull" || low == "nvl" {
+                for a in args {
+                    if dec_expr_nonnull(a, schema.clone(), local.clone()) { return true }
+                }
+            }
+            false
+        },
+        .InList { arg, list, .. } => {
+            if !dec_expr_nonnull(arg.view().to_owned(), schema.clone(), local.clone()) { return false }
+            for x in list {
+                if !dec_expr_nonnull(x, schema.clone(), local.clone()) { return false }
+            }
+            true
+        },
+        .Like { arg, pattern, .. } => dec_expr_nonnull(arg.view().to_owned(), schema.clone(), local.clone()) && dec_expr_nonnull(pattern.view().to_owned(), schema, local),
+        _ => false
+    }
+}
+
+priv fn dec_try_in(cur: bd.plan.Rel, arg: bd.plan.Expr, rel: bd.plan.Rel, lw0: u64, negated: bool) -> (bd.plan.Rel, bool) {
     if dec_rel_has_limit(rel.clone()) { return (cur.clone(), false) }
     if expr_refs_outer(arg.clone()) { return (cur.clone(), false) }
+    // Uncorrelated IN/NOT IN: neither side refs an outer row, so the
+    // equality key alone is the join condition (no liftable conds needed).
+    let uncorrelated = !rel_refs_outer(rel.clone())
     let (core, out_exprs, have) = dec_flat_projects(rel)
-    if !have || out_exprs.len() != 1 { return (cur.clone(), false) }
-    let out_e = out_exprs[0].clone()
+    let core_schema = core.schema.clone()
+    let out_e: bd.plan.Expr = if have {
+        if out_exprs.len() != 1 { return (cur.clone(), false) }
+        out_exprs[0].clone()
+    } else if core_schema.fields.len() == 1 {
+        let f = core_schema.fields[0].clone()
+        bd.plan.Expr { kind: .Column(0), ty: f.ty.clone(), collation: dec_field_coll(f) }
+    } else { return (cur.clone(), false) }
     if expr_refs_outer(out_e.clone()) { return (cur.clone(), false) }
     let (conds, base) = dec_peel_filters(core)
     if rel_refs_outer(base.clone()) { return (cur.clone(), false) }
@@ -6884,7 +7214,23 @@ priv fn dec_try_in(cur: bd.plan.Rel, arg: bd.plan.Expr, rel: bd.plan.Rel, lw0: u
     for c in conds {
         if expr_refs_outer(c.clone()) { outer.push(c.clone()) } else { local.push(c.clone()) }
     }
-    if outer.len() == 0 { return (cur.clone(), false) }
+    if outer.len() == 0 && !uncorrelated { return (cur.clone(), false) }
+    // NOT IN is Anti only when NULLs cannot occur on either side: a NULL
+    // arg makes NOT IN UNKNOWN (row dropped) and a NULL in the set makes
+    // it UNKNOWN for every non-matching row. When the non-NULL proof
+    // fails but every other shape restriction held (single equality key,
+    // liftable conds), lower to a Mark join instead: mark is the exact
+    // `arg IN (...)` 3VL value (see JoinKind.Mark in plan.blood), and the
+    // Filter(mark = false) wrapper keeps precisely the NOT IN-true rows.
+    // decorrelate_filter's restore Project then drops the mark column.
+    // Shapes failing earlier restrictions keep InSubquery (exact 3VL).
+    let use_mark = false
+    if negated {
+        let empty_local: Vec<bd.plan.Expr> = Vec.new()
+        let arg_nn = dec_expr_nonnull(arg.clone(), cur.schema.clone(), empty_local.clone())
+        let out_nn = dec_expr_nonnull(out_e.clone(), core_schema.clone(), local.clone())
+        if !arg_nn || !out_nn { use_mark = true }
+    }
     let cw = cur.schema.len()
     let lifted: Vec<bd.plan.Expr> = Vec.new()
     for c in outer {
@@ -6915,7 +7261,19 @@ priv fn dec_try_in(cur: bd.plan.Rel, arg: bd.plan.Expr, rel: bd.plan.Rel, lw0: u
         .None => return (cur.clone(), false)
     }
     let sch = cur.schema.clone()
-    (Rel { schema: sch, node: Node.Join { left: Box.new(cur.clone()), right: Box.new(right), kind: bd.plan.JoinKind.Semi, on: .Some(on) } }, true)
+    if use_mark {
+        let msch = sch.clone()
+        msch.fields.push(bd.types.Field.new("__mark", .Boolean))
+        let mark_col = cw
+        let joined = Rel { schema: msch.clone(), node: Node.Join { left: Box.new(cur.clone()), right: Box.new(right), kind: bd.plan.JoinKind.Mark, on: .Some(on) } }
+        let keep = bd.plan.Expr {
+            kind: .Binary { op: .Eq, left: Box.new(bd.plan.Expr { kind: .Column(mark_col), ty: .Boolean }), right: Box.new(bd.plan.Expr { kind: .Literal(.Bool(false)), ty: .Boolean }) },
+            ty: .Boolean
+        }
+        return (Rel { schema: msch, node: Node.Filter { input: Box.new(joined), predicate: keep } }, true)
+    }
+    let kind = if negated { bd.plan.JoinKind.Anti } else { bd.plan.JoinKind.Semi }
+    (Rel { schema: sch, node: Node.Join { left: Box.new(cur.clone()), right: Box.new(right), kind: kind, on: .Some(on) } }, true)
 }
 
 priv fn dec_mk_scalar(ty: bd.types.LogicalType, coll: u8, rel: bd.plan.Rel) -> bd.plan.Expr {
@@ -7005,7 +7363,12 @@ priv fn dec_try_scalar(rel: bd.plan.Rel, ty: bd.types.LogicalType, coll: u8, cur
             }
         }
     }
-    if pairs.len() == 0 { return (dec_mk_scalar(ty, coll, orig), cur.clone(), false) }
+    // pairs empty = uncorrelated scalar aggregate (groups==[] checked
+    // above): the grouped-by-nothing aggregate yields exactly one row
+    // (NULL for SUM/AVG/MIN/MAX over empty input), matching
+    // scalar-subquery semantics, so a Left join on true is exact.
+    // COUNT stays un-decorrelated: grouped-by-key it would turn the
+    // empty-set 0 into a Left-join NULL.
     let g = pairs.len()
     for p in pairs.clone() {
         if p.0 >= lw0 || p.1 >= inner_schema.fields.len() { return (dec_mk_scalar(ty, coll, orig), cur.clone(), false) }
@@ -7065,7 +7428,7 @@ priv fn dec_try_scalar(rel: bd.plan.Rel, ty: bd.types.LogicalType, coll: u8, cur
     }
     let on = match on_acc {
         .Some(e) => e,
-        .None => return (dec_mk_scalar(ty, coll, orig), cur.clone(), false)
+        .None => bd.plan.Expr { kind: .Literal(.Bool(true)), ty: .Boolean }
     }
     let join_fields: Vec<bd.types.Field> = Vec.with_capacity(cur.schema.fields.len() + right_rel.schema.fields.len())
     for f in cur.schema.fields.clone() { join_fields.push(f.clone()) }
@@ -7271,6 +7634,67 @@ priv fn decorrelate_order_keys(keys: Vec<bd.plan.OrderKey>) -> Vec<bd.plan.Order
     out
 }
 
+// Guaranteed NULL when every column in [lo,hi) is NULL (null-extended
+// right side of a LEFT join). Sound direction only: unlisted shapes are
+// not guaranteed NULL.
+priv fn dec_guaranteed_null_on_right(e: bd.plan.Expr, lo: u64, hi: u64) -> bool {
+    match e.kind.clone() {
+        .Column(i) => i >= lo && i < hi,
+        .Unary { arg, .. } => dec_guaranteed_null_on_right(arg.view().to_owned(), lo, hi),
+        .Cast { arg, .. } => dec_guaranteed_null_on_right(arg.view().to_owned(), lo, hi),
+        .Binary { left, right, .. } => dec_guaranteed_null_on_right(left.view().to_owned(), lo, hi) || dec_guaranteed_null_on_right(right.view().to_owned(), lo, hi),
+        .Func { name, args } => {
+            let low = lower_ascii(name.clone())
+            if low == "coalesce" || low == "ifnull" || low == "nvl" || low == "isnull" { return false }
+            for a in args {
+                if dec_guaranteed_null_on_right(a, lo, hi) { return true }
+            }
+            false
+        },
+        .Like { arg, pattern, .. } => dec_guaranteed_null_on_right(arg.view().to_owned(), lo, hi) || dec_guaranteed_null_on_right(pattern.view().to_owned(), lo, hi),
+        .InList { arg, .. } => dec_guaranteed_null_on_right(arg.view().to_owned(), lo, hi),
+        _ => false
+    }
+}
+
+// Guaranteed not-true when right columns [lo,hi) are NULL: a Filter
+// conjunct with this property rejects every null-extended row, so a LEFT
+// join underneath it is indistinguishable from INNER.
+priv fn dec_strict_on_right(e: bd.plan.Expr, lo: u64, hi: u64) -> bool {
+    match e.kind.clone() {
+        .Column(i) => i >= lo && i < hi,
+        .Binary { op, left, right } => {
+            if op is .And {
+                dec_strict_on_right(left.view().to_owned(), lo, hi) || dec_strict_on_right(right.view().to_owned(), lo, hi)
+            } else if op is .Or {
+                dec_strict_on_right(left.view().to_owned(), lo, hi) && dec_strict_on_right(right.view().to_owned(), lo, hi)
+            } else {
+                dec_guaranteed_null_on_right(e.clone(), lo, hi)
+            }
+        },
+        .Unary { arg, .. } => dec_guaranteed_null_on_right(arg.view().to_owned(), lo, hi),
+        _ => dec_guaranteed_null_on_right(e.clone(), lo, hi)
+    }
+}
+
+priv fn dec_simplify_left_join(cur: bd.plan.Rel, parts: Vec<bd.plan.Expr>) -> bd.plan.Rel {
+    match cur.node.clone() {
+        .Join { left, right, kind, on } => {
+            if kind is .Left && on is .Some(_) {
+                let lo = left.view().schema.len()
+                let hi = lo + right.view().schema.len()
+                for p in parts {
+                    if dec_strict_on_right(p, lo, hi) {
+                        return Rel { schema: cur.schema.clone(), node: Node.Join { left: left, right: right, kind: bd.plan.JoinKind.Inner, on: on } }
+                    }
+                }
+            }
+            cur.clone()
+        },
+        _ => cur.clone()
+    }
+}
+
 priv fn decorrelate_filter(input: bd.plan.Rel, predicate: bd.plan.Expr) -> bd.plan.Rel {
     let out_schema = input.schema.clone()
     let lw0 = out_schema.fields.len()
@@ -7290,16 +7714,11 @@ priv fn decorrelate_filter(input: bd.plan.Rel, predicate: bd.plan.Expr) -> bd.pl
                 }
             },
             .InSubquery { arg, rel, negated } => {
-                if !negated {
-                    let (ncur, ok) = dec_try_in(cur, arg.view().to_owned(), rel.view().to_owned(), lw0)
-                    cur = ncur
-                    if !ok {
-                        let (arg2, ncur2) = dec_rewrite_scalars_in_expr(arg.view().to_owned(), move cur, lw0)
-                        cur = ncur2
-                        residual.push(bd.plan.Expr { kind: .InSubquery { arg: Box.new(arg2), rel: rel, negated: negated }, ty: ty, collation: coll })
-                    }
-                } else {
-                    // NOT IN keeps its 3VL NULL handling (left to exec); still decorrelate scalars in arg.
+                // dec_try_in lowers NOT IN only under provable non-NULL guards;
+                // otherwise ok=false and the residual keeps exact 3VL in exec.
+                let (ncur, ok) = dec_try_in(cur, arg.view().to_owned(), rel.view().to_owned(), lw0, negated)
+                cur = ncur
+                if !ok {
                     let (arg2, ncur2) = dec_rewrite_scalars_in_expr(arg.view().to_owned(), move cur, lw0)
                     cur = ncur2
                     residual.push(bd.plan.Expr { kind: .InSubquery { arg: Box.new(arg2), rel: rel, negated: negated }, ty: ty, collation: coll })
@@ -7313,6 +7732,9 @@ priv fn decorrelate_filter(input: bd.plan.Rel, predicate: bd.plan.Expr) -> bd.pl
             }
         }
     }
+    // Skip when a scalar decorrelation widened cur in this pass: the top
+    // join is then a generated scalar join, not a user LEFT join.
+    if cur.schema.len() == lw0 { cur = dec_simplify_left_join(cur, residual.clone()) }
     let out = if residual.len() > 0 {
         let pred = match dec_combine_and(residual) {
             .Some(p) => p,
@@ -7443,6 +7865,8 @@ priv fn decorrelate_rel(rel: bd.plan.Rel) -> bd.plan.Rel {
             let nr = decorrelate_rel(recursive.view().to_owned())
             Rel { schema: schema, node: Node.RecursiveCte { name: name, anchor: Box.new(na), recursive: Box.new(nr), union_all: union_all } }
         },
+        .MaterializedCte { name: mn, body: mb } => Rel { schema: schema, node: Node.MaterializedCte { name: mn, body: Box.new(decorrelate_rel(mb.view().to_owned())) } },
+        .CteRef { name: rn } => Rel { schema: schema, node: Node.CteRef { name: rn } },
         .WorkTable { name } => Rel { schema: schema, node: Node.WorkTable { name: name } },
         .Empty => Rel { schema: schema, node: Node.Empty }
     }
@@ -7720,6 +8144,8 @@ priv fn rel_lateral_agg_at(rel: bd.plan.Rel, shift: u64, mask: Vec<bool>, groups
         .Scan { .. } => false,
         .ScanFile { .. } => false,
         .WorkTable { .. } => false,
+        .CteRef { .. } => false,
+        .MaterializedCte { body, .. } => rel_lateral_agg_at(body.view().to_owned(), shift, mask.clone(), groups.clone()),
         .Empty => false,
         .TableFunction { args, .. } => {
             for a in args {
@@ -12908,10 +13334,19 @@ priv fn bind_table_ref(r: bd.parser.TableRef, catalog: bd.types.Catalog, ctx: Ct
             for i in 0..ctx.env.len() {
                 let idx = ctx.env.len() - 1 - i
                 if ctx.env[idx].name == name {
-                    let cr0 = ctx.env[idx].rel.clone()
+                    let binding = ctx.env[idx].clone()
+                    let cr0 = binding.rel.clone()
                     let cr = w7f_apply_col_aliases(cr0, columns.clone())
                     let al: str = match alias { .Some(a) => a.clone(), .None => name.clone() }
                     let sc = single_scope(al, cr.schema.clone())
+                    // Expensive CTE: emit CteRef (schema = body schema after
+                    // column aliases); bind_query's pass decides inline vs
+                    // materialize by final refcount. Recursive placeholders
+                    // (WorkTable) have materialize=false and stay inlined.
+                    if binding.materialize && binding.mat_name.len() > 0 {
+                        let cref = Rel { schema: cr.schema.clone(), node: Node.CteRef { name: binding.mat_name.clone() } }
+                        return FromRes { rel: cref, scope: sc }
+                    }
                     return FromRes { rel: cr, scope: sc }
                 }
             }

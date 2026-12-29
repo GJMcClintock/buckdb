@@ -268,9 +268,9 @@ python3 -m pip install duckdb==2.0.1
 python3 tests/parity.py
 ```
 
-Parity and performance harnesses look for `bloodduck-bin` by default; either
-build the CLI to that name (`blood build cli --release -o bloodduck-bin`) or
-set `BLOODDUCK_BIN=./buckdb`.
+Parity and performance harnesses look for `buckdb-bin` by default; either
+build the CLI to that name (`blood build cli --release -o buckdb-bin`) or
+set `BUCKDB_BIN=./buckdb`.
 
 Comprehensive benchmark against DuckDB 2.0.1:
 

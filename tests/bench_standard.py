@@ -257,7 +257,7 @@ def run_suite(title, pairs, buckdb, oracle, reps, timeout, mem_limit=None):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--suite", choices=("tpch", "db", "all"), default="all")
-    ap.add_argument("--buckdb-bin", default=os.path.join(REPO, "bloodduck-bin"))
+    ap.add_argument("--buckdb-bin", default=os.path.join(REPO, "buckdb-bin"))
     ap.add_argument("--oracle-bin", default=DEFAULT_ORACLE)
     ap.add_argument("--data-dir", default=os.path.join(HERE, "bench-data"))
     ap.add_argument("--sf", type=float, default=1.0, help="TPC-H scale factor (default 1)")

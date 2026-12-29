@@ -12,7 +12,7 @@ This repository is one Blood workspace:
 | Member | Role |
 | --- | --- |
 | `types`, `functions`, `parser`, `planner`, `exec`, `storage` | the buckdb engine: DuckDB-compatible SQL, CSV/Parquet/.duckdb I/O |
-| `cli` | `bloodduck-bin`, the command-line front end used by the parity suite |
+| `cli` | `buckdb-bin`, the command-line front end used by the parity suite |
 | `bux_backend` | `bux.backend`: a `Session` (catalog, open files, run SQL, summarize, explain) and Ask over `pkg/http` |
 | `bux` | `bux.main`: the native app built on `pkg/ui` and `pkg/ui.desktop` |
 

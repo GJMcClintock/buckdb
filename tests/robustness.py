@@ -33,8 +33,8 @@ sys.path.insert(0, HERE)
 from parity import resolve_oracle  # noqa: E402
 
 FIXTURES = os.path.join(HERE, "fixtures")
-BLOODDUCK_BIN = os.environ.get(
-    "BLOODDUCK_BIN", os.path.join(REPO, "bloodduck-bin"))
+BUCKDB_BIN = os.environ.get(
+    "BUCKDB_BIN", os.path.join(REPO, "buckdb-bin"))
 # ground-truth duckdb oracle (resolved like tests/parity.py: DUCKDB_ORACLE > default 2.0.1 path > sys.executable)
 DUCKDB_PY = resolve_oracle()
 
@@ -618,14 +618,14 @@ def check_value(expect, actual):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--bin", default=BLOODDUCK_BIN, help="bloodduck binary to test")
+    ap.add_argument("--bin", default=BUCKDB_BIN, help="buckdb binary to test")
     ap.add_argument("--verbose", action="store_true", help="show SQL and output on failures")
     args = ap.parse_args()
 
     if not (os.path.isfile(args.bin) and os.access(args.bin, os.X_OK)):
-        print(f"bloodduck binary not found or not executable: {args.bin}")
-        print("Set BLOODDUCK_BIN=/path/to/bloodduck-bin, pass --bin, or run "
-              "`blood build cli -o bloodduck-bin` from the repo root.")
+        print(f"buckdb binary not found or not executable: {args.bin}")
+        print("Set BUCKDB_BIN=/path/to/buckdb-bin, pass --bin, or run "
+              "`blood build cli -o buckdb-bin` from the repo root.")
         return 2
 
     checks = [dict(c) for c in CHECKS]

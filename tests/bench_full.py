@@ -415,7 +415,7 @@ class Bench:
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--buckdb-bin", default=os.environ.get("BLOODDUCK_BIN", os.path.join(REPO, "bloodduck-bin")))
+    ap.add_argument("--buckdb-bin", default=os.environ.get("BUCKDB_BIN", os.path.join(REPO, "buckdb-bin")))
     ap.add_argument("--oracle-bin", default=os.environ.get("DUCKDB_ORACLE_CLI", DEFAULT_ORACLE))
     ap.add_argument("--volumes", default="100000,1000000,5000000,10000000")
     ap.add_argument("--csv-volumes", default="100000,1000000")
