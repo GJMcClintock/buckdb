@@ -3765,8 +3765,65 @@ priv fn run_project(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<b
     if project_all_cols_fast(mut icols, exprs.view_of(), inrows, schema, smask) {
         return (icols, inrows)
     }
+    let en = exprs.len()
+    let use_mask = smask.len() == en
+    let ref_cnt: Vec<u64> = Vec.filled(icols.len(), 0u64)
+    for j in 0..en {
+        if use_mask && !smask[j] { continue }
+        let cm = no_cols(icols.len())
+        if mark_expr(exprs[j].clone(), mut cm) {
+            for c in 0..icols.len() { if cm[c] { ref_cnt[c] += 1u64 } }
+        } else {
+            for c in 0..icols.len() { ref_cnt[c] += 2u64 }
+        }
+    }
+    let out = new_cols(schema.clone())
+    let computed: Vec<u64> = Vec.new()
+    let par_ok = opts.threads > 1u64 && inrows >= RANGE_MORSEL_ROWS && seqs.len() == 0u64
+    for j in 0..en {
+        if use_mask && !smask[j] { continue }
+        if exprs[j].kind is .Column(ci) && ci < icols.len() && ref_cnt[ci] == 1u64
+            && icols[ci].ty() == out[j].ty() && (icols[ci].len() == 0u64 || icols[ci].len() == inrows) {
+            out[j] = std.mem.replace(mut icols[ci], bd.types.Column.new(schema.fields[j].ty.clone()))
+        } else {
+            if par_ok && subq_expr_unsafe(exprs[j].clone()) { par_ok = false }
+            computed.push(j)
+        }
+    }
+    if computed.len() == 0u64 { return (out, inrows) }
     let icols_ref: [bd.types.Column] = icols.view_of()
-    project_cols(cat, outer, exprs, icols_ref, inrows, schema, smask, seqs)?
+    if par_ok && computed.len() > 1u64 {
+        let outer_v: Vec<bd.types.Value> = Vec.with_capacity(outer.len())
+        for oi in 0..outer.len() { outer_v.push(outer[oi].clone()) }
+        let results = std.tasks.par_map(computed.view_of(), |j| {
+            let r: Result<(u64, bd.types.Column), bd.types.DbError> = try {
+                let cc = project_vec_cols(cat.clone(), outer_v.view_of(), exprs[j].clone(), icols_ref, inrows, Vec.new())?
+                .Ok((j, bd.exec.chunkcol_plain(cc)))
+            } catch { e => .Err(e) }
+            r
+        })
+        for r in move results {
+            match r {
+                .Ok((j, g)) => {
+                    if g.ty() == out[j].ty() { out[j] = g }
+                    else { for row in 0..g.len() { push_typed(mut out[j], g.get(row))? } }
+                },
+                .Err(e) => fail e
+            }
+        }
+        return (out, inrows)
+    }
+    for ci in 0..computed.len() {
+        let j = computed[ci]
+        let cc = project_vec_cols(cat.clone(), outer, exprs[j].clone(), icols_ref, inrows, seqs)?
+        let g = bd.exec.chunkcol_plain(cc)
+        if g.ty() == out[j].ty() {
+            out[j] = g
+        } else {
+            for r in 0..g.len() { push_typed(mut out[j], g.get(r))? }
+        }
+    }
+    (out, inrows)
 }
 
 priv fn agg_arg_ty(ac: bd.plan.AggCall) -> bd.types.LogicalType {
@@ -4506,6 +4563,50 @@ priv fn run_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box
                         return agg_finalize_spill(move rt, mut spill, mut prof)?
                     },
                     _ => {}
+                }
+            }
+            // Fused two_stage_distinct fast path: Aggregate(G, [count(x)]) over
+            // Aggregate(G + [x], []) with integer x avoids materializing dedup rows (Q16).
+            if typed_ok && !prof.memory.is_limited() && gcount > 0u64 && aggs.len() == 1u64
+                && (aggs[0].kind is .Count) && !aggs[0].distinct
+                && (aggs[0].arg2 is .None) && (aggs[0].filter is .None) && aggs[0].order_by.len() == 0u64 {
+                let outer_ok = match aggs[0].arg { .Some(ae) => ae.kind is .Column(ci) && ci == gcount, .None => false }
+                for k in 0..gcount {
+                    if !(groups[k].kind is .Column(ci) && ci == k) { outer_ok = false }
+                }
+                if outer_ok {
+                    match input.view().node {
+                        .Aggregate { input: inner_in, groups: inner_groups, aggs: inner_aggs } => {
+                            if inner_aggs.len() == 0u64 && inner_groups.len() == gcount + 1u64
+                                && inner_groups[gcount].ty.uses_int_storage() && !inner_groups[gcount].ty.is_decimal() {
+                                let g_cidx: Vec<u64> = Vec.with_capacity(gcount)
+                                let x_cidx: u64 = 0u64
+                                let cols_ok = true
+                                for k in 0..gcount {
+                                    let gty = inner_groups[k].ty.clone()
+                                    let ty_ok = (gty.uses_int_storage() && !gty.is_decimal()) || (gty is .Varchar)
+                                    if inner_groups[k].collation != 0u8 || !ty_ok { cols_ok = false; break }
+                                    match inner_groups[k].kind { .Column(ci) => g_cidx.push(ci), _ => { cols_ok = false; break } }
+                                }
+                                match inner_groups[gcount].kind { .Column(ci) => { x_cidx = ci }, _ => { cols_ok = false } }
+                                if cols_ok {
+                                    let ineed = agg_child_need(inner_groups.clone(), inner_aggs.clone(), inner_in.view().schema.len())
+                                    let ev_in = if prof_on { prof.enter(op_name(input.view().to_owned()), op_type(input.view().to_owned())) } else { PROFILE_NO_PARENT }
+                                    let (icols_d, inrows_d) = run_rel_m(cat, inner_in.view(), outer, ineed.view_of(), opts, mut prof, mut spill, seqs)?
+                                    match bd.exec.agg_count_distinct_int(schema.clone(), g_cidx.view_of(), x_cidx, icols_d.view_of(), inrows_d) {
+                                        .Some((ocols, on, dedup_n)) => {
+                                            if prof_on { prof.leave(ev_in, dedup_n, 0) }
+                                            return (ocols, on)
+                                        },
+                                        .None => {
+                                            if prof_on { prof.leave(ev_in, inrows_d, 0) }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        _ => {}
+                    }
                 }
             }
             let (icols, inrows) = run_rel_m(cat, input.view(), outer, aneed.view_of(), opts, mut prof, mut spill, seqs)?
@@ -5990,6 +6091,217 @@ priv fn remap_join_swap(e: bd.plan.Expr, lw: u64, rw: u64) -> Option<bd.plan.Exp
     }
 }
 
+priv fn cmp_int_res(op: bd.parser.BinaryOp, a: i64, b: i64) -> bool {
+    match op {
+        .NotEq => a != b,
+        .Eq => a == b,
+        .Less => a < b,
+        .LessEq => a <= b,
+        .Greater => a > b,
+        .GreaterEq => a >= b,
+        _ => false
+    }
+}
+
+/// True RightSemi/RightAnti fast path (Q21): builds a compact 2-Vec open-addressed
+/// hash table on the smaller right side (rn), probes left in parallel with inline
+/// 0-or-1 int-column residual evaluation, and gathers matching/unmatched right rows.
+priv fn try_right_semi_anti_int(
+    schema: bd.types.Schema,
+    lref: [bd.types.Column], ln: u64,
+    rref: [bd.types.Column], rn: u64,
+    kind: bd.plan.JoinKind,
+    lkeys: [bd.plan.Expr], rkeys: [bd.plan.Expr], residual: [bd.plan.Expr],
+    smask: [bool], opts: ParallelOpts, mut prof: Profile
+) -> Option<(Vec<bd.types.Column>, u64)> needs { std.tasks.Tasks, std.sys.Clock } fails { bd.types.DbError } {
+    let lw = lref.len()
+    let rw = rref.len()
+    if lkeys.len() != 1u64 || rkeys.len() != 1u64 || residual.len() > 1u64 { return .None }
+    if ln >= JOIN_NO_ROW_U64 || rn >= JOIN_NO_ROW_U64 { return .None }
+    let lki: u64 = match lkeys[0].kind { .Column(c) => c, _ => return .None }
+    let rki: u64 = match rkeys[0].kind { .Column(c) => c, _ => return .None }
+    if lki >= lw || rki >= rw || lkeys[0].collation != 0u8 || rkeys[0].collation != 0u8 { return .None }
+    let kty = lref[lki].ty()
+    if !(kty == rref[rki].ty()) || !kty.uses_int_storage() || (kty is .Decimal) { return .None }
+    if lref[lki].ints.len() < ln || rref[rki].ints.len() < rn { return .None }
+
+    let has_res = residual.len() == 1u64
+    let res_op: bd.parser.BinaryOp = .NotEq
+    let lri: u64 = 0u64
+    let rri: u64 = 0u64
+    if has_res {
+        match residual[0].kind {
+            .Binary { op, left, right } => {
+                if !(op is .NotEq || op is .Eq || op is .Less || op is .LessEq || op is .Greater || op is .GreaterEq) { return .None }
+                let lv = left.view()
+                let rv = right.view()
+                if lv.collation != 0u8 || rv.collation != 0u8 { return .None }
+                let c1: u64 = match lv.kind { .Column(c) => c, _ => return .None }
+                let c2: u64 = match rv.kind { .Column(c) => c, _ => return .None }
+                if c1 < lw && c2 >= lw && c2 - lw < rw {
+                    lri = c1; rri = c2 - lw; res_op = op
+                } else if c2 < lw && c1 >= lw && c1 - lw < rw {
+                    lri = c2; rri = c1 - lw
+                    res_op = match op {
+                        .Less => .Greater, .LessEq => .GreaterEq,
+                        .Greater => .Less, .GreaterEq => .LessEq,
+                        _ => op
+                    }
+                } else { return .None }
+                let rty = lref[lri].ty()
+                if !(rty == rref[rri].ty()) || !rty.uses_int_storage() || (rty is .Decimal) { return .None }
+                if lref[lri].ints.len() < ln || rref[rri].ints.len() < rn { return .None }
+            },
+            _ => return .None
+        }
+    }
+
+    let lkc = lref[lki]
+    let rkc = rref[rki]
+    let lrc = if has_res { lref[lri] } else { lkc }
+    let rrc = if has_res { rref[rri] } else { rkc }
+    let words = bd.types.validity_words(rn)
+    let rmatch: Vec<u64> = Vec.filled(words, 0u64)
+
+    let nvalid: u64 = 0u64
+    for r in 0..rn {
+        if (r & 4095u64) == 0u64 { exec_timeout_check(prof.deadline_ns)? }
+        if rkc.is_valid(r) && (!has_res || rrc.is_valid(r)) { nvalid += 1u64 }
+    }
+    if nvalid > 0u64 && ln > 0u64 {
+        let cap: u64 = 8u64
+        while cap < nvalid * 2u64 { cap = cap * 2u64 }
+        let mask = cap - 1u64
+        let head: Vec<u32> = Vec.filled(cap, 0u32)
+        let rnext: Vec<u32> = Vec.filled(rn, 0u32)
+        for r in 0..rn {
+            if (r & 4095u64) == 0u64 { exec_timeout_check(prof.deadline_ns)? }
+            if !rkc.is_valid(r) || (has_res && !rrc.is_valid(r)) { continue }
+            let k = rkc.ints[r]
+            let slot = join_mix_key(k) & mask
+            loop {
+                let e = head[slot]
+                if e == 0u32 {
+                    head[slot] = (r + 1u64).to_u32()
+                    break
+                }
+                if rkc.ints[(e - 1u32).to_u64()] == k {
+                    rnext[r] = e
+                    head[slot] = (r + 1u64).to_u32()
+                    break
+                }
+                slot = (slot + 1u64) & mask
+            }
+        }
+
+        let deadline_ns = prof.deadline_ns
+        if opts.threads > 1u64 && ln >= RANGE_MORSEL_ROWS {
+            let nmors = range_morsel_count(ln)
+            let nworkers = if opts.threads > nmors { nmors } else { opts.threads }
+            let slots: Vec<u64> = Vec.with_capacity(nworkers)
+            for s in 0..nworkers { slots.push(s) }
+            let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+            let results = std.tasks.par_map(slots.view_of(), |_slot| {
+                let rm: Vec<u64> = Vec.filled(words, 0u64)
+                let res: Result<(), bd.types.DbError> = try {
+                    loop {
+                        let mi = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                        if mi >= nmors { break }
+                        let start = mi * RANGE_MORSEL_ROWS
+                        let end = if ln - start > RANGE_MORSEL_ROWS { start + RANGE_MORSEL_ROWS } else { ln }
+                        for i in start..end {
+                            if ((i - start) & 4095u64) == 0u64 { exec_timeout_check(deadline_ns)? }
+                            if !lkc.is_valid(i) || (has_res && !lrc.is_valid(i)) { continue }
+                            let k = lkc.ints[i]
+                            let slot = join_mix_key(k) & mask
+                            let h: u32 = 0u32
+                            loop {
+                                let e = head[slot]
+                                if e == 0u32 { break }
+                                if rkc.ints[(e - 1u32).to_u64()] == k { h = e; break }
+                                slot = (slot + 1u64) & mask
+                            }
+                            if h != 0u32 {
+                                let lv = if has_res { lrc.ints[i] } else { 0i64 }
+                                let rr = (h - 1u32).to_u64()
+                                loop {
+                                    let w = rr / 64u64
+                                    let bit = 1u64 << (rr % 64u64)
+                                    if (rm[w] & bit) == 0u64 && (!has_res || cmp_int_res(res_op, lv, rrc.ints[rr])) {
+                                        rm[w] = rm[w] | bit
+                                    }
+                                    let nx = rnext[rr]
+                                    if nx == 0u32 { break }
+                                    rr = (nx - 1u32).to_u64()
+                                }
+                            }
+                        }
+                    }
+                    .Ok(())
+                } catch { e => .Err(e) }
+                (res, rm)
+            })
+            for (res, rm) in move results {
+                match res { .Ok(_) => {}, .Err(e) => fail e }
+                for w in 0..words { rmatch[w] = rmatch[w] | rm[w] }
+            }
+        } else {
+            for i in 0..ln {
+                if (i & 4095u64) == 0u64 { exec_timeout_check(deadline_ns)? }
+                if !lkc.is_valid(i) || (has_res && !lrc.is_valid(i)) { continue }
+                let k = lkc.ints[i]
+                let slot = join_mix_key(k) & mask
+                let h: u32 = 0u32
+                loop {
+                    let e = head[slot]
+                    if e == 0u32 { break }
+                    if rkc.ints[(e - 1u32).to_u64()] == k { h = e; break }
+                    slot = (slot + 1u64) & mask
+                }
+                if h != 0u32 {
+                    let lv = if has_res { lrc.ints[i] } else { 0i64 }
+                    let rr = (h - 1u32).to_u64()
+                    loop {
+                        let w = rr / 64u64
+                        let bit = 1u64 << (rr % 64u64)
+                        if (rmatch[w] & bit) == 0u64 && (!has_res || cmp_int_res(res_op, lv, rrc.ints[rr])) {
+                            rmatch[w] = rmatch[w] | bit
+                        }
+                        let nx = rnext[rr]
+                        if nx == 0u32 { break }
+                        rr = (nx - 1u32).to_u64()
+                    }
+                }
+            }
+        }
+    }
+
+    let want_match = kind is .RightSemi
+    let sel: Vec<u32> = Vec.new()
+    for r in 0..rn {
+        let hit = (rmatch[r / 64u64] & (1u64 << (r % 64u64))) != 0u64
+        if hit == want_match { sel.push(r.to_u32()) }
+    }
+    let m = sel.len()
+    let nout = schema.fields.len()
+    let row_bytes = std.u64.saturating_mul(nout, 16u64) + 16u64
+    prof.memory.reserve("hash_join", std.u64.saturating_mul(m, row_bytes))?
+    let sel_ref: [u32] = sel.view_of()
+    let out = new_cols(schema)
+    for k in 0..nout {
+        if smask.len() == nout && !smask[k] { continue }
+        if k < rw && rref[k].len() > 0 {
+            let g = gather(rref[k], sel_ref, 0)
+            if g.ty() == out[k].ty() {
+                out[k] = g
+            } else {
+                for r in 0..g.len() { push_typed(mut out[k], g.get(r))? }
+            }
+        }
+    }
+    .Some((out, m))
+}
+
 /// RightSemi/RightAnti (plan.blood): output = RIGHT child's rows that
 /// have (RightSemi) / lack (RightAnti) a match in the left child under `on`.
 /// Implemented as Semi/Anti with probe/build swapped (residual columns
@@ -6002,6 +6314,10 @@ priv fn run_right_semi_anti(cat: bd.types.Catalog, outer: [bd.types.Value], sche
     match on.clone() {
         .Some(oe) => {
             let (lkeys, rkeys, residual) = extract_equi(oe, lw)
+            match try_right_semi_anti_int(schema.clone(), lref, ln, rref, rn, kind, lkeys.view_of(), rkeys.view_of(), residual.view_of(), smask, opts, mut prof)? {
+                .Some(res) => return res,
+                .None => {}
+            }
             let nres: Vec<bd.plan.Expr> = Vec.with_capacity(residual.len())
             let remap_ok = true
             for r in 0..residual.len() {
@@ -10868,6 +11184,7 @@ priv fn prf_chain_leaf(rel: bd.plan.Rel, col: u64) -> Option<(bd.plan.Rel, u64)>
 priv fn prf_is_bare_pred(e: bd.plan.Expr) -> bool {
     match e.kind {
         .Func { name, args } => name == PRF_INT_FN && args.len() == 5,
+        .Binary { op, left, right } => op is .And && prf_is_bare_pred(left.view().to_owned()) && prf_is_bare_pred(right.view().to_owned()),
         _ => false
     }
 }

@@ -984,20 +984,33 @@ pub fn AggRuntime.finalize(mut s: AggRuntime) -> (Vec<bd.types.Column>, u64) fai
                 }
                 return (out, groups_out)
             }
+            let moved_gcols = !ordered && use_gcols && s.gcount > 0u64 && s.gcols.len() >= s.gcount
+            if moved_gcols {
+                for k in 0..s.gcount {
+                    if s.gcols[k].len() != groups_out || s.gcols[k].ty() != out[k].ty() { moved_gcols = false; break }
+                }
+            }
+            if moved_gcols {
+                for k in 0..s.gcount {
+                    out[k] = std.mem.replace(mut s.gcols[k], bd.types.Column.new(s.schema.fields[k].ty.clone()))
+                }
+            }
             for g0 in 0..groups_out {
                 let g = if ordered { s.emit_order[g0] } else { g0 }
-                if use_gcols {
-                    for k in 0..s.gcount {
-                        push_row_typed(mut out[k], s.gcols[k], g)
-                    }
-                } else if s.group_vals.len() > g && s.group_vals[g].len() == 0u64 && s.gcols.len() >= s.gcount {
-                    for k in 0..s.gcount {
-                        out[k].push_value(s.gcols[k].get(g))?
-                    }
-                } else {
-                    for k in 0..s.gcount {
-                        let v = s.group_vals[g][k].clone()
-                        out[k].push_value(v)?
+                if !moved_gcols {
+                    if use_gcols {
+                        for k in 0..s.gcount {
+                            push_row_typed(mut out[k], s.gcols[k], g)
+                        }
+                    } else if s.group_vals.len() > g && s.group_vals[g].len() == 0u64 && s.gcols.len() >= s.gcount {
+                        for k in 0..s.gcount {
+                            out[k].push_value(s.gcols[k].get(g))?
+                        }
+                    } else {
+                        for k in 0..s.gcount {
+                            let v = s.group_vals[g][k].clone()
+                            out[k].push_value(v)?
+                        }
                     }
                 }
                 for a in 0..na {
@@ -1646,6 +1659,61 @@ priv fn try_dense_int_map(
                     }
                 },
                 _ => {}
+            }
+        }
+    }
+    // Fused single-int-key dense COUNT(col) / COUNT(*): one pass directly into
+    // flat counts without row_group or per-group Vec<Value> heap allocations (Q13).
+    if ags.len() == 1u64 && (ags[0].fast == AM_COUNT || ags[0].fast == AM_COUNT_STAR)
+        && (ags[0].filter is .None) && (ags[0].arg2 is .None) && col_all_valid_range(kcol, base, m) {
+        let is_star = ags[0].fast == AM_COUNT_STAR
+        let vci_ok = is_star
+        let vci: u64 = 0u64
+        if !is_star {
+            match ags[0].arg {
+                .Src(c) => if c < cols.len() { vci = c; vci_ok = true },
+                _ => {}
+            }
+        }
+        if vci_ok {
+            let f_opt = std.mem.replace(mut rt.flat, .None)
+            match f_opt {
+                .Some(f) => {
+                    if f.kinds.len() == 1u64 && (f.kinds[0] == 1u8 || f.kinds[0] == 2u8) {
+                        let ng0 = rt.group_vals.len()
+                        let cap_add = if d.span < m { d.span } else { m }
+                        let reserve_n = ng0 + cap_add
+                        rt.group_vals.reserve(reserve_n)
+                        rt.first_rows.reserve(reserve_n)
+                        f.counts[0].reserve(reserve_n)
+                        let all_cnt = is_star || col_all_valid_range(cols[vci], base, m)
+                        for slot in 0..m {
+                            if (slot & 4095u64) == 0u64 { exec_timeout_check(deadline_ns)? }
+                            let row = base + slot
+                            let x = kcol.ints[row]
+                            let idx = (x - d.base).to_u64()
+                            let v = d.gids[idx]
+                            let gid: u64 = if v == 0u32 {
+                                let g = rt.group_vals.len()
+                                rt.gcols[0].push_int(x)
+                                rt.group_vals.push(Vec.new())
+                                f.counts[0].push(0u64)
+                                rt.first_rows.push(rt.row_base + slot)
+                                d.gids[idx] = (g + 1u64).to_u32()
+                                g
+                            } else { (v - 1u32).to_u64() }
+                            if all_cnt || cols[vci].is_valid(row) {
+                                f.counts[0][gid] += 1u64
+                            }
+                        }
+                        d.rows += m
+                        rt.flat = .Some(f)
+                        rt.dkey = .Some(d)
+                        return true
+                    }
+                    rt.flat = .Some(f)
+                },
+                .None => {}
             }
         }
     }
@@ -4150,6 +4218,10 @@ priv fn dec_compile_into(e: bd.plan.Expr, cols: [bd.types.Column], mut out: Vec<
                         .Some(i) => i,
                         .None => return .None
                     }
+                    if out[child].kind == DK_COL || out[child].kind == DK_CONST {
+                        out[child].width = tw
+                        return .Some(child)
+                    }
                     out.push(DecNode { kind: DK_CAST, a: child, b: 0u64, width: tw, scale: ts, val: dec_zero() })
                     .Some(out.len() - 1u64)
                 }
@@ -6061,41 +6133,6 @@ pub fn AggRuntime.update_columns(mut rt: AggRuntime, cat: bd.types.Catalog, oute
             .None => { fused_dec2 = false }
         }
     }
-    let hashes: Vec<u64> = if (typed && fast_text2) || rt.gcount == 0 || int_key || int_key2 || fused_dec2 { Vec.new() } else { Vec.with_capacity(n) }
-    if rt.gcount == 0 {
-        // Ungrouped aggregates never consult key hashes.
-    } else if typed && (fast_text2 || int_key) {
-        // hashes are computed fused with the lookup in run_update.
-    } else if int_key2 {
-        if !fused_dec2 {
-            let c0 = cols[k2i0]
-            let c1 = cols[k2i1]
-            for row in 0..n {
-                let r = base + row
-                let h0: u64 = if c0.is_valid(r) { agg_hash_i64(c0.ints[r]) } else { AGG_NULL_KEY_HASH }
-                let h1: u64 = if c1.is_valid(r) { agg_hash_i64(c1.ints[r]) } else { AGG_NULL_KEY_HASH }
-                hashes.push(hash_combine(hash_combine(AGG_HASH_SEED, h0), h1))
-            }
-        }
-    } else if typed {
-        for row in 0..n {
-            let h: u64 = AGG_HASH_SEED
-            for k in 0..kspec_ref.len() {
-                let hk = key_hash(kspec_ref[k], cols, base, row)
-                h = hash_combine(h, hk)
-            }
-            hashes.push(h)
-        }
-    } else {
-        for row in 0..n {
-            let s = ""
-            for k in 0..kspec_ref.len() {
-                append_key(mut s, key_value(kspec_ref[k], cols, base, row))
-            }
-            hashes.push(agg_hash_str(s))
-            fallback.push(s)
-        }
-    }
     let ags: Vec<AggSpec> = Vec.with_capacity(rt.aggs.len())
     for ai in 0..rt.aggs.len() {
         let ac = rt.aggs[ai]
@@ -6125,6 +6162,43 @@ pub fn AggRuntime.update_columns(mut rt: AggRuntime, cat: bd.types.Catalog, oute
             fast: fast_mode(ac),
             order: order
         })
+    }
+    let uint_key2 = typed && kspecs.len() == 2 && kspec_ref[0].kind == KK_UINT && kspec_ref[1].kind == KK_UINT
+        && direct_keys_ok(rt, kspec_ref, ags.view_of(), cols)
+    let hashes: Vec<u64> = if (typed && fast_text2) || rt.gcount == 0 || int_key || int_key2 || fused_dec2 || uint_key2 { Vec.new() } else { Vec.with_capacity(n) }
+    if rt.gcount == 0 {
+        // Ungrouped aggregates never consult key hashes.
+    } else if typed && (fast_text2 || int_key || uint_key2) {
+        // hashes are unused (dense 2-uint) or computed inline on fallback in run_update_direct.
+    } else if int_key2 {
+        if !fused_dec2 {
+            let c0 = cols[k2i0]
+            let c1 = cols[k2i1]
+            for row in 0..n {
+                let r = base + row
+                let h0: u64 = if c0.is_valid(r) { agg_hash_i64(c0.ints[r]) } else { AGG_NULL_KEY_HASH }
+                let h1: u64 = if c1.is_valid(r) { agg_hash_i64(c1.ints[r]) } else { AGG_NULL_KEY_HASH }
+                hashes.push(hash_combine(hash_combine(AGG_HASH_SEED, h0), h1))
+            }
+        }
+    } else if typed {
+        for row in 0..n {
+            let h: u64 = AGG_HASH_SEED
+            for k in 0..kspec_ref.len() {
+                let hk = key_hash(kspec_ref[k], cols, base, row)
+                h = hash_combine(h, hk)
+            }
+            hashes.push(h)
+        }
+    } else {
+        for row in 0..n {
+            let s = ""
+            for k in 0..kspec_ref.len() {
+                append_key(mut s, key_value(kspec_ref[k], cols, base, row))
+            }
+            hashes.push(agg_hash_str(s))
+            fallback.push(s)
+        }
     }
     let kv = KeyView { specs: kspecs, hashes: hashes, fallback: fallback, typed: typed, n: n, fast_text2: fast_text2, ti0: ti0, ti1: ti1, all_valid_keys: fast_text2 && col_all_valid_range(cols[ti0], base, n) && col_all_valid_range(cols[ti1], base, n) }
     let empty_inputs: Vec<ChunkCol> = Vec.new()
@@ -6206,6 +6280,193 @@ pub fn agg_feed_typed_noreserve(cat: bd.types.Catalog, outer: [bd.types.Value], 
 pub fn agg_feed_typed(cat: bd.types.Catalog, outer: [bd.types.Value], cols: [bd.types.Column], n: u64, mut rt: AggRuntime, mut prof: Profile, row_base: u64 = 0u64, row_start: u64 = 0u64) -> () needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
     agg_feed_typed_noreserve(cat, outer, cols, n, mut rt, mut prof, Vec.new(), row_base, row_start)?
     prof.memory.reserve("hash_aggregate", rt.estimated_bytes())?
+}
+
+/// Single-pass fused execution for two_stage_distinct:
+/// Aggregate(G, [COUNT(x)]) over Aggregate(G + [x], []) when x is integer-stored.
+/// Returns (output_cols, num_groups, dedup_rows) or .None if shape is unsupported.
+pub fn agg_count_distinct_int(
+    schema: bd.types.Schema,
+    g_cidx: [u64],
+    x_cidx: u64,
+    cols: [bd.types.Column],
+    n: u64,
+) -> Option<(Vec<bd.types.Column>, u64, u64)> {
+    let gcount = g_cidx.len()
+    if gcount == 0u64 || schema.fields.len() != gcount + 1u64 || !(schema.fields[gcount].ty is .BigInt) { return .None }
+    if x_cidx >= cols.len() || cols[x_cidx].ints.len() < n { return .None }
+    let kinds: Vec<u8> = Vec.with_capacity(gcount)
+    for k in 0..gcount {
+        let ci = g_cidx[k]
+        if ci >= cols.len() || cols[ci].ty() != schema.fields[k].ty { return .None }
+        let kd = agg_key_kind(cols[ci].ty())
+        if kd != KK_INT && kd != KK_TEXT { return .None }
+        if kd == KK_INT && cols[ci].ints.len() < n { return .None }
+        if kd == KK_TEXT && cols[ci].texts.len() < n { return .None }
+        kinds.push(kd)
+    }
+    if n == 0u64 { return .Some((cols_cap(schema, 0u64), 0u64, 0u64)) }
+
+    let tcodes: Vec<Vec<u32>> = Vec.with_capacity(gcount)
+    for k in 0..gcount {
+        if kinds[k] == KK_TEXT {
+            let col = cols[g_cidx[k]]
+            let av = col_all_valid_range(col, 0u64, n)
+            let map: Map<str, u32> = Map.new()
+            let codes: Vec<u32> = Vec.with_capacity(n)
+            let next_id: u32 = 1u32
+            let has_prev = false
+            let prev_row: u64 = 0u64
+            let prev_code: u32 = 0u32
+            for r in 0..n {
+                let c: u32 = 0u32
+                if av || col.is_valid(r) {
+                    let t = col.texts[r]
+                    if has_prev && t == col.texts[prev_row] {
+                        c = prev_code
+                    } else {
+                        match map.lookup(t) {
+                            .Some(id) => { c = id },
+                            .None => {
+                                c = next_id
+                                next_id += 1u32
+                                map.insert(t.clone(), c)
+                            }
+                        }
+                        prev_row = r
+                        prev_code = c
+                        has_prev = true
+                    }
+                } else {
+                    has_prev = false
+                }
+                codes.push(c)
+            }
+            tcodes.push(move codes)
+        } else {
+            tcodes.push(Vec.new())
+        }
+    }
+
+    let out: Vec<bd.types.Column> = Vec.with_capacity(gcount + 1u64)
+    for k in 0..gcount { out.push(bd.types.Column.new(schema.fields[k].ty.clone())) }
+    let gslots: Vec<u32> = Vec.filled(4096u64, 0u32)
+    let ghashes: Vec<u64> = Vec.new()
+    let gcode_flat: Vec<u32> = Vec.new()
+    let counts: Vec<u64> = Vec.new()
+
+    let scap: u64 = 64u64
+    while scap * 7u64 < n * 10u64 && scap < 262_144u64 { scap = scap * 2u64 }
+    let seen_g: Vec<u32> = Vec.filled(scap, 0u32)
+    let seen_v: Vec<i64> = Vec.filled(scap, 0i64)
+    let dedup_n: u64 = 0u64
+
+    let xcol = cols[x_cidx]
+    let x_av = col_all_valid_range(xcol, 0u64, n)
+    for r in 0..n {
+        let h: u64 = AGG_HASH_SEED
+        for k in 0..gcount {
+            if kinds[k] == KK_TEXT {
+                h = hash_combine(h, agg_hash_u64(tcodes[k][r].to_u64()))
+            } else {
+                let c = cols[g_cidx[k]]
+                let hv: u64 = if c.is_valid(r) { agg_hash_i64(c.ints[r]) } else { AGG_NULL_KEY_HASH }
+                h = hash_combine(h, hv)
+            }
+        }
+        let gmask = gslots.len() - 1u64
+        let gi = h & gmask
+        let gid: u64 = 0u64
+        loop {
+            let v = gslots[gi]
+            if v == 0u32 {
+                if (ghashes.len() + 1u64) * 10u64 >= gslots.len() * 7u64 {
+                    let ncap = gslots.len() * 2u64
+                    let ns: Vec<u32> = Vec.filled(ncap, 0u32)
+                    let nm = ncap - 1u64
+                    for g in 0..ghashes.len() {
+                        let p = ghashes[g] & nm
+                        while ns[p] != 0u32 { p = (p + 1u64) & nm }
+                        ns[p] = (g + 1u64).to_u32()
+                    }
+                    gslots = ns
+                    gmask = nm
+                    gi = h & gmask
+                    continue
+                }
+                gid = ghashes.len()
+                for k in 0..gcount {
+                    push_row_typed(mut out[k], cols[g_cidx[k]], r)
+                    gcode_flat.push(if kinds[k] == KK_TEXT { tcodes[k][r] } else { 0u32 })
+                }
+                ghashes.push(h)
+                counts.push(0u64)
+                gslots[gi] = (gid + 1u64).to_u32()
+                break
+            }
+            let g = (v - 1u32).to_u64()
+            let eq = ghashes[g] == h
+            if eq {
+                for k in 0..gcount {
+                    if kinds[k] == KK_TEXT {
+                        if gcode_flat[g * gcount + k] != tcodes[k][r] { eq = false; break }
+                    } else {
+                        let c = cols[g_cidx[k]]
+                        let sv = c.is_valid(r)
+                        let gv = out[k].is_valid(g)
+                        if sv != gv || (sv && c.ints[r] != out[k].ints[g]) { eq = false; break }
+                    }
+                }
+            }
+            if eq { gid = g; break }
+            gi = (gi + 1u64) & gmask
+        }
+
+        if x_av || xcol.is_valid(r) {
+            let xv = xcol.ints[r]
+            let tag = (gid + 1u64).to_u32()
+            let sh = agg_hash_u64((gid << 32) ^ xv.to_u64())
+            let smask = seen_g.len() - 1u64
+            let si = sh & smask
+            loop {
+                let sg = seen_g[si]
+                if sg == 0u32 {
+                    if (dedup_n + 1u64) * 10u64 >= seen_g.len() * 7u64 {
+                        let ncap = seen_g.len() * 2u64
+                        let ng: Vec<u32> = Vec.filled(ncap, 0u32)
+                        let nv: Vec<i64> = Vec.filled(ncap, 0i64)
+                        let nm = ncap - 1u64
+                        for j in 0..seen_g.len() {
+                            if seen_g[j] == 0u32 { continue }
+                            let og = (seen_g[j] - 1u32).to_u64()
+                            let ov = seen_v[j]
+                            let p = agg_hash_u64((og << 32) ^ ov.to_u64()) & nm
+                            while ng[p] != 0u32 { p = (p + 1u64) & nm }
+                            ng[p] = seen_g[j]
+                            nv[p] = ov
+                        }
+                        seen_g = ng
+                        seen_v = nv
+                        smask = nm
+                        si = sh & smask
+                        continue
+                    }
+                    seen_g[si] = tag
+                    seen_v[si] = xv
+                    counts[gid] += 1u64
+                    dedup_n += 1u64
+                    break
+                }
+                if sg == tag && seen_v[si] == xv { break }
+                si = (si + 1u64) & smask
+            }
+        }
+    }
+    let ng = ghashes.len()
+    let ccol = bd.types.Column.with_capacity(.BigInt, ng)
+    for g in 0..ng { ccol.push_int(counts[g].to_i64()) }
+    out.push(move ccol)
+    .Some((out, ng, dedup_n))
 }
 
 /// P3-K spill hook: move all groups out of the hash table and reset its lookup
