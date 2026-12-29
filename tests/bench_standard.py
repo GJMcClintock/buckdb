@@ -44,7 +44,7 @@ def run_measured(cmd, timeout=120):
             p = subprocess.run([TQ, flag] + cmd, capture_output=True, text=True, timeout=timeout)
             wall = time.monotonic() - t0
             if p.returncode != 0:
-                return "", wall, 0.0, p.stderr.strip().splitlines()[-1] if p.stderr.strip() else f"exit {p.returncode}"
+                return "", wall, 0.0, p.stderr.strip().splitlines()[0] if p.stderr.strip() else f"exit {p.returncode}"
             if sys.platform == "darwin":
                 m = re.search(r"(\d+)\s+maximum resident set size", p.stderr)
                 rss_mb = (int(m.group(1)) / (1024.0 * 1024.0)) if m else 0.0
@@ -99,6 +99,10 @@ def bench_one(bin_path, sql, reps, timeout, mem_limit=None):
         out, w, rss, err = run_measured(cli_cmd(bin_path, sql, mem_limit=mem_limit), timeout=timeout)
         if err is not None:
             return None, None, "", err
+        if walls and out != last_out:
+            ok, msg = compare_results(last_out, out)
+            if not ok:
+                return None, None, "", f"inconsistent repetitions: {msg}"
         walls.append(w)
         rsss.append(rss)
         last_out = out
@@ -234,7 +238,8 @@ def run_suite(title, pairs, buckdb, oracle, reps, timeout, mem_limit=None):
             ok, msg = compare_results(dout, bout)
             status = "ok" if ok else f"MISMATCH: {msg}"
             r = bw / dw if dw > 0 else 0.0
-            ratios.append(r)
+            if ok:
+                ratios.append(r)
             ratio_s = f"{r:6.2f}x"
         bws = f"{bw:8.3f}" if bw is not None else f"{'ERR':>8}"
         dws = f"{dw:8.3f}" if dw is not None else f"{'ERR':>8}"
@@ -245,7 +250,7 @@ def run_suite(title, pairs, buckdb, oracle, reps, timeout, mem_limit=None):
     if ratios:
         gm = math.exp(sum(math.log(max(r, 1e-6)) for r in ratios) / len(ratios))
         wins = sum(1 for r in ratios if r < 1.0)
-        print(f"Summary: {wins}/{len(ratios)} faster than DuckDB, geomean ratio = {gm:.2f}x (<1.0 = BuckDB faster)")
+        print(f"Summary: {wins}/{len(results)} faster than DuckDB, geomean ratio = {gm:.2f}x over {len(ratios)} matching queries (<1.0 = BuckDB faster)")
     return results
 
 
@@ -282,6 +287,8 @@ def main():
         with open(args.json_out, "w") as f:
             json.dump(out, f, indent=2)
         print(f"\nwrote {args.json_out}")
+    if any(row["status"] != "ok" for suite in out.values() for row in suite):
+        sys.exit(1)
 
 
 if __name__ == "__main__":

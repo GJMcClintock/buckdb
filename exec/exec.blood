@@ -2263,6 +2263,13 @@ priv fn pred_mask(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Exp
     match e.kind {
         .Binary { op, left, right } => {
             if op is .And {
+                // Keep the packed runtime filter out of conjunct flattening:
+                // cloning a multi-MiB literal per row group dominates the scan.
+                if prf_is_bare_pred(right.view()) {
+                    let lm = pred_mask(cat, outer, left.view(), cols, n, seqs)?
+                    let rm = pred_mask(cat, outer, right.view(), cols, n, seqs)?
+                    return sel_and(lm.view_of(), rm.view_of())
+                }
                 // Flatten a conjunct chain and AND all leaf masks in one pass so a
                 // multi-condition WHERE does not allocate and merge intermediate masks.
                 let parts: Vec<bd.plan.Expr> = Vec.new()
@@ -2430,42 +2437,7 @@ priv fn pred_mask(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Exp
             }
         }
         .Like { arg, pattern, negated, ilike } => {
-            let ci: Option<u64> = match arg.view().kind { .Column(i) => .Some(i), _ => .None }
-            if ci is .Some(i) {
-                if i < cols.len() && arg.view().ty is .Varchar {
-                    let col = cols[i]
-                    match try_const(pattern.view().to_owned()) {
-                        .Some(.Null) => {
-                            let z: Vec<u8> = Vec.with_capacity(n)
-                            for _ in 0..n { z.push(0) }
-                            return z
-                        },
-                        .Some(.Text(p)) => {
-                            if col.len() >= n && col.texts.len() >= n {
-                                let coll = pair_collation(cat.clone(), arg.view().to_owned(), pattern.view().to_owned())
-                                let fold = coll == "nocase" || coll == "noaccent"
-                                let pat = if fold { collation_fold(p.clone(), coll.clone()) } else { p.clone() }
-                                let out: Vec<u8> = Vec.with_capacity(n)
-                                for r in 0..n {
-                                    if !col.is_valid(r) {
-                                        out.push(0)
-                                        continue
-                                    }
-                                    let at = if fold { collation_fold(col.texts[r].clone(), coll.clone()) } else { col.texts[r].clone() }
-                                    let m = bd.functions.like_match(at, pat.clone(), ilike)
-                                    out.push(if m { 2 } else { 1 })
-                                }
-                                if negated {
-                                    let mref: [u8] = out.view_of()
-                                    return sel_not(mref)
-                                }
-                                return out
-                            }
-                        },
-                        _ => {}
-                    }
-                }
-            }
+            if like_mask(cat, arg.view(), pattern.view(), negated, ilike, cols, n) is .Some(m) { return m }
         }
         .Literal(v) => {
             let code: u8 = match value_truth(v) {
@@ -2479,50 +2451,18 @@ priv fn pred_mask(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Exp
         }
         .Func { name, args } => {
             if name == PRF_INT_FN && args.len() == 5 {
-                let ci_opt: Option<u64> = match args[0].kind {
-                    .Column(ci) => .Some(ci),
-                    _ => .None
-                }
-                let kmin: Option<i64> = match try_const(args[1].clone()) {
-                    .Some(.Int(x)) => .Some(x),
-                    _ => .None
-                }
-                let kmax: Option<i64> = match try_const(args[2].clone()) {
-                    .Some(.Int(x)) => .Some(x),
-                    _ => .None
-                }
-                let mode: Option<i64> = match try_const(args[3].clone()) {
-                    .Some(.Int(x)) => .Some(x),
-                    _ => .None
-                }
-                let payload: Option<Vec<u8>> = match try_const(args[4].clone()) {
-                    .Some(.Blob(bs)) => .Some(bs),
-                    _ => .None
-                }
-                if ci_opt is .Some(_) && kmin is .Some(_) && kmax is .Some(_) && mode is .Some(_) && payload is .Some(_) {
-                    let ci = match ci_opt { .Some(x) => x, .None => 0u64 }
-                    if ci < cols.len() {
-                        let col = cols[ci]
-                        let cty = col.ty()
-                        if cty.uses_int_storage() && !(cty is .Decimal) && col.ints.len() >= n {
-                            let kmin_v = match kmin { .Some(x) => x, .None => 0i64 }
-                            let kmax_v = match kmax { .Some(x) => x, .None => 0i64 }
-                            let mode_v = match mode { .Some(x) => x, .None => 0i64 }
-                            let bs = match payload { .Some(x) => x, .None => Vec.new() }
-                            let bref: [u8] = bs.view_of()
-                            out.reserve(n)
-                            for r in 0..n {
-                                if !col.is_valid(r) {
-                                    out.push(0)
-                                } else if prf_payload_contains(bref, mode_v, kmin_v, kmax_v, col.ints[r]) {
-                                    out.push(2)
-                                } else {
-                                    out.push(1)
-                                }
-                            }
-                            return out
-                        }
+                if args[0].kind is .Column(ci) && ci < cols.len() && cols[ci].ty().uses_int_storage()
+                    && cols[ci].ints.len() >= n && args[1].kind is .Literal(.Int(lo))
+                    && args[2].kind is .Literal(.Int(hi)) && args[3].kind is .Literal(.Int(mode))
+                    && args[4].kind is .Literal(.Blob(bs)) {
+                    let bytes = bs.view_of()
+                    out.reserve(n)
+                    for r in 0..n {
+                        if !cols[ci].is_valid(r) { out.push(0) }
+                        else if prf_payload_contains(bytes, mode, lo, hi, cols[ci].ints[r]) { out.push(2) }
+                        else { out.push(1) }
                     }
+                    return out
                 }
             }
             if name == "__between" && args.len() == 3 {
@@ -3165,8 +3105,76 @@ priv fn filter_scan_rg(
         return (oc, selvec.len())
     }
     let dec_want: Vec<bool> = Vec.with_capacity(ncols)
+    let pred_cols: u64 = 0
     for k in 0..ncols {
-        if k < pred_want.len() && pred_want[k] && want[k] { dec_want.push(true) } else { dec_want.push(false) }
+        if k < pred_want.len() && pred_want[k] && want[k] {
+            dec_want.push(true)
+            pred_cols += 1
+        } else {
+            dec_want.push(false)
+        }
+    }
+    // When a runtime filter is ANDed with other predicates, evaluate the
+    // single PRF key column first so dropped rows skip decoding other
+    // predicate columns (e.g. dates/strings on lineitem).
+    if pred_cols > 1u64 && predicate.kind is .Binary { op, left, right } && op is .And
+        && right.view().kind is .Func { name, args } && name == PRF_INT_FN && args.len() == 5
+        && args[0].kind is .Column(kcol) && kcol < ncols && dec_want[kcol] {
+        let key_want = no_cols(ncols)
+        key_want[kcol] = true
+        let (kcols, pn) = src.read_group_fd(fd, rg, key_want.view_of())?
+        let mask1 = pred_mask(cat, outer, right.view(), kcols.view_of(), pn, seqs)?
+        let mask1_ref: [u8] = mask1.view_of()
+        let sel1vec = mask_to_sel(mask1_ref, [])
+        let sel1 = sel1vec.len()
+        if sel1 == 0u64 {
+            let oc: Vec<bd.types.Column> = Vec.with_capacity(schema.len())
+            for k in 0..schema.len() { oc.push(bd.types.Column.new(schema.fields[k].ty.clone())) }
+            return (oc, 0u64)
+        }
+        if sel1 * 2u64 <= pn {
+            let sel1_ref: [u32] = sel1vec.view_of()
+            let pcols2: Vec<bd.types.Column> = Vec.with_capacity(ncols)
+            for k in 0..ncols {
+                if k == kcol {
+                    let c = bd.types.Column.with_capacity(schema.fields[k].ty.clone(), sel1)
+                    append_col_sel(mut c, kcols[kcol], sel1_ref, 0u64)?
+                    pcols2.push(move c)
+                } else if dec_want[k] {
+                    let c = src.read_col_masked_fd(fd, rg, k, mask1_ref, sel1)?
+                    c.validate_temporal()?
+                    pcols2.push(move c)
+                } else {
+                    pcols2.push(bd.types.Column.new(schema.fields[k].ty.clone()))
+                }
+            }
+            let mask2 = pred_mask(cat, outer, left.view(), pcols2.view_of(), sel1, seqs)?
+            let sel2vec = mask_to_sel(mask2.view_of(), [])
+            let sel2 = sel2vec.len()
+            let oc: Vec<bd.types.Column> = Vec.with_capacity(schema.len())
+            if sel2 == 0u64 {
+                for k in 0..schema.len() { oc.push(bd.types.Column.new(schema.fields[k].ty.clone())) }
+                return (oc, 0u64)
+            }
+            let full_mask: Vec<u8> = Vec.filled(pn, 1u8)
+            for i in 0..sel2 { full_mask[sel1vec[sel2vec[i].to_u64()].to_u64()] = 2u8 }
+            let full_ref: [u8] = full_mask.view_of()
+            let sel2_ref: [u32] = sel2vec.view_of()
+            for k in 0..schema.len() {
+                if !out_need[k] || k >= ncols || !want[k] {
+                    oc.push(bd.types.Column.new(schema.fields[k].ty.clone()))
+                } else if pred_want[k] {
+                    let c = bd.types.Column.with_capacity(schema.fields[k].ty.clone(), sel2)
+                    append_col_sel(mut c, pcols2[k], sel2_ref, 0u64)?
+                    oc.push(move c)
+                } else {
+                    let c = src.read_col_masked_fd(fd, rg, k, full_ref, sel2)?
+                    c.validate_temporal()?
+                    oc.push(move c)
+                }
+            }
+            return (oc, sel2)
+        }
     }
     let (pcols, pn) = src.read_group_fd(fd, rg, dec_want.view_of())?
     let pcols_ref: [bd.types.Column] = pcols.view_of()
@@ -3196,6 +3204,11 @@ priv fn filter_scan_rg(
 }
 
 priv fn run_filter(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd.plan.Rel>, predicate: bd.plan.Expr, outer: [bd.types.Value], smask: [bool], opts: ParallelOpts, mut prof: Profile, mut spill: SpillSession, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> (Vec<bd.types.Column>, u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    if input.view().node is .Aggregate { input: ain, groups, aggs } {
+        if try_ordered_decimal_sum_having(schema.clone(), ain.view(), groups.clone(), aggs.clone(), predicate, opts, prof)? is .Some(pair) {
+            return pair
+        }
+    }
     let fneed = need_pass(smask, schema.len(), input.view().schema.len())
     if fneed.len() > 0 {
         if !mark_expr(predicate.clone(), mut fneed) { fneed = Vec.new() }
@@ -3237,7 +3250,7 @@ priv fn run_filter(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd
             if smask.len() == schema.len() { out_need.push(smask[k]) } else { out_need.push(true) }
         }
         let pred_want = no_cols(ncols)
-        let two_phase = mark_expr(predicate.clone(), mut pred_want)
+        let two_phase = mark_expr(predicate, mut pred_want)
         let pwant_ref: [bool] = pred_want.view_of()
         let out_need_ref: [bool] = out_need.view_of()
         let parallel = opts.threads > 1u64 && rgs.len() >= 2u64 && !prof_on && seqs.len() == 0
@@ -3257,7 +3270,7 @@ priv fn run_filter(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd
                         let mi = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
                         if mi >= rgs.len() { break }
                         let rg = rgs[mi]
-                        let (oc, sc) = filter_scan_rg(cat.clone(), src, fd, rg, want_ref, pwant_ref, two_phase, predicate.clone(), schema.clone(), out_need_ref, outer_v.view_of(), Vec.new())?
+                        let (oc, sc) = filter_scan_rg(cat, src, fd, rg, want_ref, pwant_ref, two_phase, predicate, schema, out_need_ref, outer_v.view_of(), Vec.new())?
                         outs.push((rg, sc, move oc))
                     }
                     .Ok(outs)
@@ -3292,7 +3305,7 @@ priv fn run_filter(cat: bd.types.Catalog, schema: bd.types.Schema, input: Box<bd
         defer std.sys.Fs.close_quiet(move fd)
         for rgi in 0..rgs.len() {
             let rg = rgs[rgi]
-            let (oc, sc) = filter_scan_rg(cat, src, fd, rg, want_ref, pwant_ref, two_phase, predicate.clone(), schema.clone(), out_need_ref, outer, Vec.new())?
+            let (oc, sc) = filter_scan_rg(cat, src, fd, rg, want_ref, pwant_ref, two_phase, predicate, schema, out_need_ref, outer, Vec.new())?
             for k in 0..schema.len() {
                 if sc > 0 && k < oc.len() && oc[k].len() > 0 {
                     append_col_dense(mut out[k], oc[k], 0u64, sc)?
@@ -5554,36 +5567,36 @@ priv fn run_join(cat: bd.types.Catalog, schema: bd.types.Schema, left: Box<bd.pl
     let ln: u64 = 0
     let rcols: Vec<bd.types.Column> = Vec.new()
     let rn: u64 = 0
-    match prf_choose(cat.clone(), left.view().to_owned(), right.view().to_owned(), kind, on.clone()) {
+    match prf_choose(cat, left.view(), right.view(), kind, on, lneed.view_of(), rneed.view_of()) {
         .Some(ch) => {
             if ch.role == 1u64 {
-                let lp = run_join_p(cat.clone(), left.view().to_owned(), outer, lneed.view_of(), opts, mut prof, seqs)?
+                let lp = run_join_p(cat, left.view(), outer, lneed.view_of(), opts, mut prof, seqs)?
                 lcols = lp.0
                 ln = lp.1
-                let right_rel: bd.plan.Rel = if ch.lkey < lcols.len() {
-                    match prf_filter_with_key_col(cat.clone(), right.view().to_owned(), ch.rkey, lcols[ch.lkey].clone(), ln) {
+                let right_rel: bd.plan.Rel = if ch.lkey < lcols.len() && ln <= ch.max_rows {
+                    match prf_filter_with_key_col(cat, right.view(), ch.rkey, lcols[ch.lkey], ln, ch.max_distinct) {
                         .Some(nr) => nr,
                         .None => right.view().to_owned()
                     }
                 } else {
                     right.view().to_owned()
                 }
-                let rp = run_join_p(cat.clone(), right_rel, outer, rneed.view_of(), opts, mut prof, seqs)?
+                let rp = run_join_p(cat, right_rel, outer, rneed.view_of(), opts, mut prof, seqs)?
                 rcols = rp.0
                 rn = rp.1
             } else if !prof.is_enabled() {
-                let rp = run_join_p(cat.clone(), right.view().to_owned(), outer, rneed.view_of(), opts, mut prof, seqs)?
+                let rp = run_join_p(cat, right.view(), outer, rneed.view_of(), opts, mut prof, seqs)?
                 rcols = rp.0
                 rn = rp.1
-                let left_rel: bd.plan.Rel = if ch.rkey < rcols.len() {
-                    match prf_filter_with_key_col(cat.clone(), left.view().to_owned(), ch.lkey, rcols[ch.rkey].clone(), rn) {
+                let left_rel: bd.plan.Rel = if ch.rkey < rcols.len() && rn <= ch.max_rows {
+                    match prf_filter_with_key_col(cat, left.view(), ch.lkey, rcols[ch.rkey], rn, ch.max_distinct) {
                         .Some(nl) => nl,
                         .None => left.view().to_owned()
                     }
                 } else {
                     left.view().to_owned()
                 }
-                let lp = run_join_p(cat.clone(), left_rel, outer, lneed.view_of(), opts, mut prof, seqs)?
+                let lp = run_join_p(cat, left_rel, outer, lneed.view_of(), opts, mut prof, seqs)?
                 lcols = lp.0
                 ln = lp.1
             } else {
@@ -5600,12 +5613,12 @@ priv fn run_join(cat: bd.types.Catalog, schema: bd.types.Schema, left: Box<bd.pl
                         dprof.deadline_ns = prof.deadline_ns
                         let kneed = all_cols(1u64)
                         let kres: Option<(Vec<bd.types.Column>, u64)> = try {
-                            .Some(run_join_p(cat.clone(), krel, outer, kneed.view_of(), opts, mut dprof, seqs)?)
+                            .Some(run_join_p(cat, krel, outer, kneed.view_of(), opts, mut dprof, seqs)?)
                         } catch { _ => .None }
                         match kres {
                             .Some(kp) => {
-                                if kp.0.len() == 1 {
-                                    match prf_filter_with_key_col(cat.clone(), left.view().to_owned(), ch.lkey, kp.0[0].clone(), kp.1) {
+                                if kp.0.len() == 1 && kp.1 <= ch.max_rows {
+                                    match prf_filter_with_key_col(cat, left.view(), ch.lkey, kp.0[0], kp.1, ch.max_distinct) {
                                         .Some(nl) => left_rel = nl,
                                         .None => {}
                                     }
@@ -5616,19 +5629,19 @@ priv fn run_join(cat: bd.types.Catalog, schema: bd.types.Schema, left: Box<bd.pl
                     },
                     .None => {}
                 }
-                let lp = run_join_p(cat.clone(), left_rel, outer, lneed.view_of(), opts, mut prof, seqs)?
+                let lp = run_join_p(cat, left_rel, outer, lneed.view_of(), opts, mut prof, seqs)?
                 lcols = lp.0
                 ln = lp.1
-                let rp = run_join_p(cat.clone(), right.view().to_owned(), outer, rneed.view_of(), opts, mut prof, seqs)?
+                let rp = run_join_p(cat, right.view(), outer, rneed.view_of(), opts, mut prof, seqs)?
                 rcols = rp.0
                 rn = rp.1
             }
         },
         .None => {
-            let lp = run_join_p(cat.clone(), left.view().to_owned(), outer, lneed.view_of(), opts, mut prof, seqs)?
+            let lp = run_join_p(cat, left.view(), outer, lneed.view_of(), opts, mut prof, seqs)?
             lcols = lp.0
             ln = lp.1
-            let rp = run_join_p(cat.clone(), right.view().to_owned(), outer, rneed.view_of(), opts, mut prof, seqs)?
+            let rp = run_join_p(cat, right.view(), outer, rneed.view_of(), opts, mut prof, seqs)?
             rcols = rp.0
             rn = rp.1
         }
@@ -7503,6 +7516,8 @@ priv fn topn_cmp_col_val(col: bd.types.Column, r: u64, stored: bd.types.Value, d
             },
             _ => .None
         }
+    } else if ty.is_decimal() {
+        col.get(r).compare(stored)
     } else if ty.is_text() {
         match stored {
             .Text(y) => .Some(std.text.cmp(col.texts[r], y)),
@@ -7785,21 +7800,6 @@ priv fn topn_feed_cols(cat: bd.types.Catalog, outer: [bd.types.Value], keys: [bd
             }
             continue
         }
-        // Generic path: fill candidate Values (direct columns or eval fallback).
-        for k in 0..kw {
-            let ci = kci[k]
-            let done = false
-            if ci >= 0 {
-                let ciu = ci.to_u64()
-                if ciu < cols.len() {
-                    cand[k] = cols[ciu].get(r)
-                    done = true
-                }
-            }
-            if !done {
-                cand[k] = eval(cat, outer, keys[k].expr.clone(), cols, r, seqs)?
-            }
-        }
         // For non-numeric direct columns once full, reject without heap churn.
         if full && all_direct {
             let ei = st.heap[0]
@@ -7809,7 +7809,7 @@ priv fn topn_feed_cols(cat: bd.types.Catalog, outer: [bd.types.Value], keys: [bd
             let ok = true
             for k in 0..kw {
                 let ci = kci[k].to_u64()
-                match topn_cmp_col_val(cols[ci], r, st.keys[k][ei].clone(), keys[k].desc, keys[k].nulls_first) {
+                match topn_cmp_col_val(cols[ci], r, st.keys[k][ei], keys[k].desc, keys[k].nulls_first) {
                     .Some(o) => {
                         if o is .Less { less = true; equal = false; break }
                         if o is .Greater { greater = true; equal = false; break }
@@ -7822,6 +7822,15 @@ priv fn topn_feed_cols(cat: bd.types.Catalog, outer: [bd.types.Value], keys: [bd
                 if greater { continue }
             }
             if ok && !less { continue }
+        }
+        // Materialize keys only after the row passes the heap threshold.
+        for k in 0..kw {
+            let ci = kci[k]
+            cand[k] = if ci >= 0 && ci.to_u64() < cols.len() {
+                cols[ci.to_u64()].get(r)
+            } else {
+                eval(cat, outer, keys[k].expr, cols, r, seqs)?
+            }
         }
         match topn_offer(keys, mut st, cand.view_of(), cseq) {
             .Some(ei) => {
@@ -9891,15 +9900,14 @@ priv fn prep_expr(cat: bd.types.Catalog, e: bd.plan.Expr, seqs: Vec<std.cell.Cel
 }
 
 // ---------------------------------------------------------------------------
-// Runtime prefilter (PRF) for INNER / SEMI equality joins.
+// Runtime prefilter (PRF) for INNER / LEFT / SEMI / ANTI equality joins.
 //
 // When one side of an equality join is a pure scan chain, derive a key set
 // from the other side and AND a membership predicate into the scan chain's
 // Filter (inserting a PRF-only Filter above the leaf for a bare scan chain)
 // so rows that cannot match are dropped before wide columns are decoded
-// and before the join. Only INNER/SEMI joins are rewritten; LEFT/RIGHT/FULL/
-// ANTI joins keep their original plan and NULL semantics. Keys are deduplicated
-// (membership only; join multiplicity is unchanged), NULL keys are never
+// and before the join. LEFT/ANTI only filter the right input. Duplicate keys
+// do not affect membership or join multiplicity, NULL keys are never
 // inserted, and the key set size is capped from memory_limit. Over the exact
 // cap, an approximate bloom filter is pushed instead (mode 2): false
 // positives only cost probe rows the real join then discards. Unsupported key
@@ -9914,7 +9922,6 @@ priv fn prep_expr(cat: bd.types.Catalog, e: bd.plan.Expr, seqs: Vec<std.cell.Cel
 priv const PRF_INT_FN: str = "__bd_prf_int"
 priv const PRF_MIN_SCAN_ROWS: u64 = 4096u64
 priv const PRF_MAX_KEYS: u64 = 250_000u64
-priv const PRF_MAX_BITSET_SPAN: u64 = 4_194_304u64
 // Bloom fallback for key sets over the exact cap: build-side rows (incl.
 // duplicates/NULLs) may be far larger; inserts are O(1) with no dedup set.
 priv const PRF_BLOOM_MAX_KEYS: u64 = 4_000_000u64
@@ -10030,16 +10037,16 @@ priv fn prf_rel_pure(rel: bd.plan.Rel) -> bool {
             }
             true
         },
-        .Filter { input, predicate } => prf_expr_pure(predicate) && prf_rel_pure(input.view().to_owned()),
+        .Filter { input, predicate } => prf_expr_pure(predicate) && prf_rel_pure(input.view()),
         .Project { input, exprs } => {
             for e in exprs {
                 if !prf_expr_pure(e) { return false }
             }
-            prf_rel_pure(input.view().to_owned())
+            prf_rel_pure(input.view())
         },
         .Join { left, right, kind, on } => {
-            if !(kind is .Inner || kind is .Left || kind is .Cross) { return false }
-            if !(prf_rel_pure(left.view().to_owned()) && prf_rel_pure(right.view().to_owned())) { return false }
+            if !(kind is .Inner || kind is .Left || kind is .Cross || kind is .Semi || kind is .Anti) { return false }
+            if !(prf_rel_pure(left.view()) && prf_rel_pure(right.view())) { return false }
             match on {
                 .Some(oe) => prf_expr_pure(oe),
                 .None => true
@@ -10070,28 +10077,9 @@ priv fn prf_leaf_rows(cat: bd.types.Catalog, rel: bd.plan.Rel) -> u64 needs { st
                 .None => 0u64
             }
         },
-        .Filter { input, .. } => prf_leaf_rows(cat, input.view().to_owned()),
-        .Project { input, .. } => prf_leaf_rows(cat, input.view().to_owned()),
+        .Filter { input, .. } | .Project { input, .. } | .Aggregate { input, .. } => prf_leaf_rows(cat, input.view()),
+        .Join { left, right, .. } => std.num.max(prf_leaf_rows(cat, left.view()), prf_leaf_rows(cat, right.view())),
         _ => 0u64
-    }
-}
-
-// Upper bound on rows any leaf scan inside rel could touch; keeps the
-// prep-time materialisation from pulling a huge subtree (e.g. a lineitem scan)
-// just to build a key set. Returns MAX for unhandled shapes (skip PRF).
-priv fn prf_max_leaf_rows(cat: bd.types.Catalog, rel: bd.plan.Rel) -> u64 needs { std.sys.Fs } {
-    match rel.node {
-        .Scan { .. } | .ScanFile { .. } => prf_leaf_rows(cat, rel),
-        .Filter { input, .. } => prf_max_leaf_rows(cat, input.view().to_owned()),
-        .Project { input, .. } => prf_max_leaf_rows(cat, input.view().to_owned()),
-        .Join { left, right, .. } => {
-            let a = prf_max_leaf_rows(cat.clone(), left.view().to_owned())
-            let b = prf_max_leaf_rows(cat.clone(), right.view().to_owned())
-            if a > b { a } else { b }
-        },
-        .Empty => 0u64,
-        .Values { .. } => 0u64,
-        _ => std.u64.MAX
     }
 }
 
@@ -10113,12 +10101,6 @@ priv fn prf_max_keys(cat: bd.types.Catalog) -> u64 {
     }
 }
 
-priv struct PrfIntSet {
-    slots: Vec<i64>,
-    used: Vec<u8>,
-    mask: u64,
-}
-
 @overflow(wrap)
 priv fn prf_mix(x: i64) -> u64 {
     let h = x.to_u64()
@@ -10127,32 +10109,6 @@ priv fn prf_mix(x: i64) -> u64 {
     h = h ^ (h >> 33)
     h = h * 0xc4ceb9fe1a85ec53
     h ^ (h >> 33)
-}
-
-priv fn prf_set_with_cap(want: u64) -> PrfIntSet {
-    let cap: u64 = 16u64
-    while cap < want * 2u64 + 1u64 { cap = cap * 2u64 }
-    let slots: Vec<i64> = Vec.with_capacity(cap)
-    let used: Vec<u8> = Vec.with_capacity(cap)
-    for _ in 0..cap {
-        slots.push(0i64)
-        used.push(0u8)
-    }
-    PrfIntSet { slots: slots, used: used, mask: cap - 1u64 }
-}
-
-priv fn prf_set_insert(mut s: PrfIntSet, x: i64) -> bool {
-    let slot = prf_mix(x) & s.mask
-    loop {
-        if s.used[slot] == 0u8 {
-            s.used[slot] = 1u8
-            s.slots[slot] = x
-            return true
-        }
-        if s.slots[slot] == x { return false }
-        slot = (slot + 1u64) & s.mask
-    }
-    false
 }
 
 priv struct PrfKeySet {
@@ -10164,43 +10120,43 @@ priv struct PrfKeySet {
     bytes: Vec<u8>,
 }
 
-priv fn prf_pack_keys(move vals: Vec<i64>, max_keys: u64) -> Option<PrfKeySet> {
-    let cnt = vals.len()
-    if cnt > max_keys { return .None }
+// Build the bitset directly from the column. Its size depends on the key
+// domain, not the number of duplicates or rows in the build relation.
+priv fn prf_keys_from_col(col: bd.types.Column, n: u64, max_keys: u64) -> Option<PrfKeySet> {
+    if max_keys == 0 || n > PRF_BLOOM_MAX_KEYS || !col.ty().uses_int_storage() || col.ints.len() < n { return .None }
+    let kmin = std.i64.MAX
+    let kmax = std.i64.MIN
+    let cnt = 0u64
+    for i in 0..n {
+        if !col.is_valid(i) { continue }
+        cnt += 1
+        if col.ints[i] < kmin { kmin = col.ints[i] }
+        if col.ints[i] > kmax { kmax = col.ints[i] }
+    }
     if cnt == 0 {
         let empty: Vec<u8> = Vec.new()
         return .Some(PrfKeySet { kmin: 0i64, kmax: -1i64, count: 0u64, span: 0u64, mode: 0i64, bytes: empty })
     }
-    let kmin = vals[0]
-    let kmax = vals[0]
-    for i in 0..cnt {
-        if vals[i] < kmin { kmin = vals[i] }
-        if vals[i] > kmax { kmax = vals[i] }
-    }
-    let span_opt: Option<u64> = if kmax >= kmin {
-        try {
-            let d = std.i64.checked_sub(kmax, kmin)?
-            .Some(std.u64.saturating_add(d.to_u64(), 1u64))
-        } catch { _ => .None }
-    } else { .None }
-    match span_opt {
-        .Some(span) => {
-            let max_span = if cnt * 1024u64 > 1024u64 { cnt * 1024u64 } else { 1024u64 }
-            if span <= PRF_MAX_BITSET_SPAN && span <= max_span {
-                let nbytes = (span + 7u64) / 8u64
-                let bytes: Vec<u8> = Vec.with_capacity(nbytes)
-                for _ in 0..nbytes { bytes.push(0u8) }
-                for i in 0..cnt {
-                    let off = (vals[i] - kmin).to_u64()
-                    let bi = off / 8u64
-                    let bit: u64 = 1u64 << (off % 8u64)
-                    bytes[bi] = (bytes[bi].to_u64() | bit).to_u8()
-                }
-                return .Some(PrfKeySet { kmin: kmin, kmax: kmax, count: cnt, span: span, mode: 1i64, bytes: bytes })
+    if (try std.i64.checked_sub(kmax, kmin)) is .Ok(delta) {
+        let span = delta.to_u64() + 1u64
+        // At most 16 bytes per budgeted key and 128 bytes per input.
+        if span <= max_keys * 128u64 && span <= cnt * 1024u64 {
+            let bytes: Vec<u8> = Vec.filled((span + 7u64) / 8u64, 0u8)
+            let distinct = 0u64
+            for i in 0..n {
+                if !col.is_valid(i) { continue }
+                let off = (col.ints[i] - kmin).to_u64()
+                let bi = off / 8u64
+                let bit: u64 = 1u64 << (off % 8u64)
+                if (bytes[bi].to_u64() & bit) == 0 { distinct += 1 }
+                bytes[bi] = (bytes[bi].to_u64() | bit).to_u8()
             }
-        },
-        .None => {}
+            return .Some(PrfKeySet { kmin: kmin, kmax: kmax, count: distinct, span: span, mode: 1i64, bytes: bytes })
+        }
     }
+    if cnt > max_keys { return .None }
+    let vals: Vec<i64> = Vec.with_capacity(cnt)
+    for i in 0..n { if col.is_valid(i) { vals.push(col.ints[i]) } }
     vals.sort()
     let bytes: Vec<u8> = Vec.with_capacity(cnt * 8u64)
     for i in 0..cnt { bytes.push_u64_le(vals[i].to_u64()) }
@@ -10252,26 +10208,6 @@ priv fn prf_payload_contains(bytes: [u8], mode: i64, kmin: i64, kmax: i64, x: i6
         }
     }
     false
-}
-
-// Deduplicate non-NULL int keys from a materialised column into a packed set.
-priv fn prf_keys_from_col(col: bd.types.Column, n: u64, max_keys: u64) -> Option<PrfKeySet> {
-    if n > max_keys { return .None }
-    let ty = col.ty()
-    if !ty.uses_int_storage() || (ty is .Decimal) { return .None }
-    if col.ints.len() < n { return .None }
-    let seen = prf_set_with_cap(n)
-    let vals: Vec<i64> = Vec.with_capacity(n)
-    for r in 0..n {
-        if col.is_valid(r) {
-            let x = col.ints[r]
-            if prf_set_insert(mut seen, x) {
-                vals.push(x)
-                if vals.len() > max_keys { return .None }
-            }
-        }
-    }
-    prf_pack_keys(move vals, max_keys)
 }
 
 // Bloom size budget from memory_limit: lim/4096 bytes, hard-capped. Zero
@@ -10395,6 +10331,49 @@ priv fn prf_probe_tautology(rel: bd.plan.Rel, col: u64, keys: PrfKeySet) -> bool
     }
 }
 
+// A filter on a grouping key removes whole groups. Do not skip evaluation
+// of potentially throwing aggregates or projections in discarded groups.
+priv fn prf_group_probe(rel: bd.plan.Rel) -> bool {
+    match rel.node {
+        .Aggregate { input: scan, groups, aggs } => {
+            if groups.len() == 0 || aggs.len() == 0 || !aggs_parallel_ok(aggs) { return false }
+            for g in groups { if !(g.kind is .Column(_)) { return false } }
+            for ac in aggs {
+                if ac.filter is .Some(_) { return false }
+                let .Some(a) = ac.arg else { return false }
+                if !(a.kind is .Column(_)) || !(ac.kind is .Min || ac.kind is .Max) { return false }
+            }
+            return prf_rel_pure(scan.view())
+        },
+        .Project { input, exprs } => {
+            let .Aggregate { input: scan, groups, aggs } = input.view().node else { return false }
+            if groups.len() == 0 || aggs.len() != 1 || !aggs_parallel_ok(aggs) || aggs[0].filter is .Some(_) { return false }
+            for g in groups { if !(g.kind is .Column(_)) { return false } }
+            let .Some(a) = aggs[0].arg else { return false }
+            if !(a.kind is .Column(_)) { return false }
+            if aggs[0].kind is .Min || aggs[0].kind is .Max {
+                for e in exprs { if !(e.kind is .Column(_)) { return false } }
+                return prf_rel_pure(scan.view())
+            }
+            if !(aggs[0].kind is .Sum || aggs[0].kind is .Avg) { return false }
+            let .Decimal { width, .. } = a.ty else { return false }
+            // 15 input digits + at most 20 digits of row count + 3 multiplier digits fit DECIMAL(38).
+            if width > 15 { return false }
+            for e in exprs {
+                if e.kind is .Column(_) { continue }
+                let .Binary { op, left, right } = e.kind else { return false }
+                if !(op is .Mul) || !(right.view().kind is .Column(i)) || i != groups.len() { return false }
+                if e.ty is .Double && left.view().ty.is_numeric() && try_const(left.view()) is .Some(_) { continue }
+                let .Decimal { width: w, scale: s } = e.ty else { return false }
+                let .Literal(.Decimal(d)) = left.view().kind else { return false }
+                if w != 38 || d.width > 3 || s != d.scale + a.ty.decimal_scale() { return false }
+            }
+            prf_chain_leaf_col(scan.view(), 0) is .Some(_)
+        },
+        _ => false
+    }
+}
+
 // Push the membership predicate into the lowest pure Filter of a scan chain
 // (merging into the Filter directly above the scan when present). For a bare
 // scan chain with no Filter, insert a PRF-only Filter directly above the
@@ -10408,18 +10387,18 @@ priv fn prf_push_filter(rel: bd.plan.Rel, col: u64, keys: PrfKeySet) -> Option<b
             match input.view().node.clone() {
                 .Scan { .. } | .ScanFile { .. } => {
                     let key_ty = input.view().schema.fields[col].ty.clone()
-                    let pred = prf_make_pred(col, key_ty, keys.clone())
+                    let pred = prf_make_pred(col, key_ty, keys)
                     let merged = bd.plan.Expr {
                         kind: .Binary { left: Box.new(predicate), right: Box.new(pred), op: .And }
                         ty: .Boolean
                     }
                     .Some(bd.plan.Rel { schema: sch, node: .Filter { input: input, predicate: merged } })
                 },
-                _ => match prf_push_filter(input.view().to_owned(), col, keys.clone()) {
+                _ => match prf_push_filter(input.view(), col, keys) {
                     .Some(ni) => .Some(bd.plan.Rel { schema: sch, node: .Filter { input: Box.new(ni), predicate: predicate } }),
                     .None => {
                         let key_ty = sch.fields[col].ty.clone()
-                        let pred = prf_make_pred(col, key_ty, keys.clone())
+                        let pred = prf_make_pred(col, key_ty, keys)
                         let merged = bd.plan.Expr {
                             kind: .Binary { left: Box.new(predicate), right: Box.new(pred), op: .And }
                             ty: .Boolean
@@ -10430,24 +10409,38 @@ priv fn prf_push_filter(rel: bd.plan.Rel, col: u64, keys: PrfKeySet) -> Option<b
             }
         },
         .Project { input, exprs } => {
-            for i in 0..exprs.len() {
-                match exprs[i].kind {
-                    .Column(_) => {},
-                    _ => return .None
-                }
+            if col >= exprs.len() { return .None }
+            if !prf_group_probe(rel) {
+                for e in exprs { if !(e.kind is .Column(_)) { return .None } }
             }
             let ci: u64 = match exprs[col].kind {
                 .Column(c) => c,
                 _ => return .None
             };
-            match prf_push_filter(input.view().to_owned(), ci, keys) {
+            match prf_push_filter(input.view(), ci, keys) {
                 .Some(ni) => .Some(bd.plan.Rel { schema: sch, node: .Project { input: Box.new(ni), exprs: exprs } }),
                 .None => .None
             }
         },
+        .Aggregate { input, groups, aggs } => {
+            if col >= groups.len() { return .None }
+            let .Column(ci) = groups[col].kind else { return .None }
+            let .Some(ni) = prf_push_filter(input.view(), ci, keys) else { return .None }
+            .Some(bd.plan.Rel { schema: sch, node: .Aggregate { input: Box.new(ni), groups: groups, aggs: aggs } })
+        },
+        .Join { left, right, kind, on } => {
+            let lw = left.view().schema.len()
+            if col < lw && (kind is .Inner || kind is .Semi || kind is .Left) {
+                let .Some(nl) = prf_push_filter(left.view(), col, keys) else { return .None }
+                .Some(bd.plan.Rel { schema: sch, node: .Join { left: Box.new(nl), right: right, kind: kind, on: on } })
+            } else if col >= lw && (kind is .Inner) {
+                let .Some(nr) = prf_push_filter(right.view(), col - lw, keys) else { return .None }
+                .Some(bd.plan.Rel { schema: sch, node: .Join { left: left, right: Box.new(nr), kind: kind, on: on } })
+            } else { .None }
+        },
         .Scan { .. } | .ScanFile { .. } => {
             let key_ty = sch.fields[col].ty.clone()
-            let pred = prf_make_pred(col, key_ty, keys.clone())
+            let pred = prf_make_pred(col, key_ty, keys)
             .Some(bd.plan.Rel { schema: sch, node: .Filter { input: Box.new(rel.clone()), predicate: pred } })
         },
         _ => .None
@@ -10458,20 +10451,30 @@ priv struct PrfChoice {
     role: u64,
     lkey: u64,
     rkey: u64,
+    max_rows: u64,
+    max_distinct: u64,
 }
 
-// Pick a PRF orientation for an INNER/SEMI equality join: role 1 filters the
+priv fn prf_has_text_col(sch: bd.types.Schema, need: [bool]) -> bool {
+    for k in 0..sch.fields.len() {
+        if (need.len() == 0u64 || (k < need.len() && need[k])) && sch.fields[k].ty.is_text() { return true }
+    }
+    false
+}
+
+// Pick a PRF orientation for an equality join: role 1 filters the
 // right scan chain from the left key side, role 2 filters the left scan chain
 // from the right key side. Non-scan-key / scan-probe joins always work; when
 // both sides are scan chains the smaller scan is used as the key side.
-priv fn prf_choose(cat: bd.types.Catalog, left: bd.plan.Rel, right: bd.plan.Rel, kind: bd.plan.JoinKind, on: Option<bd.plan.Expr>) -> Option<PrfChoice> needs { std.sys.Fs } {
-    if !(kind is .Inner || kind is .Semi) { return .None }
+priv fn prf_choose(cat: bd.types.Catalog, left: bd.plan.Rel, right: bd.plan.Rel, kind: bd.plan.JoinKind, on: Option<bd.plan.Expr>, lneed: [bool] = [], rneed: [bool] = []) -> Option<PrfChoice> needs { std.sys.Fs } {
+    if !(kind is .Inner || kind is .Semi || kind is .Anti || kind is .Left) { return .None }
     let oe = match on {
         .Some(x) => x,
         .None => return .None
     }
-    if prf_max_keys(cat.clone()) == 0u64 { return .None }
-    if !prf_rel_pure(left.clone()) || !prf_rel_pure(right.clone()) { return .None }
+    if prf_max_keys(cat) == 0u64 { return .None }
+    let grouped = prf_group_probe(right)
+    if !prf_rel_pure(left) || (!grouped && !prf_rel_pure(right)) { return .None }
     let lw = left.schema.len()
     let (lkeys, rkeys, _) = extract_equi(oe, lw)
     for k in 0..lkeys.len() {
@@ -10486,41 +10489,21 @@ priv fn prf_choose(cat: bd.types.Catalog, left: bd.plan.Rel, right: bd.plan.Rel,
         if li >= left.schema.len() || ri >= right.schema.len() { continue }
         if lkeys[k].collation != 0u8 || rkeys[k].collation != 0u8 { continue }
         if !(lkeys[k].ty == rkeys[k].ty) || !lkeys[k].ty.uses_int_storage() || (lkeys[k].ty is .Decimal) { continue }
-        let lscan = prf_chain_leaf_col(left.clone(), li) is .Some(_)
-        let rscan = prf_chain_leaf_col(right.clone(), ri) is .Some(_)
+        // Left and anti joins retain unmatched left keys. Only prune their right.
+        let lscan = !grouped && !(kind is .Anti || kind is .Left) && prf_chain_leaf_col(left, li) is .Some(_)
+        let rscan = grouped || prf_chain_leaf_col(right, ri) is .Some(_)
         if !lscan && !rscan { continue }
-        // Selectivity guard: skip when the build side's largest leaf is not
-        // at most a tenth of the probe scan — a near-totally-covering bloom
-        // (e.g. partsupp suppkeys vs lineitem) costs scan time and can flip
-        // join behaviour without pruning. Leaf rows are unfiltered bounds.
-        if lscan && !rscan {
-            let prows = prf_leaf_rows(cat.clone(), left.clone())
-            if prows < PRF_MIN_SCAN_ROWS { continue }
-            // Leaf rows are the unfiltered bound; the materialised build side
-            // is what the exact/bloom budget in prf_filter_with_key_col caps.
-            let brows = prf_max_leaf_rows(cat.clone(), right.clone())
-            if brows > PRF_BLOOM_MAX_KEYS { continue }
-            if brows * 10u64 > prows { continue }
-            return .Some(PrfChoice { role: 2u64, lkey: li, rkey: ri })
-        }
-        if !lscan && rscan {
-            let prows = prf_leaf_rows(cat.clone(), right.clone())
-            if prows < PRF_MIN_SCAN_ROWS { continue }
-            let brows = prf_max_leaf_rows(cat.clone(), left.clone())
-            if brows > PRF_BLOOM_MAX_KEYS { continue }
-            if brows * 10u64 > prows { continue }
-            return .Some(PrfChoice { role: 1u64, lkey: li, rkey: ri })
-        }
-        let lrows = prf_leaf_rows(cat.clone(), left.clone())
-        let rrows = prf_leaf_rows(cat.clone(), right.clone())
-        if lrows < PRF_MIN_SCAN_ROWS || rrows < PRF_MIN_SCAN_ROWS { continue }
-        if lrows <= rrows {
-            if lrows * 10u64 > rrows { continue }
-            return .Some(PrfChoice { role: 1u64, lkey: li, rkey: ri })
-        }
-        if rrows > PRF_BLOOM_MAX_KEYS { continue }
-        if rrows * 10u64 > lrows { continue }
-        return .Some(PrfChoice { role: 2u64, lkey: li, rkey: ri })
+        // Choose the larger scan, then apply the 10:1 guard to actual keys
+        // after filters and joins have reduced the other side.
+        let lrows = if lscan { prf_leaf_rows(cat, left) } else { 0u64 }
+        let rrows = if rscan { prf_leaf_rows(cat, right) } else { 0u64 }
+        let probe = std.num.max(lrows, rrows)
+        if probe < PRF_MIN_SCAN_ROWS { continue }
+        let role = if lrows > rrows { 2u64 } else { 1u64 }
+        let wide = if role == 2u64 { prf_has_text_col(left.schema, lneed) } else { prf_has_text_col(right.schema, rneed) }
+        let max_rows = std.num.min(if wide { probe } else { probe / 10u64 }, PRF_BLOOM_MAX_KEYS)
+        let max_distinct = if wide { probe / 3u64 } else { probe }
+        return .Some(PrfChoice { role: role, lkey: li, rkey: ri, max_rows: max_rows, max_distinct: max_distinct })
     }
     .None
 }
@@ -10541,21 +10524,18 @@ priv fn prf_key_project(side: bd.plan.Rel, key_col: u64) -> Option<bd.plan.Rel> 
 // Build a key set from `key_col` (already evaluated) and push it into `probe`.
 // Exact packed set when the distinct count fits the budget; otherwise a
 // bloom filter (mode 2) so large build sides still prune the probe scan.
-priv fn prf_filter_with_key_col(cat: bd.types.Catalog, probe: bd.plan.Rel, probe_col: u64, key_col: bd.types.Column, key_n: u64) -> Option<bd.plan.Rel> needs { std.sys.Fs } {
-    let max_keys = prf_max_keys(cat.clone())
+priv fn prf_filter_with_key_col(cat: bd.types.Catalog, probe: bd.plan.Rel, probe_col: u64, key_col: bd.types.Column, key_n: u64, max_distinct: u64 = PRF_BLOOM_MAX_KEYS) -> Option<bd.plan.Rel> needs { std.sys.Fs } {
+    let max_keys = prf_max_keys(cat)
     if max_keys == 0u64 { return .None }
-    let keys = if key_n <= max_keys {
-        match prf_keys_from_col(key_col.clone(), key_n, max_keys) {
-            .Some(x) => x,
-            .None => return .None
-        }
-    } else {
-        match prf_bloom_from_col(key_col, key_n, prf_bloom_budget_bytes(cat.clone())) {
+    let keys = match prf_keys_from_col(key_col, key_n, max_keys) {
+        .Some(x) => x,
+        .None => match prf_bloom_from_col(key_col, key_n, prf_bloom_budget_bytes(cat)) {
             .Some(x) => x,
             .None => return .None
         }
     };
-    if keys.mode == 1i64 && prf_probe_tautology(probe.clone(), probe_col, keys.clone()) { return .None }
+    if keys.count > max_distinct { return .None }
+    if keys.mode == 1i64 && prf_probe_tautology(probe, probe_col, keys) { return .None }
     prf_push_filter(probe, probe_col, keys)
 }
 
@@ -10749,9 +10729,9 @@ priv fn prep_filter(cat: bd.types.Catalog, move schema: bd.types.Schema, move in
                 let narg = prep_expr(cat.clone(), arg.view().to_owned(), seqs)?
                 let nrel = prep_rel(cat.clone(), rel.view().to_owned(), seqs)?
                 skip_prep = true
-                if !subq_rel_reads_beyond(nrel.clone(), 0) && !subq_rel_unsafe(nrel.clone()) && !subq_expr_unsafe(narg.clone()) {
+                if !subq_rel_reads_beyond(nrel, 0) && !subq_rel_unsafe(nrel) && !subq_expr_unsafe(narg) {
                     let empty: Vec<bd.types.Value> = Vec.new()
-                    let (rcols, rn) = run_rel_o_prep(cat.clone(), nrel.clone(), empty.view_of(), seqs)?
+                    let (rcols, rn) = run_rel_o_prep(cat, nrel, empty.view_of(), seqs)?
                     if rcols.len() != 1 {
                         fail bd.types.DbError.new(.InvalidInput, "Subquery returns ${rcols.len()} columns - expected 1")
                     }
@@ -10768,9 +10748,9 @@ priv fn prep_filter(cat: bd.types.Catalog, move schema: bd.types.Schema, move in
                         } else {
                             cur = prep_flush_filter(cur, seg)
                             seg = Vec.new()
-                            match prep_in_join_pushed(cur.clone(), narg.clone(), nrel.clone(), rcols[0].clone(), rn, .Anti) {
+                            match prep_in_join_pushed(cur, narg, nrel, rcols[0], rn, .Anti) {
                                 .Some(r) => { cur = r },
-                                .None => { cur = prep_in_join(cur, narg.clone(), nrel.clone(), rcols[0].clone(), rn, .Anti) }
+                                .None => { cur = prep_in_join(cur, narg, nrel, rcols[0], rn, .Anti) }
                             }
                             // NOT IN excludes a NULL left operand (3VL NULL, not true).
                             seg.push(bd.plan.Expr {
@@ -10781,9 +10761,9 @@ priv fn prep_filter(cat: bd.types.Catalog, move schema: bd.types.Schema, move in
                     } else {
                         cur = prep_flush_filter(cur, seg)
                         seg = Vec.new()
-                        match prep_in_join_pushed(cur.clone(), narg.clone(), nrel.clone(), rcols[0].clone(), rn, .Semi) {
+                        match prep_in_join_pushed(cur, narg, nrel, rcols[0], rn, .Semi) {
                             .Some(r) => { cur = r },
-                            .None => { cur = prep_in_join(cur, narg.clone(), nrel.clone(), rcols[0].clone(), rn, .Semi) }
+                            .None => { cur = prep_in_join(cur, narg, nrel, rcols[0], rn, .Semi) }
                         }
                     }
                 } else {
@@ -10948,7 +10928,7 @@ priv fn run_rel_o(cat: bd.types.Catalog, rel: bd.plan.Rel, outer: [bd.types.Valu
 // on input size (row groups/morsels), so tiny subqueries stay effectively
 // serial. Serial fallback when the subquery reads outer rows, is unsafe
 // (nextval/WorkTable/...), the statement carries sequence state cells, or the
-// subquery is not aggregate-topped: plain scan/filter prep subqueries measured
+// subquery has no large aggregate or join: plain scan/filter subqueries measured
 // slower via the parallel row-group path than the serial streaming path (Q20).
 // Mirrors run_rel_o's disabled profile (parallel agg paths require profiling
 // off; the prep profile is discarded either way). Eligibility also requires
@@ -10965,6 +10945,7 @@ priv fn prep_leaf_rg_count(rel: bd.plan.Rel) -> u64 needs { std.sys.Fs } {
         .Limit { input, .. } => prep_leaf_rg_count(input.view().to_owned()),
         .Distinct { input, .. } => prep_leaf_rg_count(input.view().to_owned()),
         .Aggregate { input, .. } => prep_leaf_rg_count(input.view().to_owned()),
+        .Join { right, .. } => prep_leaf_rg_count(right.view()),
         .ScanFile { path, format, .. } => {
             if !(format is .Parquet) { return 0u64 }
             let src_opt: Option<bd.storage.ParquetSource> = try {
@@ -10982,6 +10963,7 @@ priv fn prep_leaf_rg_count(rel: bd.plan.Rel) -> u64 needs { std.sys.Fs } {
 priv fn prep_rel_agg_topped(rel: bd.plan.Rel) -> bool {
     match rel.node {
         .Aggregate { .. } => true,
+        .Join { right, .. } => prf_group_probe(right.view()),
         .Project { input, .. } => prep_rel_agg_topped(input.view().to_owned()),
         .Filter { input, .. } => prep_rel_agg_topped(input.view().to_owned()),
         .Order { input, .. } => prep_rel_agg_topped(input.view().to_owned()),
@@ -10993,11 +10975,13 @@ priv fn prep_rel_agg_topped(rel: bd.plan.Rel) -> bool {
 
 priv fn run_rel_o_prep(cat: bd.types.Catalog, rel: bd.plan.Rel, outer: [bd.types.Value], seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> (Vec<bd.types.Column>, u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
     let threads = parallel_opts(cat.settings.clone()).threads
-    let eligible = seqs.len() == 0 && prep_rel_agg_topped(rel.clone()) && prep_leaf_rg_count(rel.clone()) > threads && !subq_rel_reads_beyond(rel.clone(), 0) && !subq_rel_unsafe(rel.clone())
+    let eligible = threads > 1 && seqs.len() == 0 && prep_rel_agg_topped(rel) && prep_leaf_rg_count(rel) > threads
+        && !subq_rel_reads_beyond(rel, 0) && !subq_rel_unsafe(rel)
     let nomask: Vec<bool> = Vec.new()
     let spill = SpillSession.ephemeral()
     if eligible {
         let prof = Profile.disabled()
+        prof.memory = MemoryManager.from_settings(cat.settings)?
         return run_rel_m(cat, rel, outer, nomask.view_of(), parallel_opts(cat.settings.clone()), mut prof, mut spill, seqs)?
     }
     let prof = Profile.attached()

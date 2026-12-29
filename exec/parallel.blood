@@ -1845,6 +1845,9 @@ pub fn try_range_stream(cat: bd.types.Catalog, rel: bd.plan.Rel, outer: [bd.type
 /// merge in first-row order when preserve_order is set.
 pub fn try_parallel_agg_cols(cat: bd.types.Catalog, schema: bd.types.Schema, groups: Vec<bd.plan.Expr>, aggs: Vec<bd.plan.AggCall>, cols: [bd.types.Column], n: u64, outer: [bd.types.Value], opts: ParallelOpts, mut prof: Profile) -> Option<(Vec<bd.types.Column>, u64)> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
     if opts.threads <= 1u64 || n < RANGE_MORSEL_ROWS || prof.is_enabled() || prof.memory.is_limited() { return .None }
+    // Wide multi-column groups fall back to canonical string merging across
+    // workers; serial typed hashing avoids duplicating every group's strings.
+    if groups.len() > 2u64 { return .None }
     if !aggs_parallel_ok(aggs.clone()) { return .None }
     let nmors = range_morsel_count(n)
     if nmors < 2u64 { return .None }
@@ -1892,6 +1895,125 @@ pub fn try_parallel_agg_cols(cat: bd.types.Catalog, schema: bd.types.Schema, gro
     .Some((ocols, on))
 }
 
+priv fn having_decimal_cmp(pred: bd.plan.Expr, scale: u8) -> Option<(u8, i64)> {
+    let .Binary { op, left, right } = pred.kind else { return .None }
+    let (rev, lit) = if left.view().kind is .Column(1u64) { (false, right.view()) }
+        else if right.view().kind is .Column(1u64) { (true, left.view()) }
+        else { return .None }
+    let tag: u8 = match op {
+        .Greater => if rev { 3u8 } else { 1u8 },
+        .GreaterEq => if rev { 4u8 } else { 2u8 },
+        .Less => if rev { 1u8 } else { 3u8 },
+        .LessEq => if rev { 2u8 } else { 4u8 },
+        .Eq => 5u8,
+        .NotEq => 6u8,
+        _ => return .None
+    }
+    let val: i64 = match try_const(lit) {
+        .Some(.Decimal(d)) => {
+            let .Some(v) = d.value.to_i64() else { return .None }
+            if (try bd.types.rescale_decimal(v, d.scale, scale)) is .Ok(r) { r } else { return .None }
+        },
+        .Some(.Int(v)) => if (try bd.types.rescale_decimal(v, 0u8, scale)) is .Ok(r) { r } else { return .None },
+        _ => return .None
+    }
+    .Some((tag, val))
+}
+
+priv fn having_match(op: u8, sum: i64, val: i64) -> bool {
+    if op == 0u8 { return true }
+    if op == 1u8 { return sum > val }
+    if op == 2u8 { return sum >= val }
+    if op == 3u8 { return sum < val }
+    if op == 4u8 { return sum <= val }
+    if op == 5u8 { return sum == val }
+    sum != val
+}
+
+// Sorted integer keys need only one live SUM across row-group boundaries.
+// Statistics are a cheap eligibility check; verify the actual order and
+// fall back to the wide hash accumulator for NULLs, disorder or i64 overflow.
+priv fn ordered_decimal_sum(src: bd.storage.ParquetSource, want: [bool], key: u64, val: u64,
+    schema: bd.types.Schema, threads: u64, deadline: u64, having_op: u8 = 0u8, having_val: i64 = 0i64) -> Option<(Vec<bd.types.Column>, u64)>
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { bd.types.DbError } {
+    let stats = src.row_group_stats()
+    if stats.len() != src.num_row_groups() || key >= want.len() || val >= want.len() || !want[key] || !want[val] { return .None }
+    let last = std.i64.MIN
+    for rg in 0..stats.len() {
+        if key >= stats[rg].cols.len() { return .None }
+        let cs = stats[rg].cols[key]
+        let .Some(.Int(lo)) = cs.min else { return .None }
+        let .Some(.Int(hi)) = cs.max else { return .None }
+        if lo < last { return .None }
+        last = hi
+    }
+    let out = new_cols(schema)
+    let scale = schema.fields[1].ty.decimal_scale()
+    let has_cur = false
+    let current = std.i64.MIN
+    let sum = 0i64
+    let start = 0u64
+    while start < stats.len() {
+        let end = start + std.num.min(threads, stats.len() - start)
+        let batch: Vec<u64> = Vec.with_capacity(end - start)
+        for rg in start..end { batch.push(rg) }
+        let results = std.tasks.par_map(batch.view_of(), |rg| {
+            try src.read_group(rg, want)
+        })
+        for result in move results {
+            let (cols, n) = match result { .Ok(x) => x, .Err(e) => fail e }
+            if cols[key].ints.len() < n || cols[val].ints.len() < n
+                || !col_all_valid_range(cols[key], 0, n) || !col_all_valid_range(cols[val], 0, n) { return .None }
+            for i in 0..n {
+                if (i & 4095u64) == 0 { exec_timeout_check(deadline)? }
+                let k = cols[key].ints[i]
+                if has_cur && k < current { return .None }
+                if !has_cur || k != current {
+                    if has_cur && having_match(having_op, sum, having_val) {
+                        out[0].push_int(current)
+                        out[1].push_nested(.Decimal(bd.types.Decimal128 { value: bd.types.I128.from_i64(sum), width: 38u8, scale: scale }))
+                    }
+                    has_cur = true
+                    current = k
+                    sum = 0
+                }
+                sum = std.i64.checked_add(sum, cols[val].ints[i]) ?? return .None
+            }
+        }
+        start = end
+    }
+    if has_cur && having_match(having_op, sum, having_val) {
+        out[0].push_int(current)
+        out[1].push_nested(.Decimal(bd.types.Decimal128 { value: bd.types.I128.from_i64(sum), width: 38u8, scale: scale }))
+    }
+    let n = out[0].len()
+    .Some((out, n))
+}
+
+pub fn try_ordered_decimal_sum_having(schema: bd.types.Schema, agg_in: bd.plan.Rel, groups: Vec<bd.plan.Expr>, aggs: Vec<bd.plan.AggCall>, pred: bd.plan.Expr, opts: ParallelOpts, prof: Profile) -> Option<(Vec<bd.types.Column>, u64)> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { bd.types.DbError } {
+    if prof.is_enabled() { return .None }
+    if groups.len() != 1 || aggs.len() != 1 || schema.len() != 2 { return .None }
+    let .ScanFile { path, format, cols, .. } = agg_in.node else { return .None }
+    if !(format is .Parquet) { return .None }
+    let .Column(key) = groups[0].kind else { return .None }
+    if !(groups[0].ty is .BigInt || groups[0].ty is .Integer) { return .None }
+    if !(aggs[0].kind is .Sum) || aggs[0].distinct || aggs[0].filter is .Some(_) || aggs[0].order_by.len() > 0 { return .None }
+    let .Some(arg) = aggs[0].arg else { return .None }
+    let .Column(val) = arg.kind else { return .None }
+    if !arg.ty.is_decimal() { return .None }
+    let .Some((hop, hval)) = having_decimal_cmp(pred, schema.fields[1].ty.decimal_scale()) else { return .None }
+    let src = bd.storage.ParquetSource.open(path.clone())?
+    if src.num_row_groups() == 0 { return .None }
+    let need = no_cols(agg_in.schema.len())
+    if key < need.len() { need[key] = true }
+    if val < need.len() { need[val] = true }
+    let want = scan_want(agg_in.schema.len(), cols, need.view_of())
+    // Stream one row group at a time under a tight memory limit so Q18 stays
+    // bounded instead of falling back to the 1.5M-group spill hash table.
+    let batch = if prof.memory.is_limited() || opts.threads <= 1u64 { 1u64 } else { opts.threads }
+    ordered_decimal_sum(src, want.view_of(), key, val, schema, batch, prof.deadline_ns, hop, hval)?
+}
+
 pub fn try_parallel_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, input: bd.plan.Rel, groups: Vec<bd.plan.Expr>, aggs: Vec<bd.plan.AggCall>, outer: [bd.types.Value], smask: [bool], opts: ParallelOpts, mut prof: Profile) -> Option<(Vec<bd.types.Column>, u64)> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { bd.types.DbError } {
     if opts.threads <= 1 { return .None }
     if !aggs_parallel_ok(aggs.clone()) { return .None }
@@ -1906,6 +2028,14 @@ pub fn try_parallel_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, in
     // the in-memory parallel merge never has to meet a tight memory_limit.
     if prof.memory.is_limited() { return .None }
     let want = scan_want(ncols, cols, smask)
+    if !prof.is_enabled() && input.node is .ScanFile { .. } && groups.len() == 1 && aggs.len() == 1
+        && groups[0].kind is .Column(key) && (groups[0].ty is .BigInt || groups[0].ty is .Integer)
+        && aggs[0].kind is .Sum && aggs[0].filter is .None && aggs[0].arg is .Some(arg)
+        && arg.kind is .Column(val) && arg.ty.is_decimal() {
+        if ordered_decimal_sum(src, want.view_of(), key, val, schema, opts.threads, prof.deadline_ns)? is .Some(pair) {
+            return .Some(pair)
+        }
+    }
     let outer_v: Vec<bd.types.Value> = Vec.with_capacity(outer.len())
     for i in 0..outer.len() { outer_v.push(outer[i].clone()) }
     // Per-row-group fast path mirroring run_aggregate's Filter->ScanFile route.

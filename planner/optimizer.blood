@@ -161,11 +161,11 @@ pub fn build_stats_env(rel: bd.plan.Rel, catalog: bd.types.Catalog) -> StatsEnv 
         let low = tname.clone()
         for ti in 0..catalog.tables.len() {
             if opt_lower(catalog.tables[ti].name.clone()) == low {
-                let tbl = catalog.tables[ti].clone()
-                env.entries.push((key.clone(), stats_from_table(tbl.clone())))
-                let doms: Vec<u64> = Vec.with_capacity(tbl.schema.fields.len())
-                for j in 0..tbl.schema.fields.len() {
-                    doms.push(approx_distinct_table(tbl.clone(), j))
+                env.entries.push((key.clone(), stats_from_table(catalog.tables[ti])))
+                let width = catalog.tables[ti].schema.fields.len()
+                let doms: Vec<u64> = Vec.with_capacity(width)
+                for j in 0..width {
+                    doms.push(approx_distinct_table(catalog.tables[ti], j))
                 }
                 env.total_domains.push((key.clone(), doms))
                 break
@@ -1220,7 +1220,18 @@ priv struct FilterSel {
 priv fn tdom_of(st: ColStats, rows: u64) -> u64 {
     let ndv = match st.ndv {
         .Some(n) => n,
-        .None => rows
+        .None => {
+            let cap = rows
+            if st.min is .Some(.Int(lo)) && st.max is .Some(.Int(hi)) && hi >= lo {
+                if (try std.i64.checked_sub(hi, lo)) is .Ok(d) {
+                    let span = std.u64.saturating_add(d.to_u64(), 1u64)
+                    if span < cap { cap = span }
+                }
+            } else if st.min is .Some(.Bool(_)) && cap > 2u64 {
+                cap = 2u64
+            }
+            cap
+        }
     }
     if ndv == 0 { return 1 }
     // DuckDB's sampled NDV under-counts large domains by ~2%; keep exact tables
@@ -1540,7 +1551,13 @@ priv fn predicate_selectivity(pred: bd.plan.Expr, est: EstData, cs: Vec<Option<C
         let s: f64 = if t.op is .Eq {
             let tdom: u64 = if t.col < est.cols.len() { est.cols[t.col].total } else { 1 }
             let d: f64 = if tdom == 0 { 1.0 } else { tdom.to_f64() }
-            1.0 / d
+            // Missing Parquet NDV: equality is usually narrower than a range,
+            // except for single-character flags with very small domains.
+            if t.col < cs.len() && cs[t.col] is .Some(st) && st.ndv is .None {
+                if st.min is .Some(.Text(lo)) && st.max is .Some(.Text(hi)) && lo.len() == 1 && hi.len() == 1 {
+                    0.2
+                } else { 1.0 / std.num.min(d, 32.0) }
+            } else { 1.0 / d }
         } else { 0.2 }
         if s < best {
             best = s
@@ -2428,23 +2445,28 @@ priv fn step_est(cur_rows: f64, cand: u64, cand_rows: f64, joined: Vec<u64>,
     let est: f64 = cur_rows * cand_rows
     let seen_leaves: Vec<u64> = Vec.new()
     let seen_denoms: Vec<u64> = Vec.new()
+    let seen_cols: Vec<u64> = Vec.new()
     let connected = false
     for pi in 0..eq_pairs.len() {
         let p = eq_pairs[pi]
         let jl: u64 = 0
+        let cc: u64 = 0
         if p.0 == cand && joined.contains(p.2) {
             jl = p.2
+            cc = p.1
         } else if p.2 == cand && joined.contains(p.0) {
             jl = p.0
+            cc = p.3
         } else { continue }
-        let denom: u64 = pair_denom(ests.clone(), p.0, p.1, p.2, p.3)
+        let denom: u64 = pair_denom(ests, p.0, p.1, p.2, p.3)
         let at: u64 = seen_leaves.len()
         for si in 0..seen_leaves.len() {
-            if seen_leaves[si] == jl { at = si }
+            if seen_leaves[si] == jl || seen_cols[si] == cc { at = si; break }
         }
         if at == seen_leaves.len() {
             seen_leaves.push(jl)
             seen_denoms.push(denom)
+            seen_cols.push(cc)
             est = est / denom.to_f64()
         } else if denom > seen_denoms[at] {
             est = est * seen_denoms[at].to_f64() / denom.to_f64()
@@ -2453,6 +2475,15 @@ priv fn step_est(cur_rows: f64, cand: u64, cand_rows: f64, joined: Vec<u64>,
         connected = true
     }
     (est, connected)
+}
+
+// A small intermediate can filter a much larger scan before the hash build.
+// Charge the matching rows plus a scan allowance; don't discount cross joins.
+priv fn build_cost(probe: f64, build: f64, rows: f64, equi: bool) -> f64 {
+    if equi && build >= 4096.0 && probe * 10.0 <= build {
+        return std.num.min(build, rows + build * 0.1)
+    }
+    build
 }
 
 // Greedy connected ordering from `seed`: repeatedly add the equality-connected
@@ -2480,9 +2511,9 @@ priv fn greedy_connected_order(seed: u64, ests: Vec<EstData>,
         for cand in 0..n {
             if used[cand] { continue }
             let cand_rows: f64 = ests[cand].rows
-            let (cur_est, eq_linked) = step_est(cur_rows, cand, cand_rows, joined.clone(), eq_pairs.clone(), ests.clone())
+            let (cur_est, eq_linked) = step_est(cur_rows, cand, cand_rows, joined, eq_pairs, ests)
             let cur_tier: u64 = if eq_linked { 0 } else { 2 }
-            if cur_tier != 0 && links_joined(cand, joined.clone(), all_lids.clone()) {
+            if cur_tier != 0 && links_joined(cand, joined, all_lids) {
                 cur_tier = 1
             }
             // Exact-estimate ties go to the larger candidate (matching the
@@ -2503,7 +2534,7 @@ priv fn greedy_connected_order(seed: u64, ests: Vec<EstData>,
         used[best_leaf] = true
         out.push(best_leaf)
         joined.push(best_leaf)
-        cost += best_est + best_rows
+        cost += best_est + build_cost(cur_rows, best_rows, best_est, best_tier == 0)
         cur_rows = best_est
     }
     GreedyOrder { order: out, cost: cost }
@@ -2522,8 +2553,8 @@ priv fn order_cost(order: Vec<u64>, ests: Vec<EstData>,
     for step in 1..n {
         let cand = order[step]
         let cand_rows: f64 = ests[cand].rows
-        let (mut_est, _) = step_est(cur_rows, cand, cand_rows, joined.clone(), eq_pairs.clone(), ests.clone())
-        cost += mut_est + cand_rows
+        let (mut_est, equi) = step_est(cur_rows, cand, cand_rows, joined, eq_pairs, ests)
+        cost += mut_est + build_cost(cur_rows, cand_rows, mut_est, equi)
         cur_rows = mut_est
         joined.push(cand)
     }
@@ -2754,8 +2785,47 @@ priv fn process_join_tree(rel: bd.plan.Rel, env: StatsEnv, cfg: OptimizerConfig,
                 let eq_pairs: Vec<(u64, u64, u64, u64)> = Vec.new()
                 let all_lids: Vec<Vec<u64>> = Vec.with_capacity(conds.len())
                 for ci in 0..conds.len() {
-                    collect_eq_pairs(conds[ci].clone(), leaves.clone(), mut eq_pairs)
-                    all_lids.push(cond_leaf_ids(conds[ci].clone(), leaves.clone()))
+                    collect_eq_pairs(conds[ci], leaves, mut eq_pairs)
+                    all_lids.push(cond_leaf_ids(conds[ci], leaves))
+                }
+                // Transitive equality closure (a = b AND b = c => a = c) lets
+                // cyclic join graphs connect selective dimensions directly.
+                let base_eq = eq_pairs.len()
+                for i in 0..base_eq {
+                    let a = eq_pairs[i]
+                    for j in (i + 1u64)..base_eq {
+                        let b = eq_pairs[j]
+                        let (l1, c1, l2, c2, lm, cm): (u64, u64, u64, u64, u64, u64) = if a.0 == b.0 && a.1 == b.1 { (a.2, a.3, b.2, b.3, a.0, a.1) }
+                            else if a.0 == b.2 && a.1 == b.3 { (a.2, a.3, b.0, b.1, a.0, a.1) }
+                            else if a.2 == b.0 && a.3 == b.1 { (a.0, a.1, b.2, b.3, a.2, a.3) }
+                            else if a.2 == b.2 && a.3 == b.3 { (a.0, a.1, b.0, b.1, a.2, a.3) }
+                            else { continue }
+                        if l1 == l2 { continue }
+                        if ests[lm].rows > ests[l1].rows && ests[lm].rows > ests[l2].rows { continue }
+                        let comp = false
+                        for p in eq_pairs {
+                            if ((p.0 == l1 && p.2 == lm) || (p.2 == l1 && p.0 == lm)) && !(p.0 == a.0 && p.1 == a.1 && p.2 == a.2 && p.3 == a.3) && !(p.0 == b.0 && p.1 == b.1 && p.2 == b.2 && p.3 == b.3) { comp = true; break }
+                            if ((p.0 == l2 && p.2 == lm) || (p.2 == l2 && p.0 == lm)) && !(p.0 == a.0 && p.1 == a.1 && p.2 == a.2 && p.3 == a.3) && !(p.0 == b.0 && p.1 == b.1 && p.2 == b.2 && p.3 == b.3) { comp = true; break }
+                        }
+                        if comp { continue }
+                        let dup = false
+                        for p in eq_pairs {
+                            if (p.0 == l1 && p.1 == c1 && p.2 == l2 && p.3 == c2)
+                                || (p.0 == l2 && p.1 == c2 && p.2 == l1 && p.3 == c1) { dup = true; break }
+                        }
+                        if dup { continue }
+                        let t1 = leaves[l1].rel.schema.fields[c1].ty
+                        let t2 = leaves[l2].rel.schema.fields[c2].ty
+                        let tm = leaves[lm].rel.schema.fields[cm].ty
+                        if !(t1 == t2 && t1 == tm && t1.uses_int_storage() && !t1.is_decimal()) { continue }
+                        eq_pairs.push((l1, c1, l2, c2))
+                        let e1 = bd.plan.Expr { kind: .Column(leaves[l1].old_offset + c1), ty: t1.clone() }
+                        let e2 = bd.plan.Expr { kind: .Column(leaves[l2].old_offset + c2), ty: t2.clone() }
+                        let eqe = bd.plan.Expr { kind: .Binary { op: .Eq, left: Box.new(e1), right: Box.new(e2) }, ty: .Boolean }
+                        conds.push(eqe)
+                        cond_pushed.push(false)
+                        all_lids.push([l1, l2])
+                    }
                 }
                 let small_seed: u64 = 0
                 let large_seed: u64 = 0
@@ -2763,22 +2833,16 @@ priv fn process_join_tree(rel: bd.plan.Rel, env: StatsEnv, cfg: OptimizerConfig,
                     if ests[i].rows < ests[small_seed].rows { small_seed = i }
                     if ests[i].rows > ests[large_seed].rows { large_seed = i }
                 }
-                let g_small = greedy_connected_order(small_seed, ests.clone(), eq_pairs.clone(), all_lids.clone())
-                let greedy_cost: f64 = g_small.cost
-                if large_seed != small_seed {
-                    let g_large = greedy_connected_order(large_seed, ests.clone(), eq_pairs.clone(), all_lids.clone())
-                    // Require a clear (>10%) win to abandon the
-                    // selective-first seed; reversed paths often cost the
-                    // same under this model (Q21 nation-first vs lineitem).
-                    if g_large.cost < g_small.cost * 0.9 {
-                        order = g_large.order
-                        greedy_cost = g_large.cost
-                    } else {
-                        order = g_small.order
-                    }
-                } else {
-                    order = g_small.order
+                let best_g = greedy_connected_order(small_seed, ests, eq_pairs, all_lids)
+                for s in 0..nleaves {
+                    if s == small_seed { continue }
+                    if s != large_seed && !(new_leaves[s].node is .Filter { .. }) { continue }
+                    let g = greedy_connected_order(s, ests, eq_pairs, all_lids)
+                    // Require a clear (>10%) win to abandon the selective-first seed.
+                    if g.cost < best_g.cost * 0.9 { best_g = g }
                 }
+                order = best_g.order
+                let greedy_cost: f64 = best_g.cost
                 // Estimates miss some selectivities (e.g. __between date
                 // ranges), so only abandon the previous largest-probe-first
                 // connected order when the greedy plan wins by >25% modeled
@@ -2786,7 +2850,7 @@ priv fn process_join_tree(rel: bd.plan.Rel, env: StatsEnv, cfg: OptimizerConfig,
                 let id_order: Vec<u64> = Vec.with_capacity(nleaves)
                 for i in 0..nleaves { id_order.push(i) }
                 let old_order = connect_order(sort_order(id_order, rows.clone(), false), conds.clone(), leaves.clone())
-                let old_cost = order_cost(old_order.clone(), ests.clone(), eq_pairs.clone())
+                let old_cost = order_cost(old_order, ests, eq_pairs)
                 if greedy_cost < old_cost * 0.75 {
                     // keep greedy order chosen above
                 } else {
@@ -3300,7 +3364,7 @@ priv fn opt_sub_window(wc: bd.plan.WindowCall, catalog: bd.types.Catalog, cfg: O
 
 priv fn opt_sub_rel(rel: bd.plan.Rel, catalog: bd.types.Catalog, cfg: OptimizerConfig,
     stats_on: bool, jo_on: bool, push_on: bool) -> bd.plan.Rel needs { std.sys.Fs } {
-    let env: StatsEnv = if has_join(rel.clone()) { build_stats_env(rel.clone(), catalog.clone()) } else { StatsEnv.empty() }
+    let env: StatsEnv = if has_join(rel) { build_stats_env(rel, catalog) } else { StatsEnv.empty() }
     let opt = opt_tree2(rel, env, cfg.clone(), stats_on, jo_on, push_on)
     opt_sub_tree(opt, catalog, cfg, stats_on, jo_on, push_on)
 }
