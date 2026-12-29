@@ -7,7 +7,7 @@ output surface.
 
 Two programs come from this repository:
 
-- `buckdb`: the command-line SQL shell, built from the `cli` package.
+- `buckdb`: the command-line SQL shell, built from the root `buckdb` package (entry point over the `cli` package).
 - `bux`: the native desktop app. The same engine is compiled into the app, so
   you can open local data files and run SQL, Ask or a terminal without a
   server.
@@ -19,22 +19,22 @@ toolkit. No Electron, no Node, no browser. Run `bux` and a window opens.
 
 ## Performance & Size vs DuckDB 2.0.1
 
-**4.9× smaller binary, 1.56× faster on TPC-H SF=0.1 (22/22 queries), 4.0× faster cold startup.**
+**4.8× smaller binary, 1.43× faster on TPC-H SF=0.1 (22/22 queries), 4.8× faster cold startup.**
 
-Measured CLI-vs-CLI against DuckDB `v2.0.1` on Apple Silicon (macOS arm64, 2026-12-28, Blood 0.0.26; medians of 3–9 runs; every query result verified cell-by-cell against DuckDB 2.0.1):
+Measured CLI-vs-CLI against DuckDB `v2.0.1` on Apple Silicon (macOS arm64, 2026-12-29, Blood 0.0.26; medians of 3–5 runs; every query result verified cell-by-cell against DuckDB 2.0.1):
 
 | Benchmark | BuckDB | DuckDB 2.0.1 | Speed / Size | BuckDB RSS | DuckDB RSS |
 | --- | ---: | ---: | --- | ---: | ---: |
-| Binary size (raw / `gzip -9`) | 12.20 MB / 5.52 MB | 59.71 MB / 15.67 MB | **4.9× / 2.8× smaller** | — | — |
-| `SELECT 1` cold startup | 8.3 ms | 33.2 ms | **4.0× faster** | 5.2 MB | 27.0 MB |
-| TPC-H SF=0.1 (22 queries, geomean) | 0.013–0.044 s | 0.035–0.051 s | **1.56× faster (22/22)** | 12–105 MB | 38–77 MB |
-| Parquet 10M — `q6_filter_agg` | 0.036 s | 0.058 s | **1.61× faster** | 60.5 MB | 135.9 MB |
-| Parquet 10M — `q6_group_by` | 0.037 s | 0.063 s | **1.70× faster** | 59.7 MB | 151.5 MB |
-| Parquet 10M — `top_n_order` | 0.035 s | 0.063 s | **1.80× faster** | 49.4 MB | 182.4 MB |
-| Parquet 10M — `hash_join` | 0.031 s | 0.058 s | **1.87× faster** | 41.9 MB | 145.2 MB |
-| CSV 100K — `csv_filter_agg` | 0.031 s | 0.105 s | **3.39× faster** | 24.2 MB | 41.3 MB |
+| Binary size (raw / `gzip -9`) | 12.50 MB / 5.69 MB | 59.71 MB / 15.67 MB | **4.8× / 2.8× smaller** | — | — |
+| `SELECT 1` cold startup | 5.7 ms | 27.5 ms | **4.8× faster** | 5.2 MB | 26.8 MB |
+| TPC-H SF=0.1 (22 queries, geomean) | 0.014–0.095 s | 0.036–0.051 s | **1.43× faster (18/22 faster)** | 14–132 MB | 37–77 MB |
+| Parquet 10M — `q6_filter_agg` | 0.035 s | 0.052 s | **1.49× faster** | 57.1 MB | 137.5 MB |
+| Parquet 10M — `q6_group_by` | 0.039 s | 0.057 s | **1.46× faster** | 55.8 MB | 153.4 MB |
+| Parquet 10M — `top_n_order` | 0.032 s | 0.057 s | **1.78× faster** | 48.3 MB | 182.1 MB |
+| Parquet 10M — `hash_join` | 0.030 s | 0.054 s | **1.80× faster** | 42.1 MB | 147.3 MB |
+| CSV 100K — `csv_filter_agg` | 0.028 s | 0.087 s | **3.11× faster** | 24.3 MB | 41.2 MB |
 
-Honest caveat: at TPC-H SF=1.0 (6M lineitem rows) the picture inverts on join-heavy queries — geomean ratio 1.74× (2/22 faster; Q06/Q14 win, Q18/Q20/Q22 lag 4–6×). The SF=0.1 numbers above are partly startup-dominated (CLI-vs-CLI includes process start); in-engine large-join throughput is still behind DuckDB. Full tables and methodology in [docs/benchmarks.md](docs/benchmarks.md).
+Honest caveat: at TPC-H SF=1.0 (6M lineitem rows) the picture inverts on join-heavy queries — geomean ratio 1.75× over the 21 matching queries (4/22 faster: Q06/Q15/Q17/Q19; Q20 lags 15×, Q16 6×, Q02 4.7×, Q09 4.2×; Q18 currently fails with an out-of-memory error that pre-dates the query-engine rewrite). The SF=0.1 numbers above are partly startup-dominated (CLI-vs-CLI includes process start); in-engine large-join throughput is still behind DuckDB. Full tables and methodology in [docs/benchmarks.md](docs/benchmarks.md).
 
 Full volume scaling tables (100K–10M rows), thread-scaling breakdown, and reproduction steps are in [docs/benchmarks.md](docs/benchmarks.md).
 
