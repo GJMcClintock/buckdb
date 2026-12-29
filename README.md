@@ -193,7 +193,7 @@ blood pkg fetch
 
 ```sh
 blood pkg fetch
-blood build cli --release -o buckdb
+blood build buckdb --release -o buckdb-bin
 ./buckdb
 ```
 
@@ -329,7 +329,7 @@ python3 tests/parity.py
 ```
 
 Parity and performance harnesses look for `bloodduck-bin` by default; either
-build the CLI to that name (`blood build cli --release -o bloodduck-bin`) or
+build the CLI to that name (`blood build buckdb --release -o buckdb-bin`) or
 set `BLOODDUCK_BIN=./buckdb`.
 
 Comprehensive benchmark against DuckDB 2.0.1:
