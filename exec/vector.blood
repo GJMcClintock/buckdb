@@ -10,63 +10,17 @@ namespace bd.exec
 
 pub const VECTOR_SIZE: u64 = 2048
 
-pub struct DictText {
-    pub dict: Vec<str>
-    pub codes: Vec<u32>
-    pub validity: Vec<u64>
-    pub n: u64
-}
 
-pub fn DictText.new(move dict: Vec<str>, move codes: Vec<u32>, move validity: Vec<u64>, n: u64) -> DictText {
-    DictText { dict: dict, codes: codes, validity: validity, n: n }
-}
 
-pub fn DictText.len(d: DictText) -> u64 {
-    d.n
-}
 
-pub fn DictText.is_valid(d: DictText, i: u64) -> bool {
-    if i >= d.n { return false }
-    let w = i / 64
-    if w >= d.validity.len() { return false }
-    ((d.validity[w] >> (i % 64)) & 1) == 1
-}
 
-/// Raw code for row `i`; 0 when out of range (check `is_valid` first for NULL).
-pub fn DictText.code(d: DictText, i: u64) -> u32 {
-    if i >= d.codes.len() { return 0 }
-    d.codes[i]
-}
 
-/// Decoded text for row `i`, or None when NULL / out of range.
-pub fn DictText.text_at(d: DictText, i: u64) -> Option<str> {
-    if !d.is_valid(i) { return .None }
-    let c = d.code(i).to_u64()
-    if c >= d.dict.len() { return .None }
-    .Some(d.dict[c].clone())
-}
 
-pub fn DictText.value(d: DictText, i: u64) -> bd.types.Value {
-    match d.text_at(i) {
-        .Some(s) => .Text(s),
-        .None => .Null
-    }
-}
 
-pub fn DictText.to_column(d: DictText) -> bd.types.Column {
-    let out = bd.types.Column.with_capacity(.Varchar, d.n)
-    for i in 0..d.n {
-        match d.text_at(i) {
-            .Some(s) => out.push_text(s),
-            .None => out.push_null()
-        }
-    }
-    out
-}
 
 pub enum ChunkCol {
     Plain(bd.types.Column)
-    Dict(DictText)
+    Dict(bd.storage.DictText)
 }
 
 pub fn ChunkCol.ty(c: ChunkCol) -> bd.types.LogicalType {
@@ -76,12 +30,6 @@ pub fn ChunkCol.ty(c: ChunkCol) -> bd.types.LogicalType {
     }
 }
 
-pub fn ChunkCol.len(c: ChunkCol) -> u64 {
-    match c {
-        .Plain(col) => col.len(),
-        .Dict(d) => d.len()
-    }
-}
 
 pub fn ChunkCol.is_valid(c: ChunkCol, i: u64) -> bool {
     match c {
@@ -93,7 +41,10 @@ pub fn ChunkCol.is_valid(c: ChunkCol, i: u64) -> bool {
 pub fn ChunkCol.get(c: ChunkCol, i: u64) -> bd.types.Value {
     match c {
         .Plain(col) => col.get(i),
-        .Dict(d) => d.value(i)
+        .Dict(d) => match d.text_at(i) {
+            .Some(s) => .Text(s),
+            .None => .Null
+        }
     }
 }
 
@@ -206,6 +157,255 @@ pub fn sel_not(a: [u8]) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
+// LIKE kernels (compiled once per pattern; byte path for ASCII patterns).
+
+priv struct LikePat {
+    ok: bool
+    atoms: Vec<u16>
+    starts: Vec<u64>
+    lens: Vec<u64>
+    pures: Vec<bool>
+    has_pct: bool
+    starts_pct: bool
+    ends_pct: bool
+    has_any: bool
+    total_min: u64
+}
+
+priv fn v_like_byte_eq(a: u8, b: u8, ci: bool) -> bool {
+    if ci {
+        let al: u8 = if a >= 'A' && a <= 'Z' { a + 32u8 } else { a }
+        let bl: u8 = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        al == bl
+    } else {
+        a == b
+    }
+}
+
+priv fn v_like_ascii_text(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) >= 0x80u8 { return false }
+    }
+    true
+}
+
+priv fn like_compile(pattern: str) -> LikePat {
+    let pn = pattern.len()
+    let atoms: Vec<u16> = Vec.new()
+    let starts: Vec<u64> = Vec.new()
+    let lens: Vec<u64> = Vec.new()
+    let pures: Vec<bool> = Vec.new()
+    let ok = true
+    for i in 0..pn {
+        if pattern.byte(i) >= 0x80u8 { ok = false }
+    }
+    if !ok {
+        return LikePat { ok: false, atoms: atoms, starts: starts, lens: lens, pures: pures,
+            has_pct: false, starts_pct: false, ends_pct: false, has_any: false, total_min: 0u64 }
+    }
+    let seg_start: u64 = 0
+    let seg_pure = true
+    let has_pct = false
+    let ended_pct = false
+    let has_any = false
+    let i: u64 = 0
+    while i < pn {
+        let c = pattern.byte(i)
+        if c == '%' {
+            has_pct = true
+            if i == pn - 1 { ended_pct = true }
+            let sl = atoms.len() - seg_start
+            if sl > 0 {
+                starts.push(seg_start)
+                lens.push(sl)
+                pures.push(seg_pure)
+                seg_start = atoms.len()
+                seg_pure = true
+            }
+            i += 1
+        } else if c == '_' {
+            atoms.push(256u16)
+            has_any = true
+            seg_pure = false
+            i += 1
+        } else if c == '\\' {
+            if i + 1 < pn {
+                atoms.push(pattern.byte(i + 1).to_u16())
+                i += 2
+            } else {
+                atoms.push(92u16)
+                i += 1
+            }
+        } else {
+            atoms.push(c.to_u16())
+            i += 1
+        }
+    }
+    let sl = atoms.len() - seg_start
+    if sl > 0 {
+        starts.push(seg_start)
+        lens.push(sl)
+        pures.push(seg_pure)
+    }
+    let starts_pct = pn > 0 && pattern.byte(0) == '%'
+    LikePat { ok: true, atoms: atoms, starts: starts, lens: lens, pures: pures,
+        has_pct: has_pct, starts_pct: starts_pct, ends_pct: ended_pct, has_any: has_any,
+        total_min: atoms.len() }
+}
+
+priv fn like_seg_at(pat: LikePat, st: u64, ln: u64, text: str, at: u64, ci: bool, pure: bool) -> bool {
+    if at + ln > text.len() { return false }
+    if pure {
+        for j in 0..ln {
+            if !v_like_byte_eq(pat.atoms[st + j].to_u8(), text.byte(at + j), ci) { return false }
+        }
+        return true
+    }
+    for j in 0..ln {
+        let a = pat.atoms[st + j]
+        if a == 256u16 { continue }
+        if !v_like_byte_eq(a.to_u8(), text.byte(at + j), ci) { return false }
+    }
+    true
+}
+
+priv fn like_find_pure(pat: LikePat, st: u64, ln: u64, text: str, from: u64, ci: bool) -> Option<u64> {
+    let tn = text.len()
+    if ln == 0u64 { return .Some(from) }
+    if from + ln > tn { return .None }
+    let last = tn - ln
+    let first = pat.atoms[st].to_u8()
+    let i = from
+    while i <= last {
+        if v_like_byte_eq(first, text.byte(i), ci) {
+            let hit = true
+            let j = 1
+            while j < ln {
+                if !v_like_byte_eq(pat.atoms[st + j].to_u8(), text.byte(i + j), ci) {
+                    hit = false
+                    break
+                }
+                j += 1
+            }
+            if hit { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn like_eval_pat(pat: LikePat, text: str, ci: bool) -> bool {
+    let tn = text.len()
+    let sc = pat.lens.len()
+    if sc == 0u64 {
+        if pat.has_pct { return true }
+        return tn == 0u64
+    }
+    if tn < pat.total_min { return false }
+    let pos: u64 = 0
+    for k in 0..sc {
+        let st = pat.starts[k]
+        let ln = pat.lens[k]
+        let pure = pat.pures[k]
+        if k == 0u64 && !pat.starts_pct {
+            if !like_seg_at(pat, st, ln, text, pos, ci, pure) { return false }
+            pos += ln
+        } else if k == sc - 1u64 && !pat.ends_pct {
+            if tn < ln { return false }
+            let s = tn - ln
+            if s < pos { return false }
+            if !like_seg_at(pat, st, ln, text, s, ci, pure) { return false }
+            pos = tn
+        } else if pure {
+            match like_find_pure(pat, st, ln, text, pos, ci) {
+                .Some(p) => { pos = p + ln },
+                .None => return false
+            }
+        } else {
+            let found = false
+            let lim = tn - ln
+            let s = pos
+            while s <= lim {
+                if like_seg_at(pat, st, ln, text, s, ci, false) {
+                    pos = s + ln
+                    found = true
+                    break
+                }
+                s += 1
+            }
+            if !found { return false }
+        }
+    }
+    if !pat.has_pct && pos != tn { return false }
+    true
+}
+
+/// Fast LIKE (same semantics as bd.functions.like_match).
+pub fn like_match_fast(text: str, pattern: str, ci: bool) -> bool {
+    let pat = like_compile(pattern)
+    if !pat.ok { return bd.functions.like_match(text, pattern, ci) }
+    if pat.has_any && !v_like_ascii_text(text) { return bd.functions.like_match(text, pattern, ci) }
+    like_eval_pat(pat, text, ci)
+}
+
+/// Vector LIKE mask for a VARCHAR column and constant pattern; None when the
+/// shape is unsupported so callers fall back to generic eval.
+pub fn like_mask(cat: bd.types.Catalog, arg: bd.plan.Expr, pattern: bd.plan.Expr, negated: bool, ilike: bool, cols: [bd.types.Column], n: u64) -> Option<Vec<u8>> {
+    let ci: u64 = match arg.kind {
+        .Column(i) => i,
+        _ => return .None
+    }
+    if ci >= cols.len() || !(arg.ty is .Varchar) { return .None }
+    let col = cols[ci]
+    if col.len() < n || col.texts.len() < n { return .None }
+    let pv = match try_const(pattern.clone()) {
+        .Some(v) => v,
+        .None => return .None
+    }
+    match pv {
+        .Null => {
+            let out: Vec<u8> = Vec.with_capacity(n)
+            for _ in 0..n { out.push(0u8) }
+            .Some(out)
+        },
+        .Text(p) => {
+            let coll = pair_collation(cat, arg.clone(), pattern.clone())
+            let fold = coll == "nocase" || coll == "noaccent"
+            let pat_text: str = if fold { collation_fold(p.clone(), coll.clone()) } else { p.clone() }
+            let pat = like_compile(pat_text.clone())
+            let out: Vec<u8> = Vec.with_capacity(n)
+            for r in 0..n {
+                if !col.is_valid(r) {
+                    out.push(0u8)
+                    continue
+                }
+                let m = if fold {
+                    let at = collation_fold(col.texts[r].clone(), coll.clone())
+                    if pat.ok && (!pat.has_any || v_like_ascii_text(at.clone())) {
+                        like_eval_pat(pat, at, ilike)
+                    } else {
+                        bd.functions.like_match(at, pat_text.clone(), ilike)
+                    }
+                } else {
+                    if pat.ok && (!pat.has_any || v_like_ascii_text(col.texts[r])) {
+                        like_eval_pat(pat, col.texts[r], ilike)
+                    } else {
+                        bd.functions.like_match(col.texts[r], pat_text.clone(), ilike)
+                    }
+                }
+                out.push(if m { 2u8 } else { 1u8 })
+            }
+            if negated {
+                let mref: [u8] = out.view_of()
+                return .Some(sel_not(mref))
+            }
+            .Some(out)
+        },
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Comparison kernels
 
 priv fn cmp_code_i64(x: i64, y: i64, op: bd.parser.BinaryOp) -> u8 {
@@ -271,6 +471,19 @@ priv fn cmp_code_bool(x: bool, y: bool, op: bd.parser.BinaryOp) -> u8 {
     if t { 2 } else { 1 }
 }
 
+priv fn cmp_code_ord(o: Ordering, op: bd.parser.BinaryOp) -> u8 {
+    let t = match op {
+        .Eq => o is .Equal,
+        .NotEq => !(o is .Equal),
+        .Less => o is .Less,
+        .LessEq => o is .Less || o is .Equal,
+        .Greater => o is .Greater,
+        .GreaterEq => o is .Greater || o is .Equal,
+        _ => false
+    }
+    if t { 2 } else { 1 }
+}
+
 priv fn all_valid(c: bd.types.Column, n: u64) -> bool {
     if n == 0 { return true }
     let full = n / 64
@@ -289,6 +502,98 @@ priv fn all_valid(c: bd.types.Column, n: u64) -> bool {
 
 /// Typed `column op constant`. Some(mask) only for shapes provably equal to
 /// eval; decimal/int128/text return None so callers use the eval fallback.
+/// Read the raw unboxed scaled I128 value of a valid Decimal cell (supports both
+/// Parquet's `col.ints` storage and `col.vals` boxed Decimal128 storage).
+priv fn dec_cell_i128(col: bd.types.Column, row: u64) -> Option<bd.types.I128> {
+    if row < col.ints.len() {
+        return .Some(bd.types.I128.from_i64(col.ints[row]))
+    }
+    if row < col.vals.len() {
+        match col.vals[row] {
+            .Decimal(d) => return .Some(d.value),
+            _ => return .None
+        }
+    }
+    .None
+}
+
+/// Exact conversion of a constant Value (Int or Decimal with scale <= target scale)
+/// into a scaled I128 for Decimal(tw, ts). Returns None if scaling would round or overflow.
+pub fn dec_const_i128(ty: bd.types.LogicalType, cv: bd.types.Value) -> Option<bd.types.I128> {
+    let cs: u8 = match ty {
+        .Decimal { scale, .. } => scale,
+        _ => return .None
+    }
+    match cv {
+        .Int(x) => {
+            let cur = bd.types.I128.from_i64(x)
+            for _ in 0..cs.to_u64() {
+                match try bd.types.I128.mul(cur, bd.types.I128.from_i64(10i64)) {
+                    .Ok(v) => cur = v,
+                    .Err(_) => return .None
+                }
+            }
+            .Some(cur)
+        },
+        .Decimal(d) => {
+            if d.scale > cs { return .None }
+            let diff: u64 = (cs - d.scale).to_u64()
+            let cur = d.value
+            for _ in 0..diff {
+                match try bd.types.I128.mul(cur, bd.types.I128.from_i64(10i64)) {
+                    .Ok(v) => cur = v,
+                    .Err(_) => return .None
+                }
+            }
+            .Some(cur)
+        },
+        _ => .None
+    }
+}
+
+/// Exact conversion of a constant Value (Int or Decimal with scale <= col scale)
+/// into the scaled i64 representation of a Decimal column (width <= 18).
+/// Returns None if scaling would round or overflow i64.
+pub fn dec_const_i64(ty: bd.types.LogicalType, cv: bd.types.Value) -> Option<i64> {
+    let (cw, cs): (u8, u8) = match ty {
+        .Decimal { width, scale } => (width, scale),
+        _ => return .None
+    }
+    if cw > 18u8 { return .None }
+    match cv {
+        .Int(x) => {
+            let p10: i64 = 1i64
+            for _ in 0..cs.to_u64() {
+                match try std.i64.checked_mul(p10, 10i64) {
+                    .Ok(v) => p10 = v,
+                    .Err(_) => return .None
+                }
+            }
+            match try std.i64.checked_mul(x, p10) {
+                .Ok(v) => .Some(v),
+                .Err(_) => .None
+            }
+        },
+        .Decimal(d) => {
+            if d.scale > cs { return .None }
+            let diff: u64 = (cs - d.scale).to_u64()
+            let base = match d.value.to_i64() {
+                .Some(v) => v,
+                .None => return .None
+            }
+            let cur = base
+            for _ in 0..diff {
+                match try std.i64.checked_mul(cur, 10i64) {
+                    .Ok(v) => cur = v,
+                    .Err(_) => return .None
+                }
+            }
+            .Some(cur)
+        },
+        _ => .None
+    }
+}
+
 pub fn sel_cmp_const(col: bd.types.Column, sel: [u32], n: u64, op: bd.parser.BinaryOp, cv: bd.types.Value) -> Option<Vec<u8>> {
     let m = sel_len(n, sel)
     if cv is .Null {
@@ -423,6 +728,91 @@ pub fn sel_cmp_const(col: bd.types.Column, sel: [u32], n: u64, op: bd.parser.Bin
         }
         return .None
     }
+    if ty.is_decimal() && col.ints.len() >= n {
+        if dec_const_i64(ty.clone(), cv.clone()) is .Some(k) {
+            if bulk {
+                let out: Vec<u8> = Vec.new()
+                let _ = out.write_zeroed_u8(n) { mut dst =>
+                    for r in 0..n {
+                        let x = col.ints[r]
+                        let t = match op {
+                            .Eq => x == k,
+                            .NotEq => x != k,
+                            .Less => x < k,
+                            .LessEq => x <= k,
+                            .Greater => x > k,
+                            _ => x >= k
+                        }
+                        dst[r] = if t { 2 } else { 1 }
+                    }
+                    n
+                }
+                return .Some(out)
+            }
+            let out: Vec<u8> = Vec.with_capacity(m)
+            for slot in 0..m {
+                let row = sel_row(sel, slot)
+                if !col.is_valid(row) { out.push(0) } else { out.push(cmp_code_i64(col.ints[row], k, op)) }
+            }
+            return .Some(out)
+        }
+        return .None
+    }
+    if ty.is_decimal() && col.vals.len() >= n {
+        if dec_const_i128(ty.clone(), cv.clone()) is .Some(k128) {
+            let out: Vec<u8> = Vec.with_capacity(m)
+            for slot in 0..m {
+                let row = sel_row(sel, slot)
+                if !col.is_valid(row) { out.push(0); continue }
+                match dec_cell_i128(col, row) {
+                    .Some(x128) => {
+                        let o = bd.types.I128.cmp(x128, k128)
+                        let t = match op {
+                            .Eq => o is .Equal,
+                            .NotEq => !(o is .Equal),
+                            .Less => o is .Less,
+                            .LessEq => o is .Less || o is .Equal,
+                            .Greater => o is .Greater,
+                            _ => o is .Greater || o is .Equal
+                        }
+                        out.push(if t { 2 } else { 1 })
+                    },
+                    .None => return .None
+                }
+            }
+            return .Some(out)
+        }
+        return .None
+    }
+    if int_arith_fast(ty.clone()) {
+        // Signed int column vs DECIMAL constant (planner casts int literals):
+        // compare x*10^scale against the scaled constant in i64, else None.
+        match cv {
+            .Decimal(d) => {
+                if d.scale > 18u8 { return .None }
+                let p10 = match vdec_pow10(d.scale) {
+                    .Some(p) => p,
+                    .None => return .None
+                }
+                let kdec = match d.value.to_i64() {
+                    .Some(v) => v,
+                    .None => return .None
+                }
+                if col.ints.len() < n { return .None }
+                let out: Vec<u8> = Vec.with_capacity(m)
+                for slot in 0..m {
+                    let row = sel_row(sel, slot)
+                    if !col.is_valid(row) { out.push(0); continue }
+                    match try std.i64.checked_mul(col.ints[row], p10) {
+                        .Ok(xs) => out.push(cmp_code_i64(xs, kdec, op)),
+                        .Err(_) => return .None
+                    }
+                }
+                return .Some(out)
+            },
+            _ => {}
+        }
+    }
     if ty.uses_int_storage() && !ty.is_decimal() {
         if cv is .Int(k) {
             if bulk {
@@ -467,6 +857,52 @@ pub fn sel_cmp_const(col: bd.types.Column, sel: [u32], n: u64, op: bd.parser.Bin
             for slot in 0..m {
                 let row = sel_row(sel, slot)
                 if !col.is_valid(row) { out.push(0) } else { out.push(cmp_code_i64(col.ints[row], k, op)) }
+            }
+            return .Some(out)
+        }
+        return .None
+    }
+    if ty is .Varchar {
+        if cv is .Text(k) {
+            if bulk {
+                let out: Vec<u8> = Vec.new()
+                let _ = out.write_zeroed_u8(n) { mut dst =>
+                    for r in 0..n { dst[r] = cmp_code_ord(std.text.cmp(col.texts[r], k), op) }
+                    n
+                }
+                return .Some(out)
+            }
+            let out: Vec<u8> = Vec.with_capacity(m)
+            for slot in 0..m {
+                let row = sel_row(sel, slot)
+                if !col.is_valid(row) {
+                    out.push(0)
+                } else {
+                    out.push(cmp_code_ord(std.text.cmp(col.texts[row], k), op))
+                }
+            }
+            return .Some(out)
+        }
+        return .None
+    }
+    if ty is .Blob {
+        if cv is .Blob(k) {
+            if bulk {
+                let out: Vec<u8> = Vec.new()
+                let _ = out.write_zeroed_u8(n) { mut dst =>
+                    for r in 0..n { dst[r] = cmp_code_ord(std.bytes.cmp(col.blobs[r].view_of(), k.view_of()), op) }
+                    n
+                }
+                return .Some(out)
+            }
+            let out: Vec<u8> = Vec.with_capacity(m)
+            for slot in 0..m {
+                let row = sel_row(sel, slot)
+                if !col.is_valid(row) {
+                    out.push(0)
+                } else {
+                    out.push(cmp_code_ord(std.bytes.cmp(col.blobs[row].view_of(), k.view_of()), op))
+                }
             }
             return .Some(out)
         }
@@ -524,6 +960,30 @@ pub fn sel_cmp_col(left: bd.types.Column, right: bd.types.Column, sel: [u32], n:
                 out.push(0)
             } else {
                 out.push(cmp_code_i64(left.ints[row], right.ints[row], op))
+            }
+        }
+        return .Some(out)
+    }
+    if ty is .Varchar {
+        let out: Vec<u8> = Vec.with_capacity(m)
+        for slot in 0..m {
+            let row = sel_row(sel, slot)
+            if !left.is_valid(row) || !right.is_valid(row) {
+                out.push(0)
+            } else {
+                out.push(cmp_code_ord(std.text.cmp(left.texts[row], right.texts[row]), op))
+            }
+        }
+        return .Some(out)
+    }
+    if ty is .Blob {
+        let out: Vec<u8> = Vec.with_capacity(m)
+        for slot in 0..m {
+            let row = sel_row(sel, slot)
+            if !left.is_valid(row) || !right.is_valid(row) {
+                out.push(0)
+            } else {
+                out.push(cmp_code_ord(std.bytes.cmp(left.blobs[row].view_of(), right.blobs[row].view_of()), op))
             }
         }
         return .Some(out)
@@ -813,14 +1273,313 @@ pub fn push_elem_typed(mut c: bd.types.Column, move v: bd.types.Value) fails { b
 
 /// Materialise rows `sel` (or 0..n when sel is empty) from `src`.
 pub fn gather(src: bd.types.Column, sel: [u32], n: u64) -> bd.types.Column {
-    let count: u64 = if sel.len() == 0 { n } else { sel.len() }
+    let identity = sel.len() == 0u64
+    let count: u64 = if identity { n } else { sel.len() }
     let out = bd.types.Column.with_capacity(src.ty(), count)
-    if sel.len() == 0 {
+    let ty = src.ty()
+    let slen = src.len()
+    // All rows are in range and valid: mark validity up front so the copy loop
+    // skips per-row is_valid/mark bookkeeping.
+    let bulk = false
+    if identity {
+        bulk = n <= slen && all_valid(src, n)
+    } else {
+        bulk = all_valid(src, slen)
+        if bulk {
+            for i in 0..sel.len() {
+                if sel[i].to_u64() >= slen { bulk = false; break }
+            }
+        }
+    }
+    if ty is .Boolean && src.bools.len() >= slen {
+        if bulk {
+            out.begin_valid_rows(count)
+            if identity {
+                for r in 0..count { out.push_prevalid_bool(src.bools[r]) }
+            } else {
+                for i in 0..count { out.push_prevalid_bool(src.bools[sel[i].to_u64()]) }
+            }
+            out.finish_prevalid_rows(count)
+        } else {
+            for slot in 0..count {
+                let r = if identity { slot } else { sel[slot].to_u64() }
+                if r < slen && src.is_valid(r) { out.push_bool(src.bools[r]) } else { out.push_null() }
+            }
+        }
+        return out
+    }
+    if ty.is_unsigned() && !(ty is .UHugeInt) && src.uints.len() >= slen {
+        if bulk {
+            out.begin_valid_rows(count)
+            if identity {
+                for r in 0..count { out.push_prevalid_uint(src.uints[r]) }
+            } else {
+                for i in 0..count { out.push_prevalid_uint(src.uints[sel[i].to_u64()]) }
+            }
+            out.finish_prevalid_rows(count)
+        } else {
+            for slot in 0..count {
+                let r = if identity { slot } else { sel[slot].to_u64() }
+                if r < slen && src.is_valid(r) { out.push_uint(src.uints[r]) } else { out.push_null() }
+            }
+        }
+        return out
+    }
+    if ty.is_float() && src.doubles.len() >= slen {
+        if bulk {
+            out.begin_valid_rows(count)
+            if identity {
+                for r in 0..count { out.push_prevalid_double(src.doubles[r]) }
+            } else {
+                for i in 0..count { out.push_prevalid_double(src.doubles[sel[i].to_u64()]) }
+            }
+            out.finish_prevalid_rows(count)
+        } else {
+            for slot in 0..count {
+                let r = if identity { slot } else { sel[slot].to_u64() }
+                if r < slen && src.is_valid(r) { out.push_double(src.doubles[r]) } else { out.push_null() }
+            }
+        }
+        return out
+    }
+    if ty.is_blob() && src.blobs.len() >= slen {
+        if bulk {
+            out.begin_valid_rows(count)
+            if identity {
+                for r in 0..count { out.blobs.push(src.blobs[r].clone()) }
+            } else {
+                for i in 0..count { out.blobs.push(src.blobs[sel[i].to_u64()].clone()) }
+            }
+            out.finish_prevalid_rows(count)
+        } else {
+            for slot in 0..count {
+                let r = if identity { slot } else { sel[slot].to_u64() }
+                if r < slen && src.is_valid(r) { out.push_blob(src.blobs[r].clone()) } else { out.push_null() }
+            }
+        }
+        return out
+    }
+    if ty.is_decimal() {
+        let dw: u8 = match ty { .Decimal { width, .. } => width, _ => 0u8 }
+        if dw > 0u8 && dw <= 18u8 && src.ints.len() > 0 && src.vals.len() == 0 && src.ints.len() >= slen {
+            out.ints = Vec.with_capacity(count)
+            out.vals = Vec.new()
+            if bulk {
+                out.begin_valid_rows(count)
+                if identity {
+                    for r in 0..count { out.ints.push(src.ints[r]) }
+                } else {
+                    for i in 0..count { out.ints.push(src.ints[sel[i].to_u64()]) }
+                }
+                out.finish_prevalid_rows(count)
+            } else {
+                for slot in 0..count {
+                    let r = if identity { slot } else { sel[slot].to_u64() }
+                    let ok = r < slen && src.is_valid(r)
+                    let w = out.n / 64
+                    if w == out.validity.len() { out.validity.push(0) }
+                    if ok { out.validity[w] = out.validity[w] | (1u64 << (out.n % 64)) }
+                    out.n += 1
+                    if ok { out.ints.push(src.ints[r]) } else { out.ints.push(0i64) }
+                }
+            }
+            return out
+        }
+        if src.ints.len() == 0 && src.vals.len() >= slen {
+            if bulk {
+                out.begin_valid_rows(count)
+                if identity {
+                    for r in 0..count { out.vals.push(src.vals[r].clone()) }
+                } else {
+                    for i in 0..count { out.vals.push(src.vals[sel[i].to_u64()].clone()) }
+                }
+                out.finish_prevalid_rows(count)
+            } else {
+                for slot in 0..count {
+                    let r = if identity { slot } else { sel[slot].to_u64() }
+                    if r < slen && src.is_valid(r) { out.push_nested(src.vals[r].clone()) } else { out.push_null() }
+                }
+            }
+            return out
+        }
+    }
+    if ty.uses_int_storage() && src.ints.len() >= slen {
+        if bulk {
+            out.begin_valid_rows(count)
+            if identity {
+                for r in 0..count { out.push_prevalid_int(src.ints[r]) }
+            } else {
+                for i in 0..count { out.push_prevalid_int(src.ints[sel[i].to_u64()]) }
+            }
+            out.finish_prevalid_rows(count)
+        } else {
+            for slot in 0..count {
+                let r = if identity { slot } else { sel[slot].to_u64() }
+                if r < slen && src.is_valid(r) { out.push_int(src.ints[r]) } else { out.push_null() }
+            }
+        }
+        return out
+    }
+    if ty.is_text() && src.texts.len() >= slen {
+        if bulk {
+            out.begin_valid_rows(count)
+            if identity {
+                for r in 0..count { out.push_prevalid_text(src.texts[r].clone()) }
+            } else {
+                for i in 0..count { out.push_prevalid_text(src.texts[sel[i].to_u64()].clone()) }
+            }
+            out.finish_prevalid_rows(count)
+        } else {
+            for slot in 0..count {
+                let r = if identity { slot } else { sel[slot].to_u64() }
+                if r < slen && src.is_valid(r) { out.push_text(src.texts[r].clone()) } else { out.push_null() }
+            }
+        }
+        return out
+    }
+    if identity {
         for r in 0..n { push_row_typed(mut out, src, r) }
     } else {
         for i in 0..sel.len() { push_row_typed(mut out, src, sel[i].to_u64()) }
     }
     out
+}
+
+/// Part names supported by the vector date_part kernel; 0 means fall back so
+/// dynamic/rare parts keep their exact generic eval errors and semantics.
+priv fn v_date_part_kind(field: str) -> u8 {
+    let l = lower_ascii(field)
+    let f = if l.len() > 1u64 && l.ends_with("s") {
+        let out = ""
+        out.push(l[0..l.len() - 1u64])
+        out
+    } else {
+        l
+    }
+    match f {
+        "year" => 1u8,
+        "month" => 2u8,
+        "day" => 3u8,
+        "hour" => 4u8,
+        "minute" => 5u8,
+        "second" => 6u8,
+        "millisecond" => 7u8,
+        "microsecond" => 8u8,
+        "week" => 9u8,
+        "quarter" => 10u8,
+        "dow" | "dayofweek" | "weekday" => 11u8,
+        "doy" | "dayofyear" => 12u8,
+        "isodow" => 13u8,
+        "isoyear" => 14u8,
+        "epoch" => 15u8,
+        _ => 0u8
+    }
+}
+
+priv fn v_iso_week_year(days: i64) -> (i64, i64) {
+    let u = bd.types.floor_mod_i64(days + 3, 7) + 1
+    let thu = days + 4 - u
+    let (iy, _, _) = bd.types.civil_from_days(thu)
+    let doy = thu - bd.types.days_from_civil(iy, 1, 1) + 1
+    (iy, (doy - 1) / 7 + 1)
+}
+
+/// Vectorised date_part/extract over one temporal column; None keeps generic eval.
+priv fn v_date_part_col(field: str, col: bd.types.Column, n: u64, out_ty: bd.types.LogicalType) -> Option<bd.types.Column> {
+    let kind = v_date_part_kind(field)
+    if kind == 0u8 { return .None }
+    let is_epoch = kind == 15u8
+    if is_epoch {
+        if !(out_ty is .Double) { return .None }
+    } else {
+        if !(out_ty is .BigInt) { return .None }
+    }
+    let ty = col.ty()
+    let tkind: u8 = match ty {
+        .Date => 1u8,
+        .Timestamp | .TimestampTz => 2u8,
+        .TimestampS => 3u8,
+        .TimestampMs => 4u8,
+        .TimestampNs | .TimestampTzNs => 5u8,
+        _ => return .None
+    }
+    if col.len() < n || col.ints.len() < n { return .None }
+    let out = bd.types.Column.with_capacity(out_ty, n)
+    for r in 0..n {
+        if !col.is_valid(r) { out.push_null(); continue }
+        let x = col.ints[r]
+        if is_epoch {
+            let e: f64 = match tkind {
+                1u8 => x.to_f64() * 86400.0,
+                2u8 => x.to_f64() / 1_000_000.0,
+                3u8 => x.to_f64(),
+                4u8 => x.to_f64() / 1_000.0,
+                _ => x.to_f64() / 1_000_000_000.0
+            }
+            out.push_double(e)
+            continue
+        }
+        if tkind == 2u8 && (kind == 4u8 || kind == 5u8 || kind == 6u8 || kind == 7u8 || kind == 8u8)
+            && (x < -9_223_372_022_400_000_000i64 || x > 9_223_372_036_854_775_806i64) {
+            return .None
+        }
+        let days: i64 = match tkind {
+            1u8 => x,
+            2u8 => bd.types.civil_days_from_timestamp(x),
+            3u8 => bd.types.floor_div_i64(x, 86_400i64),
+            4u8 => bd.types.floor_div_i64(x, 86_400_000i64),
+            _ => bd.types.floor_div_i64(x, 86_400_000_000_000i64)
+        }
+        let v: i64 = match kind {
+            1u8 => {
+                let (y, _, _) = bd.types.civil_from_days(days)
+                y
+            },
+            2u8 => {
+                let (_, m, _) = bd.types.civil_from_days(days)
+                m.to_i64()
+            },
+            3u8 => {
+                let (_, _, d) = bd.types.civil_from_days(days)
+                d.to_i64()
+            },
+            4u8 | 5u8 | 6u8 | 7u8 | 8u8 => {
+                let tod: i64 = match tkind {
+                    1u8 => 0i64,
+                    2u8 => bd.types.floor_mod_i64(x, 86_400_000_000i64),
+                    3u8 => bd.types.floor_mod_i64(x, 86_400i64) * 1_000_000i64,
+                    4u8 => bd.types.floor_mod_i64(x, 86_400_000i64) * 1000i64,
+                    _ => bd.types.floor_mod_i64(x, 86_400_000_000_000i64) / 1000i64
+                }
+                if kind == 4u8 { tod / 3_600_000_000i64 }
+                else if kind == 5u8 { (tod / 60_000_000i64) % 60i64 }
+                else if kind == 6u8 { (tod / 1_000_000i64) % 60i64 }
+                else if kind == 7u8 { (tod / 1000i64) % 60_000i64 }
+                else { tod % 60_000_000i64 }
+            },
+            9u8 => {
+                let (_, w) = v_iso_week_year(days)
+                w
+            },
+            10u8 => {
+                let (_, m, _) = bd.types.civil_from_days(days)
+                (m.to_i64() - 1i64) / 3i64 + 1i64
+            },
+            11u8 => bd.types.floor_mod_i64(days + 4i64, 7i64),
+            12u8 => {
+                let (y, _, _) = bd.types.civil_from_days(days)
+                days - bd.types.days_from_civil(y, 1, 1) + 1i64
+            },
+            13u8 => bd.types.floor_mod_i64(days + 3i64, 7i64) + 1i64,
+            14u8 => {
+                let (iy, _) = v_iso_week_year(days)
+                iy
+            },
+            _ => 0i64
+        }
+        out.push_int(v)
+    }
+    .Some(out)
 }
 
 priv fn is_arith_op(op: bd.parser.BinaryOp) -> bool {
@@ -863,6 +1622,33 @@ pub fn arith_const(col: bd.types.Column, sel: [u32], n: u64, op: bd.parser.Binar
             out.push_int(bd.types.check_arith_width(x % k, res_ty.clone(), "division")?)
         }
         return out
+    }
+    if is_arith_op(op) && (op is .Add || op is .Sub || op is .Mul) && ty.is_decimal() && res_ty.is_decimal() {
+        let cs = ty.decimal_scale()
+        let (ow, os): (u8, u8) = match res_ty {
+            .Decimal { width, scale } => (width, scale),
+            _ => (0u8, 0u8)
+        }
+        if ow > 0u8 && (op is .Add || op is .Sub) && cs == os {
+            if dec_const_i128(res_ty.clone(), cv.clone()) is .Some(k128) {
+                for slot in 0..m {
+                    let row = sel_row(sel, slot)
+                    if !col.is_valid(row) { out.push_null(); continue }
+                    match dec_cell_i128(col, row) {
+                        .Some(x128) => {
+                            let r128 = if op is .Add { bd.types.I128.add(x128, k128)? } else { bd.types.I128.sub(x128, k128)? }
+                            let d = bd.types.Decimal128.new(r128, ow, os)?
+                            out.push_value(.Decimal(d))?
+                        },
+                        .None => {
+                            let v = eval_arith(op, col.get(row), cv.clone(), res_ty.clone())?
+                            push_typed(mut out, v)?
+                        }
+                    }
+                }
+                return out
+            }
+        }
     }
     let fast_int = is_arith_op(op) && (op is .Add || op is .Sub || op is .Mul) && int_arith_fast(ty) && cv is .Int
     let fast_float = is_arith_op(op) && (op is .Add || op is .Sub || op is .Mul) && ty.is_float() && cv is .Double
@@ -940,6 +1726,18 @@ pub fn arith_const(col: bd.types.Column, sel: [u32], n: u64, op: bd.parser.Binar
         }
         return out
     }
+    // Float division mirrors eval_arith: Div by zero is inf/NaN, IntDiv is NULL.
+    if is_arith_op(op) && (op is .Div || op is .IntDiv) && ty.is_float() && cv is .Double && res_ty.is_float() {
+        let k: f64 = match cv { .Double(x) => x, _ => 0.0 }
+        for slot in 0..m {
+            let row = sel_row(sel, slot)
+            if !col.is_valid(row) { out.push_null(); continue }
+            if op is .IntDiv && k == 0.0 { out.push_null(); continue }
+            let r = col.doubles[row] / k
+            out.push_double(if res_ty is .Float { bd.types.f32_round(r) } else { r })
+        }
+        return out
+    }
     for slot in 0..m {
         let row = sel_row(sel, slot)
         let a = col.get(row)
@@ -997,6 +1795,70 @@ pub fn arith_col_col(left: bd.types.Column, right: bd.types.Column, sel: [u32], 
         }
         return out
     }
+    // Float division mirrors eval_arith: Div by zero is inf/NaN, IntDiv is NULL.
+    if is_arith_op(op) && (op is .Div || op is .IntDiv) && lty.is_float() && rty.is_float() && res_ty.is_float() {
+        for slot in 0..m {
+            let row = sel_row(sel, slot)
+            if !left.is_valid(row) || !right.is_valid(row) { out.push_null(); continue }
+            let y = right.doubles[row]
+            if op is .IntDiv && y == 0.0 { out.push_null(); continue }
+            let r = left.doubles[row] / y
+            out.push_double(if res_ty is .Float { bd.types.f32_round(r) } else { r })
+        }
+        return out
+    }
+    if is_basic && lty.is_decimal() && rty.is_decimal() && res_ty.is_decimal() {
+        let ls = lty.decimal_scale()
+        let rs = rty.decimal_scale()
+        let (ow, os): (u8, u8) = match res_ty {
+            .Decimal { width, scale } => (width, scale),
+            _ => (0u8, 0u8)
+        }
+        if op is .Mul && ls + rs == os && ow > 0u8 {
+            let l_ints = left.ints.len() >= n
+            let r_ints = right.ints.len() >= n
+            for slot in 0..m {
+                let row = sel_row(sel, slot)
+                if !left.is_valid(row) || !right.is_valid(row) { out.push_null(); continue }
+                let lx: Option<bd.types.I128> = if l_ints { .Some(bd.types.I128.from_i64(left.ints[row])) } else { dec_cell_i128(left, row) }
+                let rx: Option<bd.types.I128> = if r_ints { .Some(bd.types.I128.from_i64(right.ints[row])) } else { dec_cell_i128(right, row) }
+                match (lx, rx) {
+                    (.Some(a), .Some(b)) => {
+                        let prod = bd.types.I128.mul(a, b)?
+                        let d = bd.types.Decimal128.new(prod, ow, os)?
+                        out.push_value(.Decimal(d))?
+                    },
+                    _ => {
+                        let v = eval_arith(op, left.get(row), right.get(row), res_ty.clone())?
+                        push_typed(mut out, v)?
+                    }
+                }
+            }
+            return out
+        }
+        if (op is .Add || op is .Sub) && ls == rs && ls == os && ow > 0u8 {
+            let l_ints = left.ints.len() >= n
+            let r_ints = right.ints.len() >= n
+            for slot in 0..m {
+                let row = sel_row(sel, slot)
+                if !left.is_valid(row) || !right.is_valid(row) { out.push_null(); continue }
+                let lx: Option<bd.types.I128> = if l_ints { .Some(bd.types.I128.from_i64(left.ints[row])) } else { dec_cell_i128(left, row) }
+                let rx: Option<bd.types.I128> = if r_ints { .Some(bd.types.I128.from_i64(right.ints[row])) } else { dec_cell_i128(right, row) }
+                match (lx, rx) {
+                    (.Some(a), .Some(b)) => {
+                        let r128 = if op is .Add { bd.types.I128.add(a, b)? } else { bd.types.I128.sub(a, b)? }
+                        let d = bd.types.Decimal128.new(r128, ow, os)?
+                        out.push_value(.Decimal(d))?
+                    },
+                    _ => {
+                        let v = eval_arith(op, left.get(row), right.get(row), res_ty.clone())?
+                        push_typed(mut out, v)?
+                    }
+                }
+            }
+            return out
+        }
+    }
     for slot in 0..m {
         let row = sel_row(sel, slot)
         let a = left.get(row)
@@ -1005,6 +1867,476 @@ pub fn arith_col_col(left: bd.types.Column, right: bd.types.Column, sel: [u32], 
         push_typed(mut out, v)?
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// Vectorised DECIMAL expression trees (raw scaled i64; fallback on anything
+// outside the provable-fast subset so generic eval keeps exact errors).
+
+priv const VDK_COL: u8 = 0
+priv const VDK_CONST: u8 = 1
+priv const VDK_ADD: u8 = 2
+priv const VDK_SUB: u8 = 3
+priv const VDK_MUL: u8 = 4
+priv const VDK_CAST: u8 = 5
+priv const VDK_ICOL: u8 = 6
+
+@derive(Copy)
+priv struct VDecNode {
+    kind: u8,
+    a: u64,
+    b: u64,
+    width: u8,
+    scale: u8,
+    val: bd.types.Decimal128
+}
+
+priv fn vdec_zero() -> bd.types.Decimal128 {
+    bd.types.Decimal128 { value: bd.types.I128.ZERO, width: 0u8, scale: 0u8 }
+}
+
+priv fn vdec_pow10(n: u8) -> Option<i64> {
+    let p: i64 = 1i64
+    for _ in 0..n.to_u64() {
+        match try std.i64.checked_mul(p, 10i64) {
+            .Ok(v) => p = v,
+            .Err(_) => return .None
+        }
+    }
+    .Some(p)
+}
+
+priv fn vdec_lit_dec(ty: bd.types.LogicalType, v: bd.types.Value) -> Option<bd.types.Decimal128> {
+    let (tw, ts): (u8, u8) = match ty {
+        .Decimal { width, scale } => (width, scale),
+        _ => return .None
+    }
+    if tw == 0u8 || tw > 38u8 || ts > tw { return .None }
+    let cur: bd.types.I128 = bd.types.I128.ZERO
+    let exp: u64 = 0u64
+    match v {
+        .Int(x) => {
+            cur = bd.types.I128.from_i64(x)
+            exp = ts.to_u64()
+        },
+        .UInt(x) => {
+            cur = bd.types.I128.from_u64(x)
+            exp = ts.to_u64()
+        },
+        .Decimal(d) => {
+            if d.scale > ts { return .None }
+            cur = d.value
+            exp = (ts - d.scale).to_u64()
+        },
+        _ => return .None
+    }
+    for _ in 0..exp {
+        match try bd.types.I128.mul(cur, bd.types.I128.from_i64(10i64)) {
+            .Ok(x) => cur = x,
+            .Err(_) => return .None
+        }
+    }
+    match try bd.types.Decimal128.new(cur, tw, ts) {
+        .Ok(d) => .Some(d),
+        .Err(_) => .None
+    }
+}
+
+priv fn vdec_compile_into(e: bd.plan.Expr, cols: [bd.types.Column], mut out: Vec<VDecNode>) -> Option<u64> {
+    if !e.ty.is_decimal() { return .None }
+    let (w, s): (u8, u8) = match e.ty.clone() {
+        .Decimal { width, scale } => (width, scale),
+        _ => return .None
+    }
+    if w == 0u8 || w > 38u8 || s > w { return .None }
+    match e.kind {
+        .Column(ci) => {
+            if ci >= cols.len() { return .None }
+            let cty = cols[ci].ty()
+            if !cty.is_decimal() || cty != e.ty { return .None }
+            out.push(VDecNode { kind: VDK_COL, a: ci, b: 1u64, width: w, scale: s, val: vdec_zero() })
+            .Some(out.len() - 1u64)
+        },
+        .Literal(v) => {
+            let d = match vdec_lit_dec(e.ty.clone(), v) {
+                .Some(x) => x,
+                .None => return .None
+            }
+            out.push(VDecNode { kind: VDK_CONST, a: 0u64, b: 1u64, width: w, scale: s, val: d })
+            .Some(out.len() - 1u64)
+        },
+        .Cast { arg, ty: cty, try_ } => {
+            if try_ || !cty.is_decimal() { return .None }
+            let target = e.ty.clone()
+            let (tw, ts): (u8, u8) = match target {
+                .Decimal { width, scale } => (width, scale),
+                _ => return .None
+            }
+            if tw == 0u8 || tw > 38u8 || ts > tw { return .None }
+            let ae = arg.view().to_owned()
+            match ae.kind {
+                .Literal(v) => {
+                    let d = match vdec_lit_dec(e.ty.clone(), v) {
+                        .Some(x) => x,
+                        .None => return .None
+                    }
+                    out.push(VDecNode { kind: VDK_CONST, a: 0u64, b: 1u64, width: tw, scale: ts, val: d })
+                    .Some(out.len() - 1u64)
+                },
+                _ => {
+                    if int_arith_fast(ae.ty.clone()) {
+                        // CAST(signed int column AS DECIMAL): raw ints scaled by 10^ts.
+                        match ae.kind {
+                            .Column(ici) => {
+                                if ici >= cols.len() || cols[ici].ty() != ae.ty { return .None }
+                                let ifactor = match vdec_pow10(ts) {
+                                    .Some(f) => f,
+                                    .None => return .None
+                                }
+                                out.push(VDecNode { kind: VDK_ICOL, a: ici, b: 0u64, width: 0u8, scale: 0u8, val: vdec_zero() })
+                                let ichild = out.len() - 1u64
+                                out.push(VDecNode { kind: VDK_CAST, a: ichild, b: ifactor.to_u64(), width: tw, scale: ts, val: vdec_zero() })
+                                .Some(out.len() - 1u64)
+                            },
+                            _ => return .None
+                        }
+                    } else if !ae.ty.is_decimal() { return .None } else {
+                    let (aw, as_): (u8, u8) = match ae.ty.clone() {
+                        .Decimal { width, scale } => (width, scale),
+                        _ => return .None
+                    }
+                    if ts < as_ { return .None }
+                    // Same-scale widening is the identity: keep the child node.
+                    if ts == as_ && tw >= aw {
+                        return vdec_compile_into(ae, cols, mut out)
+                    }
+                    let factor = match vdec_pow10(ts - as_) {
+                        .Some(f) => f,
+                        .None => return .None
+                    }
+                    let child = match vdec_compile_into(ae, cols, mut out) {
+                        .Some(i) => i,
+                        .None => return .None
+                    }
+                    out.push(VDecNode { kind: VDK_CAST, a: child, b: factor.to_u64(), width: tw, scale: ts, val: vdec_zero() })
+                    .Some(out.len() - 1u64)
+                    }
+                }
+            }
+        },
+        .Binary { op, left, right } => {
+            if !(op is .Add || op is .Sub || op is .Mul) { return .None }
+            let le = left.view().to_owned()
+            let re = right.view().to_owned()
+            if !le.ty.is_decimal() || !re.ty.is_decimal() { return .None }
+            let ls = le.ty.decimal_scale()
+            let rs = re.ty.decimal_scale()
+            if op is .Mul {
+                if ls.to_u64() + rs.to_u64() != s.to_u64() { return .None }
+            } else {
+                if ls != s || rs != s { return .None }
+                let lw: u8 = match le.ty.clone() {
+                    .Decimal { width, .. } => width,
+                    _ => return .None
+                }
+                let rw: u8 = match re.ty.clone() {
+                    .Decimal { width, .. } => width,
+                    _ => return .None
+                }
+                if lw > w || rw > w { return .None }
+            }
+            let a = match vdec_compile_into(le, cols, mut out) {
+                .Some(i) => i,
+                .None => return .None
+            }
+            let b = match vdec_compile_into(re, cols, mut out) {
+                .Some(i) => i,
+                .None => return .None
+            }
+            let kind: u8 = if op is .Add { VDK_ADD } else if op is .Sub { VDK_SUB } else { VDK_MUL }
+            out.push(VDecNode { kind: kind, a: a, b: b, width: w, scale: s, val: vdec_zero() })
+            .Some(out.len() - 1u64)
+        },
+        _ => .None
+    }
+}
+
+/// All-i64 evaluator over identity-ordered columns with per-row NULL
+/// propagation. Returns None on short/pruned column, overflow, rounding, or
+/// representation edge so the exact generic path (and its error text) runs.
+priv fn vdec_eval_nodes(nodes: Vec<VDecNode>, root: u64, ty: bd.types.LogicalType, cols: [bd.types.Column], n: u64) -> Option<bd.types.Column> {
+    let nn = nodes.len()
+    if root >= nn || nn == 0u64 { return .None }
+    let (rw, rs): (u8, u8) = match ty.clone() {
+        .Decimal { width, scale } => (width, scale),
+        _ => return .None
+    }
+    if rw == 0u8 || rw > 38u8 || rs > rw { return .None }
+    let kinds: Vec<u8> = Vec.with_capacity(nn)
+    let aa: Vec<u64> = Vec.with_capacity(nn)
+    let bb: Vec<u64> = Vec.with_capacity(nn)
+    let cmode: Vec<u8> = Vec.with_capacity(nn)
+    let cval: Vec<i64> = Vec.with_capacity(nn)
+    let limits: Vec<i64> = Vec.with_capacity(nn)
+    let scales: Vec<u8> = Vec.with_capacity(nn)
+    for i in 0..nn {
+        let nd = nodes[i]
+        kinds.push(nd.kind)
+        aa.push(nd.a)
+        bb.push(nd.b)
+        cmode.push(0u8)
+        cval.push(0i64)
+        scales.push(nd.scale)
+        let lim: i64 = if nd.width <= 18u8 {
+            let p = match vdec_pow10(nd.width) {
+                .Some(x) => x,
+                .None => return .None
+            }
+            p - 1i64
+        } else {
+            0i64
+        }
+        limits.push(lim)
+        if nd.kind == VDK_CONST {
+            match nd.val.value.to_i64() {
+                .Some(x) => { cval[i] = x },
+                .None => return .None
+            }
+        } else if nd.kind == VDK_COL {
+            if nd.a >= cols.len() { return .None }
+            let col = cols[nd.a]
+            let cty = col.ty()
+            if !cty.is_decimal() || cty.decimal_scale() != nd.scale { return .None }
+            if col.len() < n { return .None }
+            if col.ints.len() >= n {
+                cmode[i] = 1u8
+            } else if col.vals.len() >= n {
+                cmode[i] = 2u8
+            } else {
+                return .None
+            }
+        } else if nd.kind == VDK_ICOL {
+            if nd.a >= cols.len() { return .None }
+            let col = cols[nd.a]
+            if !int_arith_fast(col.ty()) { return .None }
+            if col.len() < n || col.ints.len() < n { return .None }
+            cmode[i] = 1u8
+        }
+    }
+    let sv: Vec<i64> = Vec.with_capacity(nn)
+    let sok: Vec<u8> = Vec.with_capacity(nn)
+    for _ in 0..nn { sv.push(0i64); sok.push(1u8) }
+    let res: Vec<i64> = Vec.with_capacity(n)
+    let res_ok: Vec<u8> = Vec.with_capacity(n)
+    let any_null = false
+    for row in 0..n {
+        for i in 0..nn {
+            let kind = kinds[i]
+            if kind == VDK_CONST {
+                sv[i] = cval[i]
+                sok[i] = 1u8
+            } else if kind == VDK_COL {
+                let col = cols[aa[i]]
+                if !col.is_valid(row) {
+                    sv[i] = 0i64
+                    sok[i] = 0u8
+                } else if cmode[i] == 1u8 {
+                    sv[i] = col.ints[row]
+                    sok[i] = 1u8
+                } else {
+                    match col.vals[row] {
+                        .Decimal(d) => {
+                            if d.scale != scales[i] { return .None }
+                            match d.value.to_i64() {
+                                .Some(x) => { sv[i] = x; sok[i] = 1u8 },
+                                .None => return .None
+                            }
+                        },
+                        _ => return .None
+                    }
+                }
+            } else if kind == VDK_ICOL {
+                let col = cols[aa[i]]
+                if !col.is_valid(row) {
+                    sv[i] = 0i64
+                    sok[i] = 0u8
+                } else {
+                    sv[i] = col.ints[row]
+                    sok[i] = 1u8
+                }
+            } else if kind == VDK_CAST {
+                if sok[aa[i]] == 0u8 {
+                    sv[i] = 0i64
+                    sok[i] = 0u8
+                    continue
+                }
+                let x = sv[aa[i]]
+                let factor = bb[i].to_i64()
+                let r = if factor == 1i64 {
+                    x
+                } else {
+                    match try std.i64.checked_mul(x, factor) {
+                        .Ok(v) => v,
+                        .Err(_) => return .None
+                    }
+                }
+                let lim = limits[i]
+                if lim != 0i64 && (r > lim || r < -lim) { return .None }
+                sv[i] = r
+                sok[i] = 1u8
+            } else {
+                if sok[aa[i]] == 0u8 || sok[bb[i]] == 0u8 {
+                    sv[i] = 0i64
+                    sok[i] = 0u8
+                    continue
+                }
+                let x = sv[aa[i]]
+                let y = sv[bb[i]]
+                let r = if kind == VDK_ADD {
+                    match try std.i64.checked_add(x, y) {
+                        .Ok(v) => v,
+                        .Err(_) => return .None
+                    }
+                } else if kind == VDK_SUB {
+                    match try std.i64.checked_sub(x, y) {
+                        .Ok(v) => v,
+                        .Err(_) => return .None
+                    }
+                } else {
+                    match try std.i64.checked_mul(x, y) {
+                        .Ok(v) => v,
+                        .Err(_) => return .None
+                    }
+                }
+                let lim = limits[i]
+                if lim != 0i64 && (r > lim || r < -lim) { return .None }
+                sv[i] = r
+                sok[i] = 1u8
+            }
+        }
+        res.push(sv[root])
+        res_ok.push(sok[root])
+        if sok[root] == 0u8 { any_null = true }
+    }
+    if !any_null {
+        let out = bd.types.Column.new(ty)
+        out.begin_valid_rows(n)
+        if rw <= 18u8 {
+            out.ints = res
+        } else {
+            out.vals = Vec.with_capacity(n)
+            for j in 0..res.len() {
+                out.vals.push(.Decimal(bd.types.Decimal128 { value: bd.types.I128.from_i64(res[j]), width: rw, scale: rs }))
+            }
+        }
+        out.finish_prevalid_rows(n)
+        return .Some(out)
+    }
+    let out = bd.types.Column.with_capacity(ty, n)
+    for j in 0..n {
+        if res_ok[j] == 0u8 {
+            out.push_null()
+        } else if rw <= 18u8 {
+            out.push_int(res[j])
+        } else {
+            out.push_nested(.Decimal(bd.types.Decimal128 { value: bd.types.I128.from_i64(res[j]), width: rw, scale: rs }))
+        }
+    }
+    .Some(out)
+}
+
+/// (compiled, result): unsupported trees stay on the existing kernels; compiled
+/// trees that decline (NULL/partial/overflow/rounding) use generic eval.
+priv fn vdec_expr_try(e: bd.plan.Expr, cols: [bd.types.Column], n: u64) -> (bool, Option<bd.types.Column>) {
+    if !e.ty.is_decimal() { return (false, .None) }
+    let nodes: Vec<VDecNode> = Vec.new()
+    let root = match vdec_compile_into(e.clone(), cols, mut nodes) {
+        .Some(i) => i,
+        .None => return (false, .None)
+    }
+    (true, vdec_eval_nodes(nodes, root, e.ty.clone(), cols, n))
+}
+
+// ---------------------------------------------------------------------------
+// CAST to FLOAT/DOUBLE kernel. DECIMAL goes through the same exactly-rounded
+// division generic cast uses (valid while the scaled value fits f64 exactly);
+// anything outside the gates returns None so generic eval keeps its errors.
+
+priv fn v_pow10_f64(s: u8) -> f64 {
+    let p: f64 = 1.0
+    for _ in 0..s.to_u64() { p *= 10.0 }
+    p
+}
+
+priv fn v_cast_double_col(col: bd.types.Column, n: u64, ty: bd.types.LogicalType) -> Option<bd.types.Column> {
+    if !(ty is .Float || ty is .Double) { return .None }
+    if col.len() < n { return .None }
+    let f32t = ty is .Float
+    let cty = col.ty()
+    let out = bd.types.Column.with_capacity(ty, n)
+    if int_arith_fast(cty.clone()) {
+        if col.ints.len() < n { return .None }
+        for r in 0..n {
+            if !col.is_valid(r) { out.push_null(); continue }
+            let d = col.ints[r].to_f64()
+            out.push_double(if f32t { bd.types.f32_round(d) } else { d })
+        }
+        return .Some(out)
+    }
+    if cty.is_unsigned() && !(cty is .UHugeInt) {
+        if col.uints.len() < n { return .None }
+        for r in 0..n {
+            if !col.is_valid(r) { out.push_null(); continue }
+            let d = col.uints[r].to_f64()
+            out.push_double(if f32t { bd.types.f32_round(d) } else { d })
+        }
+        return .Some(out)
+    }
+    if cty is .Boolean {
+        if col.bools.len() < n { return .None }
+        for r in 0..n {
+            if !col.is_valid(r) { out.push_null(); continue }
+            out.push_double(if col.bools[r] { 1.0 } else { 0.0 })
+        }
+        return .Some(out)
+    }
+    if cty.is_float() {
+        if col.doubles.len() < n { return .None }
+        for r in 0..n {
+            if !col.is_valid(r) { out.push_null(); continue }
+            let x = col.doubles[r]
+            if f32t && !(cty is .Float) {
+                let rr = bd.types.f32_round(x)
+                if std.f64.is_infinite(rr) && !std.f64.is_infinite(x) { return .None }
+                out.push_double(rr)
+            } else {
+                out.push_double(x)
+            }
+        }
+        return .Some(out)
+    }
+    if cty.is_decimal() {
+        let scale = cty.decimal_scale()
+        if scale > 22u8 { return .None }
+        let p10 = v_pow10_f64(scale)
+        for r in 0..n {
+            if !col.is_valid(r) { out.push_null(); continue }
+            match dec_cell_i128(col, r) {
+                .Some(x128) => match x128.to_i64() {
+                    // |v| <= 2^53: f64(v) is exact, one division is correctly rounded.
+                    .Some(v) => {
+                        if v > 9_007_199_254_740_992i64 || v < -9_007_199_254_740_992i64 { return .None }
+                        let d = v.to_f64() / p10
+                        out.push_double(if f32t { bd.types.f32_round(d) } else { d })
+                    },
+                    .None => return .None
+                },
+                .None => return .None
+            }
+        }
+        return .Some(out)
+    }
+    .None
 }
 
 // ---------------------------------------------------------------------------
@@ -1067,6 +2399,58 @@ pub fn project_vec(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Ex
                         }
                     }
                 }
+                if rc is .Some(ri) && lc is .None {
+                    if ri < ch.cols.len() {
+                        match try_const(left.view()) {
+                            .Some(cv) => {
+                                if op is .Add || op is .Mul {
+                                    match ch.cols[ri] {
+                                        .Plain(col) => return .Plain(arith_const(col, sel_ref, ch.n, op, cv, e.ty.clone())?),
+                                        .Dict(d) => {
+                                            let mat = d.to_column()
+                                            return .Plain(arith_const(mat, sel_ref, ch.n, op, cv, e.ty.clone())?)
+                                        }
+                                    }
+                                }
+                                if op is .Sub && e.ty.is_decimal() {
+                                    match ch.cols[ri] {
+                                        .Plain(col) => {
+                                            if col.ty().is_decimal() && col.ty().decimal_scale() == e.ty.decimal_scale() {
+                                                let (ow, os): (u8, u8) = match e.ty {
+                                                    .Decimal { width, scale } => (width, scale),
+                                                    _ => (0u8, 0u8)
+                                                }
+                                                if ow > 0u8 {
+                                                    if dec_const_i128(e.ty.clone(), cv.clone()) is .Some(k128) {
+                                                        let out = bd.types.Column.with_capacity(e.ty.clone(), m)
+                                                        for slot in 0..m {
+                                                            let row = sel_row(sel_ref, slot)
+                                                            if !col.is_valid(row) { out.push_null(); continue }
+                                                            match dec_cell_i128(col, row) {
+                                                                .Some(x128) => {
+                                                                    let r128 = bd.types.I128.sub(k128, x128)?
+                                                                    let d = bd.types.Decimal128.new(r128, ow, os)?
+                                                                    out.push_value(.Decimal(d))?
+                                                                },
+                                                                .None => {
+                                                                    let v = eval_arith(op, cv.clone(), col.get(row), e.ty.clone())?
+                                                                    push_typed(mut out, v)?
+                                                                }
+                                                            }
+                                                        }
+                                                        return .Plain(out)
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        _ => {}
+                                    }
+                                }
+                            },
+                            .None => {}
+                        }
+                    }
+                }
                 if lc is .Some(li) && rc is .Some(ri) && li < ch.cols.len() && ri < ch.cols.len() {
                     match ch.cols[li] {
                         .Plain(lc0) => match ch.cols[ri] {
@@ -1097,9 +2481,268 @@ pub fn project_vec(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Ex
         },
         _ => {}
     }
+    // Identity chunks: CAST/CASE route through the project_vec_cols kernels
+    // (decimal trees, cast-to-double, expression-arm CASE) instead of
+    // per-row generic eval over materialised columns.
+    if ch.sel.len() == 0u64 {
+        let delegated = match e.kind.clone() {
+            .Cast { .. } => true,
+            .Case { .. } => true,
+            _ => false
+        }
+        if delegated {
+            let dcols: Vec<bd.types.Column> = ch.plain_columns()
+            let dref: [bd.types.Column] = dcols.view_of()
+            return project_vec_cols(cat, outer, e, dref, ch.n, seqs)?
+        }
+    }
     let cols: Vec<bd.types.Column> = ch.plain_columns()
     let cols_ref: [bd.types.Column] = cols.view_of()
     project_fallback(cat, outer, e, cols_ref, sel_ref, ch.n, seqs)?
+}
+
+priv struct VCaseArm {
+    // 0 = constant val, 1 = source column ci, 2 = materialised arm column
+    // (selected by arm index from the parallel arm_cols vector).
+    kind: u8
+    ci: u64
+    val: bd.types.Value
+}
+
+priv fn v_cond_operand_ok(e: bd.plan.Expr, cols: [bd.types.Column], n: u64) -> bool {
+    match e.kind {
+        .Column(ci) => ci < cols.len() && cols[ci].len() >= n,
+        _ => match try_const(e.clone()) {
+            .Some(_) => true,
+            .None => false
+        }
+    }
+}
+
+/// Vector predicate mask for CASE WHEN conditions in project_vec_cols. None
+/// (caller falls back to generic eval) for unsupported/possibly-erroring shapes.
+priv fn vec_cond_mask(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Expr, cols: [bd.types.Column], n: u64, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> Option<Vec<u8>> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    match e.kind.clone() {
+        .Like { arg, pattern, negated, ilike } => {
+            like_mask(cat, arg.view().to_owned(), pattern.view().to_owned(), negated, ilike, cols, n)
+        },
+        .Binary { op, left, right } => {
+            if op is .And || op is .Or {
+                let lm = match vec_cond_mask(cat.clone(), outer, left.view().to_owned(), cols, n, seqs)? {
+                    .Some(x) => x,
+                    .None => return .None
+                }
+                let rm = match vec_cond_mask(cat.clone(), outer, right.view().to_owned(), cols, n, seqs)? {
+                    .Some(x) => x,
+                    .None => return .None
+                }
+                if op is .And { return .Some(sel_and(lm.view_of(), rm.view_of())) }
+                return .Some(sel_or(lm.view_of(), rm.view_of()))
+            }
+            let iscmp = match op {
+                .Eq | .NotEq | .Less | .LessEq | .Greater | .GreaterEq => true,
+                _ => false
+            }
+            if !iscmp { return .None }
+            if left.view().collation != 0 || right.view().collation != 0 { return .None }
+            if !v_cond_operand_ok(left.view().to_owned(), cols, n) || !v_cond_operand_ok(right.view().to_owned(), cols, n) {
+                return .None
+            }
+            return .Some(pred_leaf_mask(cat, outer, left.view().to_owned(), right.view().to_owned(), op, cols, n, seqs)?)
+        },
+        .Unary { op, arg } => {
+            if !(op is .Not) { return .None }
+            let m = match vec_cond_mask(cat, outer, arg.view().to_owned(), cols, n, seqs)? {
+                .Some(x) => x,
+                .None => return .None
+            }
+            .Some(sel_not(m.view_of()))
+        },
+        .IsNull { arg, negated } => {
+            let out: Vec<u8> = Vec.with_capacity(n)
+            match arg.view().kind {
+                .Column(ci) => {
+                    if ci >= cols.len() || cols[ci].len() < n { return .None }
+                    for r in 0..n {
+                        let isn = !cols[ci].is_valid(r)
+                        if isn { out.push(if negated { 1u8 } else { 2u8 }) }
+                        else { out.push(if negated { 2u8 } else { 1u8 }) }
+                    }
+                },
+                _ => match try_const(arg.view().to_owned()) {
+                    .Some(v) => {
+                        let isn = v is .Null
+                        let code: u8 = if isn { if negated { 1u8 } else { 2u8 } } else { if negated { 2u8 } else { 1u8 } }
+                        for _ in 0..n { out.push(code) }
+                    },
+                    .None => return .None
+                }
+            }
+            .Some(out)
+        },
+        .Column(ci) => {
+            if ci >= cols.len() || cols[ci].len() < n || !(cols[ci].ty() is .Boolean) { return .None }
+            let col = cols[ci]
+            if col.bools.len() < n { return .None }
+            let out: Vec<u8> = Vec.with_capacity(n)
+            for r in 0..n {
+                if !col.is_valid(r) { out.push(0u8) }
+                else if col.bools[r] { out.push(2u8) }
+                else { out.push(1u8) }
+            }
+            .Some(out)
+        },
+        .Literal(v) => {
+            let code: u8 = match value_truth(v) {
+                .Some(true) => 2u8,
+                .Some(false) => 1u8,
+                .None => 0u8
+            }
+            let out: Vec<u8> = Vec.with_capacity(n)
+            for _ in 0..n { out.push(code) }
+            .Some(out)
+        },
+        _ => .None
+    }
+}
+
+priv fn v_case_arm(expr: bd.plan.Expr, ty: bd.types.LogicalType, cols: [bd.types.Column], n: u64) -> Option<VCaseArm> {
+    if expr.ty != ty { return .None }
+    match try_const(expr.clone()) {
+        .Some(v) => {
+            if v is .Null { return .Some(VCaseArm { kind: 0u8, ci: 0u64, val: .Null }) }
+            let ok = match ty {
+                .Boolean => v is .Bool,
+                .Decimal { .. } => v is .Decimal,
+                .TinyInt | .SmallInt | .Integer | .BigInt | .Date | .Time | .Timestamp | .TimestampS | .TimestampMs | .TimestampNs => v is .Int,
+                .UTinyInt | .USmallInt | .UInteger | .UBigInt => v is .UInt,
+                .Float | .Double => v is .Double,
+                .Varchar | .Uuid | .Json => v is .Text,
+                .Blob => v is .Blob,
+                _ => false
+            }
+            if !ok { return .None }
+            return .Some(VCaseArm { kind: 0u8, ci: 0u64, val: v })
+        },
+        .None => {}
+    }
+    match expr.kind {
+        .Column(ci) => {
+            if ci >= cols.len() || cols[ci].len() < n || cols[ci].ty() != ty { return .None }
+            .Some(VCaseArm { kind: 1u8, ci: ci, val: .Null })
+        },
+        _ => .None
+    }
+}
+
+/// Total arm shapes only: columns/literals/casts/binary/unary/isnull over
+/// those. No calls or subqueries, so materialising an arm for every row has
+/// no side effects beyond errors, which the caller converts to a fallback.
+priv fn v_arm_shape_ok(e: bd.plan.Expr) -> bool {
+    match e.kind {
+        .Column(_) => true,
+        .Literal(_) => true,
+        .Cast { arg, .. } => v_arm_shape_ok(arg.view().to_owned()),
+        .Binary { left, right, .. } => v_arm_shape_ok(left.view().to_owned()) && v_arm_shape_ok(right.view().to_owned()),
+        .Unary { arg, .. } => v_arm_shape_ok(arg.view().to_owned()),
+        .IsNull { arg, .. } => v_arm_shape_ok(arg.view().to_owned()),
+        _ => false
+    }
+}
+
+priv fn v_try_arm_col(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Expr, cols: [bd.types.Column], n: u64, seqs: Vec<std.cell.Cell<i64>>) -> Option<bd.types.Column> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    try {
+        .Some(chunkcol_plain(project_vec_cols(cat, outer, e, cols, n, seqs)?))
+    } catch {
+        bd.types.DbError { .. } => .None
+    }
+}
+
+/// Resolve one CASE arm: constant/source-column as before, else a fully
+/// materialised arm column. Any error while materialising (e.g. overflow on
+/// a row whose WHEN is false) declines the whole CASE to generic eval, which
+/// only evaluates the taken arm, so error semantics stay exact.
+priv fn v_case_arm_full(cat: bd.types.Catalog, outer: [bd.types.Value], expr: bd.plan.Expr, ty: bd.types.LogicalType, cols: [bd.types.Column], n: u64, seqs: Vec<std.cell.Cell<i64>>) -> Option<(VCaseArm, bd.types.Column)> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    match v_case_arm(expr.clone(), ty.clone(), cols, n) {
+        .Some(a) => return .Some((a, bd.types.Column.new(ty.clone()))),
+        .None => {}
+    }
+    if expr.ty != ty || !v_arm_shape_ok(expr.clone()) { return .None }
+    match v_try_arm_col(cat, outer, expr, cols, n, seqs) {
+        .Some(c) => {
+            if c.ty() != ty || c.len() != n { return .None }
+            .Some((VCaseArm { kind: 2u8, ci: 0u64, val: .Null }, c))
+        },
+        .None => .None
+    }
+}
+
+priv fn v_case_col(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Expr, cols: [bd.types.Column], n: u64, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> Option<bd.types.Column> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    if e.collation != 0u8 { return .None }
+    let ty = e.ty.clone()
+    let supported = match ty {
+        .Boolean | .Decimal { .. } | .TinyInt | .SmallInt | .Integer | .BigInt
+        | .UTinyInt | .USmallInt | .UInteger | .UBigInt | .Float | .Double
+        | .Varchar | .Uuid | .Json | .Blob | .Date | .Time | .Timestamp
+        | .TimestampS | .TimestampMs | .TimestampNs => true,
+        _ => false
+    }
+    if !supported { return .None }
+    let whens: Vec<(bd.plan.Expr, bd.plan.Expr)> = match e.kind {
+        .Case { whens, .. } => whens,
+        _ => return .None
+    }
+    let else_opt: Option<Box<bd.plan.Expr>> = match e.kind {
+        .Case { else_, .. } => else_,
+        _ => .None
+    }
+    if whens.len() == 0u64 { return .None }
+    let masks: Vec<Vec<u8>> = Vec.with_capacity(whens.len())
+    let arms: Vec<VCaseArm> = Vec.with_capacity(whens.len() + 1u64)
+    let arm_cols: Vec<bd.types.Column> = Vec.with_capacity(whens.len() + 1u64)
+    for i in 0..whens.len() {
+        let cond = whens[i].0.clone()
+        let val = whens[i].1.clone()
+        let m = match vec_cond_mask(cat.clone(), outer, cond, cols, n, seqs)? {
+            .Some(x) => x,
+            .None => return .None
+        }
+        let (arm, acol) = v_case_arm_full(cat.clone(), outer, val, ty.clone(), cols, n, seqs)?
+        masks.push(move m)
+        arms.push(move arm)
+        arm_cols.push(move acol)
+    }
+    match else_opt {
+        .Some(el) => {
+            let (earm, ecol) = v_case_arm_full(cat.clone(), outer, el.view().to_owned(), ty.clone(), cols, n, seqs)?
+            arms.push(move earm)
+            arm_cols.push(move ecol)
+        },
+        .None => {
+            arms.push(VCaseArm { kind: 0u8, ci: 0u64, val: .Null })
+            arm_cols.push(bd.types.Column.new(ty.clone()))
+        }
+    }
+    let nw = masks.len()
+    let out = bd.types.Column.with_capacity(ty, n)
+    for r in 0..n {
+        let ai = nw
+        for wi in 0..nw {
+            if masks[wi][r] == 2u8 {
+                ai = wi
+                break
+            }
+        }
+        let arm = arms[ai]
+        if arm.kind == 1u8 {
+            push_row_typed(mut out, cols[arm.ci], r)
+        } else if arm.kind == 2u8 {
+            push_row_typed(mut out, arm_cols[ai], r)
+        } else {
+            push_elem_typed(mut out, arm.val.clone())?
+        }
+    }
+    .Some(out)
 }
 
 /// Project one expression over raw identity-ordered columns (exec seam path).
@@ -1116,6 +2759,36 @@ pub fn project_vec_cols(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.pl
         },
         .Literal(v) => return .Plain(const_col(e.ty.clone(), v.clone(), n)?),
         .Func { name, args } => {
+            if (name == "substr" || name == "substring") && args.len() == 3 && e.ty is .Varchar
+                && args[0].kind is .Column(ci) && ci < cols.len() && cols[ci].ty() is .Varchar
+                && cols[ci].texts.len() >= n && try_const(args[1]) is .Some(.Int(start))
+                && try_const(args[2]) is .Some(.Int(count)) {
+                let out = bd.types.Column.with_capacity(.Varchar, n)
+                for r in 0..n {
+                    if cols[ci].is_valid(r) {
+                        out.push_text(bd.functions.substr_impl(cols[ci].texts[r], start, count))
+                    } else { out.push_null() }
+                }
+                return .Plain(out)
+            }
+            if (name == "date_part" || name == "extract") && args.len() == 2u64 {
+                let ci_opt: Option<u64> = match args[1].kind.clone() {
+                    .Column(i) => .Some(i),
+                    _ => .None
+                }
+                if ci_opt is .Some(ci) {
+                    if ci < cols.len() && cols[ci].ty() == args[1].ty {
+                        let field = match args[0].kind.clone() {
+                            .Literal(v) => match v { .Text(s) => s, _ => "" },
+                            _ => ""
+                        }
+                        match v_date_part_col(field, cols[ci], n, e.ty.clone()) {
+                            .Some(c) => return .Plain(c),
+                            .None => {}
+                        }
+                    }
+                }
+            }
             if (name == "__list" || name == "list_value") && e.ty is .List(_) {
                 let elem: bd.types.LogicalType = match e.ty.clone() { .List(x) => x.get(), _ => .Null }
                 let simple = elem is .Boolean || elem is .TinyInt || elem is .SmallInt || elem is .Integer || elem is .BigInt
@@ -1144,6 +2817,15 @@ pub fn project_vec_cols(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.pl
             }
         },
         .Binary { op, left, right } => {
+            if e.ty.is_decimal() {
+                let fast = vdec_expr_try(e.clone(), cols, n)
+                if fast.0 {
+                    match fast.1 {
+                        .Some(c) => return .Plain(c),
+                        .None => return project_fallback(cat, outer, e, cols, sel_ref, n, seqs)?
+                    }
+                }
+            }
             if is_arith_op(op) && left.view().ty.is_numeric() && right.view().ty.is_numeric() && e.ty.is_numeric() {
                 let lc: Option<u64> = match left.view().kind { .Column(i) => .Some(i), _ => .None }
                 let rc: Option<u64> = match right.view().kind { .Column(i) => .Some(i), _ => .None }
@@ -1153,9 +2835,15 @@ pub fn project_vec_cols(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.pl
                         .None => {}
                     }
                 }
-                if lc is .None && rc is .Some(ri) && ri < cols.len() && (op is .Add || op is .Mul) {
+                if lc is .None && rc is .Some(ri) && ri < cols.len() && (op is .Add || op is .Mul || op is .Sub || op is .Div) {
                     match try_const(left.view()) {
-                        .Some(cv) => return .Plain(arith_const(cols[ri], sel_ref, n, op, cv, e.ty.clone())?),
+                        .Some(cv) => {
+                            if op is .Add || op is .Mul {
+                                return .Plain(arith_const(cols[ri], sel_ref, n, op, cv, e.ty.clone())?)
+                            }
+                            let lcol = const_col(left.view().ty.clone(), cv.clone(), n)?
+                            return .Plain(arith_col_col(lcol, cols[ri], sel_ref, n, op, e.ty.clone())?)
+                        },
                         .None => {}
                     }
                 }
@@ -1173,6 +2861,61 @@ pub fn project_vec_cols(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.pl
                 let rcc = project_vec_cols(cat.clone(), outer, right.view(), cols, n, seqs)?
                 let rcol = chunkcol_plain(rcc)
                 return .Plain(arith_col_col(lcol, rcol, sel_ref, n, op, e.ty.clone())?)
+            }
+        },
+        .Cast { arg, ty: cty, try_ } => {
+            // Decimal expressions like Q01/Q09 wrap operands in same-scale casts.
+            if cty.is_decimal() {
+                let fast = vdec_expr_try(e.clone(), cols, n)
+                if fast.0 {
+                    match fast.1 {
+                        .Some(c) => return .Plain(c),
+                        .None => return project_fallback(cat, outer, e, cols, sel_ref, n, seqs)?
+                    }
+                }
+            }
+            match try_const(e.clone()) {
+                .Some(cv) => return .Plain(const_col(cty.clone(), cv, n)?),
+                .None => {}
+            }
+            if !try_ && (cty is .Float || cty is .Double) {
+                let acol = chunkcol_plain(project_vec_cols(cat.clone(), outer, arg.view().to_owned(), cols, n, seqs)?)
+                match v_cast_double_col(acol, n, cty.clone()) {
+                    .Some(c) => return .Plain(c),
+                    .None => {}
+                }
+            }
+            let from_ty = arg.view().ty
+            if from_ty.is_decimal() && cty.is_decimal() {
+                let (fw, fs): (u8, u8) = match from_ty.clone() {
+                    .Decimal { width, scale } => (width, scale),
+                    _ => (0u8, 0u8)
+                }
+                let (tw, ts): (u8, u8) = match cty.clone() {
+                    .Decimal { width, scale } => (width, scale),
+                    _ => (0u8, 0u8)
+                }
+                if fs == ts && tw >= fw && tw > 0u8 {
+                    let acol = chunkcol_plain(project_vec_cols(cat.clone(), outer, arg.view().to_owned(), cols, n, seqs)?)
+                    let out = bd.types.Column.with_capacity(cty.clone(), n)
+                    for r in 0..n {
+                        if !acol.is_valid(r) { out.push_null(); continue }
+                        match dec_cell_i128(acol, r) {
+                            .Some(x) => out.push_nested(.Decimal(bd.types.Decimal128 { value: x, width: tw, scale: ts })),
+                            .None => {
+                                let v = eval(cat.clone(), outer, e.clone(), cols, r, seqs)?
+                                push_typed(mut out, v)?
+                            }
+                        }
+                    }
+                    return .Plain(out)
+                }
+            }
+        },
+        .Case { .. } => {
+            match v_case_col(cat.clone(), outer, e.clone(), cols, n, seqs)? {
+                .Some(c) => return .Plain(c),
+                .None => {}
             }
         },
         _ => {}

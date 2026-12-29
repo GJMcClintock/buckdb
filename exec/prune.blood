@@ -234,6 +234,114 @@ pub fn prune_keep_rg(stats: Vec<bd.storage.PqRgStats>, pred: bd.plan.Expr) -> Ve
     out
 }
 
+/// Planner/dynamic-filter input (3A): build-side bounds pushed to a scan.
+/// `.MinMax` keeps an RG unless its stats are disjoint from [min, max]
+/// (either bound may be `.None` = open; both `.None` never prunes).
+/// `.PrefixRange` keeps an RG unless its text stats are disjoint from
+/// `[prefix, prefix_ub)`; empty prefix never prunes.
+pub enum DynamicFilter {
+    MinMax { col: u64, min: Option<bd.types.Value>, max: Option<bd.types.Value> }
+    PrefixRange { col: u64, prefix: str }
+}
+
+priv fn prune_dyn_may_match(dyn: DynamicFilter, rg: bd.storage.PqRgStats) -> bool {
+    match dyn {
+        .MinMax { col, min, max } => {
+            if col >= rg.cols.len() { return true }
+            let cs = rg.cols[col].clone()
+            let mn = match cs.min { .Some(x) => x, .None => return true }
+            let mx = match cs.max { .Some(x) => x, .None => return true }
+            match max {
+                .Some(v) => {
+                    let c = match prune_cmp(mn.clone(), v.clone()) { .Some(o) => o, .None => return true }
+                    if c is .Greater { return false }
+                },
+                .None => {}
+            }
+            match min {
+                .Some(v) => {
+                    let c = match prune_cmp(mx.clone(), v.clone()) { .Some(o) => o, .None => return true }
+                    if c is .Less { return false }
+                },
+                .None => {}
+            }
+            true
+        },
+        .PrefixRange { col, prefix } => {
+            if prefix.is_empty() || col >= rg.cols.len() { return true }
+            let cs = rg.cols[col].clone()
+            let mn = match cs.min { .Some(v) => v, .None => return true }
+            let mx = match cs.max { .Some(v) => v, .None => return true }
+            let (mns, mxs) = match (mn, mx) {
+                (.Text(a), .Text(b)) => (a, b),
+                _ => return true
+            }
+            if std.text.cmp(mxs.clone(), prefix.clone()) is .Less { return false }
+            let last = prefix.byte(prefix.len() - 1)
+            if last < 255u8 {
+                let ub = ""
+                for k in 0..prefix.len() - 1 { ub.push_byte(prefix.byte(k)) }
+                ub.push_byte(last + 1)
+                if !(std.text.cmp(mns.clone(), ub) is .Less) { return false }
+            }
+            true
+        }
+    }
+}
+
+/// Keep flags combining static predicates with dynamic MinMax/prefix filters:
+/// an RG survives only if every static pred may-match AND every dynamic
+/// filter overlaps. Missing stats / open bounds always keep (conservative).
+pub fn prune_keep_rg_dynamic(stats: Vec<bd.storage.PqRgStats>, preds: Vec<bd.plan.Expr>, dyns: Vec<DynamicFilter>) -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity(stats.len())
+    for rg in 0..stats.len() {
+        let keep = true
+        for pi in 0..preds.len() {
+            if keep && !prune_may_match(preds[pi].clone(), false, stats[rg].clone()) {
+                keep = false
+            }
+        }
+        for di in 0..dyns.len() {
+            if keep && !prune_dyn_may_match(dyns[di].clone(), stats[rg].clone()) {
+                keep = false
+            }
+        }
+        out.push(keep)
+    }
+    out
+}
+
+/// Conjunct rank for adaptive ordering (3B hook): 0 = cheap dict-decidable
+/// (col-vs-const cmp, InList, LIKE-prefix), 1 = other col-vs-const, 2 = rest.
+/// Stable within a rank. Pure reordering; semantics unchanged (AND).
+priv fn prune_conjunct_rank(e: bd.plan.Expr) -> u64 {
+    match e.kind {
+        .Binary { op, left, right } => {
+            if !is_cmp_op(op) { return 2 }
+            let l = left.view().to_owned()
+            let r = right.view().to_owned()
+            if prune_col_index(l.clone()).is_some() && try_const(r).is_some() { return 0 }
+            if prune_col_index(r).is_some() && try_const(l).is_some() { return 0 }
+            2
+        },
+        .InList { arg, .. } => if prune_col_index(arg.view().to_owned()).is_some() { 0 } else { 2 },
+        .Like { arg, .. } => if prune_col_index(arg.view().to_owned()).is_some() { 0 } else { 2 },
+        _ => 2
+    }
+}
+
+pub fn prune_order_conjuncts(preds: Vec<bd.plan.Expr>) -> Vec<bd.plan.Expr> {
+    let out: Vec<bd.plan.Expr> = Vec.with_capacity(preds.len())
+    for want_rank in 0..3u64 {
+        for pi in 0..preds.len() {
+            if prune_conjunct_rank(preds[pi].clone()) == want_rank {
+                out.push(preds[pi].clone())
+            }
+        }
+    }
+    out
+}
+
 /// Keep flags for a list of conjunct filters (all must have a matching row).
 pub fn prune_keep_rg_preds(stats: Vec<bd.storage.PqRgStats>, preds: Vec<bd.plan.Expr>) -> Vec<bool> {
     let out: Vec<bool> = Vec.with_capacity(stats.len())
@@ -249,18 +357,3 @@ pub fn prune_keep_rg_preds(stats: Vec<bd.storage.PqRgStats>, preds: Vec<bd.plan.
     out
 }
 
-/// Count row groups a filter over `path` would keep (EXPLAIN ANALYZE).
-pub fn prune_count_kept(path: str, pred: bd.plan.Expr) -> u64 needs { std.sys.Fs } {
-    let src = match try bd.storage.ParquetSource.open(path) {
-        .Ok(s) => s,
-        .Err(_) => return 0
-    }
-    let stats = src.row_group_stats()
-    let keep = prune_keep_rg(stats, pred)
-    let n = keep.len()
-    let cnt: u64 = 0
-    for i in 0..n {
-        if keep[i] { cnt += 1 }
-    }
-    cnt
-}

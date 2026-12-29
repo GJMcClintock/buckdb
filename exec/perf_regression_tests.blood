@@ -1,0 +1,338 @@
+/// Regression tests for the wave-2 perf paths: BETWEEN fast filters, join
+/// filter pushdown/column pruning, CSV fast schema/scan reads and parallel
+/// aggregate/top-N determinism across thread counts.
+namespace bd.exec
+
+priv fn pr_val_eq(a: bd.types.Value, b: bd.types.Value) -> bool {
+    if a is .Null { return b is .Null }
+    if b is .Null { return false }
+    match a.compare(b) {
+        .Some(o) => o is .Equal,
+        .None => {
+            match a.as_i64() {
+                .Some(x) => match b.as_i64() {
+                    .Some(y) => x == y,
+                    .None => false
+                },
+                .None => false
+            }
+        }
+    }
+}
+
+priv fn pr_batch_eq(a: bd.types.Batch, b: bd.types.Batch) -> bool {
+    if a.columns.len() != b.columns.len() || a.len() != b.len() { return false }
+    for c in 0..a.columns.len() {
+        if a.columns[c].len() != b.columns[c].len() { return false }
+        for r in 0..a.len() {
+            if !pr_val_eq(a.columns[c].get(r), b.columns[c].get(r)) { return false }
+        }
+    }
+    true
+}
+
+priv fn pr_exec(mut cat: bd.types.Catalog, sql: str, threads: str) -> bd.types.Outcome needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let stmts = bd.plan.plan_sql(sql, cat)?
+    assert stmts.len() == 1
+    let s = bd.types.Settings.new()
+    if threads.len() > 0 { s.set("threads", threads)? }
+    execute_with(mut cat, mut s, stmts[0].clone())?
+}
+
+priv fn pr_run(mut cat: bd.types.Catalog, sql: str, threads: str) -> bd.types.Batch needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    match pr_exec(mut cat, sql, threads)? {
+        .Rows(rs) => rs.batch,
+        .Done => fail bd.types.DbError.new(.Internal, "expected Rows")
+    }
+}
+
+priv fn pr_i64(v: bd.types.Value) -> i64 {
+    match v {
+        .Int(x) => x,
+        .HugeInt { hi, lo } => if hi == 0 { lo.to_i64() } else { -1 },
+        _ => -999999
+    }
+}
+
+priv fn pr_plan_query(sql: str, cat: bd.types.Catalog) -> bd.plan.Rel needs { std.sys.Fs } fails { bd.types.DbError } {
+    let stmts = bd.plan.plan_sql(sql, cat)?
+    assert stmts.len() == 1
+    match stmts[0].clone() {
+        .Query(r) => r.clone(),
+        _ => fail bd.types.DbError.new(.Internal, "expected query")
+    }
+}
+
+priv fn pr_find_join(rel: bd.plan.Rel) -> Option<bd.plan.Rel> {
+    match rel.node.clone() {
+        .Join { .. } => .Some(rel.clone()),
+        .Filter { input, .. } => pr_find_join(input.view().to_owned()),
+        .Project { input, .. } => pr_find_join(input.view().to_owned()),
+        .Aggregate { input, .. } => pr_find_join(input.view().to_owned()),
+        .Order { input, .. } => pr_find_join(input.view().to_owned()),
+        .Limit { input, .. } => pr_find_join(input.view().to_owned()),
+        _ => .None
+    }
+}
+
+priv fn pr_has_filter(rel: bd.plan.Rel) -> bool {
+    match rel.node.clone() {
+        .Filter { .. } => true,
+        .Project { input, .. } => pr_has_filter(input.view().to_owned()),
+        _ => false
+    }
+}
+
+test "perf regression between null bounds, not between and comparison semantics" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let b = pr_run(mut cat, "SELECT x, x BETWEEN 2 AND 4 AS b, x NOT BETWEEN 2 AND 4 AS nb, NOT (x BETWEEN 2 AND 4) AS n2 FROM (VALUES (1),(2),(4),(5),(NULL)) t(x) ORDER BY x NULLS LAST", "1")?
+        assert b.len() == 5
+        assert pr_i64(b.columns[0].get(0)) == 1
+        assert pr_i64(b.columns[0].get(4)) == -999999
+        // NULL input stays NULL for both positive and negated forms.
+        assert b.columns[1].get(4) is .Null
+        assert b.columns[2].get(4) is .Null
+        assert b.columns[3].get(4) is .Null
+        // WHERE uses the constant-bound fast filter path.
+        let w = pr_run(mut cat, "SELECT count(*), sum(x) FROM (VALUES (1),(2),(4),(5),(NULL)) t(x) WHERE x BETWEEN 2 AND 4", "1")?
+        assert pr_i64(w.columns[0].get(0)) == 2
+        assert pr_i64(w.columns[1].get(0)) == 6
+        let wn = pr_run(mut cat, "SELECT count(*), sum(x) FROM (VALUES (1),(2),(4),(5),(NULL)) t(x) WHERE x NOT BETWEEN 2 AND 4", "1")?
+        assert pr_i64(wn.columns[0].get(0)) == 2
+        assert pr_i64(wn.columns[1].get(0)) == 6
+        // NULL bounds: all comparisons are NULL/unknown, so WHERE filters all rows;
+        // NOT BETWEEN NULL AND 4 is true only for rows above the upper bound.
+        let wnull = pr_run(mut cat, "SELECT count(*) FROM (VALUES (1),(2),(5)) t(x) WHERE x BETWEEN NULL AND 4", "1")?
+        assert pr_i64(wnull.columns[0].get(0)) == 0
+        let wn2 = pr_run(mut cat, "SELECT x FROM (VALUES (1),(2),(5)) t(x) WHERE x NOT BETWEEN NULL AND 4 ORDER BY x", "1")?
+        assert wn2.len() == 1
+        assert pr_i64(wn2.columns[0].get(0)) == 5
+        // NaN leaf truth table matches explicit >= AND <=.
+        let na = pr_run(mut cat, "SELECT count(*) FILTER (WHERE x BETWEEN 'NaN'::DOUBLE AND 'NaN'::DOUBLE), count(*) FILTER (WHERE x >= 'NaN'::DOUBLE AND x <= 'NaN'::DOUBLE), count(*) FILTER (WHERE x BETWEEN 'NaN'::DOUBLE AND 5), count(*) FILTER (WHERE x BETWEEN 1 AND 5) FROM (VALUES (1.0),('NaN'::DOUBLE),(5.0),(NULL)) t(x)", "1")?
+        let na_between = pr_i64(na.columns[0].get(0))
+        let na_and = pr_i64(na.columns[1].get(0))
+        assert na_between == na_and
+        assert na_between == 1
+        // Explicit underscore filter also hits the predicate range mask.
+        let wnan = pr_run(mut cat, "SELECT count(*) FROM (VALUES (1.0),('NaN'::DOUBLE),(5.0)) t(x) WHERE x BETWEEN 1 AND 5", "1")?
+        assert pr_i64(wnan.columns[0].get(0)) == 2
+        // Collated text and date bounds.
+        let col = pr_run(mut cat, "SELECT count(*) FROM (VALUES ('A'),('m'),('Z'),(NULL)) t(x) WHERE x BETWEEN 'b' AND 'z' COLLATE NOCASE", "1")?
+        assert pr_i64(col.columns[0].get(0)) == 2
+        let dt = pr_run(mut cat, "SELECT count(*) FROM (VALUES (DATE '2024-01-01'),(DATE '2024-01-02'),(DATE '2024-01-04'),(NULL)) t(x) WHERE x BETWEEN DATE '2024-01-02' AND DATE '2024-01-03'", "1")?
+        assert pr_i64(dt.columns[0].get(0)) == 1
+    }
+}
+
+test "perf regression join pushdown plans and pruning results" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let _ = pr_exec(mut cat, "CREATE TABLE l(id INT, v INT, extra INT)", "1")?
+        let _ = pr_exec(mut cat, "INSERT INTO l VALUES (1,10,5),(2,20,-1),(3,30,7)", "1")?
+        let _ = pr_exec(mut cat, "CREATE TABLE r(id INT, w VARCHAR, fl INT)", "1")?
+        let _ = pr_exec(mut cat, "INSERT INTO r VALUES (1,'a',2),(2,'b',-2),(3,'c',3)", "1")?
+        // Inner join: single-side WHERE conjuncts are pushed into both scans.
+        let pi = pr_plan_query("SELECT l.id, l.v, r.w FROM l JOIN r ON l.id=r.id WHERE l.id=2 AND r.w='b'", cat)?
+        let jio = pr_find_join(pi)
+        let ji: bd.plan.Rel = match jio { .Some(x) => x, .None => fail bd.types.DbError.new(.Internal, "no join in inner plan") }
+        match ji.node.clone() {
+            .Join { left, right, .. } => {
+                assert pr_has_filter(left.view().to_owned())
+                assert pr_has_filter(right.view().to_owned())
+            },
+            _ => assert false
+        }
+        // Left join: preserved-side predicate pushed, nullable-side predicate kept above.
+        let pl = pr_plan_query("SELECT l.id, r.w FROM l LEFT JOIN r ON l.id=r.id WHERE l.id >= 2", cat)?
+        let jlo = pr_find_join(pl)
+        let jl: bd.plan.Rel = match jlo { .Some(x) => x, .None => fail bd.types.DbError.new(.Internal, "no join in left plan") }
+        match jl.node.clone() {
+            .Join { left, right, .. } => {
+                assert pr_has_filter(left.view().to_owned())
+                assert !pr_has_filter(right.view().to_owned())
+            },
+            _ => assert false
+        }
+        let pln = pr_plan_query("SELECT l.id, r.w FROM l LEFT JOIN r ON l.id=r.id WHERE r.w IS NULL", cat)?
+        let jlno = pr_find_join(pln)
+        let jln: bd.plan.Rel = match jlno { .Some(x) => x, .None => fail bd.types.DbError.new(.Internal, "no join in left-null plan") }
+        match jln.node.clone() {
+            .Join { left, right, .. } => {
+                assert !pr_has_filter(left.view().to_owned())
+                assert !pr_has_filter(right.view().to_owned())
+            },
+            _ => assert false
+        }
+        // Right join: symmetric to left.
+        let prj = pr_plan_query("SELECT l.id, r.id, l.v, r.w FROM l RIGHT JOIN r ON l.id=r.id WHERE r.id >= 2", cat)?
+        let jro = pr_find_join(prj)
+        let jr: bd.plan.Rel = match jro { .Some(x) => x, .None => fail bd.types.DbError.new(.Internal, "no join in right plan") }
+        match jr.node.clone() {
+            .Join { left, right, .. } => {
+                assert !pr_has_filter(left.view().to_owned())
+                assert pr_has_filter(right.view().to_owned())
+            },
+            _ => assert false
+        }
+        // Pushdown preserves outer-join NULL semantics.
+        let b1 = pr_run(mut cat, "SELECT l.id, x.w FROM l LEFT JOIN (VALUES (1,'a')) x(id,w) ON l.id=x.id WHERE l.id >= 2 ORDER BY l.id", "1")?
+        assert b1.len() == 2
+        assert pr_i64(b1.columns[0].get(0)) == 2
+        assert b1.columns[1].get(1) is .Null
+        let b2 = pr_run(mut cat, "SELECT l.id, x.w FROM l LEFT JOIN (VALUES (1,'a')) x(id,w) ON l.id=x.id WHERE x.w IS NULL ORDER BY l.id", "1")?
+        assert b2.len() == 2
+        assert pr_i64(b2.columns[0].get(0)) == 2
+        assert pr_i64(b2.columns[0].get(1)) == 3
+        let b3 = pr_run(mut cat, "SELECT x.id, r.id, x.v, r.w FROM (VALUES (1,10)) x(id,v) RIGHT JOIN r ON x.id=r.id WHERE r.id >= 2 ORDER BY r.id", "1")?
+        assert b3.len() == 2
+        assert pr_i64(b3.columns[1].get(0)) == 2
+        assert b3.columns[0].get(0) is .Null
+        assert b3.columns[3].get(0) is .Text("b")
+        // Column pruning: ON residual and filter use columns not projected out.
+        let b4 = pr_run(mut cat, "SELECT l.v FROM l JOIN r ON l.id=r.id AND l.extra > 0 AND r.fl > 0 ORDER BY l.v", "1")?
+        assert b4.len() == 2
+        assert pr_i64(b4.columns[0].get(0)) == 10
+        assert pr_i64(b4.columns[0].get(1)) == 30
+        let b5 = pr_run(mut cat, "SELECT r.w FROM l JOIN r ON l.id=r.id WHERE l.v >= 20 ORDER BY r.w", "1")?
+        assert b5.len() == 2
+        assert b5.columns[0].get(0) is .Text("b")
+        let b6 = pr_run(mut cat, "SELECT l.id+1 AS k, r.w FROM l JOIN r ON l.id+1 = r.id ORDER BY k", "1")?
+        assert b6.len() == 2
+        assert pr_i64(b6.columns[0].get(0)) == 2
+        assert b6.columns[1].get(0) is .Text("b")
+        let b7 = pr_run(mut cat, "SELECT r.w FROM l LEFT JOIN r ON l.id=r.id WHERE l.v >= 20 ORDER BY l.v", "1")?
+        assert b7.len() == 2
+        assert b7.columns[0].get(0) is .Text("b")
+        assert b7.columns[0].get(1) is .Text("c")
+        // NULL join keys stay unmatched and are not dropped by pruning.
+        let b8 = pr_run(mut cat, "SELECT a.id, b.w FROM (VALUES (NULL,1),(1,2)) a(id,v) LEFT JOIN (VALUES (NULL,'n'),(1,'a')) b(id,w) ON a.id=b.id ORDER BY a.v", "1")?
+        assert b8.len() == 2
+        assert b8.columns[0].get(0) is .Null
+        assert b8.columns[1].get(0) is .Null
+        assert b8.columns[1].get(1) is .Text("a")
+        // Chained join + aggregate keeps only needed columns and correct counts.
+        let b9 = pr_run(mut cat, "SELECT l.v, count(*) AS c FROM l JOIN r ON l.id=r.id JOIN (VALUES ('a'),('b')) s(w) ON r.w=s.w GROUP BY l.v ORDER BY l.v", "1")?
+        assert b9.len() == 2
+        assert pr_i64(b9.columns[0].get(0)) == 10
+        assert pr_i64(b9.columns[1].get(0)) == 1
+        assert pr_i64(b9.columns[0].get(1)) == 20
+        assert pr_i64(b9.columns[1].get(1)) == 1
+    }
+}
+
+test "perf regression CSV fast schema scan fallback and projection" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        // Fast schema/scan path: default dialect, homogeneous columns, projection subset.
+        let b1 = pr_run(mut cat, "SELECT b FROM read_csv_auto('tests/fixtures/fmtio/fnn.csv') ORDER BY b NULLS LAST", "1")?
+        assert b1.len() == 2
+        assert b1.columns[0].get(0) is .Text("x")
+        assert b1.columns[0].get(1) is .Null
+        let b2 = pr_run(mut cat, "SELECT typeof(a), typeof(b), a, b FROM read_csv_auto('tests/fixtures/fmtio/nulls.csv') ORDER BY a", "1")?
+        assert b2.len() == 2
+        assert b2.columns[0].get(0) is .Text("BIGINT")
+        assert b2.columns[1].get(0) is .Text("VARCHAR")
+        // Fallback: semicolon sniffing and explicit options.
+        let b3 = pr_run(mut cat, "SELECT a, b FROM read_csv_auto('tests/fixtures/fmtio/semi.csv') ORDER BY a", "1")?
+        assert b3.len() == 2
+        assert pr_i64(b3.columns[0].get(1)) == 2
+        assert b3.columns[1].get(1) is .Text("y")
+        let b4 = pr_run(mut cat, "SELECT b FROM read_csv_auto('tests/fixtures/fmtio/semi.csv') ORDER BY b", "1")?
+        assert b4.columns[0].get(0) is .Text("x")
+        let b5 = pr_run(mut cat, "SELECT a, b FROM read_csv('tests/fixtures/fmtio/semi.csv', delim=';') ORDER BY a", "1")?
+        assert b5.len() == 2
+        let b6 = pr_run(mut cat, "SELECT a, b FROM read_csv_auto('tests/fixtures/fmtio/fnn.csv', columns={'a':'BIGINT','b':'VARCHAR'}) ORDER BY a", "1")?
+        assert b6.len() == 2
+        let b7 = pr_run(mut cat, "SELECT a, b FROM read_csv_auto('tests/fixtures/fmtio/fnn.csv', types={'a':'BIGINT','b':'VARCHAR'}) ORDER BY a", "1")?
+        assert b7.len() == 2
+        let b8 = pr_run(mut cat, "SELECT typeof(a), typeof(b) FROM read_csv_auto('tests/fixtures/fmtio/fnn.csv', all_varchar=true) ORDER BY 1", "1")?
+        assert b8.columns[0].get(0) is .Text("VARCHAR")
+        // force_not_null + nullstr both fall back to the full generic reader.
+        let b9 = pr_run(mut cat, "SELECT a, CASE WHEN b IS NULL THEN 'NULL' WHEN b = '' THEN 'EMPTY' ELSE b END FROM read_csv_auto('tests/fixtures/fmtio/fnn_na.csv', force_not_null=['b'], nullstr='NA') ORDER BY a", "1")?
+        assert b9.len() == 2
+        assert b9.columns[1].get(0) is .Text("EMPTY")
+        assert b9.columns[1].get(1) is .Text("x")
+        let b10 = pr_run(mut cat, "SELECT a, CASE WHEN b IS NULL THEN 'NULL' WHEN b = '' THEN 'EMPTY' ELSE b END FROM read_csv_auto('tests/fixtures/fmtio/nulls2.csv', nullstr='NA') ORDER BY a", "1")?
+        assert b10.len() == 3
+        assert b10.columns[1].get(0) is .Text("EMPTY")
+        assert b10.columns[1].get(1) is .Text("NULL")
+        assert b10.columns[1].get(2) is .Text("x")
+        let b11 = pr_run(mut cat, "SELECT a, b FROM read_csv_auto('tests/fixtures/fmtio/fnn_na.csv', force_not_null=['b']) ORDER BY a", "1")?
+        assert b11.columns[1].get(0) is .Text("NA")
+        // Leading-zero and >6 fractional second values fall back without mistyping.
+        let b12 = pr_run(mut cat, "SELECT typeof(a), typeof(b) FROM read_csv_auto('tests/fixtures/fmtio/lz.csv') ORDER BY 1", "1")?
+        assert b12.columns[0].get(0) is .Text("VARCHAR")
+        let b13 = pr_run(mut cat, "SELECT ts, typeof(ts) FROM read_csv_auto('tests/fixtures/fmtio/ts.csv') ORDER BY ts", "1")?
+        assert b13.len() == 2
+        assert b13.columns[1].get(0) is .Text("TIMESTAMP")
+    }
+}
+
+test "perf regression parallel aggregate and top-N deterministic at threads 1/2/4/8" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let _ = pr_exec(mut cat, "CREATE TABLE pt AS SELECT i AS k, i % 5 AS m, CAST(i % 3 AS VARCHAR) AS s, CASE WHEN i % 7 = 0 THEN NULL ELSE i / 2.0 END AS d FROM range(160000) t(i)", "1")?
+        let _ = pr_exec(mut cat, "CREATE TABLE pn AS SELECT CASE WHEN i % 4 = 0 THEN NULL ELSE i END AS x, i % 9 AS m FROM range(140000) t(i)", "1")?
+        let ts: [str] = ["1", "2", "4", "8"]
+        let agg_q = "SELECT sum(k), count(*), count(d), min(k), max(k) FROM pt"
+        let g1_q = "SELECT k % 13 AS kk, count(*), sum(k) FROM pt GROUP BY 1"
+        let g2_q = "SELECT s, count(*), sum(k) FROM pt GROUP BY 1"
+        let g3_q = "SELECT CASE WHEN k % 3 = 0 THEN NULL ELSE k % 4 END AS g, count(*) FROM pt GROUP BY 1"
+        let g4_q = "SELECT k % 5 AS a, s, count(*) FROM pt GROUP BY 1, 2"
+        let o1_q = "SELECT k FROM pt ORDER BY k DESC LIMIT 5"
+        let o2_q = "SELECT k FROM pt ORDER BY k DESC LIMIT 3 OFFSET 2"
+        let o3_q = "SELECT k, m FROM pt ORDER BY m LIMIT 9"
+        let o4_q = "SELECT x FROM pn ORDER BY x ASC NULLS FIRST LIMIT 5"
+        let o5_q = "SELECT x FROM pn ORDER BY x DESC LIMIT 3 OFFSET 1"
+        let base_agg = pr_run(mut cat, agg_q, "1")?
+        let base_g1 = pr_run(mut cat, g1_q, "1")?
+        let base_g2 = pr_run(mut cat, g2_q, "1")?
+        let base_g3 = pr_run(mut cat, g3_q, "1")?
+        let base_g4 = pr_run(mut cat, g4_q, "1")?
+        let base_o1 = pr_run(mut cat, o1_q, "1")?
+        let base_o2 = pr_run(mut cat, o2_q, "1")?
+        let base_o3 = pr_run(mut cat, o3_q, "1")?
+        let base_o4 = pr_run(mut cat, o4_q, "1")?
+        let base_o5 = pr_run(mut cat, o5_q, "1")?
+        assert base_agg.len() == 1
+        assert base_g1.len() == 13
+        assert base_g2.len() == 3
+        assert base_g3.len() == 5
+        assert base_g4.len() == 15
+        assert base_o1.len() == 5
+        assert pr_i64(base_o1.columns[0].get(0)) == 159999
+        assert base_o4.columns[0].get(0) is .Null
+        for ti in 0..ts.len() {
+            assert pr_batch_eq(base_agg, pr_run(mut cat, agg_q, ts[ti])?)
+            // Unordered GROUP BY output keeps serial first-appearance order.
+            assert pr_batch_eq(base_g1, pr_run(mut cat, g1_q, ts[ti])?)
+            assert pr_batch_eq(base_g2, pr_run(mut cat, g2_q, ts[ti])?)
+            assert pr_batch_eq(base_g3, pr_run(mut cat, g3_q, ts[ti])?)
+            assert pr_batch_eq(base_g4, pr_run(mut cat, g4_q, ts[ti])?)
+            assert pr_batch_eq(base_o1, pr_run(mut cat, o1_q, ts[ti])?)
+            assert pr_batch_eq(base_o2, pr_run(mut cat, o2_q, ts[ti])?)
+            assert pr_batch_eq(base_o3, pr_run(mut cat, o3_q, ts[ti])?)
+            assert pr_batch_eq(base_o4, pr_run(mut cat, o4_q, ts[ti])?)
+            assert pr_batch_eq(base_o5, pr_run(mut cat, o5_q, ts[ti])?)
+        }
+        // Join output feeding the parallel materialised-col aggregate path.
+        let j_q = "SELECT t.m, count(*), sum(t.k) FROM pt t JOIN (SELECT i AS k FROM range(160000) u(i)) u ON t.k=u.k GROUP BY t.m ORDER BY t.m"
+        let bj1 = pr_run(mut cat, j_q, "1")?
+        let bj4 = pr_run(mut cat, j_q, "4")?
+        assert pr_batch_eq(bj1, bj4)
+        // Existing multi-row-group Parquet fixture exercises parallel aggregate/top-N.
+        let pq = "tests/fixtures/p3/i_multi_rg.parquet"
+        let pq_agg = "SELECT k % 13 AS kk, count(*), sum(id) FROM read_parquet('${pq}') GROUP BY 1 ORDER BY 1"
+        let pq_top = "SELECT id, k FROM read_parquet('${pq}') WHERE id >= 100 ORDER BY k DESC, id LIMIT 7 OFFSET 2"
+        let pqa1 = pr_run(mut cat, pq_agg, "1")?
+        let pqt1 = pr_run(mut cat, pq_top, "1")?
+        assert pqt1.len() == 7
+        assert pr_batch_eq(pqa1, pr_run(mut cat, pq_agg, "2")?)
+        assert pr_batch_eq(pqa1, pr_run(mut cat, pq_agg, "4")?)
+        assert pr_batch_eq(pqa1, pr_run(mut cat, pq_agg, "8")?)
+        assert pr_batch_eq(pqt1, pr_run(mut cat, pq_top, "2")?)
+        assert pr_batch_eq(pqt1, pr_run(mut cat, pq_top, "4")?)
+        assert pr_batch_eq(pqt1, pr_run(mut cat, pq_top, "8")?)
+    }
+}

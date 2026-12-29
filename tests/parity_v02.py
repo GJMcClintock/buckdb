@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bloodduck v0.2 vs DuckDB 2.0.1 parity harness.
+"""BuckDB v0.2 vs DuckDB 2.0.1 parity harness.
 
 Same contract as tests/parity.py, but runs tests/cases_v02.py (the v0.2 "beyond goose"
 ledger). Compares VALUES only (headers ignored), float tolerance 1e-9, ordered or multiset.
@@ -7,9 +7,9 @@ ledger). Compares VALUES only (headers ignored), float tolerance 1e-9, ordered o
 Extras beyond parity.py:
 - `{TMP}` in a case's setup/query is replaced with a fresh per-run temp dir under /tmp
   (used by COPY TO cases; each engine gets its own dir so file writes never collide).
-- `expect_error` cases: both engines must fail; bloodduck stderr must contain the substring.
+- `expect_error` cases: both engines must fail; buckdb stderr must contain the substring.
 - `skip_duckdb` cases are skipped in --check-duckdb (none currently).
-- `--baseline` tolerates failing bloodduck comparisons (prints failures + summary, exit 0
+- `--baseline` tolerates failing buckdb comparisons (prints failures + summary, exit 0
   when the binary exists) since v0.2 features are not implemented yet.
 - Known 2.0.1 oracle deltas (shared `parity.KNOWN_2_0_DELTAS`, e.g. `fn_date_trunc`) are
   reported as XFAIL and do not fail the run against a 2.0.1 oracle; `--strict` or a
@@ -22,7 +22,7 @@ Usage:
   python3 tests/parity_v02.py --list           # list case names
   python3 tests/parity_v02.py --check-duckdb   # run cases on duckdb only, report pass/fail
   python3 tests/parity_v02.py --summary-only   # failing names + summary only
-  python3 tests/parity_v02.py --baseline       # tolerate bloodduck failures, exit 0
+  python3 tests/parity_v02.py --baseline       # tolerate buckdb failures, exit 0
   python3 tests/parity_v02.py --strict         # no known-2.0.1-delta allowance
 """
 import argparse
@@ -39,7 +39,7 @@ sys.path.insert(0, HERE)
 from cases_v02 import CASES_V02 as _BASE_CASES  # noqa: E402
 import parity  # noqa: E402
 from parity import (  # noqa: E402
-    BLOODDUCK_BIN,
+    BUCKDB_BIN,
     CSV_SENTINEL_SQL,
     CSV_START_SQL,
     KNOWN_2_0_DELTAS,
@@ -58,131 +58,28 @@ TMP_TOKEN = "{TMP}"
 # Wave golden cases: cases_w3 ... cases_w9 are appended after cases_v02 when
 # present, so each wave lane adds its own file without editing cases_v02.py.
 CASES_V02 = list(_BASE_CASES)
-for _wave in range(1, 10):
-    _modname = f"cases_w{_wave}"
+
+def _add_module_cases(name):
     try:
-        _mod = importlib.import_module(_modname)
-    except ModuleNotFoundError as _exc:
-        if _exc.name != _modname:
+        mod = importlib.import_module(name)
+    except ModuleNotFoundError as exc:
+        if exc.name != name:
             raise
-        continue
-    CASES_V02.extend(getattr(_mod, "CASES", []))
-try:
-    _mod9a = importlib.import_module("cases_w9a")
-except ModuleNotFoundError as _exc:
-    if _exc.name != "cases_w9a":
-        raise
-else:
-    CASES_V02.extend(getattr(_mod9a, "CASES", []))
-try:
-    _modp7 = importlib.import_module("cases_p7")
-except ModuleNotFoundError as _exc:
-    if _exc.name != "cases_p7":
-        raise
-else:
-    CASES_V02.extend(getattr(_modp7, "CASES", []))
-try:
-    _modp7ddl = importlib.import_module("cases_p7_ddl")
-except ModuleNotFoundError as _exc:
-    if _exc.name != "cases_p7_ddl":
-        raise
-else:
-    CASES_V02.extend(getattr(_modp7ddl, "CASES", []))
-try:
-    _modp7l = importlib.import_module("cases_p7_lateral")
-except ModuleNotFoundError as _exc:
-    if _exc.name != "cases_p7_lateral":
-        raise
-else:
-    CASES_V02.extend(getattr(_modp7l, "CASES", []))
-try:
-    _mod9c = importlib.import_module("cases_w9c")
-except ModuleNotFoundError as _exc:
-    if _exc.name != "cases_w9c":
-        raise
-else:
-    CASES_V02.extend(getattr(_mod9c, "CASES", []))
-try:
-    _modsqltail = importlib.import_module("cases_sqltail")
-except ModuleNotFoundError as _exc:
-    if _exc.name != "cases_sqltail":
-        raise
-else:
-    CASES_V02.extend(getattr(_modsqltail, "CASES", []))
-try:
-    _modp6exp = importlib.import_module("cases_p6_export")
-except ModuleNotFoundError as _exc:
-    if _exc.name != "cases_p6_export":
-        raise
-else:
-    CASES_V02.extend(getattr(_modp6exp, "CASES", []))
-try:
-    _modcsvopts = importlib.import_module("cases_csv_opts")
-except ModuleNotFoundError as _exc:
-    if _exc.name != "cases_csv_opts":
-        raise
-else:
-    CASES_V02.extend(getattr(_modcsvopts, "CASES", []))
-try:
-    _modw7f = importlib.import_module("cases_w7_files")
-except ModuleNotFoundError as _exc:
-    if _exc.name != "cases_w7_files":
-        raise
-else:
-    CASES_V02.extend(getattr(_modw7f, "CASES", []))
-try:
-    _modp5txn = importlib.import_module("cases_p5_txn")
-except ModuleNotFoundError as _exc:
-    if _exc.name != "cases_p5_txn":
-        raise
-else:
-    CASES_V02.extend(getattr(_modp5txn, "CASES", []))
-try:
-    _modp5att = importlib.import_module("cases_p5_attach")
-except ModuleNotFoundError as _exc:
-    if _exc.name != "cases_p5_attach":
-        raise
-else:
-    CASES_V02.extend(getattr(_modp5att, "CASES", []))
+        return
+    CASES_V02.extend(getattr(mod, "CASES", []))
+
+for _name in [f"cases_w{i}" for i in range(1, 10)] + [
+    "cases_w9a", "cases_p7", "cases_p7_ddl", "cases_p7_lateral", "cases_w9c",
+    "cases_sqltail", "cases_p6_export", "cases_csv_opts", "cases_w7_files",
+    "cases_p5_txn", "cases_p5_attach", "cases_p8_set", "cases_p8res",
+    "cases_sqlres", "cases_cli", "cases_perf_regressions"
+]:
+    _add_module_cases(_name)
 for _fn in sorted(os.listdir(HERE)):
     if _fn.startswith("cases_p3_") and _fn.endswith(".py"):
-        _mod = importlib.import_module(_fn[:-3])
-        CASES_V02.extend(getattr(_mod, "CASES", []))
-for _fn in sorted(os.listdir(HERE)):
-    # cases_p6_export is loaded explicitly above; skip it in the wildcard.
-    if _fn.startswith("cases_p6_") and _fn != "cases_p6_export.py" and _fn.endswith(".py"):
-        _mod = importlib.import_module(_fn[:-3])
-        CASES_V02.extend(getattr(_mod, "CASES", []))
-try:
-    _modp8 = importlib.import_module("cases_p8_set")
-except ModuleNotFoundError as _exc:
-    if _exc.name != "cases_p8_set":
-        raise
-else:
-    CASES_V02.extend(getattr(_modp8, "CASES", []))
-try:
-    _modp8res = importlib.import_module("cases_p8res")
-except ModuleNotFoundError as _exc:
-    if _exc.name != "cases_p8res":
-        raise
-else:
-    CASES_V02.extend(getattr(_modp8res, "CASES", []))
-try:
-    _modsqlres = importlib.import_module("cases_sqlres")
-except ModuleNotFoundError as _exc:
-    if _exc.name != "cases_sqlres":
-        raise
-else:
-    CASES_V02.extend(getattr(_modsqlres, "CASES", []))
-
-try:
-    _modcli = importlib.import_module("cases_cli")
-except ModuleNotFoundError as _exc:
-    if _exc.name != "cases_cli":
-        raise
-else:
-    CASES_V02.extend(getattr(_modcli, "CASES", []))
-
+        _add_module_cases(_fn[:-3])
+    elif _fn.startswith("cases_p6_") and _fn != "cases_p6_export.py" and _fn.endswith(".py"):
+        _add_module_cases(_fn[:-3])
 
 # ---------------------------------------------------------------- case helpers
 
@@ -239,10 +136,10 @@ def run_duckdb(case):
     return out["rows"], out["error"]
 
 
-# -------------------------------------------------------------- bloodduck side
+# -------------------------------------------------------------- buckdb side
 
-def run_bloodduck(bin_path, case):
-    """Return bloodduck rows, or None for an expect_error case that failed as required.
+def run_buckdb(bin_path, case):
+    """Return buckdb rows, or None for an expect_error case that failed as required.
 
     Raises RuntimeError on unexpected exit status / missing expect_error substring.
     """
@@ -261,7 +158,7 @@ def run_bloodduck(bin_path, case):
         shutil.rmtree(tmpdir, ignore_errors=True)
     if case.get("expect_error"):
         if p.returncode == 0:
-            raise RuntimeError("expected an error, but bloodduck succeeded")
+            raise RuntimeError("expected an error, but buckdb succeeded")
         want = case["expect_error"]
         if want and want not in p.stderr:
             raise RuntimeError(f"stderr missing {want!r}: {p.stderr.strip()}")
@@ -282,7 +179,7 @@ def main():
     ap.add_argument("--summary-only", action="store_true",
                     help="print only failing case names and the summary")
     ap.add_argument("--baseline", action="store_true",
-                    help="tolerate bloodduck failures (exit 0 if binary exists)")
+                    help="tolerate buckdb failures (exit 0 if binary exists)")
     ap.add_argument("--strict", action="store_true",
                     help="exit 1 on any failure, including known 2.0.1 deltas (KNOWN_2_0_DELTAS)")
     ap.add_argument("--duckdb-1.4", dest="duckdb_1_4", action="store_true",
@@ -328,9 +225,9 @@ def main():
         print(f"\n{total - failed}/{total} cases valid on duckdb")
         return 1 if failed else 0
 
-    if not (os.path.isfile(BLOODDUCK_BIN) and os.access(BLOODDUCK_BIN, os.X_OK)):
-        print(f"bloodduck binary not found or not executable: {BLOODDUCK_BIN}")
-        print("Set BLOODDUCK_BIN=/path/to/bloodduck-bin, or build the cli package first.")
+    if not (os.path.isfile(BUCKDB_BIN) and os.access(BUCKDB_BIN, os.X_OK)):
+        print(f"buckdb binary not found or not executable: {BUCKDB_BIN}")
+        print("Set BUCKDB_BIN=/path/to/buckdb-bin, or build the cli package first.")
         return 2
 
     failures = []
@@ -346,7 +243,7 @@ def main():
                                  f"duckdb did not fail (expect_error {c['expect_error']!r})"))
                 continue
             try:
-                run_bloodduck(BLOODDUCK_BIN, c)
+                run_buckdb(BUCKDB_BIN, c)
             except Exception as e:
                 failures.append((c, None, None, str(e)))
             continue
@@ -355,7 +252,7 @@ def main():
             continue
         duck_rows = norm_expected(duck_rows)
         try:
-            bd_rows = run_bloodduck(BLOODDUCK_BIN, c)
+            bd_rows = run_buckdb(BUCKDB_BIN, c)
         except Exception as e:
             failures.append((c, duck_rows, None, str(e)))
             continue
@@ -381,7 +278,7 @@ def main():
                 for line in fmt_rows(duck_rows):
                     print(line)
             if bd_rows is not None:
-                print("  actual (bloodduck):")
+                print("  actual (buckdb):")
                 for line in fmt_rows(bd_rows):
                     print(line)
         for c, _duck_rows, _bd_rows, why in xfails:

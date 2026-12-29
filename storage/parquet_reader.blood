@@ -29,8 +29,6 @@ priv fn chunk_span(cm: parquet.ColumnMetaData, file_len: u64) -> (u64, u64) fail
     (start, clen)
 }
 
-/// Parquet converted-type codes we care about.
-priv const CT_UTF8: i64 = 0
 priv const CT_DECIMAL: i64 = 5
 priv const CT_DATE: i64 = 6
 priv const CT_TIME_MILLIS: i64 = 7
@@ -43,8 +41,6 @@ priv const CT_UINT_32: i64 = 13
 priv const CT_UINT_64: i64 = 14
 priv const CT_INT_8: i64 = 15
 priv const CT_INT_16: i64 = 16
-priv const CT_INT_32: i64 = 17
-priv const CT_INT_64: i64 = 18
 priv const CT_JSON: i64 = 19
 
 // Packed temporal logical type code: low 2 bits kind (1 TIME, 2 TIMESTAMP),
@@ -463,24 +459,20 @@ priv fn decode_column_range(fd: std.os.Fd, file_len: u64, meta: parquet.FileMeta
     let uuid_col = ty is .Uuid
     let flba_len: u64 = if pt == parquet.PhysicalType.FixedLenByteArray && leaf.type_length > 0 { leaf.type_length.to_u64() } else { 0 }
     let max_def: u64 = if leaf.repetition == parquet.RepetitionType.Optional { 1 } else { 0 }
+    let dec_ints = dec_int_col(ty.clone(), pt) && !dec_bytes && !uuid_col
     let cap: u64 = 0
-    let cap_lim: u64 = alloc_cap(file_len)
+    // Pre-reserve from row-group metadata; cap against crafted footers claiming huge totals.
+    let cap_lim: u64 = 1_048_576u64
     for rg in rg_from..rg_to {
         let nr: u64 = meta.row_groups[rg].num_rows.to_u64()
         if nr > parquet.MAX_RG_ROWS { fail page_err("row group row count out of range") }
-        let add: u64 = if mask.len() > 0 {
-            let sel: u64 = 0
-            for i in 0..nr { if mask[i] == 2 { sel += 1 } }
-            sel
-        } else {
-            nr
-        }
+        let add: u64 = if mask.len() > 0 { mask_count_sel(mask, 0, nr) } else { nr }
         if cap < cap_lim {
             let room: u64 = cap_lim - cap
             cap += if add < room { add } else { room }
         }
     }
-    let col = bd.types.Column.with_capacity(ty.clone(), cap)
+    let col = column_with_capacity(ty.clone(), cap, dec_ints)
     for rg in rg_from..rg_to {
         let chunk = meta.row_groups[rg].columns[ci]
         let cm: parquet.ColumnMetaData = match chunk.meta_data {
@@ -597,36 +589,9 @@ priv fn decode_geometry_range(fd: std.os.Fd, file_len: u64, meta: parquet.FileMe
     col
 }
 
-/// Big-endian two's-complement bytes (1..8) to a signed i64.
-priv fn be_signed_i64(b: [u8], len: u64) -> i64 {
-    let u: u64 = if (b[0] & 0x80) != 0 { std.u64.MAX } else { 0 }
-    let i: u64 = 0
-    while i < len {
-        u = (u << 8) | b[i].to_u64()
-        i += 1
-    }
-    u.to_i64()
-}
 
 priv fn hex_nib(n: u8) -> str {
-    match n {
-        0 => "0",
-        1 => "1",
-        2 => "2",
-        3 => "3",
-        4 => "4",
-        5 => "5",
-        6 => "6",
-        7 => "7",
-        8 => "8",
-        9 => "9",
-        10 => "a",
-        11 => "b",
-        12 => "c",
-        13 => "d",
-        14 => "e",
-        _ => "f",
-    }
+    std.text.from_utf8([std.enc.hex_digit_lower(n.to_u64())]) ?? ""
 }
 
 /// Canonical lowercase 8-4-4-4-12 UUID text.
@@ -690,6 +655,12 @@ priv fn decode_chunk(
             }
             if pv > parquet.MAX_PAGE_VALUES { fail page_err("page num_values out of range") }
             if pv > nvals - got { fail page_err("page num_values exceeds remaining chunk values") }
+            // Masked page skip (3B): no surviving row -> skip decompression.
+            if mask.len() > 0 && got + pv <= mask.len() && mask_count_sel(mask, got, got + pv) == 0 {
+                got += pv
+                pos = body_at + hdr.comp
+                continue
+            }
             let pn = decode_data_page(hdr, body, codec, pt, unsigned, max_def, dict, flba_len, dec_bytes, uuid_col, mut col, mask, got)?
             if pn > std.u64.MAX - got { fail page_err("page value count overflow") }
             got += pn
@@ -841,9 +812,17 @@ pub fn ParquetSource.num_rows_in(p: ParquetSource, rg: u64) -> u64 {
     }
 }
 
+pub fn ParquetSource.open_fd(p: ParquetSource) -> std.os.Fd needs { std.sys.Fs } fails { bd.types.DbError } {
+    open_input(p.path)?
+}
+
 pub fn ParquetSource.read_group(p: ParquetSource, rg: u64, want: [bool]) -> (Vec<bd.types.Column>, u64) needs { std.sys.Fs } fails { bd.types.DbError } {
     let fd = open_input(p.path)?
     defer std.sys.Fs.close_quiet(move fd)
+    p.read_group_fd(fd, rg, want)?
+}
+
+pub fn ParquetSource.read_group_fd(p: ParquetSource, fd: std.os.Fd, rg: u64, want: [bool]) -> (Vec<bd.types.Column>, u64) needs { std.sys.Fs } fails { bd.types.DbError } {
     match p.nested {
         .Some(nd) => read_nested_row_group(fd, p.file_len, nd, rg, p.path, want)?,
         .None => {
@@ -872,6 +851,10 @@ pub fn ParquetSource.read_group(p: ParquetSource, rg: u64, want: [bool]) -> (Vec
 pub fn ParquetSource.read_col_masked(p: ParquetSource, rg: u64, ci: u64, mask: [u8], sel: u64) -> bd.types.Column needs { std.sys.Fs } fails { bd.types.DbError } {
     let fd = open_input(p.path)?
     defer std.sys.Fs.close_quiet(move fd)
+    p.read_col_masked_fd(fd, rg, ci, mask, sel)?
+}
+
+pub fn ParquetSource.read_col_masked_fd(p: ParquetSource, fd: std.os.Fd, rg: u64, ci: u64, mask: [u8], sel: u64) -> bd.types.Column needs { std.sys.Fs } fails { bd.types.DbError } {
     match p.nested {
         .Some(nd) => {
             let ntop = nd.tops.len()

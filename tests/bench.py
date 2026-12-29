@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""bloodduck vs duckdb benchmark: lineitem-like Parquet + TPC-H Q6-style queries.
+"""buckdb vs duckdb benchmark: lineitem-like Parquet + TPC-H Q6-style queries.
 
 Generates tests/bench-data/lineitem.parquet (via duckdb python) and runs Q6 (filter +
-aggregate) and a GROUP BY variant on duckdb-python and the bloodduck binary, reporting
+aggregate) and a GROUP BY variant on duckdb-python and the buckdb binary, reporting
 wall seconds and peak RSS per engine (both measured as child processes via
 /usr/bin/time -v when available).
 
@@ -26,8 +26,8 @@ sys.path.insert(0, HERE)
 from parity import ORACLE_1_4_PY, resolve_oracle  # noqa: E402
 
 DUCKDB_PY = resolve_oracle()
-BLOODDUCK_BIN = os.environ.get(
-    "BLOODDUCK_BIN", os.path.join(os.path.dirname(HERE), "bloodduck-bin"))
+BUCKDB_BIN = os.environ.get(
+    "BUCKDB_BIN", os.path.join(os.path.dirname(HERE), "buckdb-bin"))
 
 Q6_WHERE = ("WHERE l_shipdate >= DATE '1994-01-01' AND l_shipdate < DATE '1995-01-01' "
             "AND l_discount BETWEEN 0.05 AND 0.07 AND l_quantity < 24")
@@ -140,10 +140,10 @@ def main():
     duck_script.close()
 
     engines = [("duckdb", [DUCKDB_PY, duck_script.name])]
-    if os.path.isfile(BLOODDUCK_BIN) and os.access(BLOODDUCK_BIN, os.X_OK):
-        engines.append(("bloodduck", [BLOODDUCK_BIN, "--csv", "-c"]))
+    if os.path.isfile(BUCKDB_BIN) and os.access(BUCKDB_BIN, os.X_OK):
+        engines.append(("buckdb", [BUCKDB_BIN, "--csv", "-c"]))
     else:
-        print(f"note: bloodduck binary not found at {BLOODDUCK_BIN}; "
+        print(f"note: buckdb binary not found at {BUCKDB_BIN}; "
               "duckdb-only run\n")
 
     print(f"{'engine':<10} {'query':<13} {'wall_s':>8} {'peak_rss_mb':>12} "
@@ -153,7 +153,7 @@ def main():
         for engine, base in engines:
             out, wall, rss = run_measured(base + [sql])
             lines = out.strip().splitlines()
-            nrows = len(lines) - (1 if engine == "bloodduck" else 0)
+            nrows = len(lines) - (1 if engine == "buckdb" else 0)
             print(f"{engine:<10} {name:<13} {wall:>8.3f} {rss:>12.1f} "
                   f"{nrows:>7}  {checksum(out)}")
 

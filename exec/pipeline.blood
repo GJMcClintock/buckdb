@@ -7,8 +7,6 @@
 /// "Streaming Limit" marker.
 namespace bd.exec
 
-pub const STREAMING_LIMIT_LABEL: str = "Streaming Limit"
-
 /// Plan label hook for EXPLAIN text (P3-G).
 pub fn stream_limit_label() -> str {
     "Streaming Limit".clone()
@@ -532,6 +530,76 @@ priv fn parallel_values_agg(cat: bd.types.Catalog, rel: bd.plan.Rel, outer: [bd.
     .Some((ocols, on))
 }
 
+/// Parallel Parquet aggregate over Scan/Filter/Project -> Aggregate -> Project(s)
+/// chains. Returns None for unsupported shapes, threads<=1 or non-parquet leaves.
+priv fn parallel_agg_stream(cat: bd.types.Catalog, rel: bd.plan.Rel, outer: [bd.types.Value], mut prof: Profile) -> Option<(Vec<bd.types.Column>, u64)> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let nodes: Vec<bd.plan.Rel> = Vec.new()
+    if !pipe_flatten(rel.clone(), mut nodes) { return .None }
+    if nodes.len() < 2u64 { return .None }
+    let agg_i: u64 = 0
+    let has_agg = false
+    for i in 1..nodes.len() {
+        match nodes[i].node.clone() {
+            .Aggregate { .. } => {
+                if has_agg { return .None }
+                has_agg = true
+                agg_i = i
+            },
+            .Project { .. } => {},
+            .Filter { .. } => {
+                if has_agg { return .None }
+            },
+            _ => return .None
+        }
+    }
+    if !has_agg || agg_i == 0 { return .None }
+    // Suffix after the aggregate must be pure projections.
+    for i in agg_i + 1..nodes.len() {
+        match nodes[i].node.clone() {
+            .Project { .. } => {},
+            _ => return .None
+        }
+    }
+    let agg_rel = nodes[agg_i].clone()
+    let groups: Vec<bd.plan.Expr> = match agg_rel.node.clone() {
+        .Aggregate { groups, .. } => groups,
+        _ => Vec.new()
+    }
+    let aggs: Vec<bd.plan.AggCall> = match agg_rel.node.clone() {
+        .Aggregate { aggs, .. } => aggs,
+        _ => Vec.new()
+    }
+    let input: bd.plan.Rel = match agg_rel.node.clone() {
+        .Aggregate { input, .. } => input.view().to_owned(),
+        _ => return .None
+    }
+    let opts = parallel_opts(cat.settings.clone())
+    if opts.threads <= 1u64 { return .None }
+    if agg_coll_sensitive(cat.clone(), groups.clone(), aggs.clone()) { return .None }
+    let need = agg_child_need(groups.clone(), aggs.clone(), input.schema.len())
+    let pair = match bd.exec.try_parallel_aggregate(cat.clone(), agg_rel.schema.clone(), input, groups, aggs, outer, need.view_of(), opts, mut prof)? {
+        .Some(x) => x,
+        .None => return .None
+    }
+    let mut_cur = pair.0
+    let mut_n = pair.1
+    for i in agg_i + 1..nodes.len() {
+        let exprs: Vec<bd.plan.Expr> = match nodes[i].node.clone() {
+            .Project { exprs, .. } => exprs,
+            _ => return .Some((mut_cur, mut_n))
+        }
+        let ch = Chunk.from_columns(mut_cur, mut_n)
+        let out: Vec<bd.types.Column> = Vec.with_capacity(exprs.len())
+        for j in 0..exprs.len() {
+            let cc = project_vec(cat.clone(), outer, exprs[j].clone(), ch.clone())?
+            out.push(chunkcol_plain(cc))
+        }
+        mut_n = ch.effective_len()
+        mut_cur = out
+    }
+    .Some((mut_cur, mut_n))
+}
+
 pub fn try_stream(cat: bd.types.Catalog, rel: bd.plan.Rel, outer: [bd.types.Value], mut prof: Profile, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> Option<(Vec<bd.types.Column>, u64)> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
     // Slice F: streamed range chains (parallel Filter/Project, ORDER top-N,
     // UNNEST chunks) run before the memory-limit guard so huge ranges stream
@@ -551,10 +619,19 @@ pub fn try_stream(cat: bd.types.Catalog, rel: bd.plan.Rel, outer: [bd.types.Valu
         .Some(r) => return .Some(r),
         .None => {}
     }
-    // P3-E: dictionary-preserving aggregate path for string GROUP BY over Parquet.
+    // P3-E: dictionary-preserving aggregate path for string GROUP BY over Parquet
+    // (parallel over row groups for threads>1, serial when profiling/limited).
     match dict_agg_stream(cat.clone(), rel.clone(), outer, mut prof)? {
         .Some(r) => return .Some(r),
         .None => {}
+    }
+    // Parallel Parquet aggregate for Scan/Filter/Project -> Aggregate -> Project
+    // chains (including string GROUP BY that the dict path does not handle).
+    if !prof.is_enabled() {
+        match parallel_agg_stream(cat.clone(), rel.clone(), outer, mut prof)? {
+            .Some(r) => return .Some(r),
+            .None => {}
+        }
     }
     let nodes: Vec<bd.plan.Rel> = Vec.new()
     if !pipe_flatten(rel.clone(), mut nodes) { return .None }

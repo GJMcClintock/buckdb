@@ -205,14 +205,6 @@ CASES = [
 # and is asserted only at 2000).
 
 
-def _w5_deep_arr(n):
-    return "[" * n + "1" + "]" * n
-
-
-def _w5_deep_obj(n):
-    return "{\"a\":" * n + "1" + "}" * n
-
-
 _arr2000 = "repeat('[', 2000) || '1' || repeat(']', 2000)"
 CASES.append({
     "name": "w5_deep_nesting_2000",

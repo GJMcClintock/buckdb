@@ -491,6 +491,19 @@ test "three valued logic and comparisons" {
     }
 }
 
+test "substring projection and membership count unicode characters and preserve nulls" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let b = sql_batch(mut cat, "SELECT substring(s, 2, 2), substr(s, 1, 2) FROM (VALUES (1,'aé🐾z'), (2,'猫'), (3,NULL)) t(i,s) WHERE substring(s, 1, 2) IN ('aé','猫') OR s IS NULL ORDER BY i")?
+        assert b.len() == 3
+        assert_text_v(cell(b, 0, 0), "é🐾")
+        assert_text_v(cell(b, 0, 1), "aé")
+        assert_text_v(cell(b, 1, 0), "")
+        assert_text_v(cell(b, 1, 1), "猫")
+        assert_null_v(cell(b, 2, 0))
+    }
+}
+
 test "in list, is null, case, like" {
     provide { std.tasks.PoolTasks, std.sys.Host } {
         let cat = bd.types.Catalog.new()
@@ -2058,6 +2071,341 @@ test "correlated scalar subquery select list and where" {
         assert b2.len() == 2
         assert_int_v(cell(b2, 0, 0), 1)
         assert_int_v(cell(b2, 1, 0), 2)
+    }
+}
+
+test "uncorrelated scalar and IN subqueries hoist across outer rows" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let _ = exec_sql(mut cat, "CREATE TABLE a(x INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO a VALUES (1),(2),(NULL)")?
+        let _ = exec_sql(mut cat, "CREATE TABLE b(y INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO b VALUES (1),(NULL)")?
+        let _ = exec_sql(mut cat, "CREATE TABLE c(y INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO c VALUES (2)")?
+        let _ = exec_sql(mut cat, "CREATE TABLE e(y INTEGER)")?
+        let _ = exec_sql(mut cat, "CREATE TABLE d(z INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO d VALUES (1),(2)")?
+        // Scalar subquery over several outer rows.
+        let bs = sql_batch(mut cat, "SELECT x, (SELECT max(y) FROM b) AS m FROM a ORDER BY x NULLS LAST")?
+        assert bs.len() == 3
+        assert_int_v(cell(bs, 0, 0), 1)
+        assert_int_v(cell(bs, 0, 1), 1)
+        assert_int_v(cell(bs, 1, 0), 2)
+        assert_int_v(cell(bs, 1, 1), 1)
+        assert_null_v(cell(bs, 2, 0))
+        assert_int_v(cell(bs, 2, 1), 1)
+        // Empty scalar subquery still yields NULL.
+        let be = sql_batch(mut cat, "SELECT (SELECT y FROM e) AS n")?
+        assert_null_v(cell(be, 0, 0))
+        // IN / NOT IN with NULL and empty RHS via the semi/anti join path.
+        let bin = sql_batch(mut cat, "SELECT x FROM a WHERE x IN (SELECT y FROM b) ORDER BY x")?
+        assert bin.len() == 1
+        assert_int_v(cell(bin, 0, 0), 1)
+        let bni_null = sql_batch(mut cat, "SELECT x FROM a WHERE x NOT IN (SELECT y FROM b) ORDER BY x")?
+        assert bni_null.len() == 0
+        let bni_plain = sql_batch(mut cat, "SELECT x FROM a WHERE x NOT IN (SELECT y FROM c) ORDER BY x NULLS LAST")?
+        assert bni_plain.len() == 1
+        assert_int_v(cell(bni_plain, 0, 0), 1)
+        let bin_empty = sql_batch(mut cat, "SELECT x FROM a WHERE x IN (SELECT y FROM e)")?
+        assert bin_empty.len() == 0
+        // NOT IN over an empty subquery keeps even a NULL left operand.
+        let bni_empty = sql_batch(mut cat, "SELECT x FROM a WHERE x NOT IN (SELECT y FROM e) ORDER BY x NULLS LAST")?
+        assert bni_empty.len() == 3
+        assert_int_v(cell(bni_empty, 0, 0), 1)
+        assert_int_v(cell(bni_empty, 1, 0), 2)
+        assert_null_v(cell(bni_empty, 2, 0))
+        // Nested correlated scalar inside an uncorrelated IN subquery: the outer
+        // IN subquery is still independent of the main query row.
+        let bnested = sql_batch(mut cat,
+            "SELECT x FROM a WHERE x IN (SELECT y FROM b WHERE y >= (SELECT min(z) FROM d WHERE z <= y)) ORDER BY x")?
+        assert bnested.len() == 1
+        assert_int_v(cell(bnested, 0, 0), 1)
+        // LIMIT scalar subquery keeps its ScalarSubquery error wording.
+        let k = try {
+            let _ = sql_batch(mut cat, "SELECT i FROM range(10) t(i) LIMIT (SELECT -1)")?
+            bd.types.ErrorKind.Internal
+        } catch { bd.types.DbError { kind: k, .. } => k }
+        assert k is .InvalidInput
+        // Hoisted scalar subquery still rejects more than one row.
+        let km = try {
+            let _ = sql_batch(mut cat, "SELECT (SELECT x FROM a)")?
+            bd.types.ErrorKind.Internal
+        } catch { bd.types.DbError { kind: k, .. } => k }
+        assert km is .InvalidInput
+        // Sequence side effects opt out of hoisting (one nextval per outer row).
+        let _ = exec_sql(mut cat, "CREATE SEQUENCE sq")?
+        let _ = sql_batch(mut cat, "SELECT i, (SELECT nextval('sq')) AS n FROM range(3) t(i)")?
+        let sn = sql_batch(mut cat, "SELECT nextval('sq') AS n")?
+        assert_int_v(cell(sn, 0, 0), 4)
+    }
+}
+
+test "prep-parallel aggregate subqueries agree across thread settings" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let _ = exec_sql(mut cat, "CREATE TABLE a(x INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO a VALUES (1),(2),(3),(4)")?
+        let _ = exec_sql(mut cat, "CREATE TABLE b(y INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO b VALUES (1),(2),(2),(3),(3),(3)")?
+        // Uncorrelated aggregate-topped IN (prep-parallel eligible), scalar
+        // aggregate, correlated aggregate (must stay per-row), and a plain
+        // scan/filter IN (not agg-topped) must all agree serial vs parallel.
+        for th in ["1", "4"] {
+            let _ = exec_sql(mut cat, "SET threads=${th}")?
+            let bi = sql_batch(mut cat, "SELECT x FROM a WHERE x IN (SELECT y FROM b GROUP BY y HAVING sum(y) > 3) ORDER BY x")?
+            assert bi.len() == 2
+            assert_int_v(cell(bi, 0, 0), 2)
+            assert_int_v(cell(bi, 1, 0), 3)
+            let bs = sql_batch(mut cat, "SELECT (SELECT sum(y) FROM b) AS s")?
+            assert_int_v(cell(bs, 0, 0), 14)
+            let bc = sql_batch(mut cat, "SELECT x, (SELECT sum(y) FROM b WHERE y <= x) AS s FROM a ORDER BY x")?
+            assert bc.len() == 4
+            assert_int_v(cell(bc, 0, 1), 1)
+            assert_int_v(cell(bc, 1, 1), 5)
+            assert_int_v(cell(bc, 2, 1), 14)
+            assert_int_v(cell(bc, 3, 1), 14)
+            let bp = sql_batch(mut cat, "SELECT x FROM a WHERE x IN (SELECT y FROM b WHERE y > 1) ORDER BY x")?
+            assert bp.len() == 2
+            assert_int_v(cell(bp, 0, 0), 2)
+            assert_int_v(cell(bp, 1, 0), 3)
+        }
+        // Agg-topped gate: only Project/Filter/Order/Limit/Distinct wrappers
+        // around an Aggregate qualify.
+        let sc = bd.types.Schema { fields: [bd.types.Field.new("y", .Integer)] }
+        let scan = mk_rel(sc.clone(), .Scan { table: "b" })
+        assert !prep_rel_agg_topped(scan.clone())
+        let agg = mk_rel(sc.clone(), .Aggregate { input: Box.new(scan.clone()), groups: [col(0, .Integer)], aggs: Vec.new() })
+        assert prep_rel_agg_topped(agg.clone())
+        let proj = mk_rel(sc.clone(), .Project { input: Box.new(agg.clone()), exprs: [col(0, .Integer)] })
+        assert prep_rel_agg_topped(proj)
+        let filt = mk_rel(sc.clone(), .Filter { input: Box.new(scan), predicate: bin(.Greater, col(0, .Integer), lit_i(1), .Boolean) })
+        assert !prep_rel_agg_topped(filt)
+    }
+}
+
+test "hoisted IN subquery over many duplicate and null rows keeps SEMI/ANTI semantics" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let _ = exec_sql(mut cat, "CREATE TABLE rhs(x INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO rhs SELECT CASE WHEN i % 97 = 0 THEN NULL ELSE i % 500 END FROM range(5000) t(i)")?
+        let _ = exec_sql(mut cat, "CREATE TABLE outer_t(k INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO outer_t SELECT i FROM range(600) t(i)")?
+        // Duplicate RHS values must not multiply outer rows; NULL blocks NOT IN.
+        let bi = sql_batch(mut cat, "SELECT count(*), count(DISTINCT k) FROM outer_t WHERE k IN (SELECT x FROM rhs)")?
+        assert_int_v(cell(bi, 0, 0), 500)
+        assert_int_v(cell(bi, 0, 1), 500)
+        let bni = sql_batch(mut cat, "SELECT count(*) FROM outer_t WHERE k NOT IN (SELECT x FROM rhs)")?
+        assert_int_v(cell(bni, 0, 0), 0)
+        let _ = exec_sql(mut cat, "CREATE TABLE rhs2(x INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO rhs2 SELECT i % 150 FROM range(3000) t(i)")?
+        let _ = exec_sql(mut cat, "CREATE TABLE outer2(k INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO outer2 SELECT i FROM range(200) t(i)")?
+        let bi2 = sql_batch(mut cat, "SELECT count(*), count(DISTINCT k) FROM outer2 WHERE k IN (SELECT x FROM rhs2)")?
+        assert_int_v(cell(bi2, 0, 0), 150)
+        assert_int_v(cell(bi2, 0, 1), 150)
+        let bni2 = sql_batch(mut cat, "SELECT count(*) FROM outer2 WHERE k NOT IN (SELECT x FROM rhs2)")?
+        assert_int_v(cell(bni2, 0, 0), 50)
+    }
+}
+
+test "IN subquery with nested correlated scalar aggregate (Q20 shape)" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let _ = exec_sql(mut cat, "CREATE TABLE part(pk INTEGER, nm VARCHAR)")?
+        let _ = exec_sql(mut cat, "INSERT INTO part SELECT i, CASE WHEN i % 3 = 0 THEN 'forest' ELSE 'other' END FROM range(60) t(i)")?
+        let _ = exec_sql(mut cat, "CREATE TABLE partsupp(pk INTEGER, sk INTEGER, avail INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO partsupp SELECT i % 60, i % 5, CASE WHEN i % 5 IN (1, 3) THEN 100 ELSE 0 END FROM range(300) t(i)")?
+        let _ = exec_sql(mut cat, "CREATE TABLE lineitem(pk INTEGER, sk INTEGER, qty INTEGER, ship INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO lineitem SELECT i % 60, i % 5, (i % 9) + 1, i % 10 FROM range(1200) t(i)")?
+        let _ = exec_sql(mut cat, "CREATE TABLE sup(sk INTEGER, nm VARCHAR)")?
+        let _ = exec_sql(mut cat, "INSERT INTO sup SELECT i, 's' || i FROM range(5) t(i)")?
+        let b = sql_batch(mut cat,
+            "SELECT s.nm FROM sup s WHERE s.sk IN (SELECT ps.sk FROM partsupp ps WHERE ps.pk IN (SELECT p.pk FROM part p WHERE p.nm = 'forest') AND ps.avail > (SELECT 0.5 * sum(l.qty) FROM lineitem l WHERE l.pk = ps.pk AND l.sk = ps.sk AND l.ship < 5)) ORDER BY s.nm")?
+        assert b.len() == 2
+        assert_text_v(cell(b, 0, 0), "s1")
+        assert_text_v(cell(b, 1, 0), "s3")
+    }
+}
+
+test "IN subquery pushdown under inner and left joins keeps semantics" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let _ = exec_sql(mut cat, "CREATE TABLE li(x INTEGER, v INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO li VALUES (1,10),(1,11),(2,20),(2,21),(3,30)")?
+        let _ = exec_sql(mut cat, "CREATE TABLE ord(x INTEGER, y INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO ord VALUES (1,100),(2,200),(3,300),(4,400)")?
+        let _ = exec_sql(mut cat, "CREATE TABLE f(k INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO f VALUES (2)")?
+        // Predicate references the right side of an INNER join (Q18 shape).
+        let b1 = sql_batch(mut cat, "SELECT ord.x, li.v FROM li JOIN ord ON li.x = ord.x WHERE ord.x IN (SELECT k FROM f) ORDER BY ord.x, li.v")?
+        assert b1.len() == 2
+        assert_int_v(cell(b1, 0, 0), 2)
+        assert_int_v(cell(b1, 0, 1), 20)
+        assert_int_v(cell(b1, 1, 1), 21)
+        // Predicate references the left side of a LEFT join.
+        let b2 = sql_batch(mut cat, "SELECT ord.x, li.v FROM ord LEFT JOIN li ON ord.x = li.x WHERE ord.x IN (SELECT k FROM f) ORDER BY ord.x, li.v")?
+        assert b2.len() == 2
+        assert_int_v(cell(b2, 0, 0), 2)
+        assert_int_v(cell(b2, 1, 1), 21)
+        // Right-side predicate on a LEFT join must stay above the join.
+        let b3 = sql_batch(mut cat, "SELECT ord.x, li.v FROM ord LEFT JOIN li ON ord.x = li.x WHERE li.v IN (SELECT 20) ORDER BY ord.x")?
+        assert b3.len() == 1
+        assert_int_v(cell(b3, 0, 0), 2)
+        assert_int_v(cell(b3, 0, 1), 20)
+        // NOT IN with NULL on the RHS still rejects all rows (ANTI push kept).
+        let _ = exec_sql(mut cat, "CREATE TABLE fn(k INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO fn VALUES (2),(NULL)")?
+        let b4 = sql_batch(mut cat, "SELECT ord.x, li.v FROM li JOIN ord ON li.x = ord.x WHERE ord.x NOT IN (SELECT k FROM fn)")?
+        assert b4.len() == 0
+        let _ = exec_sql(mut cat, "CREATE TABLE f2(k INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO f2 VALUES (2)")?
+        let b5 = sql_batch(mut cat, "SELECT ord.x, li.v FROM li JOIN ord ON li.x = ord.x WHERE ord.x NOT IN (SELECT k FROM f2) ORDER BY ord.x, li.v")?
+        assert b5.len() == 3
+        assert_int_v(cell(b5, 0, 0), 1)
+        assert_int_v(cell(b5, 2, 0), 3)
+    }
+}
+
+test "IN subquery pushdown skips projections with volatile or error siblings" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let _ = exec_sql(mut cat, "CREATE TABLE pl(a INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO pl VALUES (1),(2)")?
+        let _ = exec_sql(mut cat, "CREATE TABLE pr(a INTEGER, s VARCHAR)")?
+        let _ = exec_sql(mut cat, "INSERT INTO pr VALUES (1,'1'),(2,'bad')")?
+        let _ = exec_sql(mut cat, "CREATE TABLE f(k INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO f VALUES (1)")?
+        // nextval sibling must still run once per projected join row (2 rows).
+        let _ = exec_sql(mut cat, "CREATE SEQUENCE sqi")?
+        let b = sql_batch(mut cat, "SELECT q.a, q.n FROM (SELECT pl.a AS a, nextval('sqi') AS n FROM pl JOIN pr ON pl.a = pr.a) q WHERE q.a IN (SELECT k FROM f) ORDER BY q.a")?
+        assert b.len() == 1
+        assert_int_v(cell(b, 0, 0), 1)
+        let sn = sql_batch(mut cat, "SELECT nextval('sqi') AS n")?
+        assert_int_v(cell(sn, 0, 0), 3)
+        let _ = exec_sql(mut cat, "CREATE SEQUENCE sqn")?
+        let bn = sql_batch(mut cat, "SELECT q.a, q.n FROM (SELECT pl.a AS a, nextval('sqn') AS n FROM pl JOIN pr ON pl.a = pr.a) q WHERE q.a NOT IN (SELECT k FROM f) ORDER BY q.a")?
+        assert bn.len() == 1
+        assert_int_v(cell(bn, 0, 0), 2)
+        let snn = sql_batch(mut cat, "SELECT nextval('sqn') AS n")?
+        assert_int_v(cell(snn, 0, 0), 3)
+        // CAST error on the filtered-out row must still be raised by the projection.
+        let kind = try {
+            let _ = sql_batch(mut cat, "SELECT q.a, q.v FROM (SELECT pl.a AS a, CAST(pr.s AS INTEGER) AS v FROM pl JOIN pr ON pl.a = pr.a) q WHERE q.a IN (SELECT k FROM f)")?
+            bd.types.ErrorKind.Internal
+        } catch { bd.types.DbError { kind, .. } => kind }
+        assert kind is .Conversion
+    }
+}
+
+test "IN pushdown recurses to innermost subtree containing arg columns" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let sc1 = bd.types.Schema { fields: [bd.types.Field.new("x", .Integer)] }
+        let sco = bd.types.Schema { fields: [bd.types.Field.new("x", .Integer), bd.types.Field.new("y", .Integer)] }
+        let scc = bd.types.Schema { fields: [bd.types.Field.new("c", .Integer)] }
+        let scanl = mk_rel(sc1.clone(), .Scan { table: "li" })
+        let scano = mk_rel(sco.clone(), .Scan { table: "ord" })
+        let scanc = mk_rel(scc.clone(), .Scan { table: "cust" })
+        let onlo = bin(.Eq, col(0, .Integer), col(1, .Integer), .Boolean)
+        let joinlo = mk_rel(
+            bd.types.Schema { fields: [bd.types.Field.new("lx", .Integer), bd.types.Field.new("ox", .Integer), bd.types.Field.new("oy", .Integer)] },
+            .Join { left: Box.new(scanl.clone()), right: Box.new(scano.clone()), kind: .Inner, on: .Some(onlo) }
+        )
+        let onloc = bin(.Eq, col(2, .Integer), col(3, .Integer), .Boolean)
+        let top = mk_rel(
+            bd.types.Schema { fields: [bd.types.Field.new("lx", .Integer), bd.types.Field.new("ox", .Integer), bd.types.Field.new("oy", .Integer), bd.types.Field.new("c", .Integer)] },
+            .Join { left: Box.new(joinlo.clone()), right: Box.new(scanc.clone()), kind: .Inner, on: .Some(onloc.clone()) }
+        )
+        let nrel = mk_rel(bd.types.Schema { fields: [bd.types.Field.new("k", .Integer)] }, .Values { rows: Vec.new() })
+        let kc = bd.types.Column.new(.Integer)
+        kc.push_int(2)
+        // IN on ord.x (col 1): semi must land on the ord scan, below both joins.
+        match prep_in_join_pushed(top.clone(), col(1, .Integer), nrel.clone(), kc.clone(), 1u64, .Semi) {
+            .Some(r) => match r.node {
+                .Join { left, .. } => match left.view().node.clone() {
+                    .Join { right, .. } => match right.view().node {
+                        .Join { kind: jk2, left: ileft, .. } => {
+                            assert jk2 is .Semi
+                            match ileft.view().node { .Scan { .. } => {}, _ => assert false }
+                        },
+                        _ => assert false
+                    },
+                    _ => assert false
+                },
+                _ => assert false
+            },
+            .None => assert false
+        }
+        // NOT IN (Anti) recurses the same way.
+        match prep_in_join_pushed(top.clone(), col(1, .Integer), nrel.clone(), kc.clone(), 1u64, .Anti) {
+            .Some(r) => match r.node {
+                .Join { left, .. } => match left.view().node.clone() {
+                    .Join { right, .. } => match right.view().node {
+                        .Join { kind: jk2, .. } => assert jk2 is .Anti,
+                        _ => assert false
+                    },
+                    _ => assert false
+                },
+                _ => assert false
+            },
+            .None => assert false
+        }
+        // Arg spanning both sub-sides of the inner join (li.x + ord.x): no
+        // push below the inner join; the anti/semi wraps the inner join.
+        let span = bin(.Add, col(0, .Integer), col(1, .Integer), .Integer)
+        match prep_in_join_pushed(top.clone(), span, nrel.clone(), kc.clone(), 1u64, .Semi) {
+            .Some(r) => match r.node {
+                .Join { left, .. } => match left.view().node {
+                    .Join { kind: jk2, .. } => assert jk2 is .Semi,
+                    _ => assert false
+                },
+                _ => assert false
+            },
+            .None => assert false
+        }
+        // Arg on the LEFT join's right side must not push at all.
+        let topl = mk_rel(top.schema.clone(), .Join { left: Box.new(joinlo.clone()), right: Box.new(scanc.clone()), kind: .Left, on: .Some(onloc.clone()) })
+        assert prep_in_join_pushed(topl.clone(), col(3, .Integer), nrel.clone(), kc.clone(), 1u64, .Semi) is .None
+    }
+}
+
+test "IN pushdown through nested three-table join tree keeps semantics" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let _ = exec_sql(mut cat, "CREATE TABLE nli(x INTEGER, v INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO nli VALUES (1,10),(1,11),(2,20),(2,21),(3,30)")?
+        let _ = exec_sql(mut cat, "CREATE TABLE nord(x INTEGER, y INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO nord VALUES (1,100),(2,200),(3,300)")?
+        let _ = exec_sql(mut cat, "CREATE TABLE ncust(c INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO ncust VALUES (100),(200),(300)")?
+        let _ = exec_sql(mut cat, "CREATE TABLE nf(k INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO nf VALUES (2)")?
+        // IN on the middle table's key, nested under both joins.
+        let bi = sql_batch(mut cat, "SELECT count(*), CAST(sum(nli.v) AS BIGINT) FROM nli JOIN nord ON nord.x = nli.x JOIN ncust ON ncust.c = nord.y WHERE nord.x IN (SELECT k FROM nf)")?
+        assert_int_v(cell(bi, 0, 0), 2)
+        assert_int_v(cell(bi, 0, 1), 41)
+        // NOT IN on the middle table's key.
+        let bn = sql_batch(mut cat, "SELECT count(*), CAST(sum(nli.v) AS BIGINT) FROM nli JOIN nord ON nord.x = nli.x JOIN ncust ON ncust.c = nord.y WHERE nord.x NOT IN (SELECT k FROM nf)")?
+        assert_int_v(cell(bn, 0, 0), 3)
+        assert_int_v(cell(bn, 0, 1), 51)
+        // NOT IN with a NULL arg row surviving the LEFT join: excluded (3VL).
+        let _ = exec_sql(mut cat, "CREATE TABLE nordn(x INTEGER, y INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO nordn VALUES (1,100),(2,200),(3,300),(NULL,100)")?
+        let bnn = sql_batch(mut cat, "SELECT count(*) FROM nordn LEFT JOIN nli ON nordn.x = nli.x JOIN ncust ON ncust.c = nordn.y WHERE nordn.x NOT IN (SELECT k FROM nf)")?
+        assert_int_v(cell(bnn, 0, 0), 3)
+        // Arg spanning both sides of a join: no push, semantics preserved.
+        let _ = exec_sql(mut cat, "CREATE TABLE nf4(k INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO nf4 VALUES (4)")?
+        let bs = sql_batch(mut cat, "SELECT count(*) FROM nli JOIN nord ON nord.x = nli.x JOIN ncust ON ncust.c = nord.y WHERE (nord.x + nli.x) IN (SELECT k FROM nf4)")?
+        assert_int_v(cell(bs, 0, 0), 2)
+        // Volatile sibling in a projection over the nested tree stays above:
+        // nextval must run once per projected (pre-filter) row.
+        let _ = exec_sql(mut cat, "CREATE SEQUENCE sqn3")?
+        let bv = sql_batch(mut cat, "SELECT q.x, q.n FROM (SELECT nord.x AS x, nextval('sqn3') AS n FROM nli JOIN nord ON nord.x = nli.x JOIN ncust ON ncust.c = nord.y) q WHERE q.x IN (SELECT k FROM nf) ORDER BY q.x, q.n")?
+        assert bv.len() == 2
+        assert_int_v(cell(bv, 0, 0), 2)
+        let sn = sql_batch(mut cat, "SELECT nextval('sqn3') AS n")?
+        assert_int_v(cell(sn, 0, 0), 6)
     }
 }
 
@@ -4701,6 +5049,141 @@ test "wave2 E table morsels parallel agg and topn" {
     }
 }
 
+test "parallel generic hash join probe matches serial" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let _ = exec_sql(mut cat, "CREATE TABLE pj_l AS SELECT (i % 1000) AS k, (i % 7) AS k2, i AS v FROM range(300000) t(i)")?
+        let _ = exec_sql(mut cat, "CREATE TABLE pj_r AS SELECT (i % 1000) AS k, (i % 11) AS k2, i AS w FROM range(2000) t(i)")?
+        let inner_q = "SELECT l.v, r.w FROM pj_l l JOIN pj_r r ON l.k = r.k AND l.k2 <> r.k2"
+        let left_q = "SELECT l.v, r.w FROM pj_l l LEFT JOIN pj_r r ON l.k = r.k AND l.k2 <> r.k2"
+        let _ = exec_sql(mut cat, "SET threads=1")?
+        let i1 = sql_batch(mut cat, inner_q)?
+        let l1 = sql_batch(mut cat, left_q)?
+        let _ = exec_sql(mut cat, "SET threads=8")?
+        let i8 = sql_batch(mut cat, inner_q)?
+        let l8 = sql_batch(mut cat, left_q)?
+        assert i1.len() > 262144u64
+        assert i8.len() == i1.len()
+        for r in 0..i1.len() {
+            assert_int_v(cell(i8, r, 0), cell(i1, r, 0).as_i64() ?? -1)
+            assert_int_v(cell(i8, r, 1), cell(i1, r, 1).as_i64() ?? -1)
+        }
+        assert l8.len() == l1.len()
+        assert l8.len() >= i1.len()
+        for r in 0..l1.len() {
+            assert_int_v(cell(l8, r, 0), cell(l1, r, 0).as_i64() ?? -1)
+            assert_int_v(cell(l8, r, 1), cell(l1, r, 1).as_i64() ?? -999)
+        }
+    }
+}
+
+test "table morsel slice raw-int decimal columns" {
+    provide { std.sys.Host } {
+        let ty = bd.types.LogicalType.Decimal { width: 10, scale: 2 }
+        // Parquet-decoded DECIMAL width<=18: raw scaled i64s in ints, vals empty.
+        let c = bd.types.Column.new(ty.clone())
+        c.ints = Vec.with_capacity(4)
+        for x in [150i64, -375, 42, 0] { c.ints.push(x) }
+        c.begin_valid_rows(4)
+        c.finish_prevalid_rows(4)
+        let whole = table_slice_col(c.clone(), 0, 4)
+        assert whole.len() == 4
+        assert whole.ty() == ty
+        assert whole.ints.len() == 4
+        assert whole.vals.len() == 0
+        for i in 0..4 { assert whole.is_valid(i) }
+        assert_dec_v(whole.get(0), 150, 2)
+        assert_dec_v(whole.get(1), -375, 2)
+        let mid = table_slice_col(c.clone(), 1, 3)
+        assert mid.len() == 2
+        assert mid.ty() == ty
+        assert mid.ints.len() == 2
+        assert_dec_v(mid.get(0), -375, 2)
+        assert_dec_v(mid.get(1), 42, 2)
+        // Mixed validity raw-int column: NULL rows stay NULL through slicing.
+        let m = bd.types.Column.new(ty.clone())
+        m.ints = Vec.with_capacity(4)
+        for x in [10i64, 20, 30, 40] { m.ints.push(x) }
+        m.n = 4
+        m.validity.push(3u64)
+        let ms = table_slice_col(m.clone(), 1, 4)
+        assert ms.len() == 3
+        assert ms.ty() == ty
+        assert_dec_v(ms.get(0), 20, 2)
+        assert ms.get(1) is .Null
+        assert ms.get(2) is .Null
+        let ms2 = table_slice_col(m.clone(), 0, 3)
+        assert ms2.len() == 3
+        assert ms2.is_valid(0) && ms2.is_valid(1) && !ms2.is_valid(2)
+        assert_dec_v(ms2.get(0), 10, 2)
+        // Fixture decode path that exposed the trap.
+        let empty: Vec<bool> = Vec.new()
+        let (pc, pn) = bd.storage.read_parquet_columns("tests/fixtures/decimal.parquet", empty.view_of())?
+        assert pn == 2
+        assert pc[0].ints.len() == 2 && pc[0].vals.len() == 0
+        let ps = table_slice_col(pc[0].clone(), 0, 2)
+        assert ps.len() == 2 && ps.ty() == pc[0].ty()
+        assert ps.ints.len() == 2 && ps.vals.len() == 0
+        assert_dec_v(ps.get(0), 150, 2)
+        assert_dec_v(ps.get(1), 225, 2)
+        // Boxed wide Decimal columns still slice through the nested path.
+        let w = bd.types.Column.new(.Decimal { width: 38, scale: 2 })
+        w.push_value(.Decimal(bd.types.Decimal128 { value: bd.types.I128.from_i64(150), width: 38, scale: 2 }))?
+        let ws = table_slice_col(w, 0, 1)
+        assert ws.len() == 1 && ws.vals.len() == 1
+        assert_dec_v(ws.get(0), 150, 2)
+    }
+}
+
+test "table raw-int decimal CTAS batch and morsel topn" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let _ = exec_sql(mut cat, "CREATE TABLE tdq AS SELECT * FROM read_parquet('tests/fixtures/decimal.parquet')")?
+        let tc = cat.tables[0].batch.columns[0]
+        assert tc.len() == 2
+        assert tc.ints.len() == 2 && tc.vals.len() == 0
+        let sl = table_slice_col(tc.clone(), 0, 2)
+        assert sl.len() == 2 && sl.ty() == tc.ty()
+        assert sl.ints.len() == 2 && sl.vals.len() == 0
+        assert_dec_v(sl.get(0), 150, 2)
+        assert_dec_v(sl.get(1), 225, 2)
+        let q = sql_batch(mut cat, "SELECT p FROM tdq ORDER BY p DESC")?
+        assert q.len() == 2
+        assert_dec_v(cell(q, 0, 0), 225, 2)
+        assert_dec_v(cell(q, 1, 0), 150, 2)
+        // Table batch with raw-int decimal column (including a NULL row).
+        let sc = bd.types.Schema { fields: [bd.types.Field.new("k", .Integer), bd.types.Field.new("d", .Decimal { width: 10, scale: 2 })] }
+        let t = bd.types.Table.new("tdm", sc)
+        let kc = bd.types.Column.new(.Integer)
+        for x in [3i64, 1, 2, 4] { kc.push_int(x) }
+        let dc = bd.types.Column.new(.Decimal { width: 10, scale: 2 })
+        dc.ints = Vec.with_capacity(4)
+        for x in [300i64, 100, 200, 400] { dc.ints.push(x) }
+        dc.n = 4
+        dc.validity.push(11u64)
+        let b = bd.types.Batch.new()
+        b.push_column(move kc)
+        b.push_column(move dc)
+        t.set_batch(move b)
+        cat.add_table(move t)
+        let top = sql_batch(mut cat, "SELECT k, d FROM tdm ORDER BY k DESC LIMIT 2")?
+        assert top.len() == 2
+        assert_int_v(cell(top, 0, 0), 4)
+        assert_dec_v(cell(top, 0, 1), 400, 2)
+        assert_int_v(cell(top, 1, 0), 3)
+        assert_dec_v(cell(top, 1, 1), 300, 2)
+        let all = sql_batch(mut cat, "SELECT k, d FROM tdm ORDER BY k ASC LIMIT 4")?
+        assert all.len() == 4
+        assert_int_v(cell(all, 0, 0), 1)
+        assert_dec_v(cell(all, 0, 1), 100, 2)
+        assert_null_v(cell(all, 1, 1))
+        assert_dec_v(cell(all, 2, 1), 300, 2)
+        let agg = sql_batch(mut cat, "SELECT sum(d), count(d) FROM tdm")?
+        assert_int_v(cell(agg, 0, 1), 3)
+        assert_dec_v(cell(agg, 0, 0), 800, 2)
+    }
+}
+
 test "trigger firing executes bodies and guards" {
     provide { std.tasks.PoolTasks, std.sys.Host } {
         let cat = bd.types.Catalog.new()
@@ -4758,5 +5241,1167 @@ test "wave2 Q limit nextval evaluates after child projection" {
         assert_int_v(cell(bo, 1, 0), 2)
         let sn2 = sql_batch(mut cat, "SELECT nextval('s2') AS n")?
         assert_int_v(cell(sn2, 0, 0), 2)
+    }
+}
+
+test "vectorized in list and like predicates match eval" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let _ = exec_sql(mut cat, "CREATE TABLE vp(id INT, s VARCHAR, n INT)")?
+        let _ = exec_sql(mut cat, "INSERT INTO vp VALUES (1,'AIR',10),(2,'AIR REG',20),(3,'air',30),(4,NULL,40),(5,'SEA',NULL),(6,'promo special',60),(7,'promo regular',70),(8,'ABC',80),(9,'x_y',90),(10,'',100)")?
+        let qs = "SELECT id FROM vp WHERE "
+        let b1 = sql_batch(mut cat, "${qs}s IN ('AIR','SEA') ORDER BY id")?
+        assert b1.len() == 2
+        assert_int_v(cell(b1, 0, 0), 1)
+        assert_int_v(cell(b1, 1, 0), 5)
+        let b1f = sql_batch(mut cat, "${qs}s IN ('AIR', upper('sea')) ORDER BY id")?
+        pb_batch_eq(b1, b1f)
+        let b2 = sql_batch(mut cat, "${qs}s NOT IN ('AIR','SEA') ORDER BY id")?
+        assert b2.len() == 7
+        assert_int_v(cell(b2, 0, 0), 2)
+        assert_int_v(cell(b2, 6, 0), 10)
+        let b2f = sql_batch(mut cat, "${qs}s NOT IN ('AIR', upper('sea')) ORDER BY id")?
+        pb_batch_eq(b2, b2f)
+        // NULL in list: a match still wins; NOT IN with NULL yields no rows
+        let b3 = sql_batch(mut cat, "${qs}s IN ('AIR', NULL) ORDER BY id")?
+        assert b3.len() == 1
+        assert_int_v(cell(b3, 0, 0), 1)
+        let b3f = sql_batch(mut cat, "${qs}s IN ('AIR', upper('zzz'), NULL) ORDER BY id")?
+        pb_batch_eq(b3, b3f)
+        let b4 = sql_batch(mut cat, "${qs}s NOT IN ('AIR', NULL)")?
+        assert b4.len() == 0
+        let b4f = sql_batch(mut cat, "${qs}s NOT IN ('AIR', upper('zzz'), NULL)")?
+        assert b4f.len() == 0
+        let b5 = sql_batch(mut cat, "${qs}s IN ('', 'ABC') ORDER BY id")?
+        assert b5.len() == 2
+        assert_int_v(cell(b5, 0, 0), 8)
+        assert_int_v(cell(b5, 1, 0), 10)
+        // integer IN list with NULL column values and negation
+        let b6 = sql_batch(mut cat, "${qs}n IN (10,30) ORDER BY id")?
+        assert b6.len() == 2
+        assert_int_v(cell(b6, 0, 0), 1)
+        assert_int_v(cell(b6, 1, 0), 3)
+        let b6f = sql_batch(mut cat, "${qs}n IN (10, 15 + 15) ORDER BY id")?
+        pb_batch_eq(b6, b6f)
+        let b7 = sql_batch(mut cat, "${qs}n NOT IN (10,30) ORDER BY id")?
+        assert b7.len() == 7
+        assert_int_v(cell(b7, 6, 0), 10)
+        let b7f = sql_batch(mut cat, "${qs}n NOT IN (10, 15 + 15) ORDER BY id")?
+        pb_batch_eq(b7, b7f)
+        let b8 = sql_batch(mut cat, "${qs}n IN (10, NULL) ORDER BY id")?
+        assert b8.len() == 1
+        assert_int_v(cell(b8, 0, 0), 1)
+        let b9 = sql_batch(mut cat, "${qs}n NOT IN (10, NULL)")?
+        assert b9.len() == 0
+        // LIKE: prefix, suffix, contains, exact, no match, NULL rows
+        let l1 = sql_batch(mut cat, "${qs}s LIKE 'AIR%' ORDER BY id")?
+        assert l1.len() == 2
+        assert_int_v(cell(l1, 0, 0), 1)
+        assert_int_v(cell(l1, 1, 0), 2)
+        let l1f = sql_batch(mut cat, "${qs}s LIKE upper('air%') ORDER BY id")?
+        pb_batch_eq(l1, l1f)
+        let l2 = sql_batch(mut cat, "${qs}s NOT LIKE '%promo%' ORDER BY id")?
+        assert l2.len() == 7
+        assert_int_v(cell(l2, 0, 0), 1)
+        let l2f = sql_batch(mut cat, "${qs}s NOT LIKE lower('%PROMO%') ORDER BY id")?
+        pb_batch_eq(l2, l2f)
+        let l3 = sql_batch(mut cat, "${qs}s LIKE '%special' ORDER BY id")?
+        assert l3.len() == 1
+        assert_int_v(cell(l3, 0, 0), 6)
+        let l4 = sql_batch(mut cat, "${qs}s LIKE 'ABC' ORDER BY id")?
+        assert l4.len() == 1
+        assert_int_v(cell(l4, 0, 0), 8)
+        let l5 = sql_batch(mut cat, "${qs}s LIKE 'abc'")?
+        assert l5.len() == 0
+        let l6 = sql_batch(mut cat, "${qs}s LIKE NULL")?
+        assert l6.len() == 0
+        let l7 = sql_batch(mut cat, "${qs}s LIKE 'A%' ORDER BY id")?
+        assert l7.len() == 3
+        assert_int_v(cell(l7, 2, 0), 8)
+        // ILIKE
+        let i1 = sql_batch(mut cat, "${qs}s ILIKE 'air%' ORDER BY id")?
+        assert i1.len() == 3
+        assert_int_v(cell(i1, 0, 0), 1)
+        assert_int_v(cell(i1, 1, 0), 2)
+        assert_int_v(cell(i1, 2, 0), 3)
+        let i1f = sql_batch(mut cat, "${qs}s ILIKE upper('air%') ORDER BY id")?
+        pb_batch_eq(i1, i1f)
+        let i2 = sql_batch(mut cat, "${qs}s ILIKE '%PROMO%' ORDER BY id")?
+        assert i2.len() == 2
+        assert_int_v(cell(i2, 0, 0), 6)
+        assert_int_v(cell(i2, 1, 0), 7)
+        // '_' still uses the codepoint matcher
+        let l8 = sql_batch(mut cat, "${qs}s LIKE 'A_R' ORDER BY id")?
+        assert l8.len() == 1
+        assert_int_v(cell(l8, 0, 0), 1)
+        // expression argument goes through project_vec_cols
+        let e1 = sql_batch(mut cat, "${qs}lower(s) IN ('air') ORDER BY id")?
+        assert e1.len() == 2
+        assert_int_v(cell(e1, 0, 0), 1)
+        assert_int_v(cell(e1, 1, 0), 3)
+        // non-binary collation falls back to eval semantics
+        let c1 = sql_batch(mut cat, "${qs}s COLLATE NOCASE IN ('air') ORDER BY id")?
+        assert c1.len() == 2
+        assert_int_v(cell(c1, 0, 0), 1)
+        assert_int_v(cell(c1, 1, 0), 3)
+        let c2 = sql_batch(mut cat, "${qs}s COLLATE NOCASE LIKE 'air%' ORDER BY id")?
+        assert c2.len() == 3
+    }
+}
+
+test "vectorized varchar comparisons match eval" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let outer: Vec<bd.types.Value> = Vec.new()
+        let c = bd.types.Column.new(.Varchar)
+        c.push_text("apple".clone())
+        c.push_null()
+        c.push_text("banana".clone())
+        c.push_text("".clone())
+        c.push_text("app".clone())
+        let cols: Vec<bd.types.Column> = Vec.new()
+        cols.push(c)
+        let cref: [bd.types.Column] = cols.view_of()
+        let no_sel: Vec<u32> = Vec.new()
+        let sel: Vec<u32> = Vec.new()
+        sel.push(4u32)
+        sel.push(1u32)
+        sel.push(0u32)
+        let consts: Vec<str> = Vec.new()
+        consts.push("apple".clone())
+        consts.push("banana".clone())
+        consts.push("".clone())
+        consts.push("zzz".clone())
+        let ops: Vec<bd.parser.BinaryOp> = Vec.new()
+        ops.push(.Eq)
+        ops.push(.NotEq)
+        ops.push(.Less)
+        ops.push(.LessEq)
+        ops.push(.Greater)
+        ops.push(.GreaterEq)
+        for oi in 0..ops.len() {
+            let op = ops[oi]
+            for ki in 0..consts.len() {
+                let k = consts[ki].clone()
+                let expr = bin(op, col(0, .Varchar), lit(bd.types.Value.Text(k.clone()), .Varchar), .Boolean)
+                let full = match sel_cmp_const(cref[0], no_sel.view_of(), 5, op, bd.types.Value.Text(k.clone())) {
+                    .Some(m) => m,
+                    .None => Vec.new()
+                }
+                let picked = match sel_cmp_const(cref[0], sel.view_of(), 5, op, bd.types.Value.Text(k.clone())) {
+                    .Some(m) => m,
+                    .None => Vec.new()
+                }
+                assert full.len() == 5
+                assert picked.len() == sel.len()
+                for r in 0..5 {
+                    let v = eval(cat.clone(), outer.view_of(), expr.clone(), cref, r)?
+                    let want: u8 = match v {
+                        .Bool(true) => 2u8,
+                        .Bool(false) => 1u8,
+                        _ => 0u8
+                    }
+                    assert full[r] == want
+                }
+                for si in 0..sel.len() {
+                    let r = sel[si].to_u64()
+                    let v = eval(cat.clone(), outer.view_of(), expr.clone(), cref, r)?
+                    let want: u8 = match v {
+                        .Bool(true) => 2u8,
+                        .Bool(false) => 1u8,
+                        _ => 0u8
+                    }
+                    assert picked[si] == want
+                }
+            }
+        }
+        // All-valid bulk path.
+        let cv = bd.types.Column.new(.Varchar)
+        cv.push_text("apple".clone())
+        cv.push_text("banana".clone())
+        cv.push_text("app".clone())
+        let vcols: Vec<bd.types.Column> = Vec.new()
+        vcols.push(cv)
+        let vref: [bd.types.Column] = vcols.view_of()
+        let bulk = match sel_cmp_const(vref[0], no_sel.view_of(), 3, .LessEq, bd.types.Value.Text("app".clone())) {
+            .Some(m) => m,
+            .None => Vec.new()
+        }
+        assert bulk.len() == 3 && bulk[0] == 1u8 && bulk[1] == 1u8 && bulk[2] == 2u8
+
+        // Blob comparisons on bulk and selected-with-NULL paths.
+        let b = bd.types.Column.new(.Blob)
+        let b0: Vec<u8> = [1u8, 2u8]
+        let b1: Vec<u8> = [1u8, 3u8]
+        let b2: Vec<u8> = [2u8, 0u8]
+        b.push_blob(b0.clone())
+        b.push_blob(b1.clone())
+        b.push_blob(b2.clone())
+        let bcols: Vec<bd.types.Column> = Vec.new()
+        bcols.push(b)
+        let bref: [bd.types.Column] = bcols.view_of()
+        let bm = match sel_cmp_const(bref[0], no_sel.view_of(), 3, .Less, bd.types.Value.Blob(b1.clone())) {
+            .Some(m) => m,
+            .None => Vec.new()
+        }
+        assert bm.len() == 3 && bm[0] == 2u8 && bm[1] == 1u8 && bm[2] == 1u8
+        let bn = bd.types.Column.new(.Blob)
+        bn.push_blob(b0)
+        bn.push_null()
+        bn.push_blob(b2.clone())
+        let bncols: Vec<bd.types.Column> = Vec.new()
+        bncols.push(bn)
+        let bnref: [bd.types.Column] = bncols.view_of()
+        let bsel: Vec<u32> = Vec.new()
+        bsel.push(2u32)
+        bsel.push(1u32)
+        bsel.push(0u32)
+        let bsm = match sel_cmp_const(bnref[0], bsel.view_of(), 3, .Eq, bd.types.Value.Blob(b2.clone())) {
+            .Some(m) => m,
+            .None => Vec.new()
+        }
+        assert bsm.len() == 3 && bsm[0] == 2u8 && bsm[1] == 0u8 && bsm[2] == 1u8
+    }
+}
+
+test "vectorized const-left subtraction matches eval" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let outer: Vec<bd.types.Value> = Vec.new()
+
+        // 1.00 - decimal_col, NULL propagated.
+        let dc = bd.types.Column.new(.Decimal { width: 15u8, scale: 2u8 })
+        dc.push_value(.Decimal(bd.types.Decimal128 { value: bd.types.I128.from_i64(1050), width: 15u8, scale: 2u8 }))?
+        dc.push_null()
+        dc.push_value(.Decimal(bd.types.Decimal128 { value: bd.types.I128.from_i64(25000), width: 15u8, scale: 2u8 }))?
+        let dcols: Vec<bd.types.Column> = Vec.new()
+        dcols.push(dc)
+        let dref: [bd.types.Column] = dcols.view_of()
+        let de = bin(.Sub,
+            lit(bd.types.Value.Decimal(bd.types.Decimal128 { value: bd.types.I128.from_i64(100), width: 16u8, scale: 2u8 }), .Decimal { width: 16u8, scale: 2u8 }),
+            col(0, .Decimal { width: 15u8, scale: 2u8 }),
+            .Decimal { width: 17u8, scale: 2u8 })
+        let dgot = project_vec_cols(cat.clone(), outer.view_of(), de.clone(), dref, 3)?.to_column()
+        assert_dec_v(dgot.get(0), -950, 2u8)
+        assert_null_v(dgot.get(1))
+        assert_dec_v(dgot.get(2), -24900, 2u8)
+        for r in 0..3 {
+            let want = eval(cat.clone(), outer.view_of(), de.clone(), dref, r)?
+            match (dgot.get(r), want) {
+                (.Null, .Null) => {},
+                (.Decimal(a), .Decimal(b)) => assert a.scale == b.scale && (bd.types.I128.cmp(a.value, b.value) is .Equal),
+                _ => assert false
+            }
+        }
+
+        // 10 - int_col with NULL.
+        let ic = bd.types.Column.new(.Integer)
+        ic.push_int(3)
+        ic.push_null()
+        ic.push_int(-4)
+        let icols: Vec<bd.types.Column> = Vec.new()
+        icols.push(ic)
+        let iref: [bd.types.Column] = icols.view_of()
+        let ie = bin(.Sub, lit(bd.types.Value.Int(10), .Integer), col(0, .Integer), .Integer)
+        let igot = project_vec_cols(cat.clone(), outer.view_of(), ie.clone(), iref, 3)?.to_column()
+        assert_int_v(igot.get(0), 7)
+        assert_null_v(igot.get(1))
+        assert_int_v(igot.get(2), 14)
+        for r in 0..3 {
+            let want = eval(cat.clone(), outer.view_of(), ie.clone(), iref, r)?
+            match (igot.get(r), want) {
+                (.Null, .Null) => {},
+                (.Int(a), .Int(b)) => assert a == b,
+                _ => assert false
+            }
+        }
+
+        // 10.0 / double_col const-left division.
+        let fc = bd.types.Column.new(.Double)
+        fc.push_double(2.0)
+        fc.push_null()
+        fc.push_double(4.0)
+        let fcols: Vec<bd.types.Column> = Vec.new()
+        fcols.push(fc)
+        let fref: [bd.types.Column] = fcols.view_of()
+        let fe = bin(.Div, lit(bd.types.Value.Double(10.0), .Double), col(0, .Double), .Double)
+        let fgot = project_vec_cols(cat.clone(), outer.view_of(), fe.clone(), fref, 3)?.to_column()
+        assert_double_v(fgot.get(0), 5.0)
+        assert_null_v(fgot.get(1))
+        assert_double_v(fgot.get(2), 2.5)
+        for r in 0..3 {
+            let want = eval(cat.clone(), outer.view_of(), fe.clone(), fref, r)?
+            match (fgot.get(r), want) {
+                (.Null, .Null) => {},
+                (.Double(a), .Double(b)) => assert a == b,
+                _ => assert false
+            }
+        }
+
+        // Q01/Q09 casted decimal shape: CAST(1 AS DECIMAL(16,2)) - CAST(col AS DECIMAL(16,2)).
+        let ce = bin(.Sub,
+            cast_e(lit(bd.types.Value.Int(1), .Integer), .Decimal { width: 16u8, scale: 2u8 }, false),
+            cast_e(col(0, .Decimal { width: 15u8, scale: 2u8 }), .Decimal { width: 16u8, scale: 2u8 }, false),
+            .Decimal { width: 17u8, scale: 2u8 })
+        let cgot = project_vec_cols(cat.clone(), outer.view_of(), ce.clone(), dref, 3)?.to_column()
+        assert_dec_v(cgot.get(0), -950, 2u8)
+        assert_null_v(cgot.get(1))
+        assert_dec_v(cgot.get(2), -24900, 2u8)
+        for r in 0..3 {
+            let want = eval(cat.clone(), outer.view_of(), ce.clone(), dref, r)?
+            match (cgot.get(r), want) {
+                (.Null, .Null) => {},
+                (.Decimal(a), .Decimal(b)) => assert a.scale == b.scale && (bd.types.I128.cmp(a.value, b.value) is .Equal),
+                _ => assert false
+            }
+        }
+
+        // Nested shape: price * (1 - discount) * (1 + tax).
+        let pc = bd.types.Column.new(.Double)
+        pc.push_double(100.0)
+        pc.push_null()
+        pc.push_double(50.0)
+        let qc = bd.types.Column.new(.Double)
+        qc.push_double(0.5)
+        qc.push_double(0.1)
+        qc.push_double(0.5)
+        let rc = bd.types.Column.new(.Double)
+        rc.push_double(0.25)
+        rc.push_double(0.2)
+        rc.push_null()
+        let ncols: Vec<bd.types.Column> = Vec.new()
+        ncols.push(pc)
+        ncols.push(qc)
+        ncols.push(rc)
+        let nref: [bd.types.Column] = ncols.view_of()
+        let one = lit(bd.types.Value.Double(1.0), .Double)
+        let ne = bin(.Mul,
+            col(0, .Double),
+            bin(.Mul,
+                bin(.Sub, one.clone(), col(1, .Double), .Double),
+                bin(.Add, one.clone(), col(2, .Double), .Double),
+                .Double),
+            .Double)
+        let ngot = project_vec_cols(cat.clone(), outer.view_of(), ne.clone(), nref, 3)?.to_column()
+        assert_double_v(ngot.get(0), 62.5)
+        assert_null_v(ngot.get(1))
+        assert_null_v(ngot.get(2))
+        for r in 0..3 {
+            let want = eval(cat.clone(), outer.view_of(), ne.clone(), nref, r)?
+            match (ngot.get(r), want) {
+                (.Null, .Null) => {},
+                (.Double(a), .Double(b)) => assert a == b,
+                _ => assert false
+            }
+        }
+    }
+}
+
+test "residual pair fast mask matches generic pred_all_mask" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dec = bd.types.LogicalType.Decimal { width: 15u8, scale: 2u8 }
+        // l: a, s, d, b; r: a, t, e (joined indices 4,5,6).
+        let la = bd.types.Column.new(.BigInt)
+        la.push_int(1)
+        la.push_int(1)
+        la.push_int(2)
+        la.push_int(3)
+        la.push_int(4)
+        la.push_null()
+        let lb = bd.types.Column.new(.BigInt)
+        lb.push_int(10)
+        lb.push_int(1)
+        lb.push_null()
+        lb.push_int(4)
+        lb.push_int(4)
+        lb.push_int(2)
+        let ls = bd.types.Column.new(.Varchar)
+        ls.push_text("FRANCE")
+        ls.push_text("GERMANY")
+        ls.push_text("SPAIN")
+        ls.push_text("FRANCE")
+        ls.push_null()
+        ls.push_text("GERMANY")
+        let ld = bd.types.Column.new(dec.clone())
+        ld.push_int(150)
+        ld.push_int(250)
+        ld.push_int(350)
+        ld.push_null()
+        ld.push_int(550)
+        ld.push_int(150)
+        let lcols: Vec<bd.types.Column> = Vec.new()
+        lcols.push(la)
+        lcols.push(ls)
+        lcols.push(ld)
+        lcols.push(lb)
+        let lref: [bd.types.Column] = lcols.view_of()
+        let ra = bd.types.Column.new(.BigInt)
+        ra.push_int(1)
+        ra.push_int(2)
+        ra.push_int(2)
+        ra.push_int(4)
+        ra.push_null()
+        let rt = bd.types.Column.new(.Varchar)
+        rt.push_text("GERMANY")
+        rt.push_text("FRANCE")
+        rt.push_null()
+        rt.push_text("SPAIN")
+        rt.push_text("FRANCE")
+        let re = bd.types.Column.new(dec.clone())
+        re.push_int(250)
+        re.push_int(150)
+        re.push_int(350)
+        re.push_int(550)
+        re.push_null()
+        let rcols: Vec<bd.types.Column> = Vec.new()
+        rcols.push(ra)
+        rcols.push(rt)
+        rcols.push(re)
+        let rref: [bd.types.Column] = rcols.view_of()
+        let lr: Vec<u32> = Vec.new()
+        let rr: Vec<u32> = Vec.new()
+        for i in 0..6u64 {
+            for j in 0..5u64 {
+                lr.push(i.to_u32())
+                rr.push(j.to_u32())
+            }
+        }
+        let lr_ref: [u32] = lr.view_of()
+        let rr_ref: [u32] = rr.view_of()
+        let m: u64 = 30
+        let ccols: Vec<bd.types.Column> = Vec.new()
+        for k in 0..4u64 { ccols.push(gather(lref[k], lr_ref, 0)) }
+        for k in 0..3u64 { ccols.push(gather(rref[k], rr_ref, 0)) }
+        let cref: [bd.types.Column] = ccols.view_of()
+        let cat = bd.types.Catalog.new()
+        let outer: Vec<bd.types.Value> = Vec.new()
+        let dcoll = default_coll_name(cat.clone())
+        let exprs: Vec<bd.plan.Expr> = Vec.new()
+        // String OR/AND with NULLs on both sides.
+        let or1 = bin(.And, bin(.Eq, col(1, .Varchar), lit_s("FRANCE"), .Boolean), bin(.Eq, col(5, .Varchar), lit_s("GERMANY"), .Boolean), .Boolean)
+        let or2 = bin(.And, bin(.Eq, col(1, .Varchar), lit_s("GERMANY"), .Boolean), bin(.Eq, col(5, .Varchar), lit_s("FRANCE"), .Boolean), .Boolean)
+        exprs.push(bin(.Or, or1, or2, .Boolean))
+        // IN list including NULL, and negated variant.
+        let inl: Vec<bd.plan.Expr> = [lit_s("FRANCE"), lit_null(), lit_s("SPAIN")]
+        exprs.push(in_e(col(1, .Varchar), inl.clone(), false))
+        exprs.push(in_e(col(1, .Varchar), inl, true))
+        // Decimal comparisons with CAST(1 + 14 AS DECIMAL) constant folding.
+        let dlo = cast_e(lit_i(1), dec.clone(), false)
+        let dhi = cast_e(bin(.Add, lit_i(1), lit_i(14), .Integer), dec.clone(), false)
+        let dc = bin(.And, bin(.GreaterEq, col(2, dec.clone()), dlo, .Boolean), bin(.LessEq, col(2, dec.clone()), dhi, .Boolean), .Boolean)
+        exprs.push(dc)
+        // Integer BETWEEN.
+        let bargs: Vec<bd.plan.Expr> = [col(0, .BigInt), lit(bd.types.Value.Int(1), .BigInt), lit(bd.types.Value.Int(3), .BigInt)]
+        exprs.push(bd.plan.Expr { kind: .Func { name: "__between".clone(), args: bargs }, ty: .Boolean })
+        // Same-side and cross-side column comparisons.
+        exprs.push(bin(.NotEq, col(0, .BigInt), col(3, .BigInt), .Boolean))
+        exprs.push(bin(.NotEq, col(0, .BigInt), col(4, .BigInt), .Boolean))
+        exprs.push(bin(.Less, col(0, .BigInt), col(4, .BigInt), .Boolean))
+        exprs.push(bin(.Less, col(4, .BigInt), col(0, .BigInt), .Boolean))
+        exprs.push(in_e(col(5, .Varchar), [lit_s("GERMANY"), lit_s("FRANCE")], false))
+        let bargs_r: Vec<bd.plan.Expr> = [col(4, .BigInt), lit(bd.types.Value.Int(1), .BigInt), lit(bd.types.Value.Int(2), .BigInt)]
+        exprs.push(bd.plan.Expr { kind: .Func { name: "__between".clone(), args: bargs_r }, ty: .Boolean })
+        exprs.push(isnull_e(col(1, .Varchar), false))
+        for i in 0..exprs.len() {
+            let one: Vec<bd.plan.Expr> = Vec.new()
+            one.push(exprs[i].clone())
+            let fast = residual_pairs_mask(one.view_of(), 4u64, lref, rref, lr_ref, rr_ref, m, dcoll.clone())
+            let gen = pred_all_mask(cat.clone(), outer.view_of(), one.view_of(), cref, m)?
+            match fast {
+                .Some(mm) => {
+                    assert mm.len() == gen.len()
+                    for r in 0..m { assert mm[r] == gen[r] }
+                },
+                .None => assert false
+            }
+        }
+        // Multiple residual conjuncts ANDed together.
+        let multi: Vec<bd.plan.Expr> = Vec.new()
+        multi.push(exprs[0].clone())
+        multi.push(exprs[3].clone())
+        multi.push(exprs[4].clone())
+        let fm = match residual_pairs_mask(multi.view_of(), 4u64, lref, rref, lr_ref, rr_ref, m, dcoll.clone()) {
+            .Some(x) => x,
+            .None => { assert false; let empty: Vec<u8> = Vec.new(); empty }
+        }
+        let gm = pred_all_mask(cat.clone(), outer.view_of(), multi.view_of(), cref, m)?
+        assert fm.len() == gm.len()
+        for r in 0..m { assert fm[r] == gm[r] }
+        // Cross-side DECIMAL comparison is unsupported -> None (generic fallback).
+        let unsup: Vec<bd.plan.Expr> = Vec.new()
+        unsup.push(bin(.Eq, col(2, dec.clone()), col(6, dec), .Boolean))
+        let fu = residual_pairs_mask(unsup.view_of(), 4u64, lref, rref, lr_ref, rr_ref, m, dcoll)
+        assert fu is .None
+    }
+}
+
+test "join right residual prefilter skips side effects and errors" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let _ = exec_sql(mut cat, "CREATE TABLE l1(k INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO l1 VALUES (1)")?
+        let _ = exec_sql(mut cat, "CREATE TABLE r2(k INTEGER, s VARCHAR)")?
+        let _ = exec_sql(mut cat, "INSERT INTO r2 VALUES (2, 'bad')")?
+        // Sequence side effects must not run for unmatched right rows.
+        let _ = exec_sql(mut cat, "CREATE SEQUENCE sq_l")?
+        let bl = sql_batch(mut cat, "SELECT l1.k, r2.k FROM l1 LEFT JOIN r2 ON l1.k=r2.k AND nextval('sq_l') > 0")?
+        assert bl.len() == 1
+        assert_int_v(cell(bl, 0, 0), 1)
+        assert_null_v(cell(bl, 0, 1))
+        let sl = sql_batch(mut cat, "SELECT nextval('sq_l')")?
+        assert_int_v(cell(sl, 0, 0), 1)
+        let _ = exec_sql(mut cat, "CREATE SEQUENCE sq_s")?
+        let bs = sql_batch(mut cat, "SELECT l1.k FROM l1 SEMI JOIN r2 ON l1.k=r2.k AND nextval('sq_s') > 0")?
+        assert bs.len() == 0
+        let ss = sql_batch(mut cat, "SELECT nextval('sq_s')")?
+        assert_int_v(cell(ss, 0, 0), 1)
+        let _ = exec_sql(mut cat, "CREATE SEQUENCE sq_a")?
+        let ba = sql_batch(mut cat, "SELECT l1.k FROM l1 ANTI JOIN r2 ON l1.k=r2.k AND nextval('sq_a') > 0")?
+        assert ba.len() == 1
+        assert_int_v(cell(ba, 0, 0), 1)
+        let sa = sql_batch(mut cat, "SELECT nextval('sq_a')")?
+        assert_int_v(cell(sa, 0, 0), 1)
+        let _ = exec_sql(mut cat, "CREATE SEQUENCE sq_i")?
+        let bi = sql_batch(mut cat, "SELECT l1.k FROM l1 JOIN r2 ON l1.k=r2.k AND nextval('sq_i') > 0")?
+        assert bi.len() == 0
+        let si = sql_batch(mut cat, "SELECT nextval('sq_i')")?
+        assert_int_v(cell(si, 0, 0), 1)
+        let _ = exec_sql(mut cat, "CREATE SEQUENCE sq_r")?
+        let br = sql_batch(mut cat, "SELECT l1.k, r2.k FROM l1 RIGHT JOIN r2 ON l1.k=r2.k AND nextval('sq_r') > 0")?
+        assert br.len() == 1
+        assert_null_v(cell(br, 0, 0))
+        assert_int_v(cell(br, 0, 1), 2)
+        let sr = sql_batch(mut cat, "SELECT nextval('sq_r')")?
+        assert_int_v(cell(sr, 0, 0), 1)
+        let _ = exec_sql(mut cat, "CREATE SEQUENCE sq_f")?
+        let bf = sql_batch(mut cat, "SELECT l1.k, r2.k FROM l1 FULL JOIN r2 ON l1.k=r2.k AND nextval('sq_f') > 0")?
+        assert bf.len() == 2
+        let sf = sql_batch(mut cat, "SELECT nextval('sq_f')")?
+        assert_int_v(cell(sf, 0, 0), 1)
+        // Matching pairs still evaluate the residual once per pair.
+        let _ = exec_sql(mut cat, "CREATE TABLE m1(k INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO m1 VALUES (1)")?
+        let _ = exec_sql(mut cat, "CREATE SEQUENCE sq_m")?
+        let bm = sql_batch(mut cat, "SELECT l1.k, m1.k FROM l1 LEFT JOIN m1 ON l1.k=m1.k AND nextval('sq_m') > 0")?
+        assert bm.len() == 1
+        assert_int_v(cell(bm, 0, 1), 1)
+        let sm = sql_batch(mut cat, "SELECT nextval('sq_m')")?
+        assert_int_v(cell(sm, 0, 0), 2)
+        // CAST errors must not fire on non-candidate right rows.
+        let bcs = sql_batch(mut cat, "SELECT l1.k FROM l1 SEMI JOIN r2 ON l1.k=r2.k AND CAST(r2.s AS INTEGER) > 0")?
+        assert bcs.len() == 0
+        let bca = sql_batch(mut cat, "SELECT l1.k FROM l1 ANTI JOIN r2 ON l1.k=r2.k AND CAST(r2.s AS INTEGER) > 0")?
+        assert bca.len() == 1
+        assert_int_v(cell(bca, 0, 0), 1)
+        let bcr = sql_batch(mut cat, "SELECT l1.k, r2.k FROM l1 RIGHT JOIN r2 ON l1.k=r2.k AND CAST(r2.s AS INTEGER) > 0")?
+        assert bcr.len() == 1
+        assert_null_v(cell(bcr, 0, 0))
+        assert_int_v(cell(bcr, 0, 1), 2)
+        let bcf = sql_batch(mut cat, "SELECT l1.k, r2.k FROM l1 FULL JOIN r2 ON l1.k=r2.k AND CAST(r2.s AS INTEGER) > 0")?
+        assert bcf.len() == 2
+    }
+}
+
+test "right residual prefilter guard only accepts pure comparisons" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let c0 = col(0, .BigInt)
+        let c1 = col(1, .Varchar)
+        assert residual_prefilter_safe(bin(.Greater, c0.clone(), lit_i(5), .Boolean))
+        let and_e = bin(.And, bin(.Eq, c1.clone(), lit_s("FRANCE"), .Boolean), like_e(c1.clone(), lit_s("FR%"), false, false), .Boolean)
+        assert residual_prefilter_safe(and_e)
+        let inl: Vec<bd.plan.Expr> = [lit_s("a"), lit_s("b")]
+        assert residual_prefilter_safe(in_e(c1.clone(), inl, false))
+        assert residual_prefilter_safe(isnull_e(c1.clone(), false))
+        let bargs: Vec<bd.plan.Expr> = [c0.clone(), lit_i(1), lit_i(3)]
+        assert residual_prefilter_safe(func_e("__between", bargs, .Boolean))
+        let neg = bd.plan.Expr { kind: .Unary { op: .Not, arg: Box.new(bin(.GreaterEq, c0.clone(), lit_i(1), .Boolean)) }, ty: .Boolean }
+        assert residual_prefilter_safe(neg)
+        let nargs: Vec<bd.plan.Expr> = [lit_s("sq")]
+        assert !residual_prefilter_safe(func_e("nextval", nargs, .BigInt))
+        let rargs: Vec<bd.plan.Expr> = Vec.new()
+        assert !residual_prefilter_safe(func_e("random", rargs, .Double))
+        assert !residual_prefilter_safe(bin(.Greater, cast_e(c1.clone(), .Integer, false), lit_i(0), .Boolean))
+        assert !residual_prefilter_safe(bin(.Greater, bin(.Add, c0.clone(), lit_i(1), .BigInt), lit_i(2), .Boolean))
+        assert !residual_prefilter_safe(bin(.Greater, bin(.Div, c0.clone(), lit_i(2), .BigInt), lit_i(2), .Boolean))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Runtime prefilter (PRF) for INNER/SEMI equality joins.
+// ---------------------------------------------------------------------------
+
+priv fn prf_run(mut cat: bd.types.Catalog, sql: str, threads: str) -> bd.types.Batch needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let stmts = bd.plan.plan_sql(sql, cat)?
+    assert stmts.len() == 1
+    let s = bd.types.Settings.new()
+    s.set("threads", threads)?
+    match execute_with(mut cat, mut s, stmts[0].clone())? {
+        .Rows(rs) => rs.batch,
+        .Done => fail bd.types.DbError.new(.Internal, "expected Rows")
+    }
+}
+
+test "runtime PRF inner join semantics with nulls duplicates empty and multiple keys" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let _ = exec_sql(mut cat, "CREATE TABLE pl(k INTEGER, k2 INTEGER, v INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO pl SELECT i % 100, i % 5, i FROM range(6000) t(i)")?
+        let _ = exec_sql(mut cat, "INSERT INTO pl VALUES (NULL, 0, 6000), (7, NULL, 6001), (7, 2, 6002)")?
+        let _ = exec_sql(mut cat, "CREATE TABLE pr(k INTEGER, k2 INTEGER, w INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO pr VALUES (1,1,10),(1,1,11),(2,2,20),(3,3,30),(NULL,1,99),(4,NULL,40)")?
+        // Inner join on both keys: duplicates on the right multiply matches,
+        // NULLs on either side never match.
+        let bi = sql_batch(mut cat, "SELECT count(*), CAST(sum(pr.w) AS BIGINT) FROM pl JOIN pr ON pl.k = pr.k AND pl.k2 = pr.k2 WHERE pl.v >= 0")?
+        assert bi.len() == 1
+        assert_int_v(cell(bi, 0, 0), 240)
+        assert_int_v(cell(bi, 0, 1), 4260)
+        // Outer joins are untouched: unmatched rows are preserved and NULL
+        // join keys still never match.
+        let bl = sql_batch(mut cat, "SELECT count(*), count(pr.w) FROM pl LEFT JOIN pr ON pl.k = pr.k AND pl.k2 = pr.k2 WHERE pl.v >= 0")?
+        assert_int_v(cell(bl, 0, 0), 6063)
+        assert_int_v(cell(bl, 0, 1), 240)
+        let br = sql_batch(mut cat, "SELECT count(*), count(pl.k) FROM pl RIGHT JOIN pr ON pl.k = pr.k AND pl.k2 = pr.k2 WHERE (pl.v >= 0 OR pl.v IS NULL)")?
+        assert_int_v(cell(br, 0, 0), 242)
+        assert_int_v(cell(br, 0, 1), 240)
+        let bf = sql_batch(mut cat, "SELECT count(*) FROM pl FULL JOIN pr ON pl.k = pr.k AND pl.k2 = pr.k2 WHERE (pl.v >= 0 OR pl.v IS NULL)")?
+        assert_int_v(cell(bf, 0, 0), 6065)
+        let ban = sql_batch(mut cat, "SELECT count(*) FROM pl ANTI JOIN pr ON pl.k = pr.k AND pl.k2 = pr.k2 WHERE pl.v >= 0")?
+        assert_int_v(cell(ban, 0, 0), 5823)
+        let bse = sql_batch(mut cat, "SELECT count(*) FROM pl SEMI JOIN pr ON pl.k = pr.k AND pl.k2 = pr.k2 WHERE pl.v >= 0")?
+        assert_int_v(cell(bse, 0, 0), 180)
+        // Empty build side: INNER/SEMI become empty, LEFT/FULL keep all probe
+        // rows, RIGHT stays empty.
+        let _ = exec_sql(mut cat, "CREATE TABLE pre(k INTEGER, k2 INTEGER, w INTEGER)")?
+        let be_i = sql_batch(mut cat, "SELECT count(*) FROM pl JOIN pre ON pl.k = pre.k AND pl.k2 = pre.k2 WHERE pl.v >= 0")?
+        assert_int_v(cell(be_i, 0, 0), 0)
+        let be_s = sql_batch(mut cat, "SELECT count(*) FROM pl SEMI JOIN pre ON pl.k = pre.k AND pl.k2 = pre.k2 WHERE pl.v >= 0")?
+        assert_int_v(cell(be_s, 0, 0), 0)
+        let be_l = sql_batch(mut cat, "SELECT count(*) FROM pl LEFT JOIN pre ON pl.k = pre.k AND pl.k2 = pre.k2 WHERE pl.v >= 0")?
+        assert_int_v(cell(be_l, 0, 0), 6003)
+        let be_r = sql_batch(mut cat, "SELECT count(*) FROM pl RIGHT JOIN pre ON pl.k = pre.k AND pl.k2 = pre.k2 WHERE pl.v >= 0")?
+        assert_int_v(cell(be_r, 0, 0), 0)
+        let be_f = sql_batch(mut cat, "SELECT count(*) FROM pl FULL JOIN pre ON pl.k = pre.k AND pl.k2 = pre.k2 WHERE pl.v >= 0")?
+        assert_int_v(cell(be_f, 0, 0), 6003)
+        // NULL-only build side matches nothing.
+        let _ = exec_sql(mut cat, "CREATE TABLE prn(k INTEGER, k2 INTEGER, w INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO prn VALUES (NULL, NULL, 1)")?
+        let bn_i = sql_batch(mut cat, "SELECT count(*) FROM pl JOIN prn ON pl.k = prn.k AND pl.k2 = prn.k2 WHERE pl.v >= 0")?
+        assert_int_v(cell(bn_i, 0, 0), 0)
+        let bn_l = sql_batch(mut cat, "SELECT count(*) FROM pl LEFT JOIN prn ON pl.k = prn.k AND pl.k2 = prn.k2 WHERE pl.v >= 0")?
+        assert_int_v(cell(bn_l, 0, 0), 6003)
+        // Computed join keys are not filtered by PRF but must keep exact results.
+        let bc = sql_batch(mut cat, "SELECT count(*) FROM pl JOIN pr ON pl.k + 1 = pr.k WHERE pl.v >= 0")?
+        assert_int_v(cell(bc, 0, 0), 300)
+        // Sparse key set fallback (sorted keys) still matches exactly.
+        let _ = exec_sql(mut cat, "CREATE TABLE psp(k INTEGER, v INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO psp SELECT i, i FROM range(6000) t(i)")?
+        let _ = exec_sql(mut cat, "INSERT INTO psp VALUES (10000000, 10000000)")?
+        let _ = exec_sql(mut cat, "CREATE TABLE psr(k INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO psr VALUES (1),(999),(10000000)")?
+        let bsp = sql_batch(mut cat, "SELECT count(*), CAST(sum(psp.k) AS BIGINT) FROM psp JOIN psr ON psp.k = psr.k WHERE psp.v >= 0")?
+        assert_int_v(cell(bsp, 0, 0), 3)
+        assert_int_v(cell(bsp, 0, 1), 10001000)
+    }
+}
+
+test "runtime PRF parquet scan and parallel path preserve results" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let pq = "tests/fixtures/p3/i_multi_rg.parquet"
+        let _ = exec_sql(mut cat, "CREATE TABLE rk(k BIGINT, w BIGINT)")?
+        let _ = exec_sql(mut cat, "INSERT INTO rk VALUES (-1,10),(-1,11),(0,20),(2,30),(NULL,99),(9,40)")?
+        let _ = exec_sql(mut cat, "CREATE TABLE rk2(k BIGINT)")?
+        let _ = exec_sql(mut cat, "INSERT INTO rk2 VALUES (-1),(0),(2),(NULL),(9)")?
+        let q = "SELECT count(*), CAST(sum(p.v) AS BIGINT), CAST(sum(rk.w) AS BIGINT) FROM read_parquet('${pq}') p JOIN rk ON p.k = rk.k JOIN rk2 ON rk.k = rk2.k WHERE p.id >= 0"
+        let ts: [str] = ["1", "2", "4"]
+        for ti in 0..ts.len() {
+            let b = prf_run(mut cat, q, ts[ti])?
+            assert b.len() == 1
+            assert_int_v(cell(b, 0, 0), 2898)
+            assert_int_v(cell(b, 0, 1), 14)
+            assert_int_v(cell(b, 0, 2), 51454)
+        }
+        // LEFT join over the same scan keeps all unmatched probe rows.
+        let ql = "SELECT count(*), CAST(sum(rk.w) AS BIGINT) FROM read_parquet('${pq}') p LEFT JOIN rk ON p.k = rk.k WHERE p.id >= 0"
+        let bl = prf_run(mut cat, ql, "4")?
+        assert_int_v(cell(bl, 0, 0), 8916)
+        assert_int_v(cell(bl, 0, 1), 51454)
+        // Bare scan without a Filter still joins correctly (no PRF rewrite).
+        let qn = "SELECT count(*), CAST(sum(p.v) AS BIGINT) FROM read_parquet('${pq}') p JOIN rk ON p.k = rk.k WHERE p.id >= 0"
+        let bn = prf_run(mut cat, qn, "4")?
+        assert_int_v(cell(bn, 0, 0), 2898)
+        assert_int_v(cell(bn, 0, 1), 14)
+        // EXPLAIN ANALYZE exercises the profiled left/right event-order path.
+        let be = sql_batch(mut cat, "EXPLAIN ANALYZE ${q}")?
+        assert be.len() == 1
+        match cell(be, 0, 1) {
+            .Text(t) => assert t.contains("Hash Join"),
+            _ => assert false
+        }
+    }
+}
+
+test "runtime PRF key budget honors memory limit and pure guard" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        cat.settings.set("memory_limit", "2MB")?
+        let small = prf_max_keys(cat.clone())
+        assert small > 0 && small < PRF_MAX_KEYS
+        cat.settings.set("memory_limit", "2GB")?
+        assert prf_max_keys(cat.clone()) == PRF_MAX_KEYS
+        cat.settings.set("memory_limit", "0B")?
+        assert prf_max_keys(cat.clone()) == 0
+        assert prf_expr_pure(col(0, .BigInt))
+        assert prf_expr_pure(bin(.Eq, col(0, .BigInt), lit_i(1), .Boolean))
+        let nargs: Vec<bd.plan.Expr> = Vec.new()
+        assert !prf_expr_pure(func_e("nextval", nargs.clone(), .BigInt))
+        assert !prf_expr_pure(func_e("random", nargs, .Double))
+    }
+}
+
+test "runtime PRF bare scan chain leaf and filter insertion" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let sc = bd.types.Schema { fields: [bd.types.Field.new("k", .BigInt), bd.types.Field.new("v", .BigInt)] }
+        let scan = mk_rel(sc.clone(), .Scan { table: "pl" })
+        // Bare scan (no Filter anywhere) is a valid PRF probe leaf.
+        assert prf_chain_leaf_col(scan.clone(), 0u64) is .Some(0u64)
+        assert prf_chain_leaf_col(scan.clone(), 5u64) is .None
+        // Plain-column Project over a bare scan maps back to the leaf column.
+        let pexprs: Vec<bd.plan.Expr> = Vec.with_capacity(2)
+        pexprs.push(col(1, .BigInt))
+        pexprs.push(col(0, .BigInt))
+        let proj = mk_rel(sc.clone(), .Project { input: Box.new(scan.clone()), exprs: pexprs.clone() })
+        assert prf_chain_leaf_col(proj.clone(), 0u64) is .Some(1u64)
+        assert prf_chain_leaf_col(proj.clone(), 1u64) is .Some(0u64)
+        // A computed Project expression is not a plain-column chain.
+        let cexprs: Vec<bd.plan.Expr> = Vec.with_capacity(2)
+        cexprs.push(bin(.Add, col(0, .BigInt), lit_i(1), .BigInt))
+        cexprs.push(col(1, .BigInt))
+        let cproj = mk_rel(sc.clone(), .Project { input: Box.new(scan.clone()), exprs: cexprs })
+        assert prf_chain_leaf_col(cproj.clone(), 0u64) is .None
+        // Pushing into a bare scan inserts a PRF-only Filter above the leaf.
+        let kvals = bd.types.Column.new(.BigInt)
+        kvals.push_int(1)
+        kvals.push_int(3)
+        kvals.push_int(3)
+        kvals.push_null()
+        let keys = match prf_keys_from_col(kvals, 4, 2) { .Some(x) => x, .None => fail bd.types.DbError.new(.Internal, "pack") }
+        assert keys.count == 2
+        assert !prf_payload_contains(keys.bytes.view_of(), keys.mode, keys.kmin, keys.kmax, 2)
+        assert prf_is_bare_scan_filter(scan.clone()) == false
+        match prf_push_filter(scan.clone(), 0u64, keys.clone()) {
+            .Some(r) => {
+                assert prf_is_bare_scan_filter(r.clone())
+                match r.node {
+                    .Filter { predicate, .. } => assert prf_is_bare_pred(predicate),
+                    _ => assert false
+                }
+            },
+            .None => assert false
+        }
+        // Through a plain Project the inserted Filter stays below it.
+        match prf_push_filter(proj.clone(), 1u64, keys.clone()) {
+            .Some(r) => match r.node {
+                .Project { input, .. } => assert prf_is_bare_scan_filter(input.view().to_owned()),
+                _ => assert false
+            },
+            .None => assert false
+        }
+        // Memory-limit budget fallback: zero budget disables the bare push.
+        let kc = bd.types.Column.new(.BigInt)
+        kc.push_int(1)
+        kc.push_int(2)
+        cat.settings.set("memory_limit", "2GB")?
+        assert prf_filter_with_key_col(cat.clone(), scan.clone(), 0u64, kc.clone(), 2u64) is .Some(_)
+        cat.settings.set("memory_limit", "0B")?
+        assert prf_filter_with_key_col(cat.clone(), scan.clone(), 0u64, kc.clone(), 2u64) is .None
+    }
+}
+
+test "runtime PRF bare in-memory scan inner semi and outer joins" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let _ = exec_sql(mut cat, "CREATE TABLE bpl(k INTEGER, v INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO bpl SELECT i % 100, i FROM range(6000) t(i)")?
+        let _ = exec_sql(mut cat, "INSERT INTO bpl VALUES (NULL, 6000), (7, 6001)")?
+        let _ = exec_sql(mut cat, "CREATE TABLE bpb(k INTEGER, w INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO bpb VALUES (1,10),(1,11),(2,20),(500,50),(NULL,99)")?
+        let _ = exec_sql(mut cat, "CREATE TABLE bpb2(k INTEGER, x INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO bpb2 VALUES (1,1),(2,2),(500,5)")?
+        // Bare probe scan (no WHERE on bpl): build side is the bpb-bpb2 join,
+        // keys {1,1,2,500}; duplicates multiply, NULL probe keys never match.
+        let bi = sql_batch(mut cat, "SELECT count(*), CAST(sum(bpb.w) AS BIGINT), CAST(sum(bpl.v) AS BIGINT) FROM bpb JOIN bpb2 ON bpb.k = bpb2.k JOIN bpl ON bpl.k = bpb.k")?
+        assert_int_v(cell(bi, 0, 0), 180)
+        assert_int_v(cell(bi, 0, 1), 2460)
+        assert_int_v(cell(bi, 0, 2), 531240)
+        let bs = sql_batch(mut cat, "SELECT count(*) FROM bpl SEMI JOIN bpb ON bpl.k = bpb.k")?
+        assert_int_v(cell(bs, 0, 0), 120)
+        // LEFT/RIGHT/FULL/ANTI over the bare scan keep their semantics.
+        let bl = sql_batch(mut cat, "SELECT count(*), count(bpb.w) FROM bpl LEFT JOIN bpb ON bpl.k = bpb.k")?
+        assert_int_v(cell(bl, 0, 0), 6062)
+        assert_int_v(cell(bl, 0, 1), 180)
+        let br = sql_batch(mut cat, "SELECT count(*), count(bpb.w) FROM bpb RIGHT JOIN bpl ON bpl.k = bpb.k")?
+        assert_int_v(cell(br, 0, 0), 6062)
+        assert_int_v(cell(br, 0, 1), 180)
+        let bf = sql_batch(mut cat, "SELECT count(*) FROM bpl FULL JOIN bpb ON bpl.k = bpb.k")?
+        assert_int_v(cell(bf, 0, 0), 6064)
+        let ban = sql_batch(mut cat, "SELECT count(*) FROM bpl ANTI JOIN bpb ON bpl.k = bpb.k")?
+        assert_int_v(cell(ban, 0, 0), 5882)
+        // A small preserved side can prune the large input even with a
+        // residual; unmatched and NULL keys must survive both joins.
+        let anti = sql_batch(mut cat, "SELECT count(*), count(bpb.k) FROM bpb ANTI JOIN bpl ON bpb.k=bpl.k AND bpl.v > bpb.w")?
+        assert_int_v(cell(anti, 0, 0), 2)
+        assert_int_v(cell(anti, 0, 1), 1)
+        let grouped = sql_batch(mut cat, "SELECT count(*), count(total), CAST(sum(total) AS BIGINT) FROM bpb LEFT JOIN (SELECT k, 0.5 * sum(CAST(v AS DECIMAL(12,2))) AS total FROM bpl GROUP BY k) g ON g.k=bpb.k")?
+        assert_int_v(cell(grouped, 0, 0), 5)
+        assert_int_v(cell(grouped, 0, 1), 3)
+        assert_int_v(cell(grouped, 0, 2), 265620)
+        // MIN/MAX grouped probe over a join (Q02 shape) preserves unmatched/NULL keys.
+        let min_join = sql_batch(mut cat, "SELECT count(*), count(mv), sum(mv) FROM bpb LEFT JOIN (SELECT bpl.k, min(bpl.v) AS mv FROM bpl JOIN (VALUES (1),(3),(5),(7)) d(x) ON bpl.v >= d.x GROUP BY bpl.k) g ON g.k=bpb.k")?
+        assert_int_v(cell(min_join, 0, 0), 5)
+        assert_int_v(cell(min_join, 0, 1), 3)
+        // Empty key set: INNER/SEMI empty, LEFT keeps every probe row.
+        let _ = exec_sql(mut cat, "CREATE TABLE bpe(k INTEGER, w INTEGER)")?
+        let _ = exec_sql(mut cat, "CREATE TABLE bpe2(k INTEGER, x INTEGER)")?
+        let bei = sql_batch(mut cat, "SELECT count(*) FROM bpe JOIN bpe2 ON bpe.k = bpe2.k JOIN bpl ON bpl.k = bpe.k")?
+        assert_int_v(cell(bei, 0, 0), 0)
+        let bes = sql_batch(mut cat, "SELECT count(*) FROM bpl SEMI JOIN bpe ON bpl.k = bpe.k")?
+        assert_int_v(cell(bes, 0, 0), 0)
+        let bel = sql_batch(mut cat, "SELECT count(*) FROM bpl LEFT JOIN bpe ON bpl.k = bpe.k")?
+        assert_int_v(cell(bel, 0, 0), 6002)
+        // Multi-key bare join uses the first eligible key, same result.
+        let _ = exec_sql(mut cat, "CREATE TABLE bmp(k INTEGER, k2 INTEGER, v INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO bmp SELECT i % 100, i % 5, i FROM range(6000) t(i)")?
+        let _ = exec_sql(mut cat, "INSERT INTO bmp VALUES (NULL, 0, 6000), (7, NULL, 6001), (7, 2, 6002)")?
+        let _ = exec_sql(mut cat, "CREATE TABLE bmr(k INTEGER, k2 INTEGER, w INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO bmr VALUES (1,1,10),(1,1,11),(2,2,20),(3,3,30),(NULL,1,99),(4,NULL,40)")?
+        let _ = exec_sql(mut cat, "CREATE TABLE bmr2(k INTEGER, k2 INTEGER, x INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO bmr2 VALUES (1,1,1),(2,2,2),(3,3,3)")?
+        let bm = sql_batch(mut cat, "SELECT count(*), CAST(sum(bmr.w) AS BIGINT) FROM bmr JOIN bmr2 ON bmr.k = bmr2.k AND bmr.k2 = bmr2.k2 JOIN bmp ON bmp.k = bmr.k AND bmp.k2 = bmr.k2")?
+        assert_int_v(cell(bm, 0, 0), 240)
+        assert_int_v(cell(bm, 0, 1), 4260)
+    }
+}
+
+test "runtime PRF bare parquet scan prunes and explain analyze shows pruned rows" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let pq = "tests/fixtures/p3/i_multi_rg.parquet"
+        let _ = exec_sql(mut cat, "CREATE TABLE brk(k BIGINT, w BIGINT)")?
+        let _ = exec_sql(mut cat, "INSERT INTO brk VALUES (-1,10),(-1,11),(0,20),(2,30),(NULL,99),(9,40)")?
+        let _ = exec_sql(mut cat, "CREATE TABLE brk2(k BIGINT)")?
+        let _ = exec_sql(mut cat, "INSERT INTO brk2 VALUES (-1),(0),(2),(NULL),(9)")?
+        // No WHERE on the parquet side: bare scan chain.
+        let q = "SELECT count(*), CAST(sum(p.v) AS BIGINT), CAST(sum(brk.w) AS BIGINT) FROM brk JOIN brk2 ON brk.k = brk2.k JOIN read_parquet('${pq}') p ON p.k = brk.k"
+        let ts: [str] = ["1", "4"]
+        for ti in 0..ts.len() {
+            let b = prf_run(mut cat, q, ts[ti])?
+            assert_int_v(cell(b, 0, 0), 2898)
+            assert_int_v(cell(b, 0, 1), 14)
+            assert_int_v(cell(b, 0, 2), 51454)
+        }
+        // LEFT join over the bare scan preserves unmatched/NULL probe rows.
+        let ql = "SELECT count(*), CAST(sum(brk.w) AS BIGINT) FROM read_parquet('${pq}') p LEFT JOIN brk ON p.k = brk.k"
+        let bl = prf_run(mut cat, ql, "4")?
+        assert_int_v(cell(bl, 0, 0), 8916)
+        assert_int_v(cell(bl, 0, 1), 51454)
+        // EXPLAIN ANALYZE runs and keeps the plan tree shape (the planner
+        // folds leaf filters into the scans; runtime PRF must not shift
+        // profile events onto the wrong nodes).
+        let be = sql_batch(mut cat, "EXPLAIN ANALYZE ${q}")?
+        assert be.len() == 1
+        match cell(be, 0, 1) {
+            .Text(t) => {
+                assert t.contains("Hash Join")
+                assert t.contains("READ_PARQUET")
+                assert t.contains("2,898 rows")
+            },
+            _ => assert false
+        }
+    }
+}
+
+// Bloom PRF (mode 2): over-cap key sets push an approximate filter whose
+// false positives the real join discards; no false negatives allowed.
+test "runtime PRF bloom over-cap keys empty and nulls" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        // Unit: every inserted key must be found; empty bloom finds nothing.
+        let kc = bd.types.Column.new(.BigInt)
+        for i in 0..5000i64 { kc.push_int(i * 37) }
+        kc.push_null()
+        kc.push_int(42)
+        let bloom = match prf_bloom_from_col(kc.clone(), kc.len(), 65536u64) { .Some(x) => x, .None => fail bd.types.DbError.new(.Internal, "bloom") }
+        assert bloom.mode == 2i64
+        let bref: [u8] = bloom.bytes.view_of()
+        for i in 0..5000i64 {
+            assert prf_payload_contains(bref, bloom.mode, bloom.kmin, bloom.kmax, i * 37)
+        }
+        assert prf_payload_contains(bref, bloom.mode, bloom.kmin, bloom.kmax, 42)
+        let ec = bd.types.Column.new(.BigInt)
+        let eb = match prf_bloom_from_col(ec, 0u64, 65536u64) { .Some(x) => x, .None => fail bd.types.DbError.new(.Internal, "empty bloom") }
+        let eref: [u8] = eb.bytes.view_of()
+        assert !prf_payload_contains(eref, eb.mode, eb.kmin, eb.kmax, 0)
+        assert !prf_payload_contains(eref, eb.mode, eb.kmin, eb.kmax, 12345)
+        // Text keys are unsupported: bloom declines (plain-join fallback).
+        let tc = bd.types.Column.new(.Varchar)
+        tc.push_text("a".clone())
+        assert prf_bloom_from_col(tc, 1u64, 65536u64) is .None
+        // Integration: 300k distinct build keys exceed the 250k exact cap at
+        // 2GB, so the probe scan gets a bloom filter; counts must stay exact
+        // (false positives are re-checked by the join itself).
+        let cat = bd.types.Catalog.new()
+        let _ = exec_sql(mut cat, "CREATE TABLE bbl(k INTEGER, v INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO bbl SELECT i % 10000000, i FROM range(6000) t(i)")?
+        let _ = exec_sql(mut cat, "INSERT INTO bbl VALUES (NULL, 6000), (7, 6001)")?
+        let _ = exec_sql(mut cat, "CREATE TABLE bbr(k INTEGER, w INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO bbr SELECT i * 3, 1 FROM range(300000) t(i)")?
+        let _ = exec_sql(mut cat, "INSERT INTO bbr VALUES (NULL, 9), (999999999, 9)")?
+        let bi = sql_batch(mut cat, "SELECT count(*), CAST(sum(bbr.w) AS BIGINT), CAST(sum(bbl.v) AS BIGINT) FROM bbl JOIN bbr ON bbl.k = bbr.k")?
+        // bbl.k = i%10^7 for i<6000 matches bbr.k = 3j iff i = 3j, j<2000.
+        assert_int_v(cell(bi, 0, 0), 2000)
+        assert_int_v(cell(bi, 0, 1), 2000)
+        assert_int_v(cell(bi, 0, 2), 5997000)
+        let bs = sql_batch(mut cat, "SELECT count(*) FROM bbl SEMI JOIN bbr ON bbl.k = bbr.k")?
+        assert_int_v(cell(bs, 0, 0), 2000)
+        // LEFT join untouched by the bloom push.
+        let bl = sql_batch(mut cat, "SELECT count(*), count(bbr.w) FROM bbl LEFT JOIN bbr ON bbl.k = bbr.k")?
+        assert_int_v(cell(bl, 0, 0), 6002)
+        assert_int_v(cell(bl, 0, 1), 2000)
+    }
+}
+
+// Q14 regression: a saturated Bloom (SF3, build side over the exact cap)
+// accepts ~everything, so pushing it must be a no-op single pass, not a
+// tautological filter that double-reads the probe key column.
+test "runtime PRF saturated bloom tautology is a no-op" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        cat.settings.set("memory_limit", "8MB")?
+        let sc = bd.types.Schema { fields: [bd.types.Field.new("k", .BigInt), bd.types.Field.new("v", .BigInt)] }
+        let scan = mk_rel(sc.clone(), .Scan { table: "pl" })
+        let kc = bd.types.Column.new(.BigInt)
+        for i in 0..100000i64 { kc.push_int(i * 100000) }
+        let bloom = match prf_bloom_from_col(kc.clone(), kc.len(), 1024u64) { .Some(x) => x, .None => fail bd.types.DbError.new(.Internal, "bloom") }
+        assert prf_keys_tautology(scan.clone(), 0u64, bloom)
+        // Over the 8MB exact budget (8192 keys) the bloom path is taken and
+        // then suppressed as tautological: no filter is pushed at all.
+        assert prf_filter_with_key_col(cat.clone(), scan.clone(), 0u64, kc.clone(), 100000u64) is .None
+        // Control: a few keys push an exact filter normally.
+        let kc2 = bd.types.Column.new(.BigInt)
+        kc2.push_int(1)
+        kc2.push_int(2)
+        kc2.push_int(3)
+        assert prf_filter_with_key_col(cat.clone(), scan.clone(), 0u64, kc2.clone(), 3u64) is .Some(_)
+        let few = match prf_bloom_from_col(kc2.clone(), kc2.len(), 65536u64) { .Some(x) => x, .None => fail bd.types.DbError.new(.Internal, "bloom") }
+        assert !prf_keys_tautology(scan.clone(), 0u64, few)
+    }
+}
+
+test "runtime PRF direction uses filtered estimates not raw rows" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let _ = exec_sql(mut cat, "CREATE TABLE dl(k INTEGER, v INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO dl SELECT i % 100, i FROM range(6000) t(i)")?
+        let _ = exec_sql(mut cat, "CREATE TABLE dr(k INTEGER, w INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO dr SELECT i % 100, i FROM range(6000) t(i)")?
+        let lsc = bd.types.Schema { fields: [bd.types.Field.new("k", .Integer), bd.types.Field.new("v", .Integer)] }
+        let rsc = bd.types.Schema { fields: [bd.types.Field.new("k", .Integer), bd.types.Field.new("w", .Integer)] }
+        let left = mk_rel(lsc.clone(), .Scan { table: "dl" })
+        let rscan = mk_rel(rsc.clone(), .Scan { table: "dr" })
+        // Right side is 6000 raw rows but its filter leaves ~10: it must be
+        // the build side, so the left scan is filtered (role 2). The old
+        // raw-count logic tied at 6000 vs 6000 and picked role 1.
+        let rpred = bin(.Less, col(1, .Integer), lit_i(10), .Boolean)
+        let right = mk_rel(rsc.clone(), .Filter { input: Box.new(rscan), predicate: rpred })
+        let on = bin(.Eq, col(0, .Integer), col(2, .Integer), .Boolean)
+        match prf_choose(cat.clone(), left.clone(), right.clone(), .Inner, .Some(on)) {
+            .Some(ch) => {
+                assert ch.role == 2u64
+                assert ch.pairs.len() == 1
+                assert ch.pairs[0] == (0u64, 0u64)
+            },
+            .None => assert false
+        }
+        // Semantic sanity through SQL on the same shape.
+        let b = sql_batch(mut cat, "SELECT count(*) FROM dl JOIN dr ON dl.k = dr.k WHERE dr.w < 10")?
+        assert_int_v(cell(b, 0, 0), 600)
+    }
+}
+
+test "runtime PRF multi-hop chain multi-key choice and inlist pure" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let _ = exec_sql(mut cat, "CREATE TABLE ma(k INTEGER, k2 INTEGER, v INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO ma SELECT i % 100, i % 5, i FROM range(6000) t(i)")?
+        let _ = exec_sql(mut cat, "CREATE TABLE mb(k INTEGER, k2 INTEGER, w INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO mb SELECT i % 100, i % 5, i FROM range(6000) t(i)")?
+        let asc = bd.types.Schema { fields: [bd.types.Field.new("k", .Integer), bd.types.Field.new("k2", .Integer), bd.types.Field.new("v", .Integer)] }
+        let bsc = bd.types.Schema { fields: [bd.types.Field.new("k", .Integer), bd.types.Field.new("k2", .Integer), bd.types.Field.new("w", .Integer)] }
+        let a = mk_rel(asc.clone(), .Scan { table: "ma" })
+        let b = mk_rel(bsc.clone(), .Scan { table: "mb" })
+        let absc = bd.types.Schema { fields: [bd.types.Field.new("k", .Integer), bd.types.Field.new("k2", .Integer), bd.types.Field.new("v", .Integer), bd.types.Field.new("k", .Integer), bd.types.Field.new("k2", .Integer), bd.types.Field.new("w", .Integer)] }
+        let on_ab = bin(.And, bin(.Eq, col(0, .Integer), col(3, .Integer), .Boolean), bin(.Eq, col(1, .Integer), col(4, .Integer), .Boolean), .Boolean)
+        let ab = mk_rel(absc.clone(), .Join { left: Box.new(a.clone()), right: Box.new(b.clone()), kind: .Inner, on: .Some(on_ab.clone()) })
+        // Multi-hop: columns on both join inputs resolve to their scan leaves.
+        assert prf_chain_leaf_col(ab.clone(), 0u64) is .Some(0u64)
+        assert prf_chain_leaf_col(ab.clone(), 1u64) is .Some(1u64)
+        assert prf_chain_leaf_col(ab.clone(), 3u64) is .Some(0u64)
+        assert prf_chain_leaf_col(ab.clone(), 4u64) is .Some(1u64)
+        // Pushing through the Join lands a bare PRF filter above the a scan.
+        let kvals = bd.types.Column.new(.BigInt)
+        kvals.push_int(1)
+        kvals.push_int(3)
+        let keys = match prf_keys_from_col(kvals, 2, 250000) { .Some(x) => x, .None => fail bd.types.DbError.new(.Internal, "pack") }
+        match prf_push_filter(ab.clone(), 0u64, keys.clone()) {
+            .Some(r) => match r.node {
+                .Join { left, .. } => assert prf_is_bare_scan_filter(left.view().to_owned()),
+                _ => assert false
+            },
+            .None => assert false
+        }
+        // Multi-key choice returns both equality pairs.
+        let on2 = bin(.And, bin(.Eq, col(0, .Integer), col(3, .Integer), .Boolean), bin(.Eq, col(1, .Integer), col(4, .Integer), .Boolean), .Boolean)
+        match prf_choose(cat.clone(), a.clone(), b.clone(), .Inner, .Some(on2)) {
+            .Some(ch) => {
+                assert ch.pairs.len() == 2
+                assert ch.pairs[0] == (0u64, 0u64)
+                assert ch.pairs[1] == (1u64, 1u64)
+            },
+            .None => assert false
+        }
+        // IN-list predicates over constant lists are pure (Q16/Q19 shape).
+        let lst: Vec<bd.plan.Expr> = Vec.new()
+        lst.push(lit_i(49))
+        lst.push(lit_i(14))
+        lst.push(lit_i(23))
+        let inl = bd.plan.Expr { kind: .InList { arg: Box.new(col(0, .Integer)), list: lst, negated: false }, ty: .Boolean }
+        assert prf_expr_pure(inl)
+        // Constant-foldable CAST argument is pure; CAST of a column is not.
+        let cast_lit = bd.plan.Expr { kind: .Cast { arg: Box.new(bin(.Add, lit_i(1), lit_i(10), .BigInt)), ty: .Decimal { width: 16, scale: 2 }, try_: false }, ty: .Decimal { width: 16, scale: 2 } }
+        assert prf_expr_pure(cast_lit)
+        let cast_col = bd.plan.Expr { kind: .Cast { arg: Box.new(col(0, .BigInt)), ty: .Decimal { width: 16, scale: 2 }, try_: false }, ty: .Decimal { width: 16, scale: 2 } }
+        assert !prf_expr_pure(cast_col)
+        // End-to-end multi-hop join keeps exact semantics.
+        let bm = sql_batch(mut cat, "SELECT count(*) FROM ma JOIN mb ON ma.k = mb.k AND ma.k2 = mb.k2 WHERE ma.v >= 0")?
+        assert_int_v(cell(bm, 0, 0), 360000)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wave 2: MaterializedCte/CteRef, RightSemi/RightAnti, Mark join.
+// ---------------------------------------------------------------------------
+
+priv fn w2_exec_rel(mut cat: bd.types.Catalog, rel: bd.plan.Rel) -> bd.types.Batch needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let rs = rows_of(execute(mut cat, bd.plan.Statement.Query(rel.clone()))?)
+    rs.batch
+}
+
+priv fn w2_scan(table: str, fields: Vec<bd.types.Field>) -> bd.plan.Rel {
+    mk_rel(bd.types.Schema { fields: fields.clone() }, .Scan { table: table.clone() })
+}
+
+priv fn w2_eq(l: bd.plan.Expr, r: bd.plan.Expr) -> bd.plan.Expr {
+    bd.plan.Expr { kind: .Binary { op: .Eq, left: Box.new(l.clone()), right: Box.new(r.clone()) }, ty: .Boolean }
+}
+
+priv fn w2_ints(b: bd.types.Batch, c: u64) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity(b.len())
+    for r in 0..b.len() {
+        match cell(b, r, c) {
+            .Int(x) => out.push(x),
+            _ => out.push(-99999i64)
+        }
+    }
+    out
+}
+
+test "runtime materialized CTE evaluated once for multi-ref expensive body" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let _ = exec_sql(mut cat, "CREATE TABLE w2m(k INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO w2m VALUES (1),(1),(2),(3)")?
+        let _ = exec_sql(mut cat, "CREATE SEQUENCE w2sq START 1")?
+        // Aggregate body (expensive) referenced twice -> MaterializedCte +
+        // CteRef. nextval makes re-evaluation observable: if the body ran
+        // per reference, a.x = b.x would never hold (count 0); evaluated
+        // once into the shared batch, all 3 groups self-join.
+        let b = sql_batch(mut cat, "WITH t AS (SELECT k, nextval('w2sq') AS x, count(*) AS c FROM w2m GROUP BY k) SELECT count(*) FROM t a JOIN t b ON a.k = b.k AND a.x = b.x")?
+        assert_int_v(cell(b, 0, 0), 3)
+        // Plain multi-ref correctness (no sequence): group counts join.
+        let b2 = sql_batch(mut cat, "WITH t AS (SELECT k, count(*) AS c FROM w2m GROUP BY k) SELECT count(*), CAST(sum(a.c) AS BIGINT) FROM t a JOIN t b ON a.k = b.k")?
+        assert_int_v(cell(b2, 0, 0), 3)
+        assert_int_v(cell(b2, 0, 1), 4)
+    }
+}
+
+test "runtime RightSemi RightAnti output right rows with nulls and duplicates" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let _ = exec_sql(mut cat, "CREATE TABLE w2sm(k INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO w2sm VALUES (1),(1),(2),(NULL)")?
+        let _ = exec_sql(mut cat, "CREATE TABLE w2big(k INTEGER, v INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO w2big VALUES (1,10),(1,11),(3,30),(NULL,99),(2,20)")?
+        let lf: Vec<bd.types.Field> = Vec.with_capacity(1)
+        lf.push(bd.types.Field.new("k", .Integer))
+        let rf: Vec<bd.types.Field> = Vec.with_capacity(2)
+        rf.push(bd.types.Field.new("k", .Integer))
+        rf.push(bd.types.Field.new("v", .Integer))
+        // on over left(sm) ++ right(big): big.k = col1, sm.k = col0.
+        let on = w2_eq(col(1, .Integer), col(0, .Integer))
+        let rel_s = mk_rel(bd.types.Schema { fields: rf.clone() }, .Join { left: Box.new(w2_scan("w2sm", lf.clone())), right: Box.new(w2_scan("w2big", rf.clone())), kind: .RightSemi, on: .Some(on.clone()) })
+        let bs = w2_exec_rel(mut cat, rel_s)?
+        let vs = w2_ints(bs.clone(), 1)
+        assert vs.len() == 3u64 && vs[0] == 10 && vs[1] == 11 && vs[2] == 20
+        // Serial oracle: semi output == big rows whose k IN (sm minus NULLs).
+        let bo = sql_batch(mut cat, "SELECT v FROM w2big WHERE k IN (SELECT k FROM w2sm WHERE k IS NOT NULL)")?
+        let vo = w2_ints(bo, 0)
+        assert vo.len() == vs.len()
+        for i in 0..vs.len() { assert vo[i] == vs[i] }
+        let rel_a = mk_rel(bd.types.Schema { fields: rf.clone() }, .Join { left: Box.new(w2_scan("w2sm", lf.clone())), right: Box.new(w2_scan("w2big", rf.clone())), kind: .RightAnti, on: .Some(on.clone()) })
+        let ba = w2_exec_rel(mut cat, rel_a)?
+        let va = w2_ints(ba, 1)
+        // k=3 unmatched and k=NULL (never matches) are kept, in probe order.
+        assert va.len() == 2u64 && va[0] == 30 && va[1] == 99
+    }
+}
+
+test "runtime Mark join 3VL truth table incl empty right" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let _ = exec_sql(mut cat, "CREATE TABLE w2lm(k INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO w2lm VALUES (1),(2),(3),(NULL)")?
+        let _ = exec_sql(mut cat, "CREATE TABLE w2rm(k INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO w2rm VALUES (1),(NULL),(4)")?
+        let lf: Vec<bd.types.Field> = Vec.with_capacity(1)
+        lf.push(bd.types.Field.new("k", .Integer))
+        let mf: Vec<bd.types.Field> = Vec.with_capacity(2)
+        mf.push(bd.types.Field.new("k", .Integer))
+        mf.push(bd.types.Field.new("__mark", .Boolean))
+        let on = w2_eq(col(0, .Integer), col(1, .Integer))
+        let rel = mk_rel(bd.types.Schema { fields: mf.clone() }, .Join { left: Box.new(w2_scan("w2lm", lf.clone())), right: Box.new(w2_scan("w2rm", lf.clone())), kind: .Mark, on: .Some(on.clone()) })
+        let b = w2_exec_rel(mut cat, rel)?
+        assert b.len() == 4u64
+        // 1 matches -> true; 2,3 unmatched with NULL on right -> NULL; NULL -> NULL.
+        match cell(b, 0, 1) { .Bool(x) => assert x, _ => assert false }
+        match cell(b, 1, 1) { .Null => {}, _ => assert false }
+        match cell(b, 2, 1) { .Null => {}, _ => assert false }
+        match cell(b, 3, 1) { .Null => {}, _ => assert false }
+        // Empty right side: all marks false (incl. NULL left key).
+        let _ = exec_sql(mut cat, "CREATE TABLE w2empty(k INTEGER)")?
+        let rel_e = mk_rel(bd.types.Schema { fields: mf.clone() }, .Join { left: Box.new(w2_scan("w2lm", lf.clone())), right: Box.new(w2_scan("w2empty", lf.clone())), kind: .Mark, on: .Some(on.clone()) })
+        let be = w2_exec_rel(mut cat, rel_e)?
+        assert be.len() == 4u64
+        for r in 0..4u64 {
+            match cell(be, r, 1) { .Bool(x) => assert !x, _ => assert false }
+        }
+        // SQL NOT IN over NULL-bearing set goes through Mark + Filter(false):
+        // no row is NOT IN-true when the set contains NULL.
+        let bn = sql_batch(mut cat, "SELECT count(*) FROM w2lm WHERE k NOT IN (SELECT k FROM w2rm)")?
+        assert_int_v(cell(bn, 0, 0), 0)
+        let _ = exec_sql(mut cat, "CREATE TABLE w2rm2(k INTEGER)")?
+        let _ = exec_sql(mut cat, "INSERT INTO w2rm2 VALUES (1),(4)")?
+        let bn2 = sql_batch(mut cat, "SELECT count(*) FROM w2lm WHERE k NOT IN (SELECT k FROM w2rm2)")?
+        assert_int_v(cell(bn2, 0, 0), 2)
     }
 }

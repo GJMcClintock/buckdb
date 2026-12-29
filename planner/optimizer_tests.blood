@@ -114,14 +114,21 @@ priv fn opt_expr_has_col_le(e: bd.plan.Expr, v: i64) -> bool {
         .Binary { op, left, right } => {
             if op is .LessEq {
                 match left.view().to_owned().kind.clone() {
-                    .Column(_) => match right.view().to_owned().kind.clone() {
-                        .Literal(val) => {
-                            match val.as_i64() {
-                                .Some(n) => if n == v { return true },
-                                .None => {}
-                            }
-                        },
-                        _ => {}
+                    .Column(_) => {
+                        let rv = right.view().to_owned()
+                        let inner = match rv.kind.clone() {
+                            .Cast { arg, .. } => arg.view().to_owned(),
+                            _ => rv.clone()
+                        }
+                        match inner.kind.clone() {
+                            .Literal(val) => {
+                                match val.as_i64() {
+                                    .Some(n) => if n == v { return true },
+                                    .None => {}
+                                }
+                            },
+                            _ => {}
+                        }
                     },
                     _ => {}
                 }
@@ -325,6 +332,53 @@ test "expression rewriter constant filter folding and analyze statement" {
     }
 }
 
+priv fn opt_on_has_cross_eq(e: bd.plan.Expr, lw: u64) -> bool {
+    match e.kind.clone() {
+        .Binary { op, left, right } => {
+            if op is .And {
+                return opt_on_has_cross_eq(left.view().to_owned(), lw) || opt_on_has_cross_eq(right.view().to_owned(), lw)
+            }
+            if op is .Eq {
+                match left.view().kind.clone() {
+                    .Column(a) => match right.view().kind.clone() {
+                        .Column(b) => return (a < lw && b >= lw) || (b < lw && a >= lw),
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            false
+        },
+        _ => false
+    }
+}
+
+test "or common conjunct factoring yields top-level join equality" {
+    provide { std.sys.Host } {
+        let cat = opt_probe_catalog()
+        let sql = "SELECT count(*) FROM big, small WHERE (big.k = small.k AND big.i < 10) OR (big.k = small.k AND small.k = 3)"
+        let rel = opt_plan_query(sql, cat)?
+        let j = match opt_find_join(rel.clone()) {
+            .Some(x) => x,
+            .None => {
+                assert false
+                rel.clone()
+            }
+        }
+        match j.node.clone() {
+            .Join { left, kind, on, .. } => {
+                assert kind is .Inner
+                let lw = left.view().schema.len()
+                match on {
+                    .Some(e) => assert opt_on_has_cross_eq(e, lw),
+                    .None => assert false
+                }
+            },
+            _ => assert false
+        }
+    }
+}
+
 test "cross join stays and 13-table join does not blow up" {
     provide { std.sys.Host } {
         let c = bd.types.Catalog.new()
@@ -503,6 +557,238 @@ test "join order sees filtered aggregate leaf cardinality" {
     }
 }
 
+priv fn opt_count_cross(rel: bd.plan.Rel) -> u64 {
+    let n: u64 = 0
+    match rel.node.clone() {
+        .Join { left, right, kind, .. } => {
+            if kind is .Cross { n += 1 }
+            n += opt_count_cross(left.view().to_owned()) + opt_count_cross(right.view().to_owned())
+        },
+        .Filter { input, .. } => { n += opt_count_cross(input.view().to_owned()) },
+        .Project { input, .. } => { n += opt_count_cross(input.view().to_owned()) },
+        .Unnest { input, .. } => { n += opt_count_cross(input.view().to_owned()) },
+        .Aggregate { input, .. } => { n += opt_count_cross(input.view().to_owned()) },
+        .Order { input, .. } => { n += opt_count_cross(input.view().to_owned()) },
+        .Limit { input, .. } => { n += opt_count_cross(input.view().to_owned()) },
+        .Distinct { input, .. } => { n += opt_count_cross(input.view().to_owned()) },
+        .Window { input, .. } => { n += opt_count_cross(input.view().to_owned()) },
+        .SetOp { left, right, .. } => { n += opt_count_cross(left.view().to_owned()) + opt_count_cross(right.view().to_owned()) },
+        .RecursiveCte { anchor, recursive, .. } => { n += opt_count_cross(anchor.view().to_owned()) + opt_count_cross(recursive.view().to_owned()) },
+        _ => {}
+    }
+    n
+}
+
+test "comma join cross trees flatten and reorder into connected inner joins" {
+    provide { std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        cat.add_table(opt_mk_table("a", 100, 7))
+        cat.add_table(opt_mk_table("b", 80, 7))
+        cat.add_table(opt_mk_table("c", 20, 7))
+        cat.add_table(opt_mk_table("d", 10, 7))
+        // Conditions reach b-c, c-d and a-d: a and b have no direct condition,
+        // so leaving the binder Cross(a, b) first would materialize a x b.
+        let sql = "SELECT * FROM a, b, c, d WHERE b.k = c.k AND c.k = d.k AND a.k = d.k"
+        let rel = opt_plan_query(sql, cat.clone())?
+        assert opt_count_cross(rel.clone()) == 0
+        let raw = opt_query(plan_sql_with(sql, cat.clone(), opt_settings_off()?)?[0].clone())?
+        assert rel.schema.names() == raw.schema.names()
+        // Pure comma cross product keeps original leaf order and Cross node.
+        let pure = opt_plan_query("SELECT * FROM a, b", cat.clone())?
+        assert opt_count_cross(pure.clone()) == 1
+        match pure.node {
+            .Project { input, .. } => match input.view().node.clone() {
+                .Join { left, right, kind, on } => {
+                    assert kind is .Cross
+                    assert on is .None
+                    assert opt_base_scan(left.view().to_owned()) == "a"
+                    assert opt_base_scan(right.view().to_owned()) == "b"
+                },
+                _ => assert false
+            },
+            _ => assert false
+        }
+    }
+}
+
+priv fn opt_scalar_subrel(rel: bd.plan.Rel) -> bd.plan.Rel {
+    match rel.node.clone() {
+        .Project { exprs, .. } => match exprs[0].kind.clone() {
+            .ScalarSubquery { rel: sr } => sr.view().to_owned(),
+            _ => {
+                assert false
+                rel.clone()
+            }
+        },
+        _ => {
+            assert false
+            rel.clone()
+        }
+    }
+}
+
+priv fn opt_expr_outerref(e: bd.plan.Expr) -> Option<u64> {
+    match e.kind.clone() {
+        .OuterRef(i) => .Some(i),
+        .Unary { arg, .. } => opt_expr_outerref(arg.view().to_owned()),
+        .Binary { left, right, .. } => match opt_expr_outerref(left.view().to_owned()) {
+            .Some(i) => .Some(i),
+            .None => opt_expr_outerref(right.view().to_owned())
+        },
+        .Func { args, .. } => {
+            for a in args {
+                match opt_expr_outerref(a.clone()) {
+                    .Some(i) => return .Some(i),
+                    .None => {}
+                }
+            }
+            .None
+        },
+        .Cast { arg, .. } => opt_expr_outerref(arg.view().to_owned()),
+        .IsNull { arg, .. } => opt_expr_outerref(arg.view().to_owned()),
+        .Like { arg, pattern, .. } => match opt_expr_outerref(arg.view().to_owned()) {
+            .Some(i) => .Some(i),
+            .None => opt_expr_outerref(pattern.view().to_owned())
+        },
+        _ => .None
+    }
+}
+
+priv fn opt_rel_outerref(rel: bd.plan.Rel) -> Option<u64> {
+    match rel.node.clone() {
+        .Filter { input, predicate } => match opt_expr_outerref(predicate) {
+            .Some(i) => .Some(i),
+            .None => opt_rel_outerref(input.view().to_owned())
+        },
+        .Project { input, .. } => opt_rel_outerref(input.view().to_owned()),
+        .Unnest { input, .. } => opt_rel_outerref(input.view().to_owned()),
+        .Aggregate { input, .. } => opt_rel_outerref(input.view().to_owned()),
+        .Order { input, .. } => opt_rel_outerref(input.view().to_owned()),
+        .Limit { input, .. } => opt_rel_outerref(input.view().to_owned()),
+        .Distinct { input, .. } => opt_rel_outerref(input.view().to_owned()),
+        .Window { input, .. } => opt_rel_outerref(input.view().to_owned()),
+        .Join { left, right, .. } => match opt_rel_outerref(left.view().to_owned()) {
+            .Some(i) => .Some(i),
+            .None => opt_rel_outerref(right.view().to_owned())
+        },
+        .Lateral { left, right, .. } => match opt_rel_outerref(left.view().to_owned()) {
+            .Some(i) => .Some(i),
+            .None => opt_rel_outerref(right.view().to_owned())
+        },
+        .SetOp { left, right, .. } => match opt_rel_outerref(left.view().to_owned()) {
+            .Some(i) => .Some(i),
+            .None => opt_rel_outerref(right.view().to_owned())
+        },
+        .RecursiveCte { anchor, recursive, .. } => match opt_rel_outerref(anchor.view().to_owned()) {
+            .Some(i) => .Some(i),
+            .None => opt_rel_outerref(recursive.view().to_owned())
+        },
+        _ => .None
+    }
+}
+
+test "scalar subquery comma joins are optimized" {
+    provide { std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        cat.add_table(opt_mk_table("a", 100, 7))
+        cat.add_table(opt_mk_table("b", 80, 7))
+        cat.add_table(opt_mk_table("c", 20, 7))
+        let rel = opt_plan_query("SELECT (SELECT count(*) FROM a, b WHERE a.k = b.k) FROM c", cat.clone())?
+        let sub = opt_scalar_subrel(rel)
+        assert opt_count_cross(sub.clone()) == 0
+        let j = match opt_find_join(sub.clone()) {
+            .Some(x) => x,
+            .None => {
+                assert false
+                sub.clone()
+            }
+        }
+        match j.node.clone() {
+            .Join { left, kind, on, .. } => {
+                assert kind is .Inner
+                let lw = left.view().schema.len()
+                match on {
+                    .Some(e) => assert opt_on_has_cross_eq(e, lw),
+                    .None => assert false
+                }
+            },
+            _ => assert false
+        }
+    }
+}
+
+test "correlated scalar subquery keeps OuterRef and optimizes joins" {
+    provide { std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        cat.add_table(opt_mk_table("a", 100, 7))
+        cat.add_table(opt_mk_table("b", 80, 7))
+        cat.add_table(opt_mk_table("c", 20, 7))
+        let sql = "SELECT (SELECT count(*) FROM a, b WHERE a.k = b.k AND b.i = c.i) FROM c"
+        let off = opt_query(plan_sql_with(sql, cat.clone(), opt_settings_off()?)?[0].clone())?
+        let raw_idx = match opt_rel_outerref(opt_scalar_subrel(off)) {
+            .Some(i) => i,
+            .None => {
+                assert false
+                0u64
+            }
+        }
+        let rel = opt_plan_query(sql, cat.clone())?
+        let sub = opt_scalar_subrel(rel)
+        assert opt_count_cross(sub.clone()) == 0
+        match opt_rel_outerref(sub.clone()) {
+            .Some(i) => assert i == raw_idx,
+            .None => assert false
+        }
+        let j = match opt_find_join(sub.clone()) {
+            .Some(x) => x,
+            .None => {
+                assert false
+                sub.clone()
+            }
+        }
+        match j.node.clone() {
+            .Join { left, kind, on, .. } => {
+                assert kind is .Inner
+                let lw = left.view().schema.len()
+                match on {
+                    .Some(e) => assert opt_on_has_cross_eq(e, lw),
+                    .None => assert false
+                }
+            },
+            _ => assert false
+        }
+    }
+}
+
+test "subquery optimizer leaves simple plans unchanged" {
+    provide { std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        cat.add_table(opt_mk_table("a", 10, 7))
+        let rel = opt_plan_query("SELECT i FROM a WHERE i < 5", cat.clone())?
+        match rel.node.clone() {
+            .Project { input, exprs } => {
+                assert exprs.len() == 1
+                match input.view().node.clone() {
+                    .Filter { input: scan, .. } => match scan.view().node.clone() {
+                        .Scan { table } => assert table == "a",
+                        _ => assert false
+                    },
+                    _ => assert false
+                }
+            },
+            _ => assert false
+        }
+        let rel2 = opt_plan_query("SELECT i FROM a", cat)?
+        match rel2.node.clone() {
+            .Project { input, .. } => match input.view().node.clone() {
+                .Scan { table } => assert table == "a",
+                _ => assert false
+            },
+            _ => assert false
+        }
+    }
+}
+
 test "optimizer er_rel preserves ScanFile json_opts" {
     provide { std.sys.Host } {
         let sch = bd.types.Schema { fields: [bd.types.Field.new("a".clone(), .BigInt)] }
@@ -533,6 +819,1461 @@ test "optimizer er_rel preserves ScanFile json_opts" {
                 assert read_opts.delim == ';'
             },
             _ => assert false
+        }
+    }
+}
+
+priv fn opt_push_settings() -> bd.types.Settings fails { bd.types.DbError } {
+    let s = bd.types.Settings.new()
+    s.set("disabled_optimizers".clone(), "join_order,statistics_propagation".clone())?
+    s
+}
+
+priv fn opt_push_plan(sql: str, cat: bd.types.Catalog) -> bd.plan.Rel needs { std.sys.Fs } fails { bd.types.DbError } {
+    let stmts = plan_sql_with(sql, cat, opt_push_settings()?)?
+    assert stmts.len() == 1
+    opt_query(stmts[0].clone())?
+}
+
+priv fn opt_push_join(rel: bd.plan.Rel) -> bd.plan.Rel {
+    match opt_find_join(rel.clone()) {
+        .Some(j) => j,
+        .None => {
+            assert false
+            rel
+        }
+    }
+}
+
+priv fn opt_has_filter_over_join(rel: bd.plan.Rel) -> bool {
+    match rel.node.clone() {
+        .Filter { input, .. } => match input.view().node.clone() {
+            .Join { .. } => true,
+            _ => opt_has_filter_over_join(input.view().to_owned())
+        },
+        .Project { input, .. } => opt_has_filter_over_join(input.view().to_owned()),
+        .Join { left, right, .. } => opt_has_filter_over_join(left.view().to_owned()) || opt_has_filter_over_join(right.view().to_owned()),
+        _ => false
+    }
+}
+
+priv fn opt_expr_has_col(e: bd.plan.Expr, v: u64) -> bool {
+    match e.kind.clone() {
+        .Column(i) => i == v,
+        .Unary { arg, .. } => opt_expr_has_col(arg.view().to_owned(), v),
+        .Binary { left, right, .. } => opt_expr_has_col(left.view().to_owned(), v) || opt_expr_has_col(right.view().to_owned(), v),
+        .Func { args, .. } => {
+            for a in args {
+                if opt_expr_has_col(a, v) { return true }
+            }
+            false
+        },
+        .Cast { arg, .. } => opt_expr_has_col(arg.view().to_owned(), v),
+        .IsNull { arg, .. } => opt_expr_has_col(arg.view().to_owned(), v),
+        .Like { arg, pattern, .. } => opt_expr_has_col(arg.view().to_owned(), v) || opt_expr_has_col(pattern.view().to_owned(), v),
+        .InList { arg, list, .. } => {
+            if opt_expr_has_col(arg.view().to_owned(), v) { return true }
+            for x in list {
+                if opt_expr_has_col(x, v) { return true }
+            }
+            false
+        },
+        .Case { whens, else_ } => {
+            for w in whens {
+                if opt_expr_has_col(w.0, v) || opt_expr_has_col(w.1, v) { return true }
+            }
+            match else_ {
+                .Some(x) => opt_expr_has_col(x.view().to_owned(), v),
+                .None => false
+            }
+        },
+        _ => false
+    }
+}
+
+priv fn opt_push_catalog() -> bd.types.Catalog {
+    let c = bd.types.Catalog.new()
+    let sch = bd.types.Schema { fields: [
+        bd.types.Field.new("id", .BigInt),
+        bd.types.Field.new("s", .Varchar)
+    ] }
+    c.add_table(bd.types.Table.new("l", sch.clone()))
+    c.add_table(bd.types.Table.new("r", sch.clone()))
+    c
+}
+
+test "filter pushdown pushes LIKE into owning scan" {
+    provide { std.sys.Host } {
+        let rel = opt_push_plan("SELECT * FROM l JOIN r ON l.id = r.id WHERE l.s LIKE '%green%'", opt_push_catalog())?
+        assert !opt_has_filter_over_join(rel.clone())
+        let j = opt_push_join(rel.clone())
+        match j.node.clone() {
+            .Join { left, right, .. } => {
+                match right.view().node.clone() {
+                    .Scan { table } => assert table == "r",
+                    _ => assert false
+                }
+                match left.view().node.clone() {
+                    .Filter { input, predicate } => {
+                        match input.view().node.clone() {
+                            .Scan { table } => assert table == "l",
+                            _ => assert false
+                        }
+                        // LIKE '%green%' rewrites to contains(col, 'green').
+                        match predicate.kind.clone() {
+                            .Func { name, args } => {
+                                assert name == "contains"
+                                assert args.len() == 2
+                                assert opt_expr_has_col(args[0].clone(), 1)
+                                assert !opt_expr_has_col(args[0].clone(), 3)
+                                match args[1].kind.clone() {
+                                    .Literal(.Text(t)) => assert t == "green",
+                                    _ => assert false
+                                }
+                            },
+                            _ => assert false
+                        }
+                    },
+                    _ => assert false
+                }
+            },
+            _ => assert false
+        }
+    }
+}
+
+test "filter pushdown remaps __between on right side" {
+    provide { std.sys.Host } {
+        let rel = opt_push_plan("SELECT * FROM l JOIN r ON l.id = r.id WHERE r.id BETWEEN 2 AND 5", opt_push_catalog())?
+        assert !opt_has_filter_over_join(rel.clone())
+        let j = opt_push_join(rel.clone())
+        match j.node.clone() {
+            .Join { left, right, .. } => {
+                match left.view().node.clone() {
+                    .Scan { table } => assert table == "l",
+                    _ => assert false
+                }
+                match right.view().node.clone() {
+                    .Filter { input, predicate } => {
+                        match input.view().node.clone() {
+                            .Scan { table } => assert table == "r",
+                            _ => assert false
+                        }
+                        // BETWEEN lowers to >= AND <= with remapped column.
+                        match predicate.kind.clone() {
+                            .Binary { op, left, right } => {
+                                assert op is .And
+                                assert opt_expr_has_col_le(predicate.clone(), 5)
+                                match left.view().kind.clone() {
+                                    .Binary { op: lop, left: ll, .. } => {
+                                        assert lop is .GreaterEq
+                                        assert opt_expr_has_col(ll.view().to_owned(), 0)
+                                    },
+                                    _ => assert false
+                                }
+                                match right.view().kind.clone() {
+                                    .Binary { op: rop, .. } => assert rop is .LessEq,
+                                    _ => assert false
+                                }
+                            },
+                            _ => assert false
+                        }
+                    },
+                    _ => assert false
+                }
+            },
+            _ => assert false
+        }
+    }
+}
+
+test "filter pushdown pushes IN list into owning scan" {
+    provide { std.sys.Host } {
+        let rel = opt_push_plan("SELECT * FROM l JOIN r ON l.id = r.id WHERE r.s IN ('green', 'blue')", opt_push_catalog())?
+        assert !opt_has_filter_over_join(rel.clone())
+        let j = opt_push_join(rel.clone())
+        match j.node.clone() {
+            .Join { left, right, .. } => {
+                match left.view().node.clone() {
+                    .Scan { table } => assert table == "l",
+                    _ => assert false
+                }
+                match right.view().node.clone() {
+                    .Filter { input, predicate } => {
+                        match input.view().node.clone() {
+                            .Scan { table } => assert table == "r",
+                            _ => assert false
+                        }
+                        match predicate.kind.clone() {
+                            .InList { arg, list, .. } => {
+                                assert opt_expr_has_col(arg.view().to_owned(), 1)
+                                assert !opt_expr_has_col(arg.view().to_owned(), 3)
+                                assert list.len() == 2
+                            },
+                            _ => assert false
+                        }
+                    },
+                    _ => assert false
+                }
+            },
+            _ => assert false
+        }
+    }
+}
+
+test "filter pushdown rejects scalar subquery and OuterRef predicates" {
+    provide { std.sys.Host } {
+        let cat = opt_push_catalog()
+        let r1 = opt_push_plan("SELECT * FROM l JOIN r ON l.id = r.id WHERE l.id = (SELECT max(id) FROM r)", cat.clone())?
+        assert opt_has_filter_over_join(r1.clone())
+        let j1 = opt_push_join(r1.clone())
+        match j1.node.clone() {
+            .Join { left, right, .. } => {
+                assert opt_count_filters(left.view().to_owned()) == 0
+                assert opt_count_filters(right.view().to_owned()) == 0
+            },
+            _ => assert false
+        }
+
+        let sch = bd.types.Schema { fields: [
+            bd.types.Field.new("id", .BigInt),
+            bd.types.Field.new("s", .Varchar)
+        ] }
+        let jsch = bd.types.Schema { fields: [
+            bd.types.Field.new("id", .BigInt),
+            bd.types.Field.new("s", .Varchar),
+            bd.types.Field.new("id", .BigInt),
+            bd.types.Field.new("s", .Varchar)
+        ] }
+        let lscan = bd.plan.Rel { schema: sch.clone(), node: .Scan { table: "l".clone() } }
+        let rscan = bd.plan.Rel { schema: sch.clone(), node: .Scan { table: "r".clone() } }
+        let on = bd.plan.Expr { kind: .Binary { op: .Eq, left: Box.new(bd.plan.Expr { kind: .Column(0), ty: .BigInt }), right: Box.new(bd.plan.Expr { kind: .Column(2), ty: .BigInt }) }, ty: .Boolean }
+        let join = bd.plan.Rel { schema: jsch.clone(), node: .Join { left: Box.new(lscan), right: Box.new(rscan), kind: .Inner, on: .Some(on) } }
+        let pred = bd.plan.Expr { kind: .Binary { op: .Eq, left: Box.new(bd.plan.Expr { kind: .Column(0), ty: .BigInt }), right: Box.new(bd.plan.Expr { kind: .OuterRef(0), ty: .BigInt }) }, ty: .Boolean }
+        let plan = bd.plan.Rel { schema: jsch.clone(), node: .Filter { input: Box.new(join), predicate: pred } }
+        let cfg = config_from_settings(opt_push_settings()?)?
+        let out = optimize_config(plan, cat, cfg)
+        assert opt_has_filter_over_join(out.clone())
+        let j2 = opt_push_join(out.clone())
+        match j2.node.clone() {
+            .Join { left, right, .. } => {
+                assert opt_count_filters(left.view().to_owned()) == 0
+                assert opt_count_filters(right.view().to_owned()) == 0
+            },
+            _ => assert false
+        }
+    }
+}
+
+test "filter pushdown allows CASE and safe CAST predicates" {
+    provide { std.sys.Host } {
+        let cat = opt_push_catalog()
+        let q1 = "SELECT * FROM l JOIN r ON l.id = r.id WHERE CASE WHEN l.id > 0 THEN l.s ELSE 'none' END LIKE '%green%'"
+        let r1 = opt_push_plan(q1, cat.clone())?
+        assert !opt_has_filter_over_join(r1.clone())
+        let j1 = opt_push_join(r1.clone())
+        match j1.node.clone() {
+            .Join { left, right, .. } => {
+                match right.view().node.clone() {
+                    .Scan { table } => assert table == "r",
+                    _ => assert false
+                }
+                match left.view().node.clone() {
+                    .Filter { predicate, .. } => match predicate.kind.clone() {
+                        // LIKE '%green%' rewrites to contains(CASE..., 'green').
+                        .Func { name, args } => {
+                            assert name == "contains"
+                            match args[0].kind.clone() {
+                                .Case { .. } => {
+                                    assert opt_expr_has_col(args[0].clone(), 0)
+                                    assert opt_expr_has_col(args[0].clone(), 1)
+                                },
+                                _ => assert false
+                            }
+                        },
+                        _ => assert false
+                    },
+                    _ => assert false
+                }
+            },
+            _ => assert false
+        }
+
+        let q2 = "SELECT * FROM l JOIN r ON l.id = r.id WHERE CAST(r.id AS VARCHAR) LIKE '2%'"
+        let r2 = opt_push_plan(q2, cat)?
+        assert !opt_has_filter_over_join(r2.clone())
+        let j2 = opt_push_join(r2.clone())
+        match j2.node.clone() {
+            .Join { left, right, .. } => {
+                match left.view().node.clone() {
+                    .Scan { table } => assert table == "l",
+                    _ => assert false
+                }
+                match right.view().node.clone() {
+                    .Filter { predicate, .. } => match predicate.kind.clone() {
+                        // LIKE '2%' rewrites to prefix(CAST(...), '2').
+                        .Func { name, args } => {
+                            assert name == "prefix"
+                            match args[0].kind.clone() {
+                                .Cast { arg: inner, .. } => {
+                                    assert opt_expr_has_col(inner.view().to_owned(), 0)
+                                    assert !opt_expr_has_col(inner.view().to_owned(), 2)
+                                },
+                                _ => assert false
+                            }
+                        },
+                        _ => assert false
+                    },
+                    _ => assert false
+                }
+            },
+            _ => assert false
+        }
+    }
+}
+
+test "outer join ON side-local conjuncts push to nullable side" {
+    provide { std.sys.Host } {
+        let cat = opt_push_catalog()
+        // LEFT: right-only LIKE moves to right child; ON keeps equality only.
+        let rl = opt_push_plan("SELECT * FROM l LEFT JOIN r ON l.id = r.id AND r.s NOT LIKE '%special%requests%'", cat.clone())?
+        let jl = opt_push_join(rl.clone())
+        match jl.node.clone() {
+            .Join { left, right, kind, on } => {
+                assert kind is .Left
+                match left.view().node.clone() {
+                    .Scan { table } => assert table == "l",
+                    _ => assert false
+                }
+                match right.view().node.clone() {
+                    .Filter { input, predicate } => {
+                        match input.view().node.clone() {
+                            .Scan { table } => assert table == "r",
+                            _ => assert false
+                        }
+                        match predicate.kind.clone() {
+                            .Like { arg: la, negated, .. } => {
+                                assert negated
+                                assert opt_expr_has_col(la.view().to_owned(), 1)
+                                assert !opt_expr_has_col(la.view().to_owned(), 3)
+                            },
+                            _ => assert false
+                        }
+                    },
+                    _ => assert false
+                }
+                match on {
+                    .Some(oe) => match oe.kind.clone() {
+                        .Binary { op, .. } => assert op is .Eq,
+                        _ => assert false
+                    },
+                    .None => assert false
+                }
+            },
+            _ => assert false
+        }
+        // RIGHT: left-only IS NULL moves to left child; ON keeps equality only.
+        let rr = opt_push_plan("SELECT * FROM l RIGHT JOIN r ON l.id = r.id AND l.s IS NULL", cat.clone())?
+        let jr = opt_push_join(rr.clone())
+        match jr.node.clone() {
+            .Join { left, right, kind, on } => {
+                assert kind is .Right
+                match left.view().node.clone() {
+                    .Filter { input, predicate } => {
+                        match input.view().node.clone() {
+                            .Scan { table } => assert table == "l",
+                            _ => assert false
+                        }
+                        match predicate.kind.clone() {
+                            .IsNull { arg, negated } => {
+                                assert !negated
+                                assert opt_expr_has_col(arg.view().to_owned(), 1)
+                            },
+                            _ => assert false
+                        }
+                    },
+                    _ => assert false
+                }
+                match right.view().node.clone() {
+                    .Scan { table } => assert table == "r",
+                    _ => assert false
+                }
+                match on {
+                    .Some(oe) => match oe.kind.clone() {
+                        .Binary { op, .. } => assert op is .Eq,
+                        _ => assert false
+                    },
+                    .None => assert false
+                }
+            },
+            _ => assert false
+        }
+        // FULL: neither side may be filtered; ON keeps the predicate.
+        let rf = opt_push_plan("SELECT * FROM l FULL JOIN r ON l.id = r.id AND l.s IS NULL AND r.s LIKE '%x%'", cat.clone())?
+        let jf = opt_push_join(rf.clone())
+        match jf.node.clone() {
+            .Join { left, right, kind, on } => {
+                assert kind is .Full
+                assert opt_count_filters(left.view().to_owned()) == 0
+                assert opt_count_filters(right.view().to_owned()) == 0
+                assert on is .Some(_)
+            },
+            _ => assert false
+        }
+        // INNER: side-local conjuncts on both sides push to their leaves.
+        let ri = opt_push_plan("SELECT * FROM l JOIN r ON l.id = r.id AND l.s LIKE '%x%' AND r.id > 1", cat)?
+        let ji = opt_push_join(ri.clone())
+        match ji.node.clone() {
+            .Join { left, right, .. } => {
+                assert opt_count_filters(left.view().to_owned()) == 1
+                assert opt_count_filters(right.view().to_owned()) == 1
+            },
+            _ => assert false
+        }
+    }
+}
+
+priv fn opt_expr_has_or(e: bd.plan.Expr) -> bool {
+    match e.kind.clone() {
+        .Binary { op, left, right } => {
+            if op is .Or { return true }
+            opt_expr_has_or(left.view().to_owned()) || opt_expr_has_or(right.view().to_owned())
+        },
+        .Unary { arg, .. } => opt_expr_has_or(arg.view().to_owned()),
+        .Cast { arg, .. } => opt_expr_has_or(arg.view().to_owned()),
+        _ => false
+    }
+}
+
+priv fn opt_expr_has_isnull(e: bd.plan.Expr) -> bool {
+    match e.kind.clone() {
+        .IsNull { .. } => true,
+        .Binary { left, right, .. } => opt_expr_has_isnull(left.view().to_owned()) || opt_expr_has_isnull(right.view().to_owned()),
+        .Unary { arg, .. } => opt_expr_has_isnull(arg.view().to_owned()),
+        .Cast { arg, .. } => opt_expr_has_isnull(arg.view().to_owned()),
+        _ => false
+    }
+}
+
+priv fn opt_filtered_scan_tables(rel: bd.plan.Rel, mut out: Vec<str>) {
+    match rel.node.clone() {
+        .Filter { input, predicate } => {
+            match input.view().node.clone() {
+                .Scan { table } => {
+                    if opt_expr_has_or(predicate.clone()) { out.push(table) }
+                },
+                _ => opt_filtered_scan_tables(input.view().to_owned(), mut out)
+            }
+        },
+        .Project { input, .. } => opt_filtered_scan_tables(input.view().to_owned(), mut out),
+        .Unnest { input, .. } => opt_filtered_scan_tables(input.view().to_owned(), mut out),
+        .Aggregate { input, .. } => opt_filtered_scan_tables(input.view().to_owned(), mut out),
+        .Order { input, .. } => opt_filtered_scan_tables(input.view().to_owned(), mut out),
+        .Limit { input, .. } => opt_filtered_scan_tables(input.view().to_owned(), mut out),
+        .Distinct { input, .. } => opt_filtered_scan_tables(input.view().to_owned(), mut out),
+        .Window { input, .. } => opt_filtered_scan_tables(input.view().to_owned(), mut out),
+        .Join { left, right, .. } => {
+            opt_filtered_scan_tables(left.view().to_owned(), mut out)
+            opt_filtered_scan_tables(right.view().to_owned(), mut out)
+        },
+        _ => {}
+    }
+}
+
+test "disjunctive join residual derives necessary per-leaf filters" {
+    provide { std.sys.Host } {
+        let cat = opt_push_catalog()
+        let sql = "SELECT * FROM l JOIN r ON l.id = r.id AND ((l.s = 'a' AND r.s = 'b') OR (l.s = 'c' AND r.s = 'd'))"
+        let rel = opt_push_plan(sql, cat)?
+        let j = opt_push_join(rel)
+        match j.node.clone() {
+            .Join { left, right, on, .. } => {
+                assert opt_count_filters(left.view().to_owned()) == 1
+                assert opt_count_filters(right.view().to_owned()) == 1
+                match on {
+                    .Some(e) => assert opt_expr_has_or(e),
+                    .None => assert false
+                }
+                match left.view().node.clone() {
+                    .Filter { input, predicate } => {
+                        assert opt_expr_has_or(predicate.clone())
+                        assert opt_expr_has_col(predicate.clone(), 1)
+                        assert !opt_expr_has_col(predicate.clone(), 3)
+                        match input.view().node.clone() {
+                            .Scan { table } => assert table == "l",
+                            _ => assert false
+                        }
+                    },
+                    _ => assert false
+                }
+                match right.view().node.clone() {
+                    .Filter { input, predicate } => {
+                        assert opt_expr_has_or(predicate.clone())
+                        assert opt_expr_has_col(predicate.clone(), 1)
+                        assert !opt_expr_has_col(predicate.clone(), 3)
+                        match input.view().node.clone() {
+                            .Scan { table } => assert table == "r",
+                            _ => assert false
+                        }
+                    },
+                    _ => assert false
+                }
+            },
+            _ => assert false
+        }
+    }
+}
+
+test "disjunctive derivation handles three branches and skips unconstrained leaf" {
+    provide { std.sys.Host } {
+        let cat = opt_push_catalog()
+        let q3 = "SELECT * FROM l JOIN r ON l.id = r.id AND ((l.s = 'a' AND r.s = 'b') OR (l.s = 'c' AND r.s = 'd') OR (l.s = 'e' AND r.s = 'f'))"
+        let j3 = opt_push_join(opt_push_plan(q3, cat.clone())?)
+        match j3.node.clone() {
+            .Join { left, right, on, .. } => {
+                assert opt_count_filters(left.view().to_owned()) == 1
+                assert opt_count_filters(right.view().to_owned()) == 1
+                match on {
+                    .Some(e) => assert opt_expr_has_or(e),
+                    .None => assert false
+                }
+            },
+            _ => assert false
+        }
+        // Branch 2 does not constrain l, so l must not be filtered; r is
+        // constrained by both branches and keeps the derived OR.
+        let q2 = "SELECT * FROM l JOIN r ON l.id = r.id AND ((l.s = 'a' AND r.s = 'b') OR (r.s = 'd'))"
+        let j2 = opt_push_join(opt_push_plan(q2, cat)?)
+        match j2.node.clone() {
+            .Join { left, right, on, .. } => {
+                assert opt_count_filters(left.view().to_owned()) == 0
+                assert opt_count_filters(right.view().to_owned()) == 1
+                match right.view().node.clone() {
+                    .Filter { predicate, .. } => assert opt_expr_has_or(predicate),
+                    _ => assert false
+                }
+                match on {
+                    .Some(e) => assert opt_expr_has_or(e),
+                    .None => assert false
+                }
+            },
+            _ => assert false
+        }
+    }
+}
+
+test "disjunctive derivation handles IS NULL branches and rejects unsafe functions" {
+    provide { std.sys.Host } {
+        let cat = opt_push_catalog()
+        let qn = "SELECT * FROM l JOIN r ON l.id = r.id AND ((l.s IS NULL AND r.s = 'x') OR (l.s = 'y' AND r.s IS NULL))"
+        let jn = opt_push_join(opt_push_plan(qn, cat.clone())?)
+        match jn.node.clone() {
+            .Join { left, right, .. } => {
+                assert opt_count_filters(left.view().to_owned()) == 1
+                assert opt_count_filters(right.view().to_owned()) == 1
+                match left.view().node.clone() {
+                    .Filter { predicate, .. } => {
+                        assert opt_expr_has_or(predicate.clone())
+                        assert opt_expr_has_isnull(predicate)
+                    },
+                    _ => assert false
+                }
+                match right.view().node.clone() {
+                    .Filter { predicate, .. } => {
+                        assert opt_expr_has_or(predicate.clone())
+                        assert opt_expr_has_isnull(predicate)
+                    },
+                    _ => assert false
+                }
+            },
+            _ => assert false
+        }
+        // Volatile function in every branch: no derived filters. (Pure
+        // functions like upper() are pushable under the purity property.)
+        let qu = "SELECT * FROM l JOIN r ON l.id = r.id AND ((l.s = 'a' AND random() > 0.5) OR (l.s = 'c' AND random() > 0.5))"
+        let ju = opt_push_join(opt_push_plan(qu, cat)?)
+        match ju.node.clone() {
+            .Join { left, right, on, .. } => {
+                assert opt_count_filters(left.view().to_owned()) == 0
+                assert opt_count_filters(right.view().to_owned()) == 0
+                match on {
+                    .Some(e) => assert opt_expr_has_or(e),
+                    .None => assert false
+                }
+            },
+            _ => assert false
+        }
+    }
+}
+
+test "disjunctive derivation does not push through outer joins" {
+    provide { std.sys.Host } {
+        let cat = opt_push_catalog()
+        let cond = "l.id = r.id AND ((l.s = 'a' AND r.s = 'b') OR (l.s = 'c' AND r.s = 'd'))"
+        for kw in ["LEFT", "RIGHT", "FULL"] {
+            let sql = "SELECT * FROM l ${kw} JOIN r ON ${cond}"
+            let j = opt_push_join(opt_push_plan(sql, cat.clone())?)
+            match j.node.clone() {
+                .Join { left, right, on, .. } => {
+                    assert opt_count_filters(left.view().to_owned()) == 0
+                    assert opt_count_filters(right.view().to_owned()) == 0
+                    match on {
+                        .Some(e) => assert opt_expr_has_or(e),
+                        .None => assert false
+                    }
+                },
+                _ => assert false
+            }
+        }
+    }
+}
+
+test "Q07-shaped disjunctive residual filters both nation scans" {
+    provide { std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let sup = bd.types.Schema { fields: [
+            bd.types.Field.new("s_suppkey", .BigInt),
+            bd.types.Field.new("s_nationkey", .BigInt)
+        ] }
+        let li = bd.types.Schema { fields: [
+            bd.types.Field.new("l_suppkey", .BigInt),
+            bd.types.Field.new("l_orderkey", .BigInt)
+        ] }
+        let od = bd.types.Schema { fields: [
+            bd.types.Field.new("o_orderkey", .BigInt),
+            bd.types.Field.new("o_custkey", .BigInt)
+        ] }
+        let cu = bd.types.Schema { fields: [
+            bd.types.Field.new("c_custkey", .BigInt),
+            bd.types.Field.new("c_nationkey", .BigInt)
+        ] }
+        let na = bd.types.Schema { fields: [
+            bd.types.Field.new("n_nationkey", .BigInt),
+            bd.types.Field.new("n_name", .Varchar)
+        ] }
+        cat.add_table(bd.types.Table.new("supplier", sup))
+        cat.add_table(bd.types.Table.new("lineitem", li))
+        cat.add_table(bd.types.Table.new("orders", od))
+        cat.add_table(bd.types.Table.new("customer", cu))
+        cat.add_table(bd.types.Table.new("nation", na))
+        let sql = "SELECT n1.n_name, n2.n_name FROM supplier, lineitem, orders, customer, nation n1, nation n2 WHERE s_suppkey = l_suppkey AND o_orderkey = l_orderkey AND c_custkey = o_custkey AND s_nationkey = n1.n_nationkey AND c_nationkey = n2.n_nationkey AND ((n1.n_name = 'FRANCE' AND n2.n_name = 'GERMANY') OR (n1.n_name = 'GERMANY' AND n2.n_name = 'FRANCE'))"
+        let rel = opt_plan_query(sql, cat)?
+        let tables: Vec<str> = Vec.new()
+        opt_filtered_scan_tables(rel, mut tables)
+        assert tables.len() == 2
+        assert tables[0] == "nation"
+        assert tables[1] == "nation"
+    }
+}
+
+priv fn opt_join_leaf_order(rel: bd.plan.Rel, mut out: Vec<str>) {
+    match rel.node.clone() {
+        .Project { input, .. } => opt_join_leaf_order(input.view().to_owned(), mut out),
+        .Filter { input, .. } => opt_join_leaf_order(input.view().to_owned(), mut out),
+        .Join { left, right, .. } => {
+            opt_join_leaf_order(left.view().to_owned(), mut out)
+            opt_join_leaf_order(right.view().to_owned(), mut out)
+        },
+        _ => out.push(opt_base_scan(rel))
+    }
+}
+
+priv fn opt_collect_nation_filter_est(rel: bd.plan.Rel, cat: bd.types.Catalog, mut out: Vec<f64>) needs { std.sys.Fs } {
+    match rel.node.clone() {
+        .Filter { input, .. } => {
+            match input.view().node.clone() {
+                .Scan { table } => {
+                    if table == "nation" {
+                        out.push(estimate_with_catalog(rel.clone(), cat.clone()))
+                    }
+                },
+                _ => {}
+            }
+            opt_collect_nation_filter_est(input.view().to_owned(), cat, mut out)
+        },
+        .Project { input, .. } => opt_collect_nation_filter_est(input.view().to_owned(), cat, mut out),
+        .Join { left, right, .. } => {
+            opt_collect_nation_filter_est(left.view().to_owned(), cat.clone(), mut out)
+            opt_collect_nation_filter_est(right.view().to_owned(), cat, mut out)
+        },
+        _ => {}
+    }
+}
+
+priv fn opt_expr_count_or(e: bd.plan.Expr) -> u64 {
+    match e.kind.clone() {
+        .Binary { op, left, right } => {
+            let n = opt_expr_count_or(left.view().to_owned()) + opt_expr_count_or(right.view().to_owned())
+            if op is .Or { return n + 1 }
+            n
+        },
+        .Unary { arg, .. } => opt_expr_count_or(arg.view().to_owned()),
+        .Cast { arg, .. } => opt_expr_count_or(arg.view().to_owned()),
+        _ => 0
+    }
+}
+
+priv fn opt_q07_stats_catalog() -> bd.types.Catalog {
+    let c = bd.types.Catalog.new()
+    let sup = bd.types.Table.new("supplier", bd.types.Schema { fields: [
+        bd.types.Field.new("s_suppkey", .BigInt),
+        bd.types.Field.new("s_nationkey", .BigInt)
+    ] })
+    let sup_n: u64 = 1000
+    for r in 0..sup_n {
+        sup.batch.columns[0].push_int(r.to_i64())
+        sup.batch.columns[1].push_int((r % 25).to_i64())
+    }
+    c.add_table(sup)
+    let li = bd.types.Table.new("lineitem", bd.types.Schema { fields: [
+        bd.types.Field.new("l_suppkey", .BigInt),
+        bd.types.Field.new("l_orderkey", .BigInt)
+    ] })
+    let li_n: u64 = 2000
+    for r in 0..li_n {
+        li.batch.columns[0].push_int((r % 1000).to_i64())
+        li.batch.columns[1].push_int((r % 500).to_i64())
+    }
+    c.add_table(li)
+    let od = bd.types.Table.new("orders", bd.types.Schema { fields: [
+        bd.types.Field.new("o_orderkey", .BigInt),
+        bd.types.Field.new("o_custkey", .BigInt)
+    ] })
+    let od_n: u64 = 500
+    for r in 0..od_n {
+        od.batch.columns[0].push_int(r.to_i64())
+        od.batch.columns[1].push_int((r % 100).to_i64())
+    }
+    c.add_table(od)
+    let cu = bd.types.Table.new("customer", bd.types.Schema { fields: [
+        bd.types.Field.new("c_custkey", .BigInt),
+        bd.types.Field.new("c_nationkey", .BigInt)
+    ] })
+    let cu_n: u64 = 100
+    for r in 0..cu_n {
+        cu.batch.columns[0].push_int(r.to_i64())
+        cu.batch.columns[1].push_int((r % 25).to_i64())
+    }
+    c.add_table(cu)
+    let na = bd.types.Table.new("nation", bd.types.Schema { fields: [
+        bd.types.Field.new("n_nationkey", .BigInt),
+        bd.types.Field.new("n_name", .Varchar)
+    ] })
+    let na_n: u64 = 25
+    for r in 0..na_n {
+        let nm: str = if r == 0 { "FRANCE" } else if r == 1 { "GERMANY" } else { "other${r}" }
+        na.batch.columns[0].push_int(r.to_i64())
+        na.batch.columns[1].push_text(nm)
+    }
+    c.add_table(na)
+    c
+}
+
+test "Q07-shaped join order starts from filtered nation leaf" {
+    provide { std.sys.Host } {
+        let cat = opt_q07_stats_catalog()
+        let sql = "SELECT n1.n_name, n2.n_name FROM supplier, lineitem, orders, customer, nation n1, nation n2 WHERE s_suppkey = l_suppkey AND o_orderkey = l_orderkey AND c_custkey = o_custkey AND s_nationkey = n1.n_nationkey AND c_nationkey = n2.n_nationkey AND ((n1.n_name = 'FRANCE' AND n2.n_name = 'GERMANY') OR (n1.n_name = 'GERMANY' AND n2.n_name = 'FRANCE'))"
+        let rel = opt_plan_query(sql, cat.clone())?
+        let order: Vec<str> = Vec.new()
+        opt_join_leaf_order(rel.clone(), mut order)
+        assert order.len() == 6
+        assert order[0] == "nation"
+        assert order[1] == "supplier"
+        assert order[2] == "lineitem"
+        assert order[3] == "orders"
+        assert order[4] == "customer"
+        assert order[5] == "nation"
+        let ests: Vec<f64> = Vec.new()
+        opt_collect_nation_filter_est(rel.clone(), cat.clone(), mut ests)
+        assert ests.len() == 2
+        assert ests[0] == 2.0
+        assert ests[1] == 2.0
+        let j = opt_push_join(rel)
+        match j.node.clone() {
+            .Join { left, right, .. } => {
+                assert opt_base_scan(left.view().to_owned()) == "nation"
+                assert opt_base_scan(right.view().to_owned()) == "supplier"
+            },
+            _ => assert false
+        }
+        assert estimate_with_catalog(j, cat) == 80.0
+    }
+}
+
+priv fn opt_join_order_catalog() -> bd.types.Catalog {
+    let c = bd.types.Catalog.new()
+    let na = bd.types.Table.new("nation", bd.types.Schema { fields: [
+        bd.types.Field.new("n_nationkey", .BigInt),
+        bd.types.Field.new("n_name", .Varchar),
+        bd.types.Field.new("n_regionkey", .BigInt)
+    ] })
+    for r in 0..25u64 {
+        na.batch.columns[0].push_int(r.to_i64())
+        na.batch.columns[1].push_text(if r == 0 { "AMERICA" } else { "other${r}" })
+        na.batch.columns[2].push_int((r % 5).to_i64())
+    }
+    c.add_table(na)
+    let rg = bd.types.Table.new("region", bd.types.Schema { fields: [
+        bd.types.Field.new("r_regionkey", .BigInt),
+        bd.types.Field.new("r_name", .Varchar)
+    ] })
+    for r in 0..5u64 {
+        rg.batch.columns[0].push_int(r.to_i64())
+        rg.batch.columns[1].push_text(if r == 0 { "AMERICA" } else { "other${r}" })
+    }
+    c.add_table(rg)
+    let sup = bd.types.Table.new("supplier", bd.types.Schema { fields: [
+        bd.types.Field.new("s_suppkey", .BigInt),
+        bd.types.Field.new("s_nationkey", .BigInt)
+    ] })
+    for r in 0..1000u64 {
+        sup.batch.columns[0].push_int(r.to_i64())
+        sup.batch.columns[1].push_int((r % 25).to_i64())
+    }
+    c.add_table(sup)
+    let pa = bd.types.Table.new("part", bd.types.Schema { fields: [
+        bd.types.Field.new("p_partkey", .BigInt),
+        bd.types.Field.new("p_type", .Varchar)
+    ] })
+    for r in 0..200u64 {
+        pa.batch.columns[0].push_int(r.to_i64())
+        pa.batch.columns[1].push_text("t${r % 20}")
+    }
+    c.add_table(pa)
+    let li = bd.types.Table.new("lineitem", bd.types.Schema { fields: [
+        bd.types.Field.new("l_orderkey", .BigInt),
+        bd.types.Field.new("l_partkey", .BigInt),
+        bd.types.Field.new("l_suppkey", .BigInt)
+    ] })
+    for r in 0..2000u64 {
+        li.batch.columns[0].push_int((r % 500).to_i64())
+        li.batch.columns[1].push_int((r % 200).to_i64())
+        li.batch.columns[2].push_int((r % 1000).to_i64())
+    }
+    c.add_table(li)
+    let od = bd.types.Table.new("orders", bd.types.Schema { fields: [
+        bd.types.Field.new("o_orderkey", .BigInt),
+        bd.types.Field.new("o_custkey", .BigInt)
+    ] })
+    for r in 0..500u64 {
+        od.batch.columns[0].push_int(r.to_i64())
+        od.batch.columns[1].push_int((r % 100).to_i64())
+    }
+    c.add_table(od)
+    let ps = bd.types.Table.new("partsupp", bd.types.Schema { fields: [
+        bd.types.Field.new("ps_partkey", .BigInt),
+        bd.types.Field.new("ps_suppkey", .BigInt)
+    ] })
+    for r in 0..2000u64 {
+        ps.batch.columns[0].push_int((r % 200).to_i64())
+        ps.batch.columns[1].push_int(((r * 37) % 1000).to_i64())
+    }
+    c.add_table(ps)
+    let cu = bd.types.Table.new("customer", bd.types.Schema { fields: [
+        bd.types.Field.new("c_custkey", .BigInt),
+        bd.types.Field.new("c_nationkey", .BigInt)
+    ] })
+    for r in 0..100u64 {
+        cu.batch.columns[0].push_int(r.to_i64())
+        cu.batch.columns[1].push_int((r % 25).to_i64())
+    }
+    c.add_table(cu)
+    c
+}
+
+test "Q21-shaped greedy join order starts from filtered nation" {
+    provide { std.sys.Host } {
+        let cat = opt_join_order_catalog()
+        let sql = "SELECT * FROM nation JOIN supplier ON s_nationkey = n_nationkey JOIN lineitem ON l_suppkey = s_suppkey JOIN orders ON l_orderkey = o_orderkey WHERE n_name = 'AMERICA'"
+        let rel = opt_plan_query(sql, cat.clone())?
+        let order: Vec<str> = Vec.new()
+        opt_join_leaf_order(rel.clone(), mut order)
+        assert order.len() == 4
+        assert order[0] == "nation"
+        assert order[1] == "supplier"
+        assert order[2] == "lineitem"
+        assert order[3] == "orders"
+        // First join: filtered nation (est. 2 rows) x 1000 suppliers / 25.
+        let j = opt_push_join(rel)
+        assert estimate_with_catalog(j, cat) == 80.0
+    }
+}
+
+test "Q08-shaped greedy join order probes lineitem into filtered part" {
+    provide { std.sys.Host } {
+        let cat = opt_join_order_catalog()
+        let sql = "SELECT * FROM lineitem, part, supplier, orders, customer, nation, region WHERE l_partkey = p_partkey AND l_suppkey = s_suppkey AND l_orderkey = o_orderkey AND o_custkey = c_custkey AND s_nationkey = n_nationkey AND c_nationkey = n_nationkey AND n_regionkey = r_regionkey AND p_type = 't0' AND r_name = 'AMERICA'"
+        let rel = opt_plan_query(sql, cat.clone())?
+        let order: Vec<str> = Vec.new()
+        opt_join_leaf_order(rel.clone(), mut order)
+        assert order.len() == 7
+        assert order[0] == "lineitem"
+        assert order[1] == "part"
+        assert order[2] == "supplier"
+        assert order[3] == "nation"
+        assert order[4] == "region"
+        // Bushy DP: (nation ⋈ region) subtree joins before customer, and
+        // orders (connected via customer) joins last.
+        assert order[5] == "customer"
+        assert order[6] == "orders"
+        // First join: 2000 lineitems x 10 filtered parts / 196 adj. NDV.
+        let j = opt_push_join(rel)
+        assert estimate_with_catalog(j, cat) == 102.0
+    }
+}
+
+// Q05-shaped: later steps are gated by TWO equalities at once
+// (l_suppkey = s_suppkey with c_nationkey = s_nationkey, and
+// o_custkey = c_custkey with c_nationkey = s_nationkey). Dividing by both
+// key domains makes the fact-first order's modeled cost drop enough that
+// the >25% guard keeps it, instead of flipping to the region-first greedy
+// path (which explodes through supplier x customer at SF=1.0).
+test "Q05-shaped two-key supplier step keeps fact-first order" {
+    provide { std.sys.Host } {
+        let cat = opt_join_order_catalog()
+        let sql = "SELECT * FROM lineitem, orders, customer, supplier, nation, region WHERE l_orderkey = o_orderkey AND o_custkey = c_custkey AND l_suppkey = s_suppkey AND c_nationkey = s_nationkey AND s_nationkey = n_nationkey AND n_regionkey = r_regionkey AND r_name = 'AMERICA'"
+        let rel = opt_plan_query(sql, cat.clone())?
+        let order: Vec<str> = Vec.new()
+        opt_join_leaf_order(rel.clone(), mut order)
+        assert order.len() == 6
+        assert order[0] == "lineitem"
+        assert order[1] == "supplier"
+        // Bushy DP pre-joins the filtered nation/region subtree before
+        // orders/customer attach.
+        assert order[2] == "nation"
+        assert order[3] == "region"
+        assert order[4] == "orders"
+        assert order[5] == "customer"
+    }
+}
+
+// Q09-shaped: the partsupp step has TWO equalities to the SAME joined
+// leaf (lineitem on partkey AND suppkey). Those keys are correlated (a
+// composite FK), so the estimate must divide by only the larger domain
+// for that leaf; dividing by both would model ~no rows and join partsupp
+// second, materializing the whole fact table at SF=1.0.
+test "Q09-shaped same-leaf two-key step joins last" {
+    provide { std.sys.Host } {
+        let cat = opt_join_order_catalog()
+        let sql = "SELECT * FROM lineitem, partsupp, part, supplier, nation WHERE ps_partkey = l_partkey AND ps_suppkey = l_suppkey AND p_partkey = l_partkey AND s_suppkey = l_suppkey AND s_nationkey = n_nationkey AND p_type = 't0'"
+        let rel = opt_plan_query(sql, cat.clone())?
+        let order: Vec<str> = Vec.new()
+        opt_join_leaf_order(rel.clone(), mut order)
+        assert order.len() == 5
+        assert order[4] == "partsupp"
+    }
+}
+
+test "disjunctive derivation does not duplicate an existing leaf filter" {
+    provide { std.sys.Host } {
+        let cat = opt_push_catalog()
+        let cond = "((l.s = 'a' AND r.s = 'b') OR (l.s = 'c' AND r.s = 'd'))"
+        let sql = "SELECT * FROM l JOIN r ON l.id = r.id AND ${cond} WHERE ${cond}"
+        let rel = opt_plan_query(sql, cat)?
+        let j = opt_push_join(rel)
+        match j.node.clone() {
+            .Join { left, right, .. } => {
+                assert opt_count_filters(left.view().to_owned()) == 1
+                assert opt_count_filters(right.view().to_owned()) == 1
+                match left.view().node.clone() {
+                    .Filter { predicate, .. } => assert opt_expr_count_or(predicate) == 1,
+                    _ => assert false
+                }
+                match right.view().node.clone() {
+                    .Filter { predicate, .. } => assert opt_expr_count_or(predicate) == 1,
+                    _ => assert false
+                }
+            },
+            _ => assert false
+        }
+    }
+}
+
+priv fn opt_split_and(e: bd.plan.Expr, mut out: Vec<bd.plan.Expr>) {
+    match e.kind.clone() {
+        .Binary { op: .And, left, right } => {
+            opt_split_and(left.view().to_owned(), mut out)
+            opt_split_and(right.view().to_owned(), mut out)
+        },
+        _ => out.push(e.clone())
+    }
+}
+
+priv fn opt_lit_int(v: i64) -> bd.plan.Expr {
+    bd.plan.Expr { kind: .Literal(.Int(v)), ty: .BigInt }
+}
+
+priv fn opt_find_agg(rel: bd.plan.Rel) -> Option<bd.plan.Rel> {
+    match rel.node.clone() {
+        .Aggregate { .. } => .Some(rel.clone()),
+        .Filter { input, .. } => opt_find_agg(input.view().to_owned()),
+        .Project { input, .. } => opt_find_agg(input.view().to_owned()),
+        .Unnest { input, .. } => opt_find_agg(input.view().to_owned()),
+        .Order { input, .. } => opt_find_agg(input.view().to_owned()),
+        .Limit { input, .. } => opt_find_agg(input.view().to_owned()),
+        .Distinct { input, .. } => opt_find_agg(input.view().to_owned()),
+        .Window { input, .. } => opt_find_agg(input.view().to_owned()),
+        .Join { left, right, .. } => match opt_find_agg(left.view().to_owned()) {
+            .Some(a) => .Some(a),
+            .None => opt_find_agg(right.view().to_owned())
+        },
+        _ => .None
+    }
+}
+
+priv fn opt_root_join(rel: bd.plan.Rel) -> Option<bd.plan.Rel> {
+    match rel.node.clone() {
+        .Join { .. } => .Some(rel.clone()),
+        .Project { input, .. } => opt_root_join(input.view().to_owned()),
+        .Filter { input, .. } => opt_root_join(input.view().to_owned()),
+        .Aggregate { input, .. } => opt_root_join(input.view().to_owned()),
+        _ => .None
+    }
+}
+
+priv fn opt_count_join_eq(rel: bd.plan.Rel) -> u64 {
+    let n: u64 = 0
+    match rel.node.clone() {
+        .Join { left, right, on, .. } => {
+            match on {
+                .Some(e) => {
+                    let parts: Vec<bd.plan.Expr> = Vec.new()
+                    opt_split_and(e.clone(), mut parts)
+                    for p in parts {
+                        match p.kind.clone() {
+                            .Binary { op: .Eq, .. } => n += 1,
+                            _ => {}
+                        }
+                    }
+                },
+                .None => {}
+            }
+            n += opt_count_join_eq(left.view().to_owned()) + opt_count_join_eq(right.view().to_owned())
+        },
+        .Project { input, .. } => { n += opt_count_join_eq(input.view().to_owned()) },
+        .Filter { input, .. } => { n += opt_count_join_eq(input.view().to_owned()) },
+        .Aggregate { input, .. } => { n += opt_count_join_eq(input.view().to_owned()) },
+        _ => {}
+    }
+    n
+}
+
+priv fn opt_count_ge_lit(rel: bd.plan.Rel, v: i64) -> u64 {
+    let n: u64 = 0
+    match rel.node.clone() {
+        .Filter { input, predicate } => {
+            let parts: Vec<bd.plan.Expr> = Vec.new()
+            opt_split_and(predicate.clone(), mut parts)
+            for p in parts {
+                match p.kind.clone() {
+                    .Binary { op: .GreaterEq, right, .. } => {
+                        let rv = right.view().to_owned()
+                        let inner = match rv.kind.clone() {
+                            .Cast { arg, .. } => arg.view().to_owned(),
+                            _ => rv.clone()
+                        }
+                        match inner.kind.clone() {
+                            .Literal(.Int(x)) => if x == v { n += 1 },
+                            _ => {}
+                        }
+                    },
+                    _ => {}
+                }
+            }
+            n += opt_count_ge_lit(input.view().to_owned(), v)
+        },
+        .Project { input, .. } => { n += opt_count_ge_lit(input.view().to_owned(), v) },
+        .Join { left, right, .. } => { n += opt_count_ge_lit(left.view().to_owned(), v) + opt_count_ge_lit(right.view().to_owned(), v) },
+        .Aggregate { input, .. } => { n += opt_count_ge_lit(input.view().to_owned(), v) },
+        _ => {}
+    }
+    n
+}
+
+test "constant folding folds cast arithmetic comparisons and concat" {
+    provide { std.sys.Host } {
+        // CAST(1 + 10 AS DECIMAL(15,2)) -> 11.00 (Q19)
+        let inner = bd.plan.Expr {
+            kind: .Binary { op: .Add, left: Box.new(opt_lit_int(1)), right: Box.new(opt_lit_int(10)) }
+            ty: .BigInt
+        }
+        let cast = bd.plan.Expr {
+            kind: .Cast { arg: Box.new(inner), ty: .Decimal { width: 15, scale: 2 }, try_: false }
+            ty: .Decimal { width: 15, scale: 2 }
+        }
+        match er_expr(cast).kind {
+            .Literal(.Decimal(d)) => {
+                assert d.scale == 2
+                assert bd.types.Decimal128.to_i64(d) == .Some(11)
+            },
+            _ => assert false
+        }
+        // Division by zero never folds.
+        let dz = bd.plan.Expr {
+            kind: .Binary { op: .Div, left: Box.new(opt_lit_int(1)), right: Box.new(opt_lit_int(0)) }
+            ty: .BigInt
+        }
+        match er_expr(dz).kind {
+            .Binary { op: .Div, .. } => {},
+            _ => assert false
+        }
+        // Literal comparison in a SELECT list stays unfolded (binder
+        // coercion shape); int arithmetic folds instead.
+        let cmp = bd.plan.Expr {
+            kind: .Binary { op: .Mul, left: Box.new(opt_lit_int(6)), right: Box.new(opt_lit_int(7)) }
+            ty: .Integer
+        }
+        match er_expr(cmp).kind {
+            .Literal(.Int(42)) => {},
+            _ => assert false
+        }
+        // Text concat folds (binder types it VARCHAR).
+        let cc = bd.plan.Expr {
+            kind: .Binary {
+                op: .Concat
+                left: Box.new(bd.plan.Expr { kind: .Literal(.Text("a".clone())), ty: .Varchar })
+                right: Box.new(bd.plan.Expr { kind: .Literal(.Text("b".clone())), ty: .Varchar })
+            }
+            ty: .Varchar
+        }
+        match er_expr(cc).kind {
+            .Literal(.Text(t)) => assert t == "ab",
+            _ => assert false
+        }
+    }
+}
+
+test "between lowering keeps null-bound form and lowers literal bounds" {
+    provide { std.sys.Host } {
+        let col = bd.plan.Expr { kind: .Column(0), ty: .BigInt }
+        let mk = bd.plan.Expr {
+            kind: .Func { name: "__between".clone(), args: [col.clone(), opt_lit_int(1), opt_lit_int(5)] }
+            ty: .Boolean
+        }
+        match er_expr(mk).kind {
+            .Binary { op: .And, .. } => {},
+            _ => assert false
+        }
+        let nullb = bd.plan.Expr {
+            kind: .Func {
+                name: "__between".clone()
+                args: [col, opt_lit_int(1), bd.plan.Expr { kind: .Literal(.Null), ty: .BigInt }]
+            }
+            ty: .Boolean
+        }
+        match er_expr(nullb).kind {
+            .Func { .. } => {},
+            _ => assert false
+        }
+    }
+}
+
+priv fn opt_like_expr(pat: str, negated: bool, ilike: bool) -> bd.plan.Expr {
+    bd.plan.Expr {
+        kind: .Like {
+            arg: Box.new(bd.plan.Expr { kind: .Column(0), ty: .Varchar })
+            pattern: Box.new(bd.plan.Expr { kind: .Literal(.Text(pat.clone())), ty: .Varchar })
+            negated: negated
+            ilike: ilike
+        }
+        ty: .Boolean
+    }
+}
+
+test "like rewrites contains prefix suffix and equality forms only" {
+    provide { std.sys.Host } {
+        match er_expr(opt_like_expr("%green%", false, false)).kind {
+            .Func { name, args } => {
+                assert name == "contains"
+                match args[1].kind.clone() {
+                    .Literal(.Text(t)) => assert t == "green",
+                    _ => assert false
+                }
+            },
+            _ => assert false
+        }
+        match er_expr(opt_like_expr("gree%", false, false)).kind {
+            .Func { name, .. } => assert name == "prefix",
+            _ => assert false
+        }
+        match er_expr(opt_like_expr("%een", false, false)).kind {
+            .Func { name, .. } => assert name == "suffix",
+            _ => assert false
+        }
+        match er_expr(opt_like_expr("green", true, false)).kind {
+            .Unary { op: .Not, .. } => {},
+            _ => assert false
+        }
+        // Inner wildcard or ILIKE keeps the generic LIKE form.
+        match er_expr(opt_like_expr("%gr%en%", false, false)).kind {
+            .Like { .. } => {},
+            _ => assert false
+        }
+        match er_expr(opt_like_expr("%green%", false, true)).kind {
+            .Like { .. } => {},
+            _ => assert false
+        }
+    }
+}
+
+test "pure substring predicate pushes below inner join" {
+    provide { std.sys.Host } {
+        let rel = opt_push_plan("SELECT * FROM l JOIN r ON l.id = r.id WHERE substring(l.s, 1, 2) = 'gr'", opt_push_catalog())?
+        assert !opt_has_filter_over_join(rel.clone())
+        let j = opt_push_join(rel.clone())
+        match j.node.clone() {
+            .Join { left, .. } => assert opt_count_filters(left.view().to_owned()) == 1,
+            _ => assert false
+        }
+        // Volatile predicate stays above the join.
+        let rel2 = opt_push_plan("SELECT * FROM l JOIN r ON l.id = r.id WHERE random() > 0.5 AND l.id > 0", opt_push_catalog())?
+        assert opt_has_filter_over_join(rel2.clone())
+    }
+}
+
+test "cse extracts repeated aggregate argument into project below aggregate" {
+    provide { std.sys.Host } {
+        let cat = opt_probe_catalog()
+        let rel = opt_plan_query("SELECT sum(i * 2 + k * 3), sum((i * 2 + k * 3) * 2) FROM big", cat)?
+        let agg = match opt_find_agg(rel.clone()) {
+            .Some(a) => a,
+            .None => {
+                assert false
+                rel.clone()
+            }
+        }
+        match agg.node.clone() {
+            .Aggregate { input, .. } => match input.view().node.clone() {
+                .Project { exprs, .. } => assert exprs.len() > 2,
+                _ => assert false
+            },
+            _ => assert false
+        }
+    }
+}
+
+test "common aggregate dedup collapses duplicate sum and shares avg" {
+    provide { std.sys.Host } {
+        let cat = opt_probe_catalog()
+        let rel = opt_plan_query("SELECT sum(i), sum(i), avg(i), count(i) FROM big", cat)?
+        let agg = match opt_find_agg(rel.clone()) {
+            .Some(a) => a,
+            .None => {
+                assert false
+                rel.clone()
+            }
+        }
+        match agg.node.clone() {
+            .Aggregate { aggs, .. } => assert aggs.len() == 2,
+            _ => assert false
+        }
+    }
+}
+
+test "count distinct rewrites to two-stage aggregate" {
+    provide { std.sys.Host } {
+        let cat = opt_probe_catalog()
+        let rel = opt_plan_query("SELECT count(DISTINCT k) FROM big", cat)?
+        let agg = match opt_find_agg(rel.clone()) {
+            .Some(a) => a,
+            .None => {
+                assert false
+                rel.clone()
+            }
+        }
+        match agg.node.clone() {
+            .Aggregate { input, aggs, .. } => {
+                assert aggs.len() == 1
+                assert !aggs[0].distinct
+                match input.view().node.clone() {
+                    .Aggregate { groups, aggs: iaggs, .. } => {
+                        assert groups.len() == 1
+                        assert iaggs.len() == 0
+                    },
+                    _ => assert false
+                }
+            },
+            _ => assert false
+        }
+    }
+}
+
+test "transitive equality conjuncts and range folding" {
+    provide { std.sys.Host } {
+        let cat = opt_probe_catalog()
+        let rel = opt_plan_query("SELECT count(*) FROM big AS a JOIN big AS b ON a.k = b.k JOIN big AS c ON b.k = c.k", cat.clone())?
+        assert opt_count_join_eq(rel.clone()) >= 3
+        let rel2 = opt_plan_query("SELECT i FROM big WHERE k >= 2 AND k >= 5 AND k >= 5", cat)?
+        assert opt_count_ge_lit(rel2.clone(), 2) == 0
+        assert opt_count_ge_lit(rel2.clone(), 5) == 1
+    }
+}
+
+priv fn opt_bushy_catalog() -> bd.types.Catalog {
+    let c = bd.types.Catalog.new()
+    let na = bd.types.Table.new("nation", bd.types.Schema { fields: [
+        bd.types.Field.new("n_nationkey", .BigInt),
+        bd.types.Field.new("n_name", .Varchar)
+    ] })
+    for r in 0..25u64 {
+        na.batch.columns[0].push_int(r.to_i64())
+        na.batch.columns[1].push_text(if r == 0 { "AMERICA" } else { "other${r}" })
+    }
+    c.add_table(na)
+    let sup = bd.types.Table.new("supplier", bd.types.Schema { fields: [
+        bd.types.Field.new("s_suppkey", .BigInt),
+        bd.types.Field.new("s_nationkey", .BigInt)
+    ] })
+    for r in 0..10000u64 {
+        sup.batch.columns[0].push_int(r.to_i64())
+        sup.batch.columns[1].push_int((r % 25).to_i64())
+    }
+    c.add_table(sup)
+    let li = bd.types.Table.new("lineitem", bd.types.Schema { fields: [
+        bd.types.Field.new("l_suppkey", .BigInt),
+        bd.types.Field.new("l_orderkey", .BigInt)
+    ] })
+    for r in 0..100000u64 {
+        li.batch.columns[0].push_int((r % 10000).to_i64())
+        li.batch.columns[1].push_int((r % 10000).to_i64())
+    }
+    c.add_table(li)
+    let od = bd.types.Table.new("orders", bd.types.Schema { fields: [
+        bd.types.Field.new("o_orderkey", .BigInt),
+        bd.types.Field.new("o_custkey", .BigInt)
+    ] })
+    for r in 0..10000u64 {
+        od.batch.columns[0].push_int(r.to_i64())
+        od.batch.columns[1].push_int((r % 1000).to_i64())
+    }
+    c.add_table(od)
+    let cu = bd.types.Table.new("customer", bd.types.Schema { fields: [
+        bd.types.Field.new("c_custkey", .BigInt),
+        bd.types.Field.new("c_nationkey", .BigInt)
+    ] })
+    for r in 0..1000u64 {
+        cu.batch.columns[0].push_int(r.to_i64())
+        cu.batch.columns[1].push_int((r % 25).to_i64())
+    }
+    c.add_table(cu)
+    c
+}
+
+test "bushy DP join order beats left-deep on two-ended chain" {
+    provide { std.sys.Host } {
+        let cat = opt_bushy_catalog()
+        let sql = "SELECT count(*) FROM supplier, lineitem, orders, customer, nation n1, nation n2 WHERE s_suppkey = l_suppkey AND o_orderkey = l_orderkey AND c_custkey = o_custkey AND s_nationkey = n1.n_nationkey AND c_nationkey = n2.n_nationkey AND n1.n_name = 'AMERICA' AND n2.n_name = 'AMERICA'"
+        let rel = opt_plan_query(sql, cat.clone())?
+        let root = match opt_root_join(rel.clone()) {
+            .Some(j) => j,
+            .None => {
+                assert false
+                rel.clone()
+            }
+        }
+        // Bushy root: both children are joins (left-deep never has a join
+        // as the right/build child of the root here).
+        match root.node.clone() {
+            .Join { left, right, .. } => {
+                let lok = left.view().node is .Join { .. }
+                let rok = right.view().node is .Join { .. }
+                assert lok || rok
+                assert rok
+            },
+            _ => assert false
+        }
+        let order: Vec<str> = Vec.new()
+        opt_join_leaf_order(root.clone(), mut order)
+        assert order.len() == 6
+    }
+}
+
+test "anti reorders before semi when its right side is cheaper" {
+    provide { std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        cat.add_table(opt_mk_table("big", 500000, 100))
+        cat.add_table(opt_mk_table("small", 50, 100))
+        cat.add_table(opt_mk_table("tiny", 5, 100))
+        let rel = opt_plan_query("SELECT * FROM big SEMI JOIN small ON big.k = small.k ANTI JOIN tiny ON big.k = tiny.k", cat)?
+        let root = match opt_root_join(rel.clone()) {
+            .Some(j) => j,
+            .None => {
+                assert false
+                rel.clone()
+            }
+        }
+        match root.node.clone() {
+            .Join { left, kind, .. } => {
+                assert kind is .Semi
+                match left.view().node.clone() {
+                    .Join { kind: k1, .. } => assert k1 is .Anti,
+                    _ => assert false
+                }
+            },
+            _ => assert false
+        }
+    }
+}
+
+priv fn opt_flip_join(schol: bd.types.Schema, lname: str, rname: str, kind: bd.plan.JoinKind, out_schema: bd.types.Schema) -> bd.plan.Rel {
+    let lscan = bd.plan.Rel { schema: schol.clone(), node: .Scan { table: lname.clone() } }
+    let rscan = bd.plan.Rel { schema: schol.clone(), node: .Scan { table: rname.clone() } }
+    let on = bd.plan.Expr { kind: .Binary { op: .Eq, left: Box.new(bd.plan.Expr { kind: .Column(0), ty: .BigInt }), right: Box.new(bd.plan.Expr { kind: .Column(2), ty: .BigInt }) }, ty: .Boolean }
+    bd.plan.Rel { schema: out_schema.clone(), node: .Join { left: Box.new(lscan), right: Box.new(rscan), kind: kind, on: .Some(on) } }
+}
+
+test "build probe flip: semi with smaller left becomes right semi, schema exact" {
+    provide { std.sys.Host } {
+        let cat = opt_probe_catalog()
+        let sch = bd.types.Schema { fields: [bd.types.Field.new("i", .BigInt), bd.types.Field.new("k", .BigInt)] }
+        // semi output schema = left schema
+        let jsch = sch.clone()
+        let join = opt_flip_join(sch.clone(), "small", "big", .Semi, jsch)
+        let cfg = config_from_settings(bd.types.Settings.new())?
+        let out = optimize_config(join, cat.clone(), cfg)
+        assert out.schema.names() == ["i", "k"]
+        match opt_find_join(out.clone()) {
+            .Some(j) => match j.node.clone() {
+                .Join { kind, .. } => assert kind is .RightSemi,
+                _ => assert false
+            },
+            .None => assert false
+        }
+        // No flip when the right side is already the smaller build side.
+        let join2 = opt_flip_join(sch.clone(), "big", "small", .Semi, jsch.clone())
+        let cfg2 = config_from_settings(bd.types.Settings.new())?
+        let out2 = optimize_config(join2, cat.clone(), cfg2)
+        assert out2.schema.names() == ["i", "k"]
+        match opt_find_join(out2.clone()) {
+            .Some(j) => match j.node.clone() {
+                .Join { kind, .. } => assert kind is .Semi,
+                _ => assert false
+            },
+            .None => assert false
+        }
+    }
+}
+
+test "build probe flip: left with smaller left becomes right, schema exact" {
+    provide { std.sys.Host } {
+        let cat = opt_probe_catalog()
+        let sch = bd.types.Schema { fields: [bd.types.Field.new("i", .BigInt), bd.types.Field.new("k", .BigInt)] }
+        let jsch = bd.types.Schema { fields: [
+            bd.types.Field.new("i", .BigInt),
+            bd.types.Field.new("k", .BigInt),
+            bd.types.Field.new("i", .BigInt),
+            bd.types.Field.new("k", .BigInt)
+        ] }
+        let join = opt_flip_join(sch.clone(), "small", "big", .Left, jsch.clone())
+        let cfg = config_from_settings(bd.types.Settings.new())?
+        let out = optimize_config(join, cat.clone(), cfg)
+        assert out.schema.names() == jsch.names()
+        match opt_find_join(out.clone()) {
+            .Some(j) => match j.node.clone() {
+                .Join { kind, .. } => assert kind is .Right,
+                _ => assert false
+            },
+            .None => assert false
         }
     }
 }

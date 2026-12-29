@@ -1,9 +1,9 @@
-# Golden SQL parity cases for bloodduck vs duckdb 1.4.0.
+# Golden SQL parity cases for buckdb vs duckdb 1.4.0.
 # Each case: {"name": str, "setup": [sql, ...], "query": sql, "order_sensitive": bool (optional)}
 # Expected values come from duckdb at runtime; cases only need to be valid SQL there.
 # Kept inside v0.1 parity scope: no window functions, no UPDATE/DELETE, no subqueries,
 # no decimal-literal subtleties (decimal literals are cast to DOUBLE where rounding matters),
-# no LIKE backslash-escapes (duckdb does not support them; the bloodduck contract does).
+# no LIKE backslash-escapes (duckdb does not support them; the buckdb contract does).
 
 # Shared fixtures (each case gets a fresh catalog/connection).
 T_NULLS = [

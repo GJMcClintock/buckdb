@@ -1,9 +1,8 @@
 """P5 multi-database ATTACH/DETACH/USE + schema-qualified name cases.
 
 DuckDB 2.0.1 oracle parity. File-backed cases only read a repo fixture
-(READ_ONLY) because bloodduck's attached .duckdb writes are not persisted.
+(READ_ONLY) because buckdb's attached .duckdb writes are not persisted.
 """
-from __future__ import annotations
 
 import os
 

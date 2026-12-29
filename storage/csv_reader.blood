@@ -64,7 +64,6 @@ pub struct CsvReadOptions {
     pub u_all_varchar: bool = false
 }
 
-pub fn CsvReadOptions.rfc4180() -> CsvReadOptions { CsvReadOptions {} }
 
 /// Validate + convert one CSV field's bytes to text (fails on invalid UTF-8).
 priv fn field_text(b: [u8]) -> str fails { bd.types.DbError } {
@@ -172,30 +171,9 @@ priv fn has_leading_zero(f: str) -> bool {
     false
 }
 
-/// Coerce one non-null CSV field to the column's inferred type. Quoted empty is Text("").
-priv fn csv_value(f: str, is_null: bool, ty: bd.types.LogicalType) -> bd.types.Value {
-    if is_null { return bd.types.Value.Null }
-    match ty {
-        .BigInt => match bd.types.parse_i64_text(f) {
-            .Some(x) => bd.types.Value.Int(x)
-            .None => bd.types.Value.Text(f.clone())
-        }
-        .Double => match bd.types.parse_f64_text(f) {
-            .Some(x) => bd.types.Value.Double(x)
-            .None => bd.types.Value.Text(f.clone())
-        }
-        .Boolean => bd.types.Value.Bool(f.trim().lower() == "true")
-        _ => bd.types.Value.Text(f.clone())
-    }
-}
 
 // ------------------------------------------------------------ typed coercion
 
-/// Floor division for negative-safe day/unit scaling.
-priv fn floor_div_i64(a: i64, b: i64) -> i64 {
-    let q = a / b
-    if (a % b != 0) && ((a < 0) != (b < 0)) { q - 1 } else { q }
-}
 
 priv fn two_digits(s: str, at: u64) -> Option<u64> {
     if at + 1 >= s.len() { return .None }
@@ -385,7 +363,7 @@ priv fn parse_csv_date(s: str, dateformat: str) -> Option<i64> {
         return parse_csv_date_plain(s)
     }
     let micros = parse_strftime(s, dateformat, false)?
-    .Some(floor_div_i64(micros, 86_400_000_000))
+    .Some(bd.types.floor_div_i64(micros, 86_400_000_000))
 }
 
 /// Drop a trailing timezone offset from an HH:MM[:SS[.frac]] time, returning UTC micros.
@@ -740,11 +718,11 @@ priv fn format_strftime(days: i64, tod_micros: i64, fmt: str) -> str {
     let (cy, cm, cd) = bd.types.civil_from_days(days)
     let out = std.bytes.Bytes.new()
     let total = tod_micros
-    let hh = floor_div_i64(total, 3_600_000_000)
+    let hh = bd.types.floor_div_i64(total, 3_600_000_000)
     let rem = total - hh * 3_600_000_000
-    let mm = floor_div_i64(rem, 60_000_000)
+    let mm = bd.types.floor_div_i64(rem, 60_000_000)
     let rem2 = rem - mm * 60_000_000
-    let ss = floor_div_i64(rem2, 1_000_000)
+    let ss = bd.types.floor_div_i64(rem2, 1_000_000)
     let micros = rem2 - ss * 1_000_000
     let i: u64 = 0
     while i < fmt.len() {
@@ -771,12 +749,7 @@ priv fn format_strftime(days: i64, tod_micros: i64, fmt: str) -> str {
 }
 
 priv fn csv_lower(s: str) -> str {
-    let out = std.bytes.Bytes.new()
-    for i in 0..s.len() {
-        let c = s.byte(i)
-        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32u8) } else { out.push_byte(c) }
-    }
-    out.into_str_lossy()
+    std.text.ascii_lower_str(s).clone()
 }
 
 /// Resolve the reader compression codec: explicit name, else extension, else none.
@@ -992,6 +965,408 @@ priv fn csv_chr(b: u8) -> str {
     let v: Vec<u8> = Vec.new()
     v.push(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
     std.text.from_utf8(v) ?? "".clone()
+}
+
+// ---------------------------------------------------------------------------
+// Fast columnar CSV scan used by ScanFile execution (projection-aware).
+
+priv fn b_trim(a: [u8]) -> [u8] {
+    let lo: u64 = 0
+    let hi: u64 = a.len
+    while lo < hi {
+        let c = a[lo]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' { lo += 1 } else { break }
+    }
+    while hi > lo {
+        let c = a[hi - 1]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' { hi -= 1 } else { break }
+    }
+    a[lo..hi]
+}
+
+priv fn b_two(a: [u8], at: u64) -> Option<u64> {
+    if at + 1 >= a.len { return .None }
+    let x = a[at]
+    let y = a[at + 1]
+    if x < 48 || x > 57 || y < 48 || y > 57 { return .None }
+    .Some(((x - 48).to_u64() * 10u64) + (y - 48).to_u64())
+}
+
+priv fn b_digits(a: [u8], at: u64, n: u64) -> Option<u64> {
+    if n > 19 || at + n > a.len { return .None }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = a[at + i]
+        if c < 48 || c > 57 { return .None }
+        v = v * 10u64 + (c - 48).to_u64()
+        i += 1
+    }
+    .Some(v)
+}
+
+priv fn b_parse_i64(a: [u8]) -> Option<i64> {
+    let t = b_trim(a)
+    if t.len == 0 { return .None }
+    let neg = t[0] == '-'
+    let start: u64 = if neg || t[0] == '+' { 1 } else { 0 }
+    if start >= t.len { return .None }
+    let acc: u64 = 0
+    let i: u64 = start
+    while i < t.len {
+        let c = t[i]
+        if c < 48 || c > 57 { return .None }
+        let d: u64 = (c - 48).to_u64()
+        if acc > 922_337_203_685_477_580u64 { return .None }
+        acc = acc * 10u64 + d
+        if !neg && acc > 9_223_372_036_854_775_807u64 { return .None }
+        if neg && acc > 9_223_372_036_854_775_808u64 { return .None }
+        i += 1
+    }
+    if neg {
+        if acc == 9_223_372_036_854_775_808u64 { return .Some(std.i64.MIN) }
+        .Some(-acc.to_i64())
+    } else { .Some(acc.to_i64()) }
+}
+
+priv fn b_parse_f64(a: [u8]) -> Option<f64> {
+    let t = b_trim(a)
+    if t.len == 0 { return .None }
+    let neg = t[0] == '-'
+    let start: u64 = if neg || t[0] == '+' { 1 } else { 0 }
+    let intp: u64 = 0
+    let frac: u64 = 0
+    let ndig: u64 = 0
+    let seen_dot = false
+    let seen_digit = false
+    let i: u64 = start
+    let end: u64 = t.len
+    while i < end {
+        let c = t[i]
+        if c >= 48 && c <= 57 {
+            if ndig < 18u64 {
+                ndig += 1u64
+                intp = intp * 10u64 + (c - 48).to_u64()
+                if seen_dot { frac += 1u64 }
+                seen_digit = true
+            } else { return .None }
+        } else if c == '.' && !seen_dot {
+            seen_dot = true
+        } else if c == 'e' || c == 'E' {
+            let es: i64 = b_parse_i64(t[i + 1..t.len]) ?? 0
+            i = end
+            let _ = es
+            // exponent handled below by a simpler path: fall back when present
+            return .None
+        } else {
+            return .None
+        }
+        i += 1
+    }
+    if !seen_digit || frac > 38u64 { return .None }
+    let mut_v = intp.to_f64()
+    if frac > 0u64 { mut_v = mut_v / bd.types.pow10_f64(frac.to_u8()) }
+    if neg { mut_v = -mut_v }
+    .Some(mut_v)
+}
+
+priv fn b_parse_date(a: [u8]) -> Option<i64> {
+    let t = b_trim(a)
+    if t.len != 10 || t[4] != '-' || t[7] != '-' { return .None }
+    let y = b_digits(t, 0, 4)?
+    let m = b_two(t, 5)?
+    let d = b_two(t, 8)?
+    if !valid_ymd(y.to_i64(), m, d) { return .None }
+    .Some(bd.types.days_from_civil(y.to_i64(), m, d))
+}
+
+priv fn b_parse_ts_simple(a: [u8]) -> Option<i64> {
+    let t = b_trim(a)
+    if t.len == 10 {
+        let d = b_parse_date(t)?
+        return .Some(d * 86_400_000_000)
+    }
+    if t.len < 19 || (t[10] != ' ' && t[10] != 'T') { return .None }
+    let d = b_parse_date(t[0..10])?
+    let hh = b_two(t, 11)?
+    if t[13] != ':' { return .None }
+    let mm = b_two(t, 14)?
+    let sec: u64 = if t.len > 16 && t[16] == ':' { b_two(t, 17)? } else { 0u64 }
+    if hh > 23 || mm > 59 || sec > 61 { return .None }
+    let mut_micros: u64 = 0
+    let mut_i: u64 = 19
+    if t.len > 19 && t[19] == '.' && t.len > 20 {
+        let fs = 20
+        let fe = t.len
+        if fs < fe {
+            let digits = fe - fs
+            if digits > 6 { return .None }
+            let fv = b_digits(t, fs, digits)?
+            mut_micros = fv
+            let k: u64 = digits
+            while k < 6 { mut_micros = mut_micros * 10u64; k += 1 }
+        }
+    } else if t.len > 19 && t[19] != '.' { return .None }
+    let _ = mut_i
+    let tod = ((hh * 3600u64 + mm * 60u64 + sec) * 1_000_000u64 + mut_micros).to_i64()
+    .Some(d * 86_400_000_000 + tod)
+}
+
+/// Fast default-dialect schema sniff: comma/quote/header, homogeneous columns,
+/// ISO date/timestamp, sampled rows. Returns None for anything needing the
+/// full sniffer (other dialects, mixed categories, non-ISO temporal, etc).
+pub fn read_csv_fast_schema(path: str, opts: CsvReadOptions)
+    -> Option<(Vec<str>, Vec<bd.types.LogicalType>, bool)> needs { std.sys.Fs } fails { bd.types.DbError } {
+    if opts.delim != ',' || opts.quote != '"' || opts.escape != '"' || opts.comment != 0 || opts.skip != 0 { return .None }
+    if opts.columns.len() > 0 || opts.types.len() > 0 || opts.names.len() > 0 || opts.type_names.len() > 0 { return .None }
+    if opts.all_varchar || opts.normalize_names || opts.ignore_errors || opts.force_not_null.len() > 0 || opts.nullstrs.len() > 0 { return .None }
+    if opts.nullstr.len() > 0 { return .None }
+    let raw: Vec<u8> = try { std.sys.Fs.read(path.clone())? } catch { _ => return .None }
+    if raw.is_empty() { return .None }
+    let dec_opt: Option<Vec<u8>> = try {
+        .Some(csv_decompress(raw.view_of(), path.clone(), opts.compression.clone())?)
+    } catch { _ => .None }
+    let raw_dec: Vec<u8> = match dec_opt { .Some(x) => x, .None => return .None }
+    let data: [u8] = raw_dec.view_of()
+    let bom: u64 = csv.bom_len(data)
+    let body: [u8] = data[bom..data.len()]
+    let ok_utf = try { std.bytes.validate_utf8(body)?; true } catch { _ => false }
+    if !ok_utf { return .None }
+    let sopts = csv.Options { delimiter: ',', quote: '"', track_lines: false }
+    let cur = csv.Cursor.new(0, 1)
+    let spans: Vec<csv.FieldSpan> = Vec.new()
+    let ncols: u64 = 0
+    let names: Vec<str> = Vec.new()
+    let cats: Vec<u8> = Vec.new()
+    let rows: u64 = 0
+    let saw_header = false
+    loop {
+        let step: Result<Option<csv.Row>, str> = try {
+            .Ok(cur.next_row(body, sopts, mut spans)?)
+        } catch { _ => return .None }
+        match step {
+            .Err(_) => return .None,
+            .Ok(.None) => break,
+            .Ok(.Some(_)) => {
+                if spans.len() == 0 { continue }
+                if !saw_header {
+                    ncols = spans.len()
+                    if ncols == 0 { return .None }
+                    for c in 0..ncols {
+                        let bb = spans[c].slice(body)
+                        if b_parse_i64(bb) is .Some(_) || b_parse_f64(bb) is .Some(_) { return .None }
+                        let nm = field_text(bb)?
+                        names.push(nm.trim().clone())
+                        cats.push(0u8)
+                    }
+                    saw_header = true
+                    continue
+                }
+                if spans.len() != ncols { return .None }
+                for c in 0..ncols {
+                    let bb = b_trim(spans[c].slice(body))
+                    if bb.len == 0 { continue }
+                    let cat: u8 = if b_eq_ci(bb, "true") || b_eq_ci(bb, "false") { 1u8 }
+                        else if b_has_leading_zero(bb) { 5u8 }
+                        else if b_parse_i64(bb) is .Some(_) { 2u8 }
+                        else if b_parse_date(bb) is .Some(_) { 5u8 }
+                        else if b_parse_ts_simple(bb) is .Some(_) { 6u8 }
+                        else if b_parse_f64(bb) is .Some(_) { 3u8 }
+                        else { 4u8 }
+                    if cats[c] == 0u8 { cats[c] = cat }
+                    else if cats[c] != cat {
+                        if (cats[c] == 2u8 && cat == 3u8) || (cats[c] == 3u8 && cat == 2u8) {
+                            cats[c] = 3u8
+                        } else { return .None }
+                    }
+                }
+                rows += 1
+                if rows >= 20480u64 { break }
+            }
+        }
+    }
+    if !saw_header || ncols < 2u64 { return .None }
+    let types: Vec<bd.types.LogicalType> = Vec.with_capacity(ncols)
+    for c in 0..ncols {
+        match cats[c] {
+            1u8 => types.push(.Boolean),
+            2u8 => types.push(.BigInt),
+            3u8 => types.push(.Double),
+            5u8 => types.push(.Date),
+            6u8 => types.push(.Timestamp),
+            _ => types.push(.Varchar)
+        }
+    }
+    .Some((names, types, true))
+}
+
+priv fn b_has_leading_zero(a: [u8]) -> bool {
+    let t = b_trim(a)
+    let i: u64 = 0
+    if t.len > 0 && (t[0] == '-' || t[0] == '+') { i = 1 }
+    if t.len > i + 1 && t[i] == '0' {
+        let nx = t[i + 1]
+        if nx >= '0' && nx <= '9' { return true }
+    }
+    false
+}
+
+/// Parse one CSV file directly into typed columns, decoding only `want`
+/// columns. Returns None when an input needs the generic fallback (invalid
+/// UTF-8, ragged rows, conversion errors, escapes/comments, unsupported types).
+pub fn read_csv_columns(path: str, opts: CsvReadOptions, schema: bd.types.Schema, want: [bool])
+    -> Option<(Vec<bd.types.Column>, u64)> needs { std.sys.Fs } fails { bd.types.DbError } {
+    if opts.ignore_errors || opts.comment != 0 || opts.nullstrs.len() > 0 { return .None }
+    if opts.quote != 0 && opts.escape == 0 { return .None }
+    if opts.quote != 0 && opts.escape != 0 && opts.escape != opts.quote { return .None }
+    if opts.dateformat.len() > 0 || opts.timestampformat.len() > 0 { return .None }
+    let ncols = schema.fields.len()
+    if ncols == 0 { return .None }
+    let nw = if want.len() == ncols { want.len() } else { ncols }
+    let w_use: Vec<bool> = Vec.with_capacity(ncols)
+    for k in 0..ncols {
+        if want.len() == ncols { w_use.push(want[k]) } else { w_use.push(true) }
+    }
+    let raw: Vec<u8> = try {
+        std.sys.Fs.read(path.clone())?
+    } catch { _ => return .None }
+    if raw.is_empty() { return .None }
+    let dec_opt: Option<Vec<u8>> = try {
+        .Some(csv_decompress(raw.view_of(), path.clone(), opts.compression.clone())?)
+    } catch { _ => .None }
+    let raw_dec: Vec<u8> = match dec_opt { .Some(x) => x, .None => return .None }
+    let data: [u8] = raw_dec.view_of()
+    let bom: u64 = csv.bom_len(data)
+    let body0: [u8] = data[bom..data.len()]
+    let body: [u8] = body0[skip_lines(body0, opts.skip)..]
+    let has_header = match opts.header {
+        .Some(h) => h,
+        .None => opts.columns.is_empty()
+    }
+    let first_data: u64 = if has_header { 1 } else { 0 }
+    let sopts = csv.Options { delimiter: opts.delim, quote: opts.quote, track_lines: false }
+    let est: u64 = if body.len() / 64u64 > 1024u64 { body.len() / 64u64 } else { 1024u64 }
+    // Validate column types are ones this fast path supports.
+    let kinds: Vec<u8> = Vec.with_capacity(ncols)
+    for c in 0..ncols {
+        let ty = schema.fields[c].ty.clone()
+        if ty is .Boolean { kinds.push(1u8) }
+        else if ty is .BigInt || ty is .Integer || ty is .SmallInt || ty is .TinyInt { kinds.push(2u8) }
+        else if ty is .Double || ty is .Float { kinds.push(3u8) }
+        else if ty is .Varchar || ty is .Json { kinds.push(4u8) }
+        else if ty is .Date { kinds.push(5u8) }
+        else if ty is .Timestamp || ty is .TimestampTz { kinds.push(6u8) }
+        else { return .None }
+    }
+    let fnn: Vec<bool> = Vec.with_capacity(ncols)
+    for c in 0..ncols {
+        let hit = false
+        for fi in 0..opts.force_not_null.len() {
+            if opts.force_not_null[fi] == schema.fields[c].name { hit = true }
+        }
+        fnn.push(hit)
+    }
+    let cols: Vec<bd.types.Column> = Vec.with_capacity(ncols)
+    for c in 0..ncols {
+        if w_use[c] {
+            cols.push(bd.types.Column.with_capacity(schema.fields[c].ty.clone(), est))
+        } else {
+            cols.push(bd.types.Column.new(schema.fields[c].ty.clone()))
+        }
+    }
+    let cur = csv.Cursor.new(0, 1)
+    let spans: Vec<csv.FieldSpan> = Vec.new()
+    let scratch = std.bytes.Bytes.new()
+    let row_no: u64 = 0
+    let count: u64 = 0
+    loop {
+        let step: Result<Option<csv.Row>, str> = try {
+            .Ok(cur.next_row(body, sopts, mut spans)?)
+        } catch { _ => return .None }
+        match step {
+            .Err(_) => return .None,
+            .Ok(.None) => break,
+            .Ok(.Some(_)) => {
+                if spans.len() == 0 { continue }
+                if row_no < first_data { row_no += 1; continue }
+                row_no += 1
+                if spans.len() != ncols { return .None }
+                for c in 0..ncols {
+                    if !w_use[c] { continue }
+                    let sp = spans[c]
+                    let quoted = !(sp.quoting is .Plain)
+                    let bb0: [u8] = if sp.quoting is .Escaped {
+                        csv.unescape_into(body, sopts, sp.start, sp.end, mut scratch)
+                        scratch.view_of()
+                    } else {
+                        sp.slice(body)
+                    }
+                    let nullstr = opts.nullstr
+                    let is_n = if nullstr.len == 0 { bb0.len == 0 } else { b_eq_exact(bb0, nullstr) }
+                    let isn = is_n && (!quoted || opts.allow_quoted_nulls)
+                    let is_n2 = if fnn[c] { false } else { isn }
+                    if is_n2 {
+                        cols[c].push_null()
+                        continue
+                    }
+                    let fnn_null = fnn[c] && isn && bb0.len > 0
+                    let bbv: [u8] = if fnn_null { body[0..0] } else { bb0 }
+                    if kinds[c] == 4u8 {
+                        let s = field_text(bbv)?
+                        cols[c].push_text(move s)
+                    } else if kinds[c] == 1u8 {
+                        let t = b_trim(bbv)
+                        if t.len == 4 && (b_eq_ci(t, "true") || b_eq_ci(t, "t")) { cols[c].push_bool(true) }
+                        else if t.len == 5 && (b_eq_ci(t, "false") || b_eq_ci(t, "f")) { cols[c].push_bool(false) }
+                        else if t.len == 5 && b_eq_ci(t, "yes") { cols[c].push_bool(true) }
+                        else if t.len == 2 && b_eq_ci(t, "no") { cols[c].push_bool(false) }
+                        else if t.len == 2 && b_eq_ci(t, "y") { cols[c].push_bool(true) }
+                        else if t.len == 2 && b_eq_ci(t, "n") { cols[c].push_bool(false) }
+                        else if t.len == 1 && t[0] == '1' { cols[c].push_bool(true) }
+                        else if t.len == 1 && t[0] == '0' { cols[c].push_bool(false) }
+                        else { return .None }
+                    } else if kinds[c] == 2u8 {
+                        match b_parse_i64(bbv) { .Some(x) => cols[c].push_int(x), .None => return .None }
+                    } else if kinds[c] == 3u8 {
+                        match b_parse_f64(bbv) { .Some(x) => cols[c].push_double(x), .None => return .None }
+                    } else if kinds[c] == 5u8 {
+                        match b_parse_date(bbv) { .Some(x) => cols[c].push_int(x), .None => return .None }
+                    } else {
+                        match b_parse_ts_simple(bbv) { .Some(x) => cols[c].push_int(x), .None => return .None }
+                    }
+                }
+                count += 1
+            }
+        }
+    }
+    let _ = nw
+    .Some((cols, count))
+}
+
+priv fn b_eq_exact(a: [u8], s: str) -> bool {
+    if a.len != s.len { return false }
+    for i in 0..a.len { if a[i] != s.byte(i) { return false } }
+    true
+}
+
+priv fn b_eq_str(a: [u8], s: str) -> bool {
+    if s.len == 0 { return false }
+    let t = b_trim(a)
+    if t.len != s.len { return false }
+    for i in 0..t.len { if t[i] != s.byte(i) { return false } }
+    true
+}
+
+priv fn b_eq_ci(a: [u8], s: str) -> bool {
+    if a.len != s.len { return false }
+    for i in 0..a.len {
+        let x = a[i]
+        let y = s.byte(i)
+        let xl = if x >= 'A' && x <= 'Z' { x + 32u8 } else { x }
+        let yl = if y >= 'A' && y <= 'Z' { y + 32u8 } else { y }
+        if xl != yl { return false }
+    }
+    true
 }
 
 pub fn read_csv_options(path: str, opts: CsvReadOptions) -> bd.types.Table needs { std.sys.Fs } fails { bd.types.DbError } {

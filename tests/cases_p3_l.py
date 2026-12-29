@@ -1,5 +1,4 @@
 """P3-L prepared statements + duckdb_prepared_statements() parity cases (DuckDB 2.0.1)."""
-from __future__ import annotations
 
 PS_COLS = "name, statement, parameter_types::VARCHAR AS parameter_types, result_types::VARCHAR AS result_types"
 PS_COLS_NO_STMT = "name, parameter_types::VARCHAR AS parameter_types, result_types::VARCHAR AS result_types"

@@ -31,6 +31,7 @@ pub struct ExplainNode {
     has_estimate: bool = false
     estimate: u64 = 0
     path: str = ""
+    prf_active: bool = false
 }
 
 /// Estimate hook for P3-F: one estimated row count per bound-plan node in
@@ -392,6 +393,45 @@ priv fn join_left_key_expr(e: bd.plan.Expr, left_schema: bd.types.Schema, left_w
     }
 }
 
+priv fn join_right_key_name(on: Option<bd.plan.Expr>, right_schema: bd.types.Schema, left_width: u64, total_width: u64) -> Option<str> {
+    match on {
+        .Some(oe) => join_right_key_expr(oe, right_schema, left_width, total_width),
+        .None => .None
+    }
+}
+
+priv fn join_right_key_expr(e: bd.plan.Expr, right_schema: bd.types.Schema, left_width: u64, total_width: u64) -> Option<str> {
+    match e.kind.clone() {
+        .Binary { op, left, right } => {
+            if op is .Eq {
+                match left.view().kind.clone() {
+                    .Column(a) => match right.view().kind.clone() {
+                        .Column(b) => {
+                            if a < left_width && b >= left_width && b < total_width {
+                                return .Some(schema_col_name(right_schema, b - left_width))
+                            }
+                            if b < left_width && a >= left_width && a < total_width {
+                                return .Some(schema_col_name(right_schema, a - left_width))
+                            }
+                        },
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            if op is .And {
+                match join_right_key_expr(left.view().to_owned(), right_schema.clone(), left_width, total_width) {
+                    .Some(x) => return .Some(x),
+                    .None => {}
+                }
+                return join_right_key_expr(right.view().to_owned(), right_schema, left_width, total_width)
+            }
+            .None
+        },
+        _ => .None
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Display tree construction
 
@@ -412,14 +452,6 @@ priv fn is_identity_project(rel: bd.plan.Rel) -> bool {
     }
 }
 
-priv fn effective_input(rel: bd.plan.Rel) -> Option<bd.plan.Rel> {
-    match rel.node {
-        .Project { input, .. } => {
-            if is_identity_project(rel.clone()) { .Some(input.view().to_owned()) } else { .None }
-        },
-        _ => .None
-    }
-}
 
 priv fn limit_child_streams(rel: bd.plan.Rel) -> bool {
     let slen = rel.schema.len()
@@ -513,6 +545,9 @@ priv fn build_node(rel_in: bd.plan.Rel, analyze: bool, estimates: Option<Vec<u64
     let rows_scanned: u64 = 0
     let bytes_read: u64 = 0
     let path_s: str = ""
+    // Truthful PRF label source: the executor marks scan events whose
+    // predicate actually contained a runtime dynamic filter this run.
+    let prf_active = has_ev && ev.extra_info == "PRF"
     match rel.node.clone() {
         .Scan { table } => {
             name = "SEQ_SCAN".clone()
@@ -556,8 +591,9 @@ priv fn build_node(rel_in: bd.plan.Rel, analyze: bool, estimates: Option<Vec<u64
                 rgs_total = rgs
                 rgs_scanned = if has_ev && ev.rgs_known { ev.rgs_scanned } else { rgs }
                 rows_scanned = if has_ev { ev.rows } else { 0 }
-                let sz: u64 = try { std.sys.Fs.stat(path.clone())?.len } catch { _ => 0 }
-                bytes_read = if is_pq { sz } else { 0 }
+                // Actual decoded bytes recorded by the scan path (scanned
+                // row groups x decoded columns); never whole-file size.
+                bytes_read = if has_ev { ev.bytes } else { 0 }
                 extra.push(info_str("Total Files Read", "1"))
                 extra.push(info_str("Filename(s)", path.clone()))
             }
@@ -672,6 +708,9 @@ priv fn build_node(rel_in: bd.plan.Rel, analyze: bool, estimates: Option<Vec<u64
                 .Cross => "CROSS".clone(),
                 .Semi => "SEMI".clone(),
                 .Anti => "ANTI".clone(),
+                .RightSemi => "RIGHT_SEMI".clone(),
+                .RightAnti => "RIGHT_ANTI".clone(),
+                .Mark => "MARK".clone(),
                 .Positional => "POSITIONAL".clone(),
                 .Asof => "ASOF".clone(),
                 .AsofLeft => "ASOF_LEFT".clone(),
@@ -709,6 +748,9 @@ priv fn build_node(rel_in: bd.plan.Rel, analyze: bool, estimates: Option<Vec<u64
                 .Cross => "CROSS".clone(),
                 .Semi => "SEMI".clone(),
                 .Anti => "ANTI".clone(),
+                .RightSemi => "RIGHT_SEMI".clone(),
+                .RightAnti => "RIGHT_ANTI".clone(),
+                .Mark => "MARK".clone(),
                 .Positional => "POSITIONAL".clone(),
                 .Asof => "ASOF".clone(),
                 .AsofLeft => "ASOF_LEFT".clone(),
@@ -726,19 +768,26 @@ priv fn build_node(rel_in: bd.plan.Rel, analyze: bool, estimates: Option<Vec<u64
                 .None => {}
             }
             kids.push(build_node(left.view().to_owned(), analyze, child_est.clone(), catalog.clone(), opt_on, mut prof, mut cursor))
+            kids.push(build_node(right.view().to_owned(), analyze, child_est.clone(), catalog.clone(), opt_on, mut prof, mut cursor))
+            // Dynamic Filters label only when a runtime filter actually
+            // fired on that scan this run (executor-marked scan event);
+            // never synthesized from the join shape alone.
             if analyze && opt_on && !(kind is .Cross) {
-                let li = kids.len() - 1
-                let lname = kids[li].name.clone()
-                if lname == "SEQ_SCAN" || lname == "READ_PARQUET" || lname == "READ_CSV" {
-                    let lw = left.view().schema.len()
-                    let rw = right.view().schema.len()
+                let lw = left.view().schema.len()
+                let rw = right.view().schema.len()
+                if kids[0].prf_active {
                     match join_left_key_name(on.clone(), left.view().schema.clone(), lw, lw + rw) {
-                        .Some(kn) => kids[li].extra.push(info_str("Dynamic Filters", "optional: ${kn} IN PRF(${kn})")),
-                        .None => {}
+                        .Some(kn) => kids[0].extra.push(info_str("Dynamic Filters", "optional: ${kn} IN PRF(${kn})")),
+                        .None => kids[0].extra.push(info_str("Dynamic Filters", "optional: IN PRF")),
+                    }
+                }
+                if kids[1].prf_active {
+                    match join_right_key_name(on.clone(), right.view().schema.clone(), lw, lw + rw) {
+                        .Some(kn) => kids[1].extra.push(info_str("Dynamic Filters", "optional: ${kn} IN PRF(${kn})")),
+                        .None => kids[1].extra.push(info_str("Dynamic Filters", "optional: IN PRF")),
                     }
                 }
             }
-            kids.push(build_node(right.view().to_owned(), analyze, child_est.clone(), catalog.clone(), opt_on, mut prof, mut cursor))
         },
         .Order { input, keys } => {
             name = "ORDER_BY".clone()
@@ -887,6 +936,17 @@ priv fn build_node(rel_in: bd.plan.Rel, analyze: bool, estimates: Option<Vec<u64
             ty = "WORK_TABLE".clone()
             text_name = "Work Table".clone()
         },
+        .MaterializedCte { body, .. } => {
+            name = "MATERIALIZED_CTE".clone()
+            ty = "MATERIALIZED_CTE".clone()
+            text_name = "Materialized CTE".clone()
+            kids.push(build_node(body.view().to_owned(), analyze, child_est.clone(), catalog.clone(), opt_on, mut prof, mut cursor))
+        },
+        .CteRef { .. } => {
+            name = "CTE_REF".clone()
+            ty = "CTE_REF".clone()
+            text_name = "CTE Ref".clone()
+        },
         .Empty => {
             name = "DUMMY_SCAN".clone()
             ty = "DUMMY_SCAN".clone()
@@ -911,6 +971,7 @@ priv fn build_node(rel_in: bd.plan.Rel, analyze: bool, estimates: Option<Vec<u64
         has_estimate: has_estimate
         estimate: estimate_val
         path: path_s
+        prf_active: prf_active
     }
 }
 
@@ -935,6 +996,19 @@ priv fn node_rgs_scanned(n: ExplainNode) -> u64 {
 priv fn node_rgs_total(n: ExplainNode) -> u64 {
     let total = n.row_groups_total
     for i in 0..n.children.len() { total += node_rgs_total(n.children[i].clone()) }
+    total
+}
+
+priv fn node_rgs_pruned(n: ExplainNode) -> u64 {
+    let total = n.row_groups_total
+    if n.row_groups_scanned < total { total -= n.row_groups_scanned } else { total = 0 }
+    for i in 0..n.children.len() { total += node_rgs_pruned(n.children[i].clone()) }
+    total
+}
+
+priv fn node_prf_active(n: ExplainNode) -> u64 {
+    let total: u64 = if n.prf_active { 1 } else { 0 }
+    for i in 0..n.children.len() { total += node_prf_active(n.children[i].clone()) }
     total
 }
 
@@ -980,6 +1054,8 @@ pub fn render_explain_text(rel: bd.plan.Rel, analyze: bool, estimates: Option<Ve
         out.push("╭─ Summary ─╮\n")
         out.push("│ Total Time: ${fmt_seconds(total_ns)} │\n")
         if bytes > 0 { out.push("│ Data Read: ${fmt_bytes(bytes)} │\n") }
+        out.push("│ Row Groups Pruned: ${node_rgs_pruned(tree.clone())} │\n")
+        out.push("│ Active Dynamic Filters: ${node_prf_active(tree.clone())} │\n")
         out.push("╰───────────╯\n")
     }
     render_text_node(tree, analyze, mut out)
@@ -1040,9 +1116,10 @@ pub fn render_explain_json(rel: bd.plan.Rel, analyze: bool, estimates: Option<Ve
     let rows_scanned = node_rows_scanned(tree.clone())
     let rgs_scanned = node_rgs_scanned(tree.clone())
     let rgs_total = node_rgs_total(tree.clone())
-    // shortcut: io counters are not wired into the executor yet; report zeros
-    // until P3-J/K adds storage read/write accounting.
-    let out = "{\"io\":{\"total_bytes_read\":0,\"total_bytes_written\":0,\"total_read_operations\":0,\"total_read_time\":0.0,\"total_write_operations\":0,\"total_write_time\":0.0}"
+    // total_bytes_read is the sum of executor-recorded scan bytes
+    // (decoded bytes for scanned row groups x decoded columns).
+    let total_bytes = node_bytes(tree.clone())
+    let out = "{\"io\":{\"total_bytes_read\":${total_bytes},\"total_bytes_written\":0,\"total_read_operations\":0,\"total_read_time\":0.0,\"total_write_operations\":0,\"total_write_time\":0.0}"
     out.push(",\"operator\":[{\"name\":\"RESULT_COLLECTOR\",\"type\":\"RESULT_COLLECTOR\",\"timing\":0.0,\"intermediate_rows\":0,\"intermediate_size_bytes\":0,\"extra_info\":{},\"children\":[{\"name\":\"EXPLAIN_ANALYZE\",\"type\":\"EXPLAIN_ANALYZE\",\"timing\":${std.text.show(total_sec)},\"intermediate_rows\":0,\"intermediate_size_bytes\":0,\"extra_info\":{},\"children\":[${node_json(tree, true)}]}]}]")
     // shortcut: optimizer pass timings are not instrumented; report 0.0 until
     // P3-F exposes per-pass timers.
@@ -1059,7 +1136,7 @@ pub fn render_explain_json(rel: bd.plan.Rel, analyze: bool, estimates: Option<Ve
     out.push(",\"planner\":{\"binding_time\":0.0,\"total_time\":0.0}")
     // shortcut: source SQL is not carried into exec; query.sql stays "" until
     // Statement.Query/EXPLAIN carries the original text.
-    out.push(",\"query\":{\"cpu_time\":0.0,\"sql\":\"\",\"total_bytes_scanned\":0,\"total_intermediate_rows\":${inter},\"total_intermediate_size_bytes\":0,\"total_row_groups_scanned\":${rgs_scanned},\"total_row_groups_to_scan\":${rgs_total},\"total_rows_scanned\":${rows_scanned},\"total_time\":${std.text.show(total_sec)}}")
+    out.push(",\"query\":{\"cpu_time\":0.0,\"sql\":\"\",\"total_bytes_scanned\":${total_bytes},\"active_dynamic_filters\":${node_prf_active(tree.clone())},\"total_intermediate_rows\":${inter},\"total_intermediate_size_bytes\":0,\"total_row_groups_pruned\":${node_rgs_pruned(tree.clone())},\"total_row_groups_scanned\":${rgs_scanned},\"total_row_groups_to_scan\":${rgs_total},\"total_rows_scanned\":${rows_scanned},\"total_time\":${std.text.show(total_sec)}}")
     // shortcut: total_bytes_scanned and memory/spill counters are hardcoded 0;
     // fill them from scan and P3-J/K memory accounting.
     out.push(",\"system\":{\"blocked_thread_time\":0.0,\"peak_buffer_memory\":0,\"peak_streaming_buffer_size\":0,\"peak_temp_dir_size\":0,\"total_bytes_spilled\":0,\"total_memory_allocated\":0}}")
@@ -1103,7 +1180,8 @@ pub fn explain_execute(mut catalog: bd.types.Catalog, settings: bd.types.Setting
                 let prof = Profile.attached()
                 prof.deadline_ns = bd.exec.stmt_deadline_ns(settings.clone())
                 let spill = SpillSession.ephemeral()
-                let (cols, n) = run_query_planned(catalog.clone(), rel.clone(), parallel_opts_serial(), mut prof, mut spill)?
+                // Measure the actual parallel path, not a serial stand-in.
+                let (cols, n) = run_query_planned(catalog.clone(), rel.clone(), parallel_opts(settings.clone()), mut prof, mut spill)?
                 let _ = cols
                 prof.finish(n)
                 let value = if is_json {

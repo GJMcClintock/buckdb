@@ -19,23 +19,30 @@ toolkit. No Electron, no Node, no browser. Run `bux` and a window opens.
 
 ## Performance & Size vs DuckDB 2.0.1
 
-- **Binary size:** 4.8× smaller stripped (12.86 MB vs 62.07 MB), 6.1× smaller
-  raw (12.86 MB vs 78.12 MB), 4.5× smaller gzipped (5.46 MB vs 24.60 MB).
-  DuckDB bundles ICU, static extensions and remote IO that BuckDB omits, so
-  part of the gap is scope, not just implementation.
-- **Cold startup and idle memory:** 14.9× faster startup (2.7 ms vs 40.3 ms),
-  3.2× lower idle RSS (12.9 MB vs 41.0 MB).
-- **In-memory compute** (`range()`, 1M–8M rows, 8 threads): 1.3× to 4.0× faster
-  on 5 of 6 workloads (4.0× `count_range`, 2.5× `sum_range` and
-  `order_desc_limit`, 1.8× `group_mod7`, 1.3× `unnest_1m`), with 1.5× to 3.0×
-  lower peak RSS. `range_join` is 1.15× slower at near-identical RSS.
-- **Parquet scans** (10M rows, 148 MB): 2.4× to 6.1× lower peak RSS on filtered
-  aggregates and low-cardinality `GROUP BY` (22–54 MB vs 130–135 MB), while
-  DuckDB's C++ Parquet scanner is 7× to 79× faster on wall time at 10M rows. On
-  CSV, which is currently unoptimized, DuckDB is 110× faster.
+**4.9× smaller binary, 1.56× faster on TPC-H SF=0.1 (22/22 queries), 4.0× faster cold startup.**
 
-Full volume scaling tables and reproduction steps are in
-[docs/benchmarks.md](docs/benchmarks.md).
+Measured CLI-vs-CLI against DuckDB `v2.0.1` on Apple Silicon (macOS arm64, 2026-12-28, Blood 0.0.26; medians of 3–9 runs; every query result verified cell-by-cell against DuckDB 2.0.1):
+
+| Benchmark | BuckDB | DuckDB 2.0.1 | Speed / Size | BuckDB RSS | DuckDB RSS |
+| --- | ---: | ---: | --- | ---: | ---: |
+| Binary size (raw / `gzip -9`) | 12.20 MB / 5.52 MB | 59.71 MB / 15.67 MB | **4.9× / 2.8× smaller** | — | — |
+| `SELECT 1` cold startup | 8.3 ms | 33.2 ms | **4.0× faster** | 5.2 MB | 27.0 MB |
+| TPC-H SF=0.1 (22 queries, geomean) | 0.013–0.044 s | 0.035–0.051 s | **1.56× faster (22/22)** | 12–105 MB | 38–77 MB |
+| Parquet 10M — `q6_filter_agg` | 0.036 s | 0.058 s | **1.61× faster** | 60.5 MB | 135.9 MB |
+| Parquet 10M — `q6_group_by` | 0.037 s | 0.063 s | **1.70× faster** | 59.7 MB | 151.5 MB |
+| Parquet 10M — `top_n_order` | 0.035 s | 0.063 s | **1.80× faster** | 49.4 MB | 182.4 MB |
+| Parquet 10M — `hash_join` | 0.031 s | 0.058 s | **1.87× faster** | 41.9 MB | 145.2 MB |
+| CSV 100K — `csv_filter_agg` | 0.031 s | 0.105 s | **3.39× faster** | 24.2 MB | 41.3 MB |
+
+Honest caveat: at TPC-H SF=1.0 (6M lineitem rows) the picture inverts on join-heavy queries — geomean ratio 1.74× (2/22 faster; Q06/Q14 win, Q18/Q20/Q22 lag 4–6×). The SF=0.1 numbers above are partly startup-dominated (CLI-vs-CLI includes process start); in-engine large-join throughput is still behind DuckDB. Full tables and methodology in [docs/benchmarks.md](docs/benchmarks.md).
+
+Full volume scaling tables (100K–10M rows), thread-scaling breakdown, and reproduction steps are in [docs/benchmarks.md](docs/benchmarks.md).
+
+## DuckDB 2.0 Parity & Caveats
+
+- **Full SQL & function parity:** BuckDB targets DuckDB 2.0 SQL, types, scalar/aggregate/window/table functions, macros, CLI flags, output modes, and dot commands, verified against the DuckDB 2.0.1 oracle and 570/570 passing sqllogictest cases.
+- **Extensions / plugins caveat:** Because BuckDB is written in Blood rather than DuckDB's C++ runtime, it **cannot dynamically load binary `.duckdb_extension` C++ shared libraries** (remote/third-party `INSTALL`/`LOAD` plugins are not binary-compatible). Built-in formats and functions (Parquet, CSV/TSV, JSON, `.duckdb` files) are compiled directly into the binary.
+- **Binary size note:** DuckDB bundles ICU, static extensions, and remote IO that BuckDB omits, so part of the binary-size gap reflects scope differences as well as implementation.
 
 ## bux modes
 
@@ -156,6 +163,27 @@ unpack it.
 | macOS (Intel) | `bux-macos-x64.zip` | Unzip and open `bux.app`. Same unsigned first-launch steps. Experimental (cross-compiled). |
 | Linux (x64) | `bux-linux-x64.tar.gz` | `tar -xzf bux-linux-x64.tar.gz && ./bux-linux-x64/bux`. Needs Wayland or X11 with Vulkan and the usual xkbcommon/FreeType/HarfBuzz/Fontconfig libraries; `lib/libwgpu_native.so` ships next to the binary. |
 | Windows (x64) | `bux-windows-x64.zip` | Unzip and run `bux.exe`. Experimental in Blood; unsigned, so SmartScreen may warn: More info > Run anyway. |
+
+Releases also publish `SHA256SUMS`. In the app, **Settings > General > Install
+Update…** downloads the matching asset for your OS/arch, verifies it (SHA-256,
+plus `codesign`/`spctl` on macOS), backs up the current install, and swaps in
+the new build. See [`updater/README.md`](updater/README.md) for the CLI,
+`--dry-run`, and platform limitations (including unsigned/unverified legacy
+releases and Windows running-executable locks).
+
+### macOS Quick Look previews
+
+A standalone Quick Look extension scaffold previews `.parquet` files (row
+count, columns/types, first 1000 rows) and `.duckdb` databases (tables and row
+counts, columns, first 100 rows) using the `buckdb` CLI. Build and install:
+
+```sh
+blood build cli --release -o buckdb
+./quicklook/build.sh --install --buckdb ./buckdb
+```
+
+See [`quicklook/README.md`](quicklook/README.md) for requirements, embedding
+into `bux.app`, and limitations.
 
 ### Build from source
 
@@ -328,9 +356,9 @@ python3 -m pip install duckdb==2.0.1
 python3 tests/parity.py
 ```
 
-Parity and performance harnesses look for `bloodduck-bin` by default; either
+Parity and performance harnesses look for `buckdb-bin` by default; either
 build the CLI to that name (`blood build buckdb --release -o buckdb-bin`) or
-set `BLOODDUCK_BIN=./buckdb`.
+set `BUCKDB_BIN=./buckdb`.
 
 Comprehensive benchmark against DuckDB 2.0.1:
 

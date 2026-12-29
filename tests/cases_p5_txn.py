@@ -1,9 +1,8 @@
 """P5 transactions/MVCC SQL-visible parity cases (DuckDB 2.0.1 oracle).
 
 Every case compares against the 2.0.1 oracle; expect_error cases require both
-engines to fail and bloodduck stderr to contain the DuckDB wording.
+engines to fail and buckdb stderr to contain the DuckDB wording.
 """
-from __future__ import annotations
 
 CASES = [
     {"name": "p5_txn_insert_rollback",

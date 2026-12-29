@@ -536,7 +536,7 @@ priv fn dec_parts(mut c: SpillReader) -> bd.functions.AggSpillParts fails { bd.t
 /// Deterministic block encoding: header (magic, version, record count,
 /// payload length, checksum) + payload (records of keys + partial AggStates).
 pub fn spill_encode_block(records: [SpillRecord]) -> Vec<u8> {
-    let pw = Vec.new()
+    let pw = Vec.new<u8>()
     pw.push_u64_le(records.len())
     for ri in 0..records.len() {
         let rec = records[ri]
@@ -551,7 +551,7 @@ pub fn spill_encode_block(records: [SpillRecord]) -> Vec<u8> {
     }
     let payload = pw
     let sum = spill_checksum(payload.view_of())
-    let hw = Vec.new()
+    let hw = Vec.new<u8>()
     hw.push_u64_le(SPILL_MAGIC)
     hw.push_u32_le(SPILL_VERSION)
     hw.push_u32_le(0u32)
@@ -735,10 +735,16 @@ priv fn spill_runtime_est(rt: AggRuntime) -> u64 {
     for g in 0..rt.group_vals.len() {
         total = std.u64.saturating_add(total, 64u64)
         let row = rt.group_vals[g]
-        for k in 0..row.len() {
-            total = std.u64.saturating_add(total, spill_val_bytes(row[k]))
+        if row.len() == 0 && rt.gcols.len() >= rt.gcount {
+            for k in 0..rt.gcount {
+                total = std.u64.saturating_add(total, spill_val_bytes(rt.gcols[k].get(g)))
+            }
+        } else {
+            for k in 0..row.len() {
+                total = std.u64.saturating_add(total, spill_val_bytes(row[k]))
+            }
         }
-        for ai in 0..rt.states[g].len() {
+        for ai in 0..rt.aggs.len() {
             total = std.u64.saturating_add(total, 160u64)
         }
     }
@@ -748,8 +754,14 @@ priv fn spill_runtime_est(rt: AggRuntime) -> u64 {
 priv fn spill_keys_hash(rt: AggRuntime, g: u64) -> u64 {
     let s = ""
     let row = rt.group_vals[g]
-    for k in 0..row.len() {
-        append_key(mut s, row[k].clone())
+    if row.len() == 0 && rt.gcols.len() >= rt.gcount {
+        for k in 0..rt.gcount {
+            append_key(mut s, rt.gcols[k].get(g))
+        }
+    } else {
+        for k in 0..row.len() {
+            append_key(mut s, row[k].clone())
+        }
     }
     agg_hash_str(s)
 }
@@ -769,9 +781,12 @@ pub fn agg_spill_flush(mut rt: AggRuntime, mut sp: SpillSession, mut prof: Profi
     for _ in 0..nb {
         groups_out.push(Vec.new())
     }
+    let ac = parts.acount
     for g in 0..parts.keys.len() {
         let b = hashes[g] % nb
-        let rec = SpillRecord { keys: parts.keys[g].clone(), states: parts.states[g].clone() }
+        let stg: Vec<bd.functions.AggState> = Vec.with_capacity(ac)
+        for ai in 0..ac { stg.push(parts.states[g * ac + ai].clone()) }
+        let rec = SpillRecord { keys: parts.keys[g].clone(), states: move stg }
         groups_out[b].push(rec)
     }
     let wrote = false
@@ -826,32 +841,65 @@ pub fn agg_finalize_spill(move rt: AggRuntime, mut sp: SpillSession, mut prof: P
     let groups = rt.groups.clone()
     let aggs = rt.aggs.clone()
     let gcount = groups.len()
-    let parts: Vec<AggPartials> = Vec.with_capacity(sp.ctx.files.len() + 1u64)
+    let ac = aggs.len()
+    // Merge one spilled partition at a time into the accumulator and free
+    // it before reading the next, so peak memory stays at one partition
+    // plus the accumulator instead of every partition loaded at once.
+    // Order is preserved: partition files in order, in-memory partials last.
     // Consume this aggregate's files: delete and clear so a nested aggregate
     // sharing the session never re-merges a child's partitions with its aggs.
     // ORDER BY sort runs (kind 1) and later aggregates' files stay untouched.
     let keep_files: Vec<SpillFile> = Vec.new()
+    let acc: Option<AggPartials> = .None
     for i in 0..sp.ctx.files.len() {
         if sp.ctx.files[i].kind != 0u8 {
             keep_files.push(sp.ctx.files[i].clone())
             continue
         }
         let path = sp.ctx.files[i].path.clone()
-        let recs = sp.ctx.read_table(path.clone(), aggs.clone(), gcount)?
-        let _ = try std.sys.Fs.remove(path)
-        let keys: Vec<Vec<bd.types.Value>> = Vec.with_capacity(recs.len())
-        let states: Vec<Vec<bd.functions.AggState>> = Vec.with_capacity(recs.len())
-        for ri in 0..recs.len() {
-            keys.push(recs[ri].keys.clone())
-            states.push(recs[ri].states.clone())
+        let part: AggPartials = {
+            let recs = sp.ctx.read_table(path.clone(), aggs.clone(), gcount)?
+            let _ = try std.sys.Fs.remove(path)
+            let keys: Vec<Vec<bd.types.Value>> = Vec.with_capacity(recs.len())
+            let states: Vec<bd.functions.AggState> = Vec.with_capacity(recs.len() * ac)
+            for ri in 0..recs.len() {
+                keys.push(recs[ri].keys.clone())
+                for ai in 0..ac { states.push(recs[ri].states[ai].clone()) }
+            }
+            AggPartials { keys: keys, states: states, gcount: gcount, acount: ac, first_rows: Vec.new() }
         }
-        parts.push(AggPartials { keys: keys, states: states, gcount: gcount, acount: aggs.len() })
+        match acc {
+            .Some(prev) => {
+                let two: Vec<AggPartials> = Vec.with_capacity(2)
+                two.push(move prev)
+                two.push(move part)
+                let ord2: Vec<u64> = Vec.with_capacity(2)
+                ord2.push(0u64)
+                ord2.push(1u64)
+                acc = .Some(merge_partials(schema.clone(), groups.clone(), aggs.clone(), two, ord2)?.partials())
+            },
+            .None => { acc = .Some(part) }
+        }
     }
     sp.ctx.files = keep_files
-    parts.push(rt.partials())
-    let order: Vec<u64> = Vec.with_capacity(parts.len())
-    for i in 0..parts.len() { order.push(i) }
-    let merged = merge_partials(schema, groups, aggs, parts, order)?
+    let merged = match acc {
+        .Some(prev) => {
+            let two: Vec<AggPartials> = Vec.with_capacity(2)
+            two.push(move prev)
+            two.push(rt.partials())
+            let ord2: Vec<u64> = Vec.with_capacity(2)
+            ord2.push(0u64)
+            ord2.push(1u64)
+            merge_partials(schema, groups, aggs, two, ord2)?
+        },
+        .None => {
+            let one: Vec<AggPartials> = Vec.with_capacity(1)
+            one.push(rt.partials())
+            let ord1: Vec<u64> = Vec.with_capacity(1)
+            ord1.push(0u64)
+            merge_partials(schema, groups, aggs, one, ord1)?
+        }
+    }
     let _ = prof.memory.free("agg_chunk")
     let _ = prof.memory.free("agg_groups")
     merged.finalize()?
@@ -903,7 +951,7 @@ pub fn sort_spill_row_bytes(cols: [bd.types.Column], kv: [Vec<bd.types.Value>], 
 }
 
 priv fn sort_enc_row(mut w: Vec<u8>, rec: SortSpillRow) {
-    let pw = Vec.new()
+    let pw = Vec.new<u8>()
     pw.push_u64_le(rec.seq)
     pw.push_u64_le(rec.keys.len())
     for k in 0..rec.keys.len() {
@@ -922,7 +970,7 @@ priv fn sort_enc_row(mut w: Vec<u8>, rec: SortSpillRow) {
 pub fn sort_spill_write_run(mut sp: SpillSession, rows: Vec<SortSpillRow>) -> () needs { std.sys.Fs } fails { bd.types.DbError } {
     if rows.len() == 0 { return }
     sp.ctx.ensure()?
-    let hw = Vec.new()
+    let hw = Vec.new<u8>()
     hw.push_u64_le(SPILL_SORT_MAGIC)
     hw.push_u32_le(SPILL_SORT_VERSION)
     hw.push_u32_le(0u32)

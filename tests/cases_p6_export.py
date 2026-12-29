@@ -1,7 +1,7 @@
 """P6j EXPORT/IMPORT DATABASE golden cases vs DuckDB 2.0.1.
 
 Every case exports into a fresh {TMP} directory, drops the source table, then
-imports the same directory and selects rows; oracle and bloodduck each run their
+imports the same directory and selects rows; oracle and buckdb each run their
 own export/import round-trip. Error cases assert the probed 2.0.1 error text.
 """
 
