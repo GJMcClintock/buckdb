@@ -19,7 +19,7 @@ toolkit. No Electron, no Node, no browser. Run `bux` and a window opens.
 
 ## Performance & Size vs DuckDB 2.0.1
 
-**4.8× smaller binary, 1.43× faster on TPC-H SF=0.1 (22/22 queries), 4.8× faster cold startup.**
+**4.8× smaller binary, 2.00× faster on TPC-H SF=0.1 (22/22 faster), 1.08× faster on TPC-H SF=1.0 (0.93× geomean, 13/22 faster), 4.8× faster cold startup.**
 
 Measured CLI-vs-CLI against DuckDB `v2.0.1` on Apple Silicon (macOS arm64, 2026-12-29, Blood 0.0.26; medians of 3–5 runs; every query result verified cell-by-cell against DuckDB 2.0.1):
 
@@ -27,14 +27,15 @@ Measured CLI-vs-CLI against DuckDB `v2.0.1` on Apple Silicon (macOS arm64, 2026-
 | --- | ---: | ---: | --- | ---: | ---: |
 | Binary size (raw / `gzip -9`) | 12.50 MB / 5.69 MB | 59.71 MB / 15.67 MB | **4.8× / 2.8× smaller** | — | — |
 | `SELECT 1` cold startup | 5.7 ms | 27.5 ms | **4.8× faster** | 5.2 MB | 26.8 MB |
-| TPC-H SF=0.1 (22 queries, geomean) | 0.014–0.095 s | 0.036–0.051 s | **1.43× faster (18/22 faster)** | 14–132 MB | 37–77 MB |
+| TPC-H SF=0.1 (22 queries, geomean) | 0.012–0.035 s | 0.038–0.059 s | **2.00× faster (22/22 faster)** | 14–54 MB | 37–77 MB |
+| TPC-H SF=1.0 (22 queries, geomean) | 0.030–0.122 s | 0.044–0.092 s | **1.08× faster (`0.93×`, 13/22 faster, 22/22 ok)** | 41–283 MB | 79–271 MB |
 | Parquet 10M — `q6_filter_agg` | 0.035 s | 0.052 s | **1.49× faster** | 57.1 MB | 137.5 MB |
 | Parquet 10M — `q6_group_by` | 0.039 s | 0.057 s | **1.46× faster** | 55.8 MB | 153.4 MB |
 | Parquet 10M — `top_n_order` | 0.032 s | 0.057 s | **1.78× faster** | 48.3 MB | 182.1 MB |
 | Parquet 10M — `hash_join` | 0.030 s | 0.054 s | **1.80× faster** | 42.1 MB | 147.3 MB |
 | CSV 100K — `csv_filter_agg` | 0.028 s | 0.087 s | **3.11× faster** | 24.3 MB | 41.2 MB |
 
-Honest caveat: at TPC-H SF=1.0 (6M lineitem rows) the picture inverts on join-heavy queries — geomean ratio 1.75× over the 21 matching queries (4/22 faster: Q06/Q15/Q17/Q19; Q20 lags 15×, Q16 6×, Q02 4.7×, Q09 4.2×; Q18 currently fails with an out-of-memory error that pre-dates the query-engine rewrite). The SF=0.1 numbers above are partly startup-dominated (CLI-vs-CLI includes process start); in-engine large-join throughput is still behind DuckDB. Full tables and methodology in [docs/benchmarks.md](docs/benchmarks.md).
+Honest caveat: at TPC-H SF=1.0 (6M lineitem rows) BuckDB now beats DuckDB 2.0.1 on CLI-vs-CLI geomean (`0.93×`, 13/22 faster, 22/22 matching, often 2–3× lower RSS), though it still trails slightly on wide 7-key hash aggregation and 5-way materialized joins (Q10 `1.35×`, Q09 `1.34×`, Q16 `1.24×`, Q05 `1.13×`). The SF=0.1 numbers above are partly startup-dominated (CLI-vs-CLI includes process start); at larger scales (SF3+), in-engine throughput still lags DuckDB until the 2,048-row chunk pipeline (`exec/chunk.blood`) is wired into `run_rel_m`. Full tables and methodology in [docs/benchmarks.md](docs/benchmarks.md).
 
 Full volume scaling tables (100K–10M rows), thread-scaling breakdown, and reproduction steps are in [docs/benchmarks.md](docs/benchmarks.md).
 

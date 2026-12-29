@@ -3245,22 +3245,31 @@ priv fn process_join_tree(rel: bd.plan.Rel, env: StatsEnv, cfg: OptimizerConfig,
                     else if pairs[i].0 == pairs[j].1 { (pairs[i].1, pairs[j].0) }
                     else { continue }
                 if x == z { continue }
-                let px = match find_leaf_for_col(leaves.clone(), x) { .Some(p) => p, .None => continue }
-                let pz = match find_leaf_for_col(leaves.clone(), z) { .Some(p) => p, .None => continue }
+                let (cx, cz): (u64, u64) = if x < z { (x, z) } else { (z, x) }
+                let px = match find_leaf_for_col(leaves.clone(), cx) { .Some(p) => p, .None => continue }
+                let pz = match find_leaf_for_col(leaves.clone(), cz) { .Some(p) => p, .None => continue }
                 if px.1 >= leaves[px.0].rel.schema.fields.len() || pz.1 >= leaves[pz.0].rel.schema.fields.len() { continue }
                 let tx = leaves[px.0].rel.schema.fields[px.1].ty.clone()
                 let tz = leaves[pz.0].rel.schema.fields[pz.1].ty.clone()
                 let eqe = bd.plan.Expr {
                     kind: .Binary {
                         op: .Eq
-                        left: Box.new(bd.plan.Expr { kind: .Column(x), ty: tx })
-                        right: Box.new(bd.plan.Expr { kind: .Column(z), ty: tz })
+                        left: Box.new(bd.plan.Expr { kind: .Column(cx), ty: tx.clone() })
+                        right: Box.new(bd.plan.Expr { kind: .Column(cz), ty: tz.clone() })
+                    }
+                    ty: .Boolean
+                }
+                let eqe_rev = bd.plan.Expr {
+                    kind: .Binary {
+                        op: .Eq
+                        left: Box.new(bd.plan.Expr { kind: .Column(cz), ty: tz })
+                        right: Box.new(bd.plan.Expr { kind: .Column(cx), ty: tx })
                     }
                     ty: .Boolean
                 }
                 let dup = false
                 for ci in 0..conds.len() {
-                    if expr_same(eqe.clone(), conds[ci].clone()) { dup = true; break }
+                    if expr_same(eqe.clone(), conds[ci].clone()) || expr_same(eqe_rev.clone(), conds[ci].clone()) { dup = true; break }
                 }
                 if !dup {
                     conds.push(eqe)
@@ -3431,9 +3440,16 @@ priv fn process_join_tree(rel: bd.plan.Rel, env: StatsEnv, cfg: OptimizerConfig,
                         eq_pairs.push((l1, c1, l2, c2))
                         let e1 = bd.plan.Expr { kind: .Column(leaves[l1].old_offset + c1), ty: t1.clone() }
                         let e2 = bd.plan.Expr { kind: .Column(leaves[l2].old_offset + c2), ty: t2.clone() }
-                        let eqe = bd.plan.Expr { kind: .Binary { op: .Eq, left: Box.new(e1), right: Box.new(e2) }, ty: .Boolean }
-                        conds.push(eqe)
-                        cond_pushed.push(false)
+                        let eqe = bd.plan.Expr { kind: .Binary { op: .Eq, left: Box.new(e1.clone()), right: Box.new(e2.clone()) }, ty: .Boolean }
+                        let eqe_rev = bd.plan.Expr { kind: .Binary { op: .Eq, left: Box.new(e2), right: Box.new(e1) }, ty: .Boolean }
+                        let cond_dup = false
+                        for ci in 0..conds.len() {
+                            if expr_same(eqe.clone(), conds[ci].clone()) || expr_same(eqe_rev.clone(), conds[ci].clone()) { cond_dup = true; break }
+                        }
+                        if !cond_dup {
+                            conds.push(eqe)
+                            cond_pushed.push(false)
+                        }
                         all_lids.push([l1, l2])
                     }
                 }
@@ -3702,6 +3718,33 @@ priv fn collect_subexprs(e: bd.plan.Expr, mut cands: Vec<bd.plan.Expr>, mut coun
     }
 }
 
+priv fn expr_count_sub(hay: bd.plan.Expr, needle: bd.plan.Expr) -> u64 {
+    if expr_same(hay.clone(), needle.clone()) { return 1u64 }
+    match hay.kind.clone() {
+        .Unary { arg, .. } => expr_count_sub(arg.view().to_owned(), needle),
+        .Binary { left, right, .. } => expr_count_sub(left.view().to_owned(), needle.clone()) + expr_count_sub(right.view().to_owned(), needle),
+        .Func { args, .. } => {
+            let n: u64 = 0
+            for a in args { n += expr_count_sub(a, needle.clone()) }
+            n
+        },
+        .Cast { arg, .. } => expr_count_sub(arg.view().to_owned(), needle),
+        .Case { whens, else_ } => {
+            let n: u64 = 0
+            for w in whens { n += expr_count_sub(w.0, needle.clone()) + expr_count_sub(w.1, needle.clone()) }
+            match else_ { .Some(x) => n + expr_count_sub(x.view().to_owned(), needle), .None => n }
+        },
+        .IsNull { arg, .. } => expr_count_sub(arg.view().to_owned(), needle),
+        .InList { arg, list, .. } => {
+            let n = expr_count_sub(arg.view().to_owned(), needle.clone())
+            for x in list { n += expr_count_sub(x, needle.clone()) }
+            n
+        },
+        .Like { arg, pattern, .. } => expr_count_sub(arg.view().to_owned(), needle.clone()) + expr_count_sub(pattern.view().to_owned(), needle),
+        _ => 0u64
+    }
+}
+
 priv fn cse_candidates(exprs: Vec<bd.plan.Expr>) -> Vec<bd.plan.Expr> {
     let cands: Vec<bd.plan.Expr> = Vec.new()
     let counts: Vec<u64> = Vec.new()
@@ -3717,7 +3760,16 @@ priv fn cse_candidates(exprs: Vec<bd.plan.Expr>) -> Vec<bd.plan.Expr> {
     let sorted = sort_order(picked_idx, sizes, false)
     for i in 0..sorted.len() {
         if order.len() >= 8u64 { break }
-        order.push(sorted[i])
+        let idx = sorted[i]
+        // Skip subexpressions whose occurrences are already covered by larger picked CSEs.
+        let covered: u64 = 0
+        for oi in 0..order.len() {
+            let pidx = order[oi]
+            covered += counts[pidx] * expr_count_sub(cands[pidx].clone(), cands[idx].clone())
+        }
+        if counts[idx] >= covered + 2u64 {
+            order.push(idx)
+        }
     }
     let out: Vec<bd.plan.Expr> = Vec.with_capacity(order.len())
     for i in 0..order.len() { out.push(cands[order[i]].clone()) }
@@ -4260,12 +4312,24 @@ priv fn opt_tree2(rel: bd.plan.Rel, env: StatsEnv, cfg: OptimizerConfig,
                 .None => {}
             }
             // CSE over aggregate arguments only (groups keep their indices).
+            // Skip inserting a Project directly over ScanFile / Filter(ScanFile):
+            // try_parallel_aggregate's staged filter-first + dict-agg fast paths
+            // require Filter(ScanFile) directly under Aggregate (Q01).
+            let direct_file_scan = match ni.node.clone() {
+                .ScanFile { .. } => true,
+                .Filter { input: fin, .. } => fin.view().node is .ScanFile { .. },
+                _ => false
+            }
             let arg_exprs: Vec<bd.plan.Expr> = Vec.new()
             for a in aggs.clone() {
                 match a.arg.clone() { .Some(e) => arg_exprs.push(e.clone()), .None => {} }
                 match a.arg2.clone() { .Some(e) => arg_exprs.push(e.clone()), .None => {} }
             }
-            let (ni2, rewritten_args) = apply_cse_below(ni.clone(), arg_exprs.clone())
+            let (ni2, rewritten_args) = if direct_file_scan {
+                (ni.clone(), arg_exprs.clone())
+            } else {
+                apply_cse_below(ni.clone(), arg_exprs.clone())
+            }
             let aggs2: Vec<bd.plan.AggCall> = Vec.with_capacity(aggs.len())
             if rewritten_args.len() == arg_exprs.len() && ni2.schema.len() != ni.schema.len() {
                 let at: u64 = 0

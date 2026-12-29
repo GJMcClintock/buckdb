@@ -854,6 +854,155 @@ pub fn ParquetSource.read_col_masked(p: ParquetSource, rg: u64, ci: u64, mask: [
     p.read_col_masked_fd(fd, rg, ci, mask, sel)?
 }
 
+priv fn bytes_find_seg(raw: [u8], from: u64, end: u64, needle: str) -> Option<u64> {
+    let nl = needle.len()
+    if nl == 0u64 { return .Some(from) }
+    if end - from < nl { return .None }
+    let first = needle.byte(0)
+    let lim = end - nl
+    let i = from
+    while i <= lim {
+        if raw[i] == first {
+            let ok = true
+            let j: u64 = 1u64
+            while j < nl {
+                if raw[i + j] != needle.byte(j) { ok = false; break }
+                j += 1u64
+            }
+            if ok { return .Some(i) }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn bytes_match_like_segs(raw: [u8], start: u64, end: u64, segs: [str], starts_pct: bool, ends_pct: bool, has_pct: bool) -> bool {
+    let sc = segs.len()
+    let tn = end - start
+    if sc == 0u64 { return if has_pct { true } else { tn == 0u64 } }
+    let pos = start
+    for k in 0..sc {
+        let seg = segs[k]
+        let ln = seg.len()
+        if k == 0u64 && !starts_pct {
+            if end - pos < ln { return false }
+            for j in 0..ln { if raw[pos + j] != seg.byte(j) { return false } }
+            pos += ln
+        } else if k == sc - 1u64 && !ends_pct {
+            if tn < ln { return false }
+            let s = end - ln
+            if s < pos { return false }
+            for j in 0..ln { if raw[s + j] != seg.byte(j) { return false } }
+            pos = end
+        } else {
+            match bytes_find_seg(raw, pos, end, seg) {
+                .Some(p) => { pos = p + ln },
+                .None => return false
+            }
+        }
+    }
+    if !has_pct && pos != end { return false }
+    true
+}
+
+/// Fused predicate-only PLAIN BYTE_ARRAY LIKE/NOT LIKE evaluator: matches
+/// pure ASCII segments directly on decompressed page bytes without allocating
+/// heap strings for discarded predicate columns (Q13 o_comment).
+/// shortcut: skips per-row UTF-8 validation on predicate-only PLAIN BYTE_ARRAY
+/// LIKE scans, upgrade if strict UTF-8 rejection on discarded predicate cols is required.
+pub fn ParquetSource.eval_plain_like_fd(p: ParquetSource, fd: std.os.Fd, rg: u64, ci: u64, segs: [str], starts_pct: bool, ends_pct: bool, has_pct: bool, negated: bool) -> Option<Vec<u8>> needs { std.sys.Fs } fails { bd.types.DbError } {
+    if p.nested is .Some(_) { return .None }
+    if ci >= p.meta.leaves.len() { return .None }
+    let leaf = p.meta.leaves[ci]
+    if leaf.phys_type != parquet.PhysicalType.ByteArray { return .None }
+    let max_def: u64 = if leaf.repetition == parquet.RepetitionType.Optional { 1u64 } else { 0u64 }
+    let chunk = p.meta.row_groups[rg].columns[ci]
+    let cm: parquet.ColumnMetaData = match chunk.meta_data {
+        .Some(m) => m,
+        .None => return .None
+    }
+    let nvals: u64 = cm.num_values.to_u64()
+    if nvals > parquet.MAX_RG_ROWS || nvals != p.meta.row_groups[rg].num_rows.to_u64() { return .None }
+    let (start, clen) = chunk_span(cm, p.file_len)?
+    if clen == 0u64 { return .None }
+    let ch_buf = read_at_checked(fd, start, clen, p.path)?
+    let ch: [u8] = ch_buf.view_of()
+    let hit: u8 = if negated { 1u8 } else { 2u8 }
+    let miss: u8 = if negated { 2u8 } else { 1u8 }
+    let mask: Vec<u8> = Vec.with_capacity(nvals)
+    let pos: u64 = 0u64
+    let got: u64 = 0u64
+    while got < nvals {
+        let (hdr, body_at) = parse_page_header(ch, pos)?
+        if hdr.comp > parquet.MAX_PAGE_BYTES || hdr.uncomp > parquet.MAX_PAGE_BYTES { return .None }
+        if body_at + hdr.comp > ch.len() { return .None }
+        let body: [u8] = ch[body_at..body_at + hdr.comp]
+        if hdr.ptype == 2 { return .None }
+        if hdr.ptype == 0 || hdr.ptype == 3 {
+            let pv: u64 = 0u64
+            let enc: i64 = -1i64
+            let dall = true
+            let defs: Vec<u32> = Vec.new()
+            let raw_buf: Vec<u8> = Vec.new()
+            let voff: u64 = 0u64
+            let is_comp = true
+            if hdr.ptype == 3 {
+                let h2 = match hdr.v2 { .Some(x) => x, .None => return .None }
+                if h2.rep_len > 0u64 || h2.nrows != h2.nv || h2.def_len > body.len() || h2.def_len > hdr.uncomp { return .None }
+                pv = h2.nv
+                enc = h2.enc
+                if enc != 0i64 { return .None }
+                if max_def > 0u64 {
+                    if h2.def_len == 0u64 { return .None }
+                    dall = defs_all_valid(body[0..h2.def_len], max_def, pv)?
+                    if !dall { defs = decode_rle(body[0..h2.def_len], max_def, pv)? }
+                }
+                let vcomp: [u8] = body[h2.def_len..body.len()]
+                is_comp = h2.is_compressed && cm.codec != parquet.CompressionCodec.Uncompressed
+                if is_comp { raw_buf = decompress_page(cm.codec, vcomp, hdr.uncomp - h2.def_len)? }
+                else { voff = h2.def_len }
+            } else {
+                let h1 = match hdr.v1 { .Some(x) => x, .None => return .None }
+                pv = h1.nv
+                enc = h1.enc
+                if enc != 0i64 { return .None }
+                is_comp = cm.codec != parquet.CompressionCodec.Uncompressed
+                if is_comp { raw_buf = decompress_page(cm.codec, body, hdr.uncomp)? }
+                let r0: [u8] = if is_comp { raw_buf.view_of() } else { body }
+                if max_def > 0u64 {
+                    if h1.def_enc != 3i64 || r0.len() < 4u64 { return .None }
+                    let dl = std.bytes.load_u32_le(r0, 0).to_u64()
+                    if dl > r0.len() - 4u64 { return .None }
+                    dall = defs_all_valid(r0[4..4 + dl], max_def, pv)?
+                    if !dall { defs = decode_rle(r0[4..4 + dl], max_def, pv)? }
+                    voff = 4u64 + dl
+                }
+            }
+            if pv > parquet.MAX_PAGE_VALUES || pv > nvals - got { return .None }
+            let rbase: [u8] = if is_comp { raw_buf.view_of() } else { body }
+            let vp: u64 = voff
+            let rlen = rbase.len()
+            for i in 0..pv {
+                if !dall && defs[i].to_u64() < max_def {
+                    mask.push(0u8)
+                } else {
+                    if vp > rlen || rlen - vp < 4u64 { return .None }
+                    let slen = std.bytes.load_u32_le(rbase, vp).to_u64()
+                    vp += 4u64
+                    if slen > rlen - vp { return .None }
+                    let m = bytes_match_like_segs(rbase, vp, vp + slen, segs, starts_pct, ends_pct, has_pct)
+                    mask.push(if m { hit } else { miss })
+                    vp += slen
+                }
+            }
+            got += pv
+        }
+        pos = body_at + hdr.comp
+    }
+    if mask.len() != nvals { return .None }
+    .Some(mask)
+}
+
 pub fn ParquetSource.read_col_masked_fd(p: ParquetSource, fd: std.os.Fd, rg: u64, ci: u64, mask: [u8], sel: u64) -> bd.types.Column needs { std.sys.Fs } fails { bd.types.DbError } {
     match p.nested {
         .Some(nd) => {

@@ -597,46 +597,64 @@ priv fn merge_key_hash(vals: [bd.types.Value]) -> u64 {
     h
 }
 
-/// Slice one partial down to the groups hashing to `part` (radix partition).
-priv fn merge_slice_partial(p: AggPartials, part: u64, nparts: u64, na: u64, flat_mode: bool) -> AggPartials {
-    let keys: Vec<Vec<bd.types.Value>> = Vec.new()
-    let frows: Vec<u64> = Vec.new()
-    let states: Vec<bd.functions.AggState> = Vec.new()
+/// Scatter one partial's groups into `nparts` radix buckets in a single pass
+/// (one hash per key, O(groups) total work instead of O(nparts * groups)).
+priv fn merge_scatter_partial(p: AggPartials, nparts: u64, na: u64, flat_mode: bool) -> Vec<AggPartials> {
+    let bkeys: Vec<Vec<Vec<bd.types.Value>>> = Vec.with_capacity(nparts)
+    let bfrows: Vec<Vec<u64>> = Vec.with_capacity(nparts)
+    let bstates: Vec<Vec<bd.functions.AggState>> = Vec.with_capacity(nparts)
+    let bflats: Vec<FlatAgg> = Vec.with_capacity(nparts)
+    let fkinds: Vec<u8> = match p.flat {
+        .Some(pf) => pf.kinds.clone(),
+        .None => Vec.new()
+    }
+    let has_flat = flat_mode && (p.flat is .Some(_))
+    for _ in 0..nparts {
+        bkeys.push(Vec.new())
+        bfrows.push(Vec.new())
+        bstates.push(Vec.new())
+        if has_flat { bflats.push(FlatAgg.new(fkinds.clone())) }
+    }
     let has_frows = p.first_rows.len() == p.keys.len() && p.keys.len() > 0u64
-    let flat: Option<FlatAgg> = if flat_mode {
+    let ng = p.keys.len()
+    let buckets: Vec<u64> = Vec.with_capacity(ng)
+    for gi in 0..ng {
+        let b = merge_key_hash(p.keys[gi].view_of()) % nparts
+        buckets.push(b)
+        bkeys[b].push(p.keys[gi].clone())
+        if has_frows { bfrows[b].push(p.first_rows[gi]) }
+        if !flat_mode {
+            for ai in 0..na {
+                let idx = gi * na + ai
+                if idx < p.states.len() { bstates[b].push(p.states[idx].clone()) }
+            }
+        }
+    }
+    if has_flat {
         match p.flat {
             .Some(pf) => {
-                let f = FlatAgg.new(pf.kinds.clone())
                 for ai in 0..na {
                     if ai < pf.kinds.len() {
                         let want_d = pf.kinds[ai] == 3u8 || pf.kinds[ai] == 5u8
                         let want_i = pf.kinds[ai] == 4u8
-                        for gi in 0..p.keys.len() {
-                            if merge_key_hash(p.keys[gi].view_of()) % nparts == part {
-                                f.counts[ai].push(pf.counts[ai][gi])
-                                if want_d { f.dsums[ai].push(pf.dsums[ai][gi]) }
-                                if want_i { f.isums[ai].push(pf.isums[ai][gi]) }
-                            }
+                        for gi in 0..ng {
+                            let b = buckets[gi]
+                            bflats[b].counts[ai].push(pf.counts[ai][gi])
+                            if want_d { bflats[b].dsums[ai].push(pf.dsums[ai][gi]) }
+                            if want_i { bflats[b].isums[ai].push(pf.isums[ai][gi]) }
                         }
                     }
                 }
-                .Some(f)
             },
-            .None => .None
-        }
-    } else { .None }
-    for gi in 0..p.keys.len() {
-        if merge_key_hash(p.keys[gi].view_of()) % nparts != part { continue }
-        keys.push(p.keys[gi].clone())
-        if has_frows { frows.push(p.first_rows[gi]) }
-        if !flat_mode {
-            for ai in 0..na {
-                let idx = gi * na + ai
-                if idx < p.states.len() { states.push(p.states[idx].clone()) }
-            }
+            .None => {}
         }
     }
-    AggPartials { keys: keys, states: states, gcount: p.gcount, acount: na, first_rows: frows, dense: .None, flat: flat }
+    let out: Vec<AggPartials> = Vec.with_capacity(nparts)
+    for b in 0..nparts {
+        let fl: Option<FlatAgg> = if has_flat { .Some(bflats[b].clone()) } else { .None }
+        out.push(AggPartials { keys: bkeys[b].clone(), states: bstates[b].clone(), gcount: p.gcount, acount: na, first_rows: bfrows[b].clone(), dense: .None, flat: fl })
+    }
+    out
 }
 
 /// Radix-partitioned parallel merge: hash-partition every partial's groups,
@@ -686,20 +704,22 @@ pub fn merge_partials_partitioned(schema: bd.types.Schema, groups: Vec<bd.plan.E
     if !use_partitioned {
         return merge_partials(schema, groups, aggs, parts, order, use_first_rows)?
     }
-    let nparts: u64 = if threads * 4u64 > 64u64 { 64u64 } else { threads * 4u64 }
+    let nparts: u64 = if threads * 2u64 > 32u64 { 32u64 } else { threads * 2u64 }
+    let na = aggs.len()
+    let scattered = std.tasks.par_map(order.view_of(), |oi| {
+        merge_scatter_partial(parts[oi].clone(), nparts, na, flat_mode)
+    })
     let slots: Vec<u64> = Vec.with_capacity(nparts)
     for s in 0..nparts { slots.push(s) }
-    let na = aggs.len()
     let results = std.tasks.par_map(slots.view_of(), |part| {
         let r: Result<(u64, AggRuntime), bd.types.DbError> = try {
-            let subparts: Vec<AggPartials> = Vec.with_capacity(order.len())
-            let suborder: Vec<u64> = Vec.with_capacity(order.len())
+            let subparts: Vec<AggPartials> = Vec.with_capacity(scattered.len())
+            let suborder: Vec<u64> = Vec.with_capacity(scattered.len())
             let si: u64 = 0
-            for oi in 0..order.len() {
-                let sub = merge_slice_partial(parts[order[oi]].clone(), part, nparts, na, flat_mode)
-                if sub.keys.len() > 0u64 {
+            for pi in 0..scattered.len() {
+                if scattered[pi][part].keys.len() > 0u64 {
                     suborder.push(si)
-                    subparts.push(move sub)
+                    subparts.push(scattered[pi][part].clone())
                     si += 1u64
                 }
             }
@@ -994,8 +1014,16 @@ priv fn stream_apply_filter_project(cat: bd.types.Catalog, outer: [bd.types.Valu
             .Project { exprs, .. } => {
                 let nxt: Vec<bd.types.Column> = Vec.with_capacity(exprs.len())
                 for j in 0..exprs.len() {
-                    let cc = project_vec_cols(cat.clone(), outer, exprs[j].clone(), cols.view_of(), cnt, seqs)?
-                    nxt.push(chunkcol_plain(cc))
+                    match exprs[j].kind {
+                        .Column(ci) => {
+                            if ci < cols.len() { nxt.push(cols[ci].clone()) }
+                            else { nxt.push(bd.types.Column.new(exprs[j].ty.clone())) }
+                        },
+                        _ => {
+                            let cc = project_vec_cols(cat.clone(), outer, exprs[j].clone(), cols.view_of(), cnt, seqs)?
+                            nxt.push(chunkcol_plain(cc))
+                        }
+                    }
                 }
                 cols = nxt
             },
@@ -2083,6 +2111,9 @@ pub fn try_range_stream(cat: bd.types.Catalog, rel: bd.plan.Rel, outer: [bd.type
 /// merge in first-row order when preserve_order is set.
 pub fn try_parallel_agg_cols(cat: bd.types.Catalog, schema: bd.types.Schema, groups: Vec<bd.plan.Expr>, aggs: Vec<bd.plan.AggCall>, cols: [bd.types.Column], n: u64, outer: [bd.types.Value], opts: ParallelOpts, mut prof: Profile) -> Option<(Vec<bd.types.Column>, u64)> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
     if opts.threads <= 1u64 || n < RANGE_MORSEL_ROWS || prof.is_enabled() { return .None }
+    // Multi-key (>2) parallel merge materialises and scatters Vec<Value> keys
+    // across workers, which costs more than single-pass serial agg below 200K rows.
+    if groups.len() > 2u64 && n < 200_000u64 { return .None }
     // Any group-key count runs parallel: workers keep per-thread partials and
     // merge_partials_partitioned hash-partitions the merge by group key.
     // shortcut: under a tight memory limit run one worker (one partial)
@@ -2910,7 +2941,10 @@ priv fn join_build_table_range(rkc: bd.types.Column, start: u64, end: u64, deadl
 /// built concurrently. Chunks are contiguous and probed in order, so output
 /// row order is identical to the single-table serial build.
 priv fn join_build_tables(rkc: bd.types.Column, rn: u64, threads: u64, deadline_ns: u64) -> Vec<JoinTable> needs { std.tasks.Tasks, std.sys.Clock } fails { bd.types.DbError } {
-    if threads <= 1u64 || rn < RANGE_MORSEL_ROWS {
+    // Only split into multiple chunk tables for very large builds (>= 512K rows):
+    // splitting medium builds (e.g. 287K orders) forces every probe row to probe
+    // all N tables, costing far more than a single-table build.
+    if threads <= 1u64 || rn < 524_288u64 {
         let t = join_build_table(rkc, rn, deadline_ns)?
         let out: Vec<JoinTable> = Vec.with_capacity(1)
         out.push(move t)
@@ -3100,8 +3134,24 @@ priv fn join_probe_range_mk(lkc: bd.types.Column, rkc: bd.types.Column, tbls: Ve
                     }
                 }
                 if h == 0u32 { continue }
+                let q0: u32 = h - 1u32
+                if tbl.next[q0.to_u64()] == 0u32 {
+                    let rj = tbl.row_off + q0.to_u64()
+                    if lek.len() == 0u64 || join_extra_keys_eq(lek, rek, i, rj) {
+                        matched = true
+                        if !early {
+                            pairs.push(join_pack(i.to_u32(), rj.to_u32()))
+                            if track_right {
+                                let w: u64 = rj / 64
+                                let bit: u64 = 1u64 << (rj % 64)
+                                rmatch[w] = rmatch[w] | bit
+                            }
+                        }
+                    }
+                    continue
+                }
                 chain.clear()
-                let q: u32 = h - 1u32
+                let q: u32 = q0
                 loop {
                     chain.push(q)
                     let nq = tbl.next[q.to_u64()]
@@ -3474,6 +3524,16 @@ priv fn join_append_partial(mut dst: bd.types.Column, move src: bd.types.Column)
 /// residual loop); inline residual evaluation needs joined-column materialisation
 /// per candidate pair, which the generic probe already does.
 pub fn try_typed_join(schema: bd.types.Schema, lref: [bd.types.Column], ln: u64, rref: [bd.types.Column], rn: u64, kind: bd.plan.JoinKind, lkeys: [bd.plan.Expr], rkeys: [bd.plan.Expr], residual: [bd.plan.Expr], opts: ParallelOpts, mut mem: MemoryManager, deadline_ns: u64, out_mask: [bool]) -> Option<(Vec<bd.types.Column>, u64)> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    match try_typed_join_core(schema, lref, ln, rref, rn, kind, lkeys, rkeys, residual, opts, mut mem, deadline_ns, out_mask, false)? {
+        .Some((out, m, _)) => .Some((out, m)),
+        .None => .None
+    }
+}
+
+/// Core typed equality join; when `skip_ident_left` is true and every left row
+/// `0..ln-1` matched 1-to-1 in order, leaves `out[0..lw]` empty and returns
+/// `left_ident = true` so the caller (`run_join`) can move `lcols` zero-copy.
+pub fn try_typed_join_core(schema: bd.types.Schema, lref: [bd.types.Column], ln: u64, rref: [bd.types.Column], rn: u64, kind: bd.plan.JoinKind, lkeys: [bd.plan.Expr], rkeys: [bd.plan.Expr], residual: [bd.plan.Expr], opts: ParallelOpts, mut mem: MemoryManager, deadline_ns: u64, out_mask: [bool], skip_ident_left: bool) -> Option<(Vec<bd.types.Column>, u64, bool)> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
     let is_semi = kind is .Semi || kind is .Anti
     let kind_ok = kind is .Inner || kind is .Left || kind is .Right || kind is .Full || is_semi
     if !kind_ok { return .None }
@@ -3546,13 +3606,10 @@ pub fn try_typed_join(schema: bd.types.Schema, lref: [bd.types.Column], ln: u64,
     }
     let m: u64 = right_pairs.len()
     for p in 0..parts.len() { m += parts[p].len() }
-    let row_bytes = std.u64.saturating_mul(schema.fields.len(), 16u64) + 16u64
-    let rows_bytes = std.u64.saturating_mul(m, row_bytes)
-    let pair_bytes = std.u64.saturating_mul(m, 8u64)
-    let need_bytes = std.u64.saturating_add(rows_bytes, pair_bytes)
     let left_may_null = kind is .Right || kind is .Full
     let right_may_null = kind is .Left || kind is .Full
     let fill_mask: Vec<bool> = Vec.with_capacity(nout)
+    let filled_cols: u64 = 0
     for k in 0..nout {
         let wanted = if out_mask.len() == nout { out_mask[k] } else { true }
         let fill = wanted && (if k < lw {
@@ -3561,142 +3618,86 @@ pub fn try_typed_join(schema: bd.types.Schema, lref: [bd.types.Column], ln: u64,
             if !is_semi && k - lw < rw { rref[k - lw].len() > 0 || right_may_null } else { false }
         })
         fill_mask.push(fill)
+        if fill { filled_cols += 1u64 }
     }
-    let par_mask: Vec<bool> = Vec.with_capacity(nout)
-    let any_par = false
-    for k in 0..nout {
-        let par = if !fill_mask[k] {
-            false
-        } else if m >= JOIN_EMIT_PARALLEL_ALL_MIN {
-            true
-        } else if k < lw {
-            !join_col_cheap(schema.fields[k].ty, lref[k], ln, left_may_null)
-        } else if !is_semi && k - lw < rw {
-            !join_col_cheap(schema.fields[k].ty, rref[k - lw], rn, right_may_null)
-        } else {
-            false
-        }
-        par_mask.push(par)
-        if par { any_par = true }
-    }
-    let want_parallel = opts.threads > 1u64 && m >= JOIN_EMIT_PARALLEL_MIN && m <= JOIN_EMIT_PARALLEL_MAX && any_par
-    // Parallel emit holds flat pairs plus one partial output copy alongside the
-    // final columns; charge both and fall back to serial when tight/limited.
-    let par_extra = if want_parallel { std.u64.saturating_add(rows_bytes, pair_bytes) } else { 0u64 }
-    let use_parallel = want_parallel && !mem.is_limited()
-        && (mem.is_unlimited() || !mem.would_exceed(std.u64.saturating_add(need_bytes, par_extra)))
+    let row_bytes = std.u64.saturating_mul(filled_cols, 16u64) + 16u64
+    let rows_bytes = std.u64.saturating_mul(m, row_bytes)
+    let pair_bytes = std.u64.saturating_mul(m, 8u64)
+    let need_bytes = std.u64.saturating_add(rows_bytes, pair_bytes)
     if mem.is_limited() && mem.would_exceed(need_bytes) { return .None }
-    let reserve_bytes = if use_parallel { std.u64.saturating_add(need_bytes, par_extra) } else { need_bytes }
-    mem.reserve("hash_join", reserve_bytes)?
-    let out: Vec<bd.types.Column> = Vec.with_capacity(nout)
-    for k in 0..nout {
-        if fill_mask[k] {
-            if k < lw {
-                out.push(join_out_col(schema.fields[k].ty, m, lref[k], ln))
-            } else {
-                out.push(join_out_col(schema.fields[k].ty, m, rref[k - lw], rn))
-            }
-        } else {
-            out.push(bd.types.Column.new(schema.fields[k].ty))
-        }
-    }
-    if use_parallel {
-        let all_pairs: Vec<u64> = Vec.with_capacity(m)
+    mem.reserve("hash_join", need_bytes)?
+    // Detect 1:1 identity left pass-through (all left rows 0..ln-1 matched once in order).
+    let left_ident = skip_ident_left && !left_may_null && right_pairs.len() == 0u64 && m == ln && ln > 0u64
+    if left_ident {
+        let expect: u64 = 0u64
         for p in 0..parts.len() {
             let pv: [u64] = parts[p].view_of()
-            for q in 0..pv.len() { all_pairs.push(pv[q]) }
+            for q in 0..pv.len() {
+                if (pv[q] >> 32u64) != expect { left_ident = false; break }
+                expect += 1u64
+            }
+            if !left_ident { break }
         }
-        if right_pairs.len() > 0 {
-            let rv: [u64] = right_pairs.view_of()
-            for q in 0..rv.len() { all_pairs.push(rv[q]) }
+        if expect != ln { left_ident = false }
+    }
+    if left_ident {
+        for k in 0..lw {
+            if k < nout && fill_mask[k] && lref[k].ty() != schema.fields[k].ty { left_ident = false; break }
         }
-        let nchunks = m / JOIN_EMIT_CHUNK_ROWS + (if m % JOIN_EMIT_CHUNK_ROWS != 0 { 1u64 } else { 0u64 })
-        let nworkers = if opts.threads > nchunks { nchunks } else { opts.threads }
-        let slots: Vec<u64> = Vec.with_capacity(nworkers)
-        for s in 0..nworkers { slots.push(s) }
-        let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
-        let par_ref: [bool] = par_mask.view_of()
-        let pairs_ref: [u64] = all_pairs.view_of()
-        let results = std.tasks.par_map(slots.view_of(), |_slot| {
-            let r: Result<Vec<(u64, Vec<bd.types.Column>)>, bd.types.DbError> = try {
-                let got: Vec<(u64, Vec<bd.types.Column>)> = Vec.with_capacity(4)
-                loop {
-                    let ci = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
-                    if ci >= nchunks { break }
-                    exec_timeout_check(deadline_ns)?
-                    let start = ci * JOIN_EMIT_CHUNK_ROWS
-                    let end = if m - start > JOIN_EMIT_CHUNK_ROWS { start + JOIN_EMIT_CHUNK_ROWS } else { m }
-                    let ps: [u64] = pairs_ref[start..end]
-                    let cols = join_emit_chunk(schema, lref, ln, rref, rn, par_ref, lw, ps, left_may_null, right_may_null)?
-                    got.push((ci, move cols))
+    }
+    let out: Vec<bd.types.Column> = Vec.with_capacity(nout)
+    for k in 0..nout { out.push(bd.types.Column.new(schema.fields[k].ty)) }
+    // Column-parallel emit: gather each filled output column directly from
+    // `parts` + `right_pairs` in parallel (zero all_pairs copy, zero chunk
+    // buffers, zero serial join_append_partial, zero extra memory).
+    let fill_idxs: Vec<u64> = Vec.with_capacity(filled_cols)
+    for k in 0..nout {
+        if fill_mask[k] && !(left_ident && k < lw) { fill_idxs.push(k) }
+    }
+    if opts.threads > 1u64 && fill_idxs.len() > 1u64 && m >= 16_384u64 {
+        let parts_ref: [Vec<u64>] = parts.view_of()
+        let rpairs_ref: [u64] = right_pairs.view_of()
+        let results = std.tasks.par_map(fill_idxs.view_of(), |k| {
+            let r: Result<(u64, bd.types.Column), bd.types.DbError> = try {
+                exec_timeout_check(deadline_ns)?
+                let is_l = k < lw
+                let src = if is_l { lref[k] } else { rref[k - lw] }
+                let src_n = if is_l { ln } else { rn }
+                let may_null = if is_l { left_may_null } else { right_may_null }
+                let col = join_out_col(schema.fields[k].ty, m, src, src_n)
+                for p in 0..parts_ref.len() {
+                    join_emit_col(mut col, src, parts_ref[p].view_of(), is_l, may_null, src_n)?
                 }
-                .Ok(got)
+                if rpairs_ref.len() > 0u64 {
+                    join_emit_col(mut col, src, rpairs_ref, is_l, may_null, src_n)?
+                }
+                .Ok((k, move col))
             } catch { e => .Err(e) }
             r
         })
-        let chunk_parts: Vec<Vec<bd.types.Column>> = Vec.with_capacity(nchunks)
-        for _ in 0..nchunks { chunk_parts.push(Vec.new()) }
-        let seen: u64 = 0
         for r in move results {
             match r {
-                .Ok(part) => {
-                    for item in move part {
-                        let ci = item.0
-                        if ci < nchunks {
-                            chunk_parts[ci] = item.1
-                            seen += 1
-                        }
-                    }
-                },
+                .Ok(pair) => { out[pair.0] = pair.1 },
                 .Err(e) => fail e
             }
         }
-        if seen != nchunks {
-            fail bd.types.DbError.new(.Internal, "parallel join emit returned ${seen} chunks for ${nchunks}")
-        }
-        for cols in move chunk_parts {
-            exec_timeout_check(deadline_ns)?
-            let k: u64 = 0
-            for pc in move cols {
-                if k < nout && par_mask[k] {
-                    join_append_partial(mut out[k], move pc)
-                }
-                k += 1
-            }
-        }
+        return .Some((out, m, left_ident))
     }
-    for k in 0..lw {
-        if k >= nout { break }
-        if use_parallel && par_mask[k] { continue }
-        if out_mask.len() == nout && !out_mask[k] { continue }
-        if lref[k].len() == 0 && !left_may_null { continue }
+    for fi in 0..fill_idxs.len() {
+        let k = fill_idxs[fi]
+        let is_l = k < lw
+        let src = if is_l { lref[k] } else { rref[k - lw] }
+        let src_n = if is_l { ln } else { rn }
+        let may_null = if is_l { left_may_null } else { right_may_null }
+        out[k] = join_out_col(schema.fields[k].ty, m, src, src_n)
         for p in 0..parts.len() {
-            let pv: [u64] = parts[p].view_of()
-            join_emit_col(mut out[k], lref[k], pv, true, left_may_null, ln)?
+            join_emit_col(mut out[k], src, parts[p].view_of(), is_l, may_null, src_n)?
         }
-        if right_pairs.len() > 0 {
-            let rv: [u64] = right_pairs.view_of()
-            join_emit_col(mut out[k], lref[k], rv, true, left_may_null, ln)?
+        if right_pairs.len() > 0u64 {
+            join_emit_col(mut out[k], src, right_pairs.view_of(), is_l, may_null, src_n)?
         }
     }
-    if !is_semi {
-        for k in 0..rw {
-            let pos = lw + k
-            if pos >= nout { break }
-            if use_parallel && par_mask[pos] { continue }
-            if out_mask.len() == nout && !out_mask[pos] { continue }
-            if rref[k].len() == 0 && !right_may_null { continue }
-            for p in 0..parts.len() {
-                let pv: [u64] = parts[p].view_of()
-                join_emit_col(mut out[pos], rref[k], pv, false, right_may_null, rn)?
-            }
-            if right_pairs.len() > 0 {
-                let rv: [u64] = right_pairs.view_of()
-                join_emit_col(mut out[pos], rref[k], rv, false, right_may_null, rn)?
-            }
-        }
-    }
-    .Some((out, m))
+    return .Some((out, m, left_ident))
 }
 
 priv struct StrJoinTable {
