@@ -6,19 +6,19 @@ are reported as mismatches and called out below.
 
 ## 1. Environment and methodology
 
-- Date: 2026-12-28
-- Tree: `cleanup/ponytail-audit` working tree after the round-1/2 TPC-H performance
-  pass (uncommitted when measured), Blood 0.0.26, `blood build cli --release`
+- Date: 2026-12-29
+- Tree: `main` at commit `4794dbd`, Blood 0.0.26, `blood build --release -o buckdb-bin buckdb`
 - Oracle: DuckDB CLI `v2.0.1 (Cyanoptera) 8d78114e90` (`/opt/homebrew/bin/duckdb`)
 - Host: macOS arm64 (Apple Silicon)
 - Methodology: native CLI vs native CLI. Each command is run under
-  `/usr/bin/time -v`; wall time and peak RSS are the median over 3 reps
-  (5 reps for the `SELECT 1` startup floor and TPC-H SF=0.1). Datasets are
-  generated from the DuckDB oracle CLI, so both engines read identical files.
+  `/usr/bin/time -l`; wall time and peak RSS are the median over 3 reps
+  (5 reps for the `SELECT 1` startup floor). Datasets are
+  generated from the DuckDB oracle CLI, so both engines read identical Parquet files.
+  Every query result is verified cell-by-cell against DuckDB 2.0.1.
 
-The scaling tables in Sections 3+ below predate the round-1/2 pass (Linux x86_64,
-Blood 0.0.21, commit `5e89d6e`) and are kept for history; Sections 1–2 and the
-note at the end of Section 2 are the current macOS numbers.
+The scaling tables in Sections 3+ below are historical baselines (Linux x86_64,
+Blood 0.0.21, commit `5e89d6e`) kept for history; Sections 1–2 are the current
+macOS arm64 numbers on `4794dbd`.
 
 Two caveats on interpretation:
 
@@ -26,31 +26,62 @@ Two caveats on interpretation:
   ICU, statically linked extensions, remote IO, and the full C++ optimizer and
   storage stack. BuckDB omits many of those features or has not finished them, so
   the size gap reflects scope differences as well as implementation differences.
-- **Thread scaling on the Parquet suite is on two different engines' operators.**
-  BuckDB's Parquet path does not yet parallelize all operators (Section 5), while
-  the DuckDB CLI parallelizes internally; the `SET threads` values were passed to
-  both.
+- **CLI-vs-CLI includes process startup.** BuckDB starts ~22 ms faster than
+  DuckDB 2.0.1, which accounts for a large share of the SF=0.1 margin and a
+  smaller share at SF=1.0. At larger scales (SF3+), in-engine throughput still
+  lags DuckDB until the 2,048-row chunk pipeline (`exec/chunk.blood`) is wired
+  into `run_rel_m`.
 
-## 2. Binary size and cold startup
+## 2. Binary size, cold startup, and TPC-H (SF=0.1 & SF=1.0)
 
 | Metric | BuckDB | DuckDB 2.0.1 | Ratio (BuckDB ÷ DuckDB) |
 |---|---:|---:|---:|
-| Raw binary | 12,204,346 B (12.20 MB) | 59,709,960 B (59.71 MB) | 0.20× (4.9× smaller) |
-| gzip -9 | 5,517,173 B (5.52 MB) | 15,669,807 B (15.67 MB) | 0.35× (2.8× smaller) |
-| `SELECT 1` startup (median ms) | 8.26 | 33.21 | 0.25× (4.0× faster) |
-| Idle peak RSS (MB) | 5.23 | 26.98 | 0.19× (5.2× smaller) |
+| Raw binary | 12,618,247 B (12.62 MB) | 59,709,960 B (59.71 MB) | 0.21× (4.7× smaller) |
+| gzip -9 | 5,745,039 B (5.75 MB) | 15,669,800 B (15.67 MB) | 0.37× (2.7× smaller) |
+| `SELECT 1` startup (median ms) | 6.99 | 28.54 | 0.24× (4.1× faster) |
+| Idle peak RSS (MB) | 5.22 | 26.75 | 0.20× (5.1× smaller) |
 
-Headline TPC-H (22 queries, `tests/bench_standard.py`, results verified):
+### Headline TPC-H (22 queries over Parquet, `tests/bench_standard.py`, 22/22 verified)
 
-- SF=0.1 (median of 5): **22/22 faster**, geomean ratio 0.64× (**1.56× faster**),
-  per-query ratios 0.31×–0.92×.
-- SF=1.0 (median of 3): 2/22 faster, geomean ratio 1.74× — join-heavy queries
-  (Q18 5.8×, Q20 5.4×, Q22 4.1×, Q10 3.4× slower) still lag DuckDB at scale even
-  though CLI startup favours BuckDB; Q06/Q14 win, Q07 improved to 1.42×.
-- Parquet 10M rows (`tests/bench_full.py`, median of 3): `q6_filter_agg` 1.61×,
-  `q6_group_by` 1.70×, `top_n_order` 1.80×, `hash_join` 1.87× faster, at roughly
-  half DuckDB's RSS. CSV 100K is 3.39× faster; CSV 1M is slower (0.163 s vs
-  0.124 s, higher RSS).
+- **SF=0.1** (median of 3): **22/22 faster**, geomean ratio **`0.51×`** (**1.96× faster**),
+  per-query ratios `0.32×–0.74×`, BuckDB RSS `11.7–47.4 MB` vs DuckDB `37.5–76.4 MB`.
+- **SF=1.0** (median of 3): **16/22 faster**, geomean ratio **`0.88×`** (**1.14× faster**),
+  22/22 matching (0 OOMs), **lower peak RSS than DuckDB on all 22/22 queries**
+  (`38.7–227.6 MB` vs DuckDB `79.1–278.6 MB`).
+
+### Full TPC-H SF=1.0 table (6M `lineitem` rows, median of 3 runs)
+
+| Query | BuckDB s | DuckDB s | Ratio | BuckDB RSS MB | DuckDB RSS MB | Status |
+|---|---:|---:|---:|---:|---:|---|
+| Q01 | 0.062 | 0.066 | **0.93×** | 89.9 | 114.1 | ok |
+| Q02 | 0.034 | 0.048 | **0.70×** | 38.7 | 92.7 | ok |
+| Q03 | 0.056 | 0.063 | **0.90×** | 66.5 | 161.7 | ok |
+| Q04 | 0.037 | 0.054 | **0.69×** | 46.1 | 103.6 | ok |
+| Q05 | 0.068 | 0.064 | 1.07× | 110.2 | 162.5 | ok |
+| Q06 | 0.029 | 0.050 | **0.58×** | 59.5 | 95.7 | ok |
+| Q07 | 0.069 | 0.064 | 1.08× | 103.5 | 167.0 | ok |
+| Q08 | 0.067 | 0.066 | 1.02× | 66.8 | 189.4 | ok |
+| Q09 | 0.121 | 0.092 | 1.33× | 194.0 | 278.6 | ok |
+| Q10 | 0.115 | 0.088 | 1.31× | 129.8 | 219.4 | ok |
+| Q11 | 0.042 | 0.043 | **0.96×** | 58.2 | 88.8 | ok |
+| Q12 | 0.044 | 0.056 | **0.77×** | 63.2 | 107.9 | ok |
+| Q13 | 0.088 | 0.083 | 1.06× | 227.6 | 255.8 | ok |
+| Q14 | 0.051 | 0.065 | **0.78×** | 76.0 | 141.9 | ok |
+| Q15 | 0.037 | 0.053 | **0.69×** | 54.9 | 124.0 | ok |
+| Q16 | 0.044 | 0.061 | **0.71×** | 42.4 | 94.4 | ok |
+| Q17 | 0.059 | 0.063 | **0.93×** | 77.7 | 130.8 | ok |
+| Q18 | 0.075 | 0.075 | **0.99×** | 56.4 | 188.4 | ok |
+| Q19 | 0.047 | 0.062 | **0.76×** | 51.4 | 138.4 | ok |
+| Q20 | 0.057 | 0.062 | **0.92×** | 79.4 | 139.7 | ok |
+| Q21 | 0.081 | 0.091 | **0.89×** | 67.6 | 178.2 | ok |
+| Q22 | 0.046 | 0.060 | **0.77×** | 50.6 | 79.1 | ok |
+| **Geomean** | — | — | **0.88× (16/22 faster)** | **38.7–227.6** | **79.1–278.6** | **22/22 ok** |
+
+### Other current suites (2026-12-29)
+
+- Parquet 10M rows (`tests/bench_full.py`, median of 3): `q6_filter_agg` 1.49×,
+  `q6_group_by` 1.46×, `top_n_order` 1.78×, `hash_join` 1.80× faster, at ~⅓ DuckDB's RSS.
+- CSV 100K (`csv_filter_agg`): 3.11× faster (`0.028 s` vs `0.087 s`, `24.3 MB` vs `41.2 MB` RSS).
 - Known harness artifact: `high_card_group` at 10M rows flips one tie
   (`ORDER BY total DESC` on near-equal double sums) under parallel execution;
   with `threads=1` both engines are byte-identical. Not a wrong-result bug.

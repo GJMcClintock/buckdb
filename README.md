@@ -19,14 +19,14 @@ toolkit. No Electron, no Node, no browser. Run `bux` and a window opens.
 
 ## Performance & Size vs DuckDB 2.0.1
 
-**4.8× smaller binary, 1.96× faster on TPC-H SF=0.1 (22/22 faster), 1.14× faster on TPC-H SF=1.0 (0.88× geomean, 16/22 faster, lower RSS on all 22/22 queries), 4.8× faster cold startup.**
+**4.7× smaller binary, 1.96× faster on TPC-H SF=0.1 (22/22 faster), 1.14× faster on TPC-H SF=1.0 (0.88× geomean, 16/22 faster, lower RSS on all 22/22 queries), 4.1× faster cold startup.**
 
 Measured CLI-vs-CLI against DuckDB `v2.0.1` on Apple Silicon (macOS arm64, 2026-12-29, Blood 0.0.26; medians of 3–5 runs; every query result verified cell-by-cell against DuckDB 2.0.1):
 
 | Benchmark | BuckDB | DuckDB 2.0.1 | Speed / Size | BuckDB RSS | DuckDB RSS |
 | --- | ---: | ---: | --- | ---: | ---: |
-| Binary size (raw / `gzip -9`) | 12.50 MB / 5.69 MB | 59.71 MB / 15.67 MB | **4.8× / 2.8× smaller** | — | — |
-| `SELECT 1` cold startup | 5.7 ms | 27.5 ms | **4.8× faster** | 5.2 MB | 26.8 MB |
+| Binary size (raw / `gzip -9`) | 12.62 MB / 5.75 MB | 59.71 MB / 15.67 MB | **4.7× / 2.7× smaller** | — | — |
+| `SELECT 1` cold startup | 7.0 ms | 28.5 ms | **4.1× faster** | 5.2 MB | 26.8 MB |
 | TPC-H SF=0.1 (22 queries, geomean) | 0.015–0.033 s | 0.038–0.051 s | **1.96× faster (22/22 faster)** | 12–47 MB | 38–76 MB |
 | TPC-H SF=1.0 (22 queries, geomean) | 0.029–0.121 s | 0.043–0.092 s | **1.14× faster (`0.88×`, 16/22 faster, 22/22 ok)** | 39–228 MB | 79–279 MB |
 | Parquet 10M — `q6_filter_agg` | 0.035 s | 0.052 s | **1.49× faster** | 57.1 MB | 137.5 MB |
