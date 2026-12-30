@@ -29,11 +29,11 @@ Measured CLI-vs-CLI against DuckDB `v2.0.1` on Apple Silicon (macOS arm64, 2026-
 | `SELECT 1` cold startup | 7.0 ms | 28.5 ms | **4.1× faster** | 5.2 MB | 26.8 MB |
 | TPC-H SF=0.1 (22 queries, geomean) | 0.015–0.033 s | 0.038–0.051 s | **1.96× faster (22/22 faster)** | 12–47 MB | 38–76 MB |
 | TPC-H SF=1.0 (22 queries, geomean) | 0.029–0.121 s | 0.043–0.092 s | **1.14× faster (`0.88×`, 16/22 faster, 22/22 ok)** | 39–228 MB | 79–279 MB |
-| Parquet 10M — `q6_filter_agg` | 0.035 s | 0.052 s | **1.49× faster** | 57.1 MB | 137.5 MB |
-| Parquet 10M — `q6_group_by` | 0.039 s | 0.057 s | **1.46× faster** | 55.8 MB | 153.4 MB |
-| Parquet 10M — `top_n_order` | 0.032 s | 0.057 s | **1.78× faster** | 48.3 MB | 182.1 MB |
-| Parquet 10M — `hash_join` | 0.030 s | 0.054 s | **1.80× faster** | 42.1 MB | 147.3 MB |
-| CSV 100K — `csv_filter_agg` | 0.028 s | 0.087 s | **3.11× faster** | 24.3 MB | 41.2 MB |
+| Parquet 10M — `q6_filter_agg` | 0.036 s | 0.051 s | **1.42× faster** | 57.0 MB | 136.7 MB |
+| Parquet 10M — `q6_group_by` | 0.034 s | 0.055 s | **1.62× faster** | 58.1 MB | 154.4 MB |
+| Parquet 10M — `top_n_order` | 0.033 s | 0.060 s | **1.82× faster** | 45.3 MB | 188.9 MB |
+| Parquet 10M — `hash_join` | 0.040 s | 0.053 s | **1.33× faster** | 50.9 MB | 149.2 MB |
+| CSV 100K — `csv_filter_agg` | 0.028 s | 0.088 s | **3.14× faster** | 24.3 MB | 41.2 MB |
 
 Honest caveat: at TPC-H SF=1.0 (6M lineitem rows) BuckDB now beats DuckDB 2.0.1 on CLI-vs-CLI geomean (`0.88×`, 16/22 faster, 22/22 matching, lower peak RSS on every query — often 2–3× lower), though it still trails slightly on wide 7-key hash aggregation and 5-way materialized joins (Q09 `1.33×`, Q10 `1.31×`, Q07 `1.08×`, Q05 `1.07×`, Q13 `1.06×`). The SF=0.1 numbers above are partly startup-dominated (CLI-vs-CLI includes process start); at larger scales (SF3+), in-engine throughput still lags DuckDB until the 2,048-row chunk pipeline (`exec/chunk.blood`) is wired into `run_rel_m`. Full tables and methodology in [docs/benchmarks.md](docs/benchmarks.md).
 
