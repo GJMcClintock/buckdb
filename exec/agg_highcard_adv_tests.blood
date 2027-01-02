@@ -1,0 +1,602 @@
+/// Wave-4 high-cardinality aggregate regressions: materialized join inputs with
+/// expression keys, high-card 2-int keys with decimal sums, sum(CASE),
+/// avg(decimal), multi-DISTINCT t1/t8 determinism and memory-limited fallback.
+namespace bd.exec
+
+priv fn ah_run(threads: str, sql: str) -> bd.types.Batch needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let cat = bd.types.Catalog.new()
+    let stmts = bd.plan.plan_sql(sql, cat)?
+    let s = bd.types.Settings.new()
+    s.set("threads", threads)?
+    let last = bd.types.Batch.new()
+    for i in 0..stmts.len() {
+        match execute_with(mut cat, mut s, stmts[i].clone())? {
+            .Rows(rs) => { last = rs.batch },
+            .Done => {}
+        }
+    }
+    last
+}
+
+priv fn ah_val_eq(a: bd.types.Value, b: bd.types.Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Null, _) => false,
+        (_, .Null) => false,
+        (.Int(x), .Int(y)) => x == y,
+        (.UInt(x), .UInt(y)) => x == y,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Text(x), .Text(y)) => x == y,
+        (.Double(x), .Double(y)) => x == y,
+        (.HugeInt { hi: h1, lo: l1 }, .HugeInt { hi: h2, lo: l2 }) => h1 == h2 && l1 == l2,
+        _ => match a.compare(b) { .Some(o) => o is .Equal, .None => false }
+    }
+}
+
+priv fn ah_batch_eq(a: bd.types.Batch, b: bd.types.Batch) {
+    assert a.columns.len() == b.columns.len()
+    assert a.len() == b.len()
+    for c in 0..a.columns.len() {
+        assert a.columns[c].len() == b.columns[c].len()
+        for r in 0..a.len() { assert ah_val_eq(a.columns[c].get(r), b.columns[c].get(r)) }
+    }
+}
+
+priv fn ah_col_eq(a: bd.types.Column, b: bd.types.Column) {
+    assert a.len() == b.len()
+    for r in 0..a.len() { assert ah_val_eq(a.get(r), b.get(r)) }
+}
+
+priv fn ah_radix_cols_eq(inb: bd.types.Batch, schema: bd.types.Schema, groups: Vec<bd.plan.Expr>, aggs: Vec<bd.plan.AggCall>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let n = inb.len()
+    let cat = bd.types.Catalog.new()
+    let outer: Vec<bd.types.Value> = Vec.new()
+    let rt = AggRuntime.new(schema.clone(), groups.clone(), aggs.clone())
+    rt.update_columns(cat.clone(), outer.view_of(), inb.columns.view_of(), n)?
+    let (ocols, on) = rt.finalize()?
+    let opts = ParallelOpts { threads: 8u64, preserve_order: true }
+    match try_radix_agg_cols(cat.clone(), schema.clone(), groups.clone(), aggs.clone(), inb.columns.view_of(), n, outer.view_of(), opts, Profile.disabled(), 8u64)? {
+        .Some(pair) => {
+            let (pcols, pn) = pair
+            assert pn == on
+            assert pcols.len() == ocols.len()
+            for k in 0..pcols.len() { ah_col_eq(ocols[k], pcols[k]) }
+        },
+        .None => { assert false }
+    }
+}
+
+priv fn ah_join_agg_groups(cat: bd.types.Catalog, schema: bd.types.Schema, jrel: bd.plan.Rel, groups: Vec<bd.plan.Expr>, aggs: Vec<bd.plan.AggCall>) -> Option<u64> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let outer: Vec<bd.types.Value> = Vec.new()
+    let m: Vec<bool> = Vec.new()
+    for _ in 0..schema.len() { m.push(true) }
+    let opts = ParallelOpts { threads: 8u64, preserve_order: true }
+    let r = try_parallel_join_aggregate(cat, schema, jrel, groups, aggs, outer.view_of(), m.view_of(), opts, mut Profile.disabled())?
+    match r {
+        .Some(pair) => .Some(pair.1),
+        .None => .None
+    }
+}
+
+test "highcard adv materialized join expression keys and decimal sums match serial" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        // Join output feeds an aggregate with 3 group keys (one expression):
+        // exercises materialized-input radix aggregation.
+        let q = "WITH l AS (SELECT CAST(k AS BIGINT) AS a, CAST(k % 97 AS BIGINT) AS b, CAST(k % 1000 AS BIGINT) AS c FROM range(220000) t(k)), r AS (SELECT CAST(k AS BIGINT) AS b, CAST(k % 5 AS BIGINT) AS y FROM range(97) u(k)) SELECT l.a % 13 AS m, l.b AS b, r.y AS y, count(*) AS cnt, sum(CAST(l.a AS DECIMAL(20,2)) * CAST(l.c AS DECIMAL(20,2))) AS d FROM l JOIN r ON l.b = r.b GROUP BY 1,2,3 ORDER BY 1,2,3"
+        let b1 = ah_run("1", q)?
+        let b8 = ah_run("8", q)?
+        ah_batch_eq(b1, b8)
+        assert b8.len() == 1261u64
+        let tot: u64 = 0u64
+        for r in 0..b8.len() {
+            match b8.columns[3].get(r) {
+                .Int(x) => { tot += x.to_u64() },
+                _ => { assert false }
+            }
+        }
+        assert tot == 220000u64
+        // Expression key over materialized columns with no join also matches.
+        let q2 = "WITH l AS (SELECT CAST(k AS BIGINT) AS a, CAST(k % 997 AS BIGINT) AS b FROM range(150000) t(k)) SELECT a % 97 AS m, b, sum(a) AS sa FROM l GROUP BY 1,2 ORDER BY 1,2"
+        ah_batch_eq(ah_run("1", q2)?, ah_run("8", q2)?)
+    }
+}
+
+test "highcard adv radix cols expression key, 2-int key and decimal sums" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let inb = ah_run("1", "SELECT CAST(k AS BIGINT) AS k, CAST(k % 97 AS BIGINT) AS b, CAST(k % 1000 AS DECIMAL(20,2)) AS d FROM range(200000) t(k)")?
+        let dt: bd.types.LogicalType = .Decimal { width: 20u8, scale: 2u8 }
+        let st: bd.types.LogicalType = .Decimal { width: 38u8, scale: 2u8 }
+        let schema = bd.types.Schema { fields: [
+            bd.types.Field.new("m", .BigInt),
+            bd.types.Field.new("b", .BigInt),
+            bd.types.Field.new("c", .BigInt),
+            bd.types.Field.new("s", st.clone())
+        ] }
+        let mod1000 = bd.plan.Expr { kind: .Binary { op: .Mod, left: Box.new(bd.plan.Expr { kind: .Column(0), ty: .BigInt }), right: Box.new(bd.plan.Expr { kind: .Literal(.Int(1000)), ty: .BigInt }) }, ty: .BigInt }
+        let aggs: Vec<bd.plan.AggCall> = [
+            bd.plan.AggCall { kind: .CountStar, arg: .None, arg2: .None, distinct: false, filter: .None, order_by: [], ty: .BigInt, name: "c" },
+            bd.plan.AggCall { kind: .Sum, arg: .Some(bd.plan.Expr { kind: .Column(2), ty: dt.clone() }), arg2: .None, distinct: false, filter: .None, order_by: [], ty: st.clone(), name: "s" }
+        ]
+        let g_expr: Vec<bd.plan.Expr> = [mod1000, bd.plan.Expr { kind: .Column(1), ty: .BigInt }]
+        ah_radix_cols_eq(inb, schema.clone(), g_expr, aggs.clone())?
+        let g_direct: Vec<bd.plan.Expr> = [bd.plan.Expr { kind: .Column(0), ty: .BigInt }, bd.plan.Expr { kind: .Column(1), ty: .BigInt }]
+        ah_radix_cols_eq(inb, schema.clone(), g_direct, aggs.clone())?
+    }
+}
+
+test "highcard adv radix cols generic expression keys cast arithmetic match serial" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let inb = ah_run("1", "SELECT CAST(k AS BIGINT) AS k, 's' || CAST(k % 3 AS VARCHAR) AS s, DATE '2020-01-01' + CAST(k % 28 AS INTEGER) AS d, CAST(k % 100 AS INTEGER) AS i FROM range(150000) t(k)")?
+        let schema = bd.types.Schema { fields: [
+            bd.types.Field.new("us", .Varchar),
+            bd.types.Field.new("m", .BigInt),
+            bd.types.Field.new("ia", .BigInt),
+            bd.types.Field.new("c", .BigInt)
+        ] }
+        let e_upper = bd.plan.Expr { kind: .Func { name: "upper", args: [bd.plan.Expr { kind: .Column(1), ty: .Varchar }] }, ty: .Varchar }
+        let e_month = bd.plan.Expr { kind: .Func { name: "date_part", args: [bd.plan.Expr { kind: .Literal(.Text("month")), ty: .Varchar }, bd.plan.Expr { kind: .Column(2), ty: .Date }] }, ty: .BigInt }
+        let e_cast = bd.plan.Expr { kind: .Cast { arg: Box.new(bd.plan.Expr { kind: .Column(3), ty: .Integer }), ty: .BigInt, try_: false }, ty: .BigInt }
+        let e_arith = bd.plan.Expr { kind: .Binary { op: .Add, left: Box.new(e_cast), right: Box.new(bd.plan.Expr { kind: .Literal(.Int(1)), ty: .BigInt }) }, ty: .BigInt }
+        let groups: Vec<bd.plan.Expr> = [e_upper, e_month, e_arith]
+        let aggs: Vec<bd.plan.AggCall> = [
+            bd.plan.AggCall { kind: .CountStar, arg: .None, arg2: .None, distinct: false, filter: .None, order_by: [], ty: .BigInt, name: "c" }
+        ]
+        ah_radix_cols_eq(inb, schema, groups, aggs)?
+    }
+}
+
+test "highcard adv radix rejects volatile or out-of-range group expressions" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let inb = ah_run("1", "SELECT CAST(k AS BIGINT) AS k FROM range(70000) t(k)")?
+        let schema = bd.types.Schema { fields: [
+            bd.types.Field.new("r", .Double),
+            bd.types.Field.new("c", .BigInt)
+        ] }
+        let aggs: Vec<bd.plan.AggCall> = [
+            bd.plan.AggCall { kind: .CountStar, arg: .None, arg2: .None, distinct: false, filter: .None, order_by: [], ty: .BigInt, name: "c" }
+        ]
+        let cat = bd.types.Catalog.new()
+        let outer: Vec<bd.types.Value> = Vec.new()
+        let opts = ParallelOpts { threads: 8u64, preserve_order: true }
+        let rand_g: Vec<bd.plan.Expr> = [bd.plan.Expr { kind: .Func { name: "random", args: Vec.new() }, ty: .Double }]
+        match try_radix_agg_cols(cat.clone(), schema.clone(), rand_g, aggs.clone(), inb.columns.view_of(), inb.len(), outer.view_of(), opts, Profile.disabled(), 8u64)? {
+            .Some(_) => { assert false },
+            .None => {}
+        }
+        let next_g: Vec<bd.plan.Expr> = [bd.plan.Expr { kind: .Func { name: "nextval", args: [bd.plan.Expr { kind: .Literal(.Text("s")), ty: .Varchar }] }, ty: .BigInt }]
+        match try_radix_agg_cols(cat.clone(), schema.clone(), next_g, aggs.clone(), inb.columns.view_of(), inb.len(), outer.view_of(), opts, Profile.disabled(), 8u64)? {
+            .Some(_) => { assert false },
+            .None => {}
+        }
+        let today_g: Vec<bd.plan.Expr> = [bd.plan.Expr { kind: .Func { name: "today", args: Vec.new() }, ty: .Date }]
+        match try_radix_agg_cols(cat.clone(), schema.clone(), today_g, aggs.clone(), inb.columns.view_of(), inb.len(), outer.view_of(), opts, Profile.disabled(), 8u64)? {
+            .Some(_) => { assert false },
+            .None => {}
+        }
+        let oob_g: Vec<bd.plan.Expr> = [bd.plan.Expr { kind: .Binary { op: .Add, left: Box.new(bd.plan.Expr { kind: .Column(4), ty: .BigInt }), right: Box.new(bd.plan.Expr { kind: .Literal(.Int(1)), ty: .BigInt }) }, ty: .BigInt }]
+        match try_radix_agg_cols(cat.clone(), schema, oob_g, aggs, inb.columns.view_of(), inb.len(), outer.view_of(), opts, Profile.disabled(), 8u64)? {
+            .Some(_) => { assert false },
+            .None => {}
+        }
+    }
+}
+
+test "highcard adv scan radix rejects volatile or out-of-range group expressions" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let in_sch = bd.types.Schema { fields: [bd.types.Field.new("k", .BigInt)] }
+        let scan = bd.plan.Rel { schema: in_sch.clone(), node: .ScanFile { path: "/nonexistent/agg_radix_volatile.parquet", format: .Parquet, cols: Option.None } }
+        let cat = bd.types.Catalog.new()
+        let outer: Vec<bd.types.Value> = Vec.new()
+        let smask: Vec<bool> = Vec.new()
+        smask.push(true)
+        let opts = ParallelOpts { threads: 8u64, preserve_order: true }
+        let aggs: Vec<bd.plan.AggCall> = [
+            bd.plan.AggCall { kind: .CountStar, arg: .None, arg2: .None, distinct: false, filter: .None, order_by: [], ty: .BigInt, name: "c" }
+        ]
+        let out_r = bd.types.Schema { fields: [bd.types.Field.new("r", .Double), bd.types.Field.new("c", .BigInt)] }
+        let g_rand: Vec<bd.plan.Expr> = [bd.plan.Expr { kind: .Func { name: "random", args: Vec.new() }, ty: .Double }]
+        match try_radix_aggregate(cat.clone(), out_r, scan.clone(), g_rand, aggs.clone(), outer.view_of(), smask.view_of(), opts, mut Profile.disabled())? {
+            .Some(_) => { assert false },
+            .None => {}
+        }
+        let out_t = bd.types.Schema { fields: [bd.types.Field.new("t", .Date), bd.types.Field.new("c", .BigInt)] }
+        let g_today: Vec<bd.plan.Expr> = [bd.plan.Expr { kind: .Func { name: "today", args: Vec.new() }, ty: .Date }]
+        match try_radix_aggregate(cat.clone(), out_t, scan.clone(), g_today, aggs.clone(), outer.view_of(), smask.view_of(), opts, mut Profile.disabled())? {
+            .Some(_) => { assert false },
+            .None => {}
+        }
+        let out_i = bd.types.Schema { fields: [bd.types.Field.new("x", .BigInt), bd.types.Field.new("c", .BigInt)] }
+        let g_oob: Vec<bd.plan.Expr> = [bd.plan.Expr { kind: .Binary { op: .Add, left: Box.new(bd.plan.Expr { kind: .Column(4), ty: .BigInt }), right: Box.new(bd.plan.Expr { kind: .Literal(.Int(1)), ty: .BigInt }) }, ty: .BigInt }]
+        match try_radix_aggregate(cat.clone(), out_i, scan.clone(), g_oob, aggs.clone(), outer.view_of(), smask.view_of(), opts, mut Profile.disabled())? {
+            .Some(_) => { assert false },
+            .None => {}
+        }
+        let out_n = bd.types.Schema { fields: [bd.types.Field.new("n", .BigInt), bd.types.Field.new("c", .BigInt)] }
+        let g_next: Vec<bd.plan.Expr> = [bd.plan.Expr { kind: .Func { name: "nextval", args: [bd.plan.Expr { kind: .Literal(.Text("s")), ty: .Varchar }] }, ty: .BigInt }]
+        match try_radix_aggregate(cat.clone(), out_n, scan, g_next, aggs, outer.view_of(), smask.view_of(), opts, mut Profile.disabled())? {
+            .Some(_) => { assert false },
+            .None => {}
+        }
+    }
+}
+
+test "highcard adv sum(CASE) and avg(decimal) exact t1 t8" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let q = "SELECT k % 50000 AS a, k % 7 AS b, CAST(sum(CASE WHEN k % 3 = 0 THEN 1 ELSE 0 END) AS BIGINT) AS s, CAST(avg(CAST(k AS DECIMAL(18,2))) AS DOUBLE) AS av FROM range(60000) t(k) GROUP BY 1,2 ORDER BY 1,2"
+        let b1 = ah_run("1", q)?
+        let b8 = ah_run("8", q)?
+        ah_batch_eq(b1, b8)
+        assert b8.len() == 60000u64
+        let tot_s: i64 = 0i64
+        let tot_av: f64 = 0.0
+        for r in 0..b8.len() {
+            let av = match b8.columns[3].get(r) { .Double(x) => x, _ => { assert false } }
+            match b8.columns[2].get(r) {
+                .Int(x) => { tot_s += x },
+                _ => { assert false }
+            }
+            tot_av += av
+        }
+        assert tot_s == 20000i64
+        assert tot_av == 1799970000.0
+        // First ordered group is k=0 only: sum(CASE)=1, avg=0.0 exactly.
+        assert ah_val_eq(b8.columns[2].get(0), .Int(1i64))
+        assert ah_val_eq(b8.columns[3].get(0), .Double(0.0))
+    }
+}
+
+test "highcard adv multi DISTINCT parallel determinism and order" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let q = "SELECT k % 50 AS s, count(DISTINCT k) AS c1, count(DISTINCT k % 997) AS c2, count(*) AS c FROM range(120000) t(k) GROUP BY 1"
+        let b1 = ah_run("1", q)?
+        let b8 = ah_run("8", q)?
+        ah_batch_eq(b1, b8)
+        ah_batch_eq(b8, ah_run("8", q)?)
+        let t1: u64 = 0u64
+        let tc: u64 = 0u64
+        for r in 0..b8.len() {
+            match b8.columns[1].get(r) { .Int(x) => { t1 += x.to_u64() }, _ => { assert false } }
+            match b8.columns[3].get(r) { .Int(x) => { tc += x.to_u64() }, _ => { assert false } }
+        }
+        assert t1 == 120000u64 && tc == 120000u64
+    }
+}
+
+test "highcard adv memory limited aggregate matches unlimited fallback" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let q = "SELECT k % 500 AS g, sum(CAST(k AS DECIMAL(18,2))) AS s, CAST(avg(CAST(k AS DECIMAL(18,2))) AS DOUBLE) AS av FROM range(120000) t(k) GROUP BY 1 ORDER BY 1"
+        let norm = ah_run("1", q)?
+        let lm1 = ah_run("1", "SET memory_limit='8MB'; ${q}")?
+        let lm8 = ah_run("8", "SET memory_limit='8MB'; ${q}")?
+        ah_batch_eq(norm, lm1)
+        ah_batch_eq(norm, lm8)
+        assert lm8.len() == 500u64
+    }
+}
+
+test "highcard adv streaming aggregate with suffix identity projection keeps order" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let ok = std.test.with_temp_dir("buckdb_agg_suffix_proj_", { dir =>
+            let pq = std.path.join(dir, "agg_suffix.parquet")
+            let mk = "COPY (SELECT CAST(k AS BIGINT) AS k, CASE WHEN k % 7 = 0 THEN NULL ELSE 't' || CAST(k % 5 AS VARCHAR) END AS s, CAST(k % 1009 AS BIGINT) AS v FROM range(120000) t(k)) TO '${pq}' (FORMAT PARQUET, ROW_GROUP_SIZE 30000)"
+            let _ = ah_run("1", mk)?
+            // Aggregate output reordered by a suffix identity Project (CTE
+            // column swap): t8 must match t1 value-for-value and row-for-row,
+            // including NULL group placement without ORDER BY.
+            let q_id = "WITH a AS (SELECT k % 100 AS gk, s, sum(v) AS sv, count(*) AS c FROM read_parquet('${pq}') GROUP BY 1,2) SELECT s, gk, sv, c FROM a"
+            let b1 = ah_run("1", q_id)?
+            let b8 = ah_run("8", q_id)?
+            ah_batch_eq(b1, b8)
+            assert b8.len() == 200u64
+            // Derive the expected first-occurrence order independently by
+            // scanning k: within k < 700 every (gk, NULL-or-text) group first
+            // appears, since the pattern repeats with period lcm(100,7,5)=700.
+            let seen: Vec<bool> = Vec.filled(200u64, false)
+            let exp_gk: Vec<u64> = Vec.new()
+            let exp_null: Vec<bool> = Vec.new()
+            for k in 0..700u64 {
+                let gk = k % 100u64
+                let isn = (k % 7u64) == 0u64
+                let idx = gk * 2u64 + if isn { 1u64 } else { 0u64 }
+                if !seen[idx] {
+                    seen[idx] = true
+                    exp_gk.push(gk)
+                    exp_null.push(isn)
+                }
+            }
+            assert exp_gk.len() == 200u64
+            let tot: u64 = 0u64
+            for r in 0..b8.len() {
+                assert match b8.columns[0].get(r) { .Null => true, _ => false } == exp_null[r]
+                match b8.columns[1].get(r) {
+                    .Int(x) => { assert x.to_u64() == exp_gk[r] },
+                    _ => { assert false }
+                }
+                match b8.columns[3].get(r) { .Int(x) => { tot += x.to_u64() }, _ => { assert false } }
+            }
+            assert tot == 120000u64
+            // Computed suffix projection over the same aggregate also matches
+            // serial and preserves first-occurrence row order.
+            let q_expr = "WITH a AS (SELECT k % 100 AS gk, sum(v) AS sv FROM read_parquet('${pq}') GROUP BY 1) SELECT gk, sv, sv * 3 AS tripled FROM a"
+            let e1 = ah_run("1", q_expr)?
+            let e8 = ah_run("8", q_expr)?
+            ah_batch_eq(e1, e8)
+            assert e8.len() == 100u64
+            true
+        })?
+        assert ok
+    }
+}
+
+test "highcard adv low-card join aggregate stays on streaming join path" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let ok = std.test.with_temp_dir("buckdb_agg_lowcard_join_", { dir =>
+            let pqf = std.path.join(dir, "fact.parquet")
+            let pqd = std.path.join(dir, "dim.parquet")
+            let mkf = "COPY (SELECT CAST(k AS BIGINT) AS f_k, CASE WHEN k % 3 = 0 THEN 'R' WHEN k % 3 = 1 THEN 'A' ELSE 'N' END AS f_flag, 'M' || CAST(k % 5 AS VARCHAR) AS f_mode, CAST(k % 100 AS BIGINT) AS f_qty, CAST(k % 7 + 1 AS BIGINT) AS f_linenum, CAST(k % 200000 AS BIGINT) AS f_partkey, CAST(k % 10000 + 1 AS BIGINT) AS f_suppkey FROM range(120000) t(k)) TO '${pqf}' (FORMAT PARQUET, ROW_GROUP_SIZE 30000)"
+            let mkd = "COPY (SELECT CAST(k AS BIGINT) AS d_k, 'P' || CAST(k % 4 AS VARCHAR) AS d_priority, CAST(k % 10 AS BIGINT) AS d_shippriority, DATE '1992-01-01' + CAST((k % 6) * 365 AS INTEGER) AS d_orderdate FROM range(120000) t(k)) TO '${pqd}' (FORMAT PARQUET, ROW_GROUP_SIZE 30000)"
+            let _ = ah_run("1", mkf)?
+            let _ = ah_run("1", mkd)?
+            let q3 = "SELECT f_flag, f_mode, d_priority, count(*) AS c, sum(f_qty) AS sq FROM read_parquet('${pqf}') AS f JOIN read_parquet('${pqd}') AS d ON f.f_k = d.d_k GROUP BY 1,2,3 ORDER BY 1,2,3"
+            let b1 = ah_run("1", q3)?
+            let b8 = ah_run("8", q3)?
+            ah_batch_eq(b1, b8)
+            assert b8.len() == 60u64
+            let tot: u64 = 0u64
+            for r in 0..b8.len() {
+                match b8.columns[3].get(r) { .Int(x) => { tot += x.to_u64() }, _ => { assert false } }
+            }
+            assert tot == 120000u64
+            let qe = "SELECT upper(f_flag) AS flag, lower(f_mode) AS mode, count(*) AS c, sum(f_qty) AS sq FROM read_parquet('${pqf}') AS f JOIN read_parquet('${pqd}') AS d ON f.f_k = d.d_k GROUP BY 1,2 ORDER BY 1,2"
+            ah_batch_eq(ah_run("1", qe)?, ah_run("8", qe)?)
+            // Directly verify the low-card join aggregate still uses the
+            // streaming join-aggregate path instead of declining on shape.
+            let fsc = bd.storage.parquet_schema(pqf.clone())?
+            let dsc = bd.storage.parquet_schema(pqd.clone())?
+            let fk: u64 = 999u64
+            let ff: u64 = 999u64
+            let fm: u64 = 999u64
+            let fq: u64 = 999u64
+            let dk: u64 = 999u64
+            let dp: u64 = 999u64
+            for i in 0..fsc.fields.len() {
+                if fsc.fields[i].name == "f_k" { fk = i }
+                if fsc.fields[i].name == "f_flag" { ff = i }
+                if fsc.fields[i].name == "f_mode" { fm = i }
+                if fsc.fields[i].name == "f_qty" { fq = i }
+            }
+            for i in 0..dsc.fields.len() {
+                if dsc.fields[i].name == "d_k" { dk = i }
+                if dsc.fields[i].name == "d_priority" { dp = i }
+            }
+            assert fk != 999u64 && ff != 999u64 && fm != 999u64 && fq != 999u64 && dk != 999u64 && dp != 999u64
+            let lw = fsc.fields.len()
+            let fln: u64 = 999u64
+            let fpk: u64 = 999u64
+            let fsk: u64 = 999u64
+            let dsp: u64 = 999u64
+            let dod: u64 = 999u64
+            for i in 0..fsc.fields.len() {
+                if fsc.fields[i].name == "f_linenum" { fln = i }
+                if fsc.fields[i].name == "f_partkey" { fpk = i }
+                if fsc.fields[i].name == "f_suppkey" { fsk = i }
+            }
+            for i in 0..dsc.fields.len() {
+                if dsc.fields[i].name == "d_shippriority" { dsp = i }
+                if dsc.fields[i].name == "d_orderdate" { dod = i }
+            }
+            assert fln != 999u64 && fpk != 999u64 && fsk != 999u64 && dsp != 999u64 && dod != 999u64
+            let fscan = bd.plan.Rel { schema: fsc.clone(), node: .ScanFile { path: pqf.clone(), format: .Parquet, cols: Option.None } }
+            let dscan = bd.plan.Rel { schema: dsc.clone(), node: .ScanFile { path: pqd.clone(), format: .Parquet, cols: Option.None } }
+            let jfields: Vec<bd.types.Field> = Vec.with_capacity(lw + dsc.fields.len())
+            for f in fsc.fields { jfields.push(f.clone()) }
+            for f in dsc.fields { jfields.push(f.clone()) }
+            let jon = bd.plan.Expr { kind: .Binary { op: .Eq, left: Box.new(bd.plan.Expr { kind: .Column(fk), ty: .BigInt }), right: Box.new(bd.plan.Expr { kind: .Column(lw + dk), ty: .BigInt }) }, ty: .Boolean }
+            let jrel = bd.plan.Rel { schema: bd.types.Schema { fields: jfields }, node: .Join { left: Box.new(fscan), right: Box.new(dscan), kind: .Inner, on: .Some(jon) } }
+            let cat = bd.types.Catalog.new()
+            let outer: Vec<bd.types.Value> = Vec.new()
+            let opts = ParallelOpts { threads: 8u64, preserve_order: true }
+            let g3: Vec<bd.plan.Expr> = [
+                bd.plan.Expr { kind: .Column(ff), ty: .Varchar },
+                bd.plan.Expr { kind: .Column(fm), ty: .Varchar },
+                bd.plan.Expr { kind: .Column(lw + dp), ty: .Varchar }
+            ]
+            let a3: Vec<bd.plan.AggCall> = [
+                bd.plan.AggCall { kind: .CountStar, arg: .None, arg2: .None, distinct: false, filter: .None, order_by: [], ty: .BigInt, name: "c" },
+                bd.plan.AggCall { kind: .Sum, arg: .Some(bd.plan.Expr { kind: .Column(fq), ty: .BigInt }), arg2: .None, distinct: false, filter: .None, order_by: [], ty: .HugeInt, name: "sq" }
+            ]
+            let s3 = bd.types.Schema { fields: [
+                bd.types.Field.new("f_flag", .Varchar),
+                bd.types.Field.new("f_mode", .Varchar),
+                bd.types.Field.new("d_priority", .Varchar),
+                bd.types.Field.new("c", .BigInt),
+                bd.types.Field.new("sq", .HugeInt)
+            ] }
+            let m3: Vec<bool> = Vec.new()
+            for _ in 0..5 { m3.push(true) }
+            match try_parallel_join_aggregate(cat.clone(), s3, jrel.clone(), g3, a3, outer.view_of(), m3.view_of(), opts, mut Profile.disabled())? {
+                .Some(pair) => { assert pair.1 == 60u64 },
+                .None => { assert false }
+            }
+            let e_upper = bd.plan.Expr { kind: .Func { name: "upper", args: [bd.plan.Expr { kind: .Column(ff), ty: .Varchar }] }, ty: .Varchar }
+            let e_lower = bd.plan.Expr { kind: .Func { name: "lower", args: [bd.plan.Expr { kind: .Column(fm), ty: .Varchar }] }, ty: .Varchar }
+            let g2: Vec<bd.plan.Expr> = [e_upper, e_lower]
+            let a2: Vec<bd.plan.AggCall> = [
+                bd.plan.AggCall { kind: .CountStar, arg: .None, arg2: .None, distinct: false, filter: .None, order_by: [], ty: .BigInt, name: "c" }
+            ]
+            let s2 = bd.types.Schema { fields: [
+                bd.types.Field.new("flag", .Varchar),
+                bd.types.Field.new("mode", .Varchar),
+                bd.types.Field.new("c", .BigInt)
+            ] }
+            let m2: Vec<bool> = Vec.new()
+            for _ in 0..3 { m2.push(true) }
+            match try_parallel_join_aggregate(cat.clone(), s2, jrel.clone(), g2, a2, outer.view_of(), m2.view_of(), opts, mut Profile.disabled())? {
+                .Some(pair) => { assert pair.1 == 15u64 },
+                .None => { assert false }
+            }
+            // Reviewer low-card repros: 3 group keys with two low-card direct
+            // integer columns must stay streaming, not materialize the join.
+            let qr1 = "SELECT f_flag, f_linenum, d_shippriority, count(*) AS c, sum(f_qty) AS sq FROM read_parquet('${pqf}') AS f JOIN read_parquet('${pqd}') AS d ON f.f_k = d.d_k GROUP BY 1,2,3 ORDER BY 1,2,3"
+            let r1a = ah_run("1", qr1)?
+            let r1b = ah_run("8", qr1)?
+            ah_batch_eq(r1a, r1b)
+            assert r1b.len() == 210u64
+            let qr2 = "SELECT f_linenum, d_shippriority, extract(year FROM d_orderdate) AS yr, count(*) AS c, sum(f_qty) AS sq FROM read_parquet('${pqf}') AS f JOIN read_parquet('${pqd}') AS d ON f.f_k = d.d_k GROUP BY 1,2,3 ORDER BY 1,2,3"
+            let r2a = ah_run("1", qr2)?
+            let r2b = ah_run("8", qr2)?
+            ah_batch_eq(r2a, r2b)
+            assert r2b.len() == 210u64
+            let qr3 = "SELECT f_linenum, d_shippriority, upper(f_flag) AS flag, count(*) AS c, sum(f_qty) AS sq FROM read_parquet('${pqf}') AS f JOIN read_parquet('${pqd}') AS d ON f.f_k = d.d_k GROUP BY 1,2,3 ORDER BY 1,2,3"
+            let r3a = ah_run("1", qr3)?
+            let r3b = ah_run("8", qr3)?
+            ah_batch_eq(r3a, r3b)
+            assert r3b.len() == 210u64
+            let e_year = bd.plan.Expr { kind: .Func { name: "date_part", args: [bd.plan.Expr { kind: .Literal(.Text("year")), ty: .Varchar }, bd.plan.Expr { kind: .Column(lw + dod), ty: .Date }] }, ty: .BigInt }
+            let a_r1: Vec<bd.plan.AggCall> = [
+                bd.plan.AggCall { kind: .CountStar, arg: .None, arg2: .None, distinct: false, filter: .None, order_by: [], ty: .BigInt, name: "c" },
+                bd.plan.AggCall { kind: .Sum, arg: .Some(bd.plan.Expr { kind: .Column(fq), ty: .BigInt }), arg2: .None, distinct: false, filter: .None, order_by: [], ty: .HugeInt, name: "sq" }
+            ]
+            let g_r1: Vec<bd.plan.Expr> = [
+                bd.plan.Expr { kind: .Column(ff), ty: .Varchar },
+                bd.plan.Expr { kind: .Column(fln), ty: .BigInt },
+                bd.plan.Expr { kind: .Column(lw + dsp), ty: .BigInt }
+            ]
+            let s_r1 = bd.types.Schema { fields: [
+                bd.types.Field.new("f_flag", .Varchar),
+                bd.types.Field.new("f_linenum", .BigInt),
+                bd.types.Field.new("d_shippriority", .BigInt),
+                bd.types.Field.new("c", .BigInt),
+                bd.types.Field.new("sq", .HugeInt)
+            ] }
+            match ah_join_agg_groups(cat.clone(), s_r1, jrel.clone(), g_r1, a_r1)? {
+                .Some(n) => { assert n == 210u64 },
+                .None => { assert false }
+            }
+            let a_c: Vec<bd.plan.AggCall> = [
+                bd.plan.AggCall { kind: .CountStar, arg: .None, arg2: .None, distinct: false, filter: .None, order_by: [], ty: .BigInt, name: "c" }
+            ]
+            let g_r2: Vec<bd.plan.Expr> = [
+                bd.plan.Expr { kind: .Column(fln), ty: .BigInt },
+                bd.plan.Expr { kind: .Column(lw + dsp), ty: .BigInt },
+                e_year.clone()
+            ]
+            let s_r2 = bd.types.Schema { fields: [
+                bd.types.Field.new("f_linenum", .BigInt),
+                bd.types.Field.new("d_shippriority", .BigInt),
+                bd.types.Field.new("yr", .BigInt),
+                bd.types.Field.new("c", .BigInt)
+            ] }
+            match ah_join_agg_groups(cat.clone(), s_r2, jrel.clone(), g_r2, a_c.clone())? {
+                .Some(n) => { assert n == 210u64 },
+                .None => { assert false }
+            }
+            let g_r3: Vec<bd.plan.Expr> = [
+                bd.plan.Expr { kind: .Column(fln), ty: .BigInt },
+                bd.plan.Expr { kind: .Column(lw + dsp), ty: .BigInt },
+                bd.plan.Expr { kind: .Func { name: "upper", args: [bd.plan.Expr { kind: .Column(ff), ty: .Varchar }] }, ty: .Varchar }
+            ]
+            let s_r3 = bd.types.Schema { fields: [
+                bd.types.Field.new("f_linenum", .BigInt),
+                bd.types.Field.new("d_shippriority", .BigInt),
+                bd.types.Field.new("flag", .Varchar),
+                bd.types.Field.new("c", .BigInt)
+            ] }
+            match ah_join_agg_groups(cat.clone(), s_r3, jrel.clone(), g_r3, a_c.clone())? {
+                .Some(n) => { assert n == 210u64 },
+                .None => { assert false }
+            }
+            // Q09-shape high-card wide probe int keys must decline streaming
+            // and take the materialized radix fallback with matching results.
+            let qhc = "SELECT count(*) AS ng, sum(f_partkey) AS pk, sum(yr) AS ysum FROM (SELECT f_partkey, f_suppkey, extract(year FROM d_orderdate) AS yr, count(*) AS c, sum(f_qty) AS sq FROM read_parquet('${pqf}') AS f JOIN read_parquet('${pqd}') AS d ON f.f_k = d.d_k GROUP BY 1,2,3) t"
+            let ha = ah_run("1", qhc)?
+            let hb = ah_run("8", qhc)?
+            ah_batch_eq(ha, hb)
+            match hb.columns[0].get(0) {
+                .Int(x) => { assert x.to_u64() == 120000u64 },
+                _ => { assert false }
+            }
+            let g_hc: Vec<bd.plan.Expr> = [
+                bd.plan.Expr { kind: .Column(fpk), ty: .BigInt },
+                bd.plan.Expr { kind: .Column(fsk), ty: .BigInt },
+                e_year
+            ]
+            let s_hc = bd.types.Schema { fields: [
+                bd.types.Field.new("f_partkey", .BigInt),
+                bd.types.Field.new("f_suppkey", .BigInt),
+                bd.types.Field.new("yr", .BigInt),
+                bd.types.Field.new("c", .BigInt)
+            ] }
+            // This COPY-written fixture has no footer stats, so the gate must
+            // conservatively keep streaming (no decline without metadata).
+            match ah_join_agg_groups(cat.clone(), s_hc, jrel, g_hc, a_c)? {
+                .Some(n) => { assert n == 120000u64 },
+                .None => { assert false }
+            }
+            true
+        })?
+        assert ok
+    }
+}
+
+test "highcard adv footer stats gate declines wide int join keys, keeps low-card streaming" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        // Existing fixture has real footer min/max stats (id spans 0..8191,
+        // k is a small range) and 4 row groups.
+        let p = "tests/fixtures/p3/i_multi_rg.parquet"
+        let sc = bd.storage.parquet_schema(p)?
+        let idc: u64 = 999u64
+        let kc: u64 = 999u64
+        let stc: u64 = 999u64
+        for i in 0..sc.fields.len() {
+            if sc.fields[i].name == "id" { idc = i }
+            if sc.fields[i].name == "k" { kc = i }
+            if sc.fields[i].name == "s" { stc = i }
+        }
+        assert idc != 999u64 && kc != 999u64 && stc != 999u64
+        let lw = sc.fields.len()
+        let fscan = bd.plan.Rel { schema: sc.clone(), node: .ScanFile { path: p.clone(), format: .Parquet, cols: Option.None } }
+        let dscan = bd.plan.Rel { schema: sc.clone(), node: .ScanFile { path: p.clone(), format: .Parquet, cols: Option.None } }
+        let jfields: Vec<bd.types.Field> = Vec.with_capacity(lw + lw)
+        for f in sc.fields { jfields.push(f.clone()) }
+        for f in sc.fields { jfields.push(f.clone()) }
+        let jon = bd.plan.Expr { kind: .Binary { op: .Eq, left: Box.new(bd.plan.Expr { kind: .Column(idc), ty: .BigInt }), right: Box.new(bd.plan.Expr { kind: .Column(lw + idc), ty: .BigInt }) }, ty: .Boolean }
+        let jrel = bd.plan.Rel { schema: bd.types.Schema { fields: jfields }, node: .Join { left: Box.new(fscan), right: Box.new(dscan), kind: .Inner, on: .Some(jon) } }
+        let cat = bd.types.Catalog.new()
+        let aggs: Vec<bd.plan.AggCall> = [
+            bd.plan.AggCall { kind: .CountStar, arg: .None, arg2: .None, distinct: false, filter: .None, order_by: [], ty: .BigInt, name: "c" }
+        ]
+        // Two wide direct int group keys (id on both sides) + text key: decline.
+        let g_wide: Vec<bd.plan.Expr> = [
+            bd.plan.Expr { kind: .Column(idc), ty: .BigInt },
+            bd.plan.Expr { kind: .Column(lw + idc), ty: .BigInt },
+            bd.plan.Expr { kind: .Column(stc), ty: .Varchar }
+        ]
+        let s_wide = bd.types.Schema { fields: [
+            bd.types.Field.new("lid", .BigInt),
+            bd.types.Field.new("rid", .BigInt),
+            bd.types.Field.new("s", .Varchar),
+            bd.types.Field.new("c", .BigInt)
+        ] }
+        match ah_join_agg_groups(cat.clone(), s_wide, jrel.clone(), g_wide, aggs.clone())? {
+            .Some(_) => { assert false },
+            .None => {}
+        }
+        // Low-card direct int keys (k) stay on the streaming join path.
+        let g_low: Vec<bd.plan.Expr> = [
+            bd.plan.Expr { kind: .Column(kc), ty: .BigInt },
+            bd.plan.Expr { kind: .Column(lw + kc), ty: .BigInt },
+            bd.plan.Expr { kind: .Column(stc), ty: .Varchar }
+        ]
+        let s_low = bd.types.Schema { fields: [
+            bd.types.Field.new("lk", .BigInt),
+            bd.types.Field.new("rk", .BigInt),
+            bd.types.Field.new("s", .Varchar),
+            bd.types.Field.new("c", .BigInt)
+        ] }
+        match ah_join_agg_groups(cat.clone(), s_low, jrel, g_low, aggs)? {
+            .Some(n) => { assert n > 0u64 },
+            .None => { assert false }
+        }
+    }
+}

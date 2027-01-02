@@ -2374,11 +2374,10 @@ pub fn try_radix_agg_cols(
     if threads_eff <= 1u64 || prof.is_enabled() || prof.memory.is_limited() { return .None }
     if groups.len() == 0u64 || n < RANGE_MORSEL_ROWS || cols.len() == 0u64 { return .None }
     if !radix_keys_ok(groups.clone()) { return .None }
-    // Only direct column keys here; expression keys need a scan chain.
     for k in 0..groups.len() {
         match groups[k].kind {
             .Column(ci) => if ci >= cols.len() { return .None },
-            _ => return .None
+            _ => if !radix_group_expr_ok(groups[k].clone(), cols.len()) { return .None }
         }
     }
     for a in 0..aggs.len() {
@@ -2956,6 +2955,103 @@ priv fn radix_keys_ok(groups: Vec<bd.plan.Expr>) -> bool {
     true
 }
 
+/// Group expressions are evaluated once during scatter and again in the
+/// per-partition AggRuntime; reject out-of-range columns and volatile/sequence
+/// functions so double evaluation cannot change keys.
+priv fn radix_group_expr_ok(e: bd.plan.Expr, ncols: u64) -> bool {
+    match e.kind {
+        .Column(ci) => ci < ncols,
+        .Literal(_) => true,
+        .Unary { arg, .. } => radix_group_expr_ok(arg.view().to_owned(), ncols),
+        .Binary { left, right, .. } => radix_group_expr_ok(left.view().to_owned(), ncols) && radix_group_expr_ok(right.view().to_owned(), ncols),
+        .Cast { arg, .. } => radix_group_expr_ok(arg.view().to_owned(), ncols),
+        .IsNull { arg, .. } => radix_group_expr_ok(arg.view().to_owned(), ncols),
+        .InList { arg, list, .. } => {
+            if !radix_group_expr_ok(arg.view().to_owned(), ncols) { return false }
+            for i in 0..list.len() {
+                if !radix_group_expr_ok(list[i].clone(), ncols) { return false }
+            }
+            true
+        },
+        .Like { arg, pattern, .. } => radix_group_expr_ok(arg.view().to_owned(), ncols) && radix_group_expr_ok(pattern.view().to_owned(), ncols),
+        .Func { name, args } => {
+            if name == "random" || name == "rand" || name == "random_normal" || name == "setseed"
+                || name == "uuid" || name == "gen_random_uuid" || name == "uuidv4" || name == "uuidv7"
+                || name == "nextval" || name == "currval" || name == "setval" || name == "lastval"
+                || name == "txid_current" || name == "current_query_id" || name == "current_transaction_id"
+                || name == "sleep_ms" || name == "write_log"
+                || name == "now" || name == "timeofday" || name == "clock_timestamp" || name == "statement_timestamp"
+                || name == "transaction_timestamp" || name == "current_timestamp" || name == "current_date"
+                || name == "current_time" || name == "localtime" || name == "localtimestamp"
+                || name == "today" || name == "current_localtime" || name == "current_localtimestamp"
+                || name == "get_current_time" || name == "get_current_timestamp" {
+                return false
+            }
+            for i in 0..args.len() {
+                if !radix_group_expr_ok(args[i].clone(), ncols) { return false }
+            }
+            true
+        },
+        .Case { whens, else_ } => {
+            for i in 0..whens.len() {
+                let w = whens[i]
+                if !radix_group_expr_ok(w.0.clone(), ncols) || !radix_group_expr_ok(w.1.clone(), ncols) { return false }
+            }
+            match else_ {
+                .Some(x) => radix_group_expr_ok(x.view().to_owned(), ncols),
+                .None => true
+            }
+        },
+        _ => false
+    }
+}
+
+/// Probe-side scan chain without projections: stats column indices align with
+/// the relation schema only for ScanFile and Filter-over-ScanFile.
+priv fn join_scan_plain(rel: bd.plan.Rel) -> bool {
+    match rel.node {
+        .ScanFile { format, .. } => format is .Parquet,
+        .Filter { input, .. } => join_scan_plain(input.view().to_owned()),
+        _ => false
+    }
+}
+
+/// True when footer min/max bounds for column `ci` span >= 1024 across the
+/// probe file's row groups; missing/ambiguous stats return false so the join
+/// aggregate stays on the streaming path.
+priv fn join_key_stats_wide(stats: [bd.storage.PqRgStats], ci: u64) -> bool {
+    if stats.len() == 0u64 { return false }
+    let mn: Option<i64> = .None
+    let mx: Option<i64> = .None
+    let umn: Option<u64> = .None
+    let umx: Option<u64> = .None
+    for rg in 0..stats.len() {
+        if ci >= stats[rg].cols.len() { continue }
+        let cs = stats[rg].cols[ci].clone()
+        match (cs.min, cs.max) {
+            (.Some(.Int(a)), .Some(.Int(b))) => {
+                match mn { .Some(x) => if a < x { mn = .Some(a) }, .None => mn = .Some(a) }
+                match mx { .Some(x) => if b > x { mx = .Some(b) }, .None => mx = .Some(b) }
+            },
+            (.Some(.UInt(a)), .Some(.UInt(b))) => {
+                match umn { .Some(x) => if a < x { umn = .Some(a) }, .None => umn = .Some(a) }
+                match umx { .Some(x) => if b > x { umx = .Some(b) }, .None => umx = .Some(b) }
+            },
+            _ => {}
+        }
+    }
+    match (mn, mx) {
+        (.Some(a), .Some(b)) => match try std.i64.checked_sub(b, a) {
+            .Ok(d) => d >= 1024i64,
+            .Err(_) => true
+        },
+        _ => match (umn, umx) {
+            (.Some(a), .Some(b)) => b >= a && b - a >= 1024u64,
+            _ => false
+        }
+    }
+}
+
 priv fn radix_nparts(threads: u64) -> u64 {
     let np = 2u64
     let target = threads * 2u64
@@ -3362,6 +3458,12 @@ pub fn try_radix_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, input
     let in_ncols = input.schema.fields.len()
     if smask.len() != in_ncols { return .None }
     if !radix_keys_ok(groups.clone()) { return .None }
+    for k in 0..groups.len() {
+        match groups[k].kind {
+            .Column(ci) => if ci >= in_ncols { return .None },
+            _ => if !radix_group_expr_ok(groups[k].clone(), in_ncols) { return .None }
+        }
+    }
     for a in 0..aggs.len() {
         if aggs[a].order_by.len() > 0u64 { return .None }
     }
@@ -5137,6 +5239,58 @@ pub fn try_parallel_join_aggregate(
     // Never flip a 1-RG tiny dimension table (e.g. Q10's 25-row nation.parquet)
     // onto the probe side while building a 114K-row wide hash table on the left.
     if swapped && nrg <= 1u64 { return .None }
+    // High-cardinality composite int-column keys (e.g. l_partkey, l_suppkey,
+    // year) are faster after materialising the join and running the radix
+    // column aggregator than as per-worker partials with a huge merge. Only
+    // decline when footer stats prove at least two direct integer group keys
+    // have a wide value range; missing/ambiguous stats keep streaming.
+    if groups.len() >= 3u64 {
+        let lstats = src.row_group_stats()
+        let lstats_ref: [bd.storage.PqRgStats] = lstats.view_of()
+        let lstats_ok = join_scan_plain(left.clone()) && lstats.len() == nrg && lstats.len() > 0u64 && lstats[0].cols.len() == left.schema.len()
+        let left_wide = 0u64
+        let right_int_keys = 0u64
+        for g in groups.clone() {
+            let kk = agg_key_kind(g.ty.clone())
+            if kk == KK_INT || kk == KK_UINT {
+                match g.kind {
+                    .Column(ci) => {
+                        if ci < lw {
+                            if lstats_ok && join_key_stats_wide(lstats_ref, ci) { left_wide += 1u64 }
+                        } else if ci - lw < rw {
+                            right_int_keys += 1u64
+                        }
+                    },
+                    _ => {}
+                }
+            }
+        }
+        if left_wide >= 2u64 { return .None }
+        if right_int_keys > 0u64 && left_wide + right_int_keys >= 2u64 && join_scan_plain(right.clone()) {
+            match chain_scan(right.clone()) {
+                .Some((rpath, _, _)) => {
+                    let rsrc = bd.storage.ParquetSource.open(rpath)?
+                    let rstats = rsrc.row_group_stats()
+                    let rstats_ref: [bd.storage.PqRgStats] = rstats.view_of()
+                    let rstats_ok = rstats.len() == rsrc.num_row_groups() && rstats.len() > 0u64 && rstats[0].cols.len() == right.schema.len()
+                    if rstats_ok {
+                        let right_wide = 0u64
+                        for g in groups.clone() {
+                            let kk = agg_key_kind(g.ty.clone())
+                            if kk == KK_INT || kk == KK_UINT {
+                                match g.kind {
+                                    .Column(ci) => if ci >= lw && ci - lw < rw && join_key_stats_wide(rstats_ref, ci - lw) { right_wide += 1u64 },
+                                    _ => {}
+                                }
+                            }
+                        }
+                        if left_wide + right_wide >= 2u64 { return .None }
+                    }
+                },
+                .None => {}
+            }
+        }
+    }
 
     let jfields: Vec<bd.types.Field> = Vec.with_capacity(lw + rw)
     for f in left.schema.fields { jfields.push(f.clone()) }
