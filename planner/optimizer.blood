@@ -1003,8 +1003,15 @@ priv fn flatten_inner(rel: bd.plan.Rel, base: u64) -> Option<(Vec<JoinLeaf>, Vec
     match rel.node {
         .Join { left, right, kind, on } => {
             // Cross and on-less Inner joins (comma joins) flatten as inner joins
-            // with no condition; non-inner kinds still block reordering.
-            if !(kind is .Inner || kind is .Cross) { return .None }
+            // with no condition; non-inner joins stay an opaque leaf so inner
+            // joins around them (e.g. Q02's supplier LEFT service) can still be
+            // ordered, but are never flattened across.
+            if !(kind is .Inner || kind is .Cross) {
+                let w = rel.schema.len()
+                let leaves: Vec<JoinLeaf> = Vec.new()
+                leaves.push(JoinLeaf { rel: rel.clone(), old_offset: base, width: w })
+                return .Some((leaves, Vec.new()))
+            }
             let on_e: Option<bd.plan.Expr> = match on {
                 .Some(e) => {
                     if expr_has_subquery(e) { return .None }
@@ -1526,6 +1533,12 @@ priv fn leaf_rows(rel: bd.plan.Rel, env: StatsEnv) -> Option<u64> {
         },
         .Project { input, .. } => leaf_rows(input.view(), env),
         .Join { .. } => .Some(estimate_rel(rel, env).rows.to_u64()),
+        // Derived leaves (CTE/Aggregate/Window/Distinct/Limit/SetOp) use the
+        // existing estimate_rel arms so joins over them still get ordered;
+        // clamp to >=1 (0 rows would mis-rank build/probe seeds).
+        .Aggregate { .. } | .Window { .. } | .Distinct { .. } | .Limit { .. } | .SetOp { .. } | .MaterializedCte { .. } => {
+            .Some(std.num.max(estimate_rel(rel, env).rows.to_u64(), 1u64))
+        },
         _ => .None
     }
 }
@@ -3198,6 +3211,12 @@ priv fn dp_build(entries: Vec<DpEntry>, mask: u64, n: u64, new_leaves: Vec<bd.pl
 
 priv fn process_join_tree(rel: bd.plan.Rel, env: StatsEnv, cfg: OptimizerConfig,
     stats_on: bool, jo_on: bool, push_on: bool) -> bd.plan.Rel {
+    if jo_on {
+        match try_push_inner_into_left_outer(rel.clone(), env.clone(), cfg.clone(), stats_on, jo_on, push_on) {
+            .Some(r) => return r,
+            .None => {}
+        }
+    }
     let leaves: Vec<JoinLeaf> = Vec.new()
     let conds: Vec<bd.plan.Expr> = Vec.new()
     let ok = match flatten_inner(rel, 0) {
@@ -3880,6 +3899,9 @@ priv fn two_stage_distinct(input: bd.plan.Rel, groups: Vec<bd.plan.Expr>, aggs: 
             .None => return .None
         }
     }
+    // One deduped pair set cannot serve two different DISTINCT args: every
+    // outer COUNT would count pairs, not each arg's distinct values (Q16).
+    if dargs.len() != 1u64 { return .None }
     let inner_groups: Vec<bd.plan.Expr> = Vec.with_capacity(g + dargs.len())
     let inner_fields: Vec<bd.types.Field> = Vec.with_capacity(g + dargs.len())
     for i in 0..g {
@@ -4045,6 +4067,165 @@ priv fn expr_cols_used(e: bd.plan.Expr, mut out: Vec<u64>) {
             expr_cols_used(pattern.view().to_owned(), mut out)
         },
         _ => {}
+    }
+}
+
+/// Remap columns of a push-safe expression for outer-join rotation.
+/// mode 0: [A,B,C] -> [A,C] (drop nullable middle B: cols >= A+B shift by -B).
+/// mode 1: [A,B] -> [A,C,B] (insert C after A: cols >= A shift by +C).
+priv fn remap_region_col(c: u64, a: u64, b: u64, mode: u8) -> u64 {
+    if mode == 0u8 {
+        if c >= a + b { c - b } else { c }
+    } else {
+        if c >= a { c + b } else { c }
+    }
+}
+
+priv fn remap_region_expr(e: bd.plan.Expr, a: u64, b: u64, mode: u8) -> bd.plan.Expr {
+    let ty = e.ty.clone()
+    let coll = e.collation
+    match e.kind.clone() {
+        .Column(c) => bd.plan.Expr { kind: .Column(remap_region_col(c, a, b, mode)), ty: ty, collation: coll },
+        .Literal(v) => bd.plan.Expr { kind: .Literal(v), ty: ty, collation: coll },
+        .Unary { op, arg } => bd.plan.Expr { kind: .Unary { op: op, arg: Box.new(remap_region_expr(arg.view().to_owned(), a, b, mode)) }, ty: ty, collation: coll },
+        .Binary { op, left, right } => bd.plan.Expr {
+            kind: .Binary {
+                op: op
+                left: Box.new(remap_region_expr(left.view().to_owned(), a, b, mode))
+                right: Box.new(remap_region_expr(right.view().to_owned(), a, b, mode))
+            }
+            ty: ty
+            collation: coll
+        },
+        .IsNull { arg, negated } => bd.plan.Expr { kind: .IsNull { arg: Box.new(remap_region_expr(arg.view().to_owned(), a, b, mode)), negated: negated }, ty: ty, collation: coll },
+        .Cast { arg, ty: cty, try_ } => bd.plan.Expr {
+            kind: .Cast { arg: Box.new(remap_region_expr(arg.view().to_owned(), a, b, mode)), ty: cty, try_: try_ }
+            ty: ty
+            collation: coll
+        },
+        .Case { whens, else_ } => {
+            let nw: Vec<(bd.plan.Expr, bd.plan.Expr)> = Vec.with_capacity(whens.len())
+            for w in whens {
+                nw.push((remap_region_expr(w.0, a, b, mode), remap_region_expr(w.1, a, b, mode)))
+            }
+            let ne: Option<Box<bd.plan.Expr>> = match else_ {
+                .Some(x) => .Some(Box.new(remap_region_expr(x.view().to_owned(), a, b, mode))),
+                .None => .None
+            }
+            bd.plan.Expr { kind: .Case { whens: nw, else_: ne }, ty: ty, collation: coll }
+        },
+        .InList { arg, list, negated } => {
+            let na = remap_region_expr(arg.view().to_owned(), a, b, mode)
+            let nl: Vec<bd.plan.Expr> = Vec.with_capacity(list.len())
+            for x in list { nl.push(remap_region_expr(x, a, b, mode)) }
+            bd.plan.Expr { kind: .InList { arg: Box.new(na), list: nl, negated: negated }, ty: ty, collation: coll }
+        },
+        .Like { arg, pattern, negated, ilike } => bd.plan.Expr {
+            kind: .Like {
+                arg: Box.new(remap_region_expr(arg.view().to_owned(), a, b, mode))
+                pattern: Box.new(remap_region_expr(pattern.view().to_owned(), a, b, mode))
+                negated: negated
+                ilike: ilike
+            }
+            ty: ty
+            collation: coll
+        },
+        .Func { name, args } => {
+            let na: Vec<bd.plan.Expr> = Vec.with_capacity(args.len())
+            for x in args { na.push(remap_region_expr(x, a, b, mode)) }
+            bd.plan.Expr { kind: .Func { name: name, args: na }, ty: ty, collation: coll }
+        },
+        other => bd.plan.Expr { kind: other, ty: ty, collation: coll }
+    }
+}
+
+/// Push an INNER join against C into the preserved side A of a LEFT join
+/// `Inner(Left(A,B,onAB), C, cond)` when every inner conjunct references no B
+/// column. SQL-equivalent to `Left(Inner(A,C,cond), B, onAB)`; lets the
+/// filtered dimension join order inside A before B is attached (Q16).
+priv fn try_push_inner_into_left_outer(rel: bd.plan.Rel, env: StatsEnv, cfg: OptimizerConfig,
+    stats_on: bool, jo_on: bool, push_on: bool) -> Option<bd.plan.Rel> {
+    match rel.node.clone() {
+        .Join { left, right, kind, on } => {
+            if !(kind is .Inner) { return .None }
+            let on_e = match on.clone() {
+                .Some(e) => e,
+                .None => return .None
+            }
+            match left.view().node.clone() {
+                .Join { left: la, right: lb, kind: k1, on: on1 } => {
+                    if !(k1 is .Left) { return .None }
+                    let on1_e = match on1.clone() {
+                        .Some(e) => e,
+                        .None => return .None
+                    }
+                    let a = la.view().schema.fields.len()
+                    let b = lb.view().schema.fields.len()
+                    let c = right.view().schema.fields.len()
+                    if rel.schema.fields.len() != a + b + c { return .None }
+                    if left.view().schema.fields.len() != a + b { return .None }
+                    let conds = split_and_conds(on_e.clone(), 0)
+                    if conds.len() == 0 { return .None }
+                    for ci in 0..conds.len() {
+                        let cond = conds[ci].clone()
+                        if !expr_push_safe(cond.clone()) { return .None }
+                        let cols: Vec<u64> = Vec.new()
+                        expr_cols_used(cond, mut cols)
+                        for col in cols {
+                            if col >= a + b + c { return .None }
+                            // Any reference to nullable B blocks the rotation.
+                            if col >= a && col < a + b { return .None }
+                        }
+                    }
+                    let on1_conds = split_and_conds(on1_e.clone(), 0)
+                    if on1_conds.len() == 0 { return .None }
+                    for ci in 0..on1_conds.len() {
+                        if !expr_push_safe(on1_conds[ci].clone()) { return .None }
+                    }
+                    let new_conds: Vec<bd.plan.Expr> = Vec.with_capacity(conds.len())
+                    for ci in 0..conds.len() {
+                        new_conds.push(remap_region_expr(conds[ci].clone(), a, b, 0u8))
+                    }
+                    let ac_fields: Vec<bd.types.Field> = Vec.with_capacity(a + c)
+                    for i in 0..a { ac_fields.push(la.view().schema.fields[i].clone()) }
+                    for i in 0..c { ac_fields.push(right.view().schema.fields[i].clone()) }
+                    let ac = bd.plan.Rel {
+                        schema: bd.types.Schema { fields: ac_fields }
+                        node: .Join { left: la.clone(), right: Box.new(right.view().to_owned()), kind: .Inner, on: combine_and_conds(new_conds) }
+                    }
+                    let ac_ordered = process_join_tree(ac, env.clone(), cfg.clone(), stats_on, jo_on, push_on)
+                    let new_on1: Vec<bd.plan.Expr> = Vec.with_capacity(on1_conds.len())
+                    for ci in 0..on1_conds.len() {
+                        new_on1.push(remap_region_expr(on1_conds[ci].clone(), a, c, 1u8))
+                    }
+                    let outer_fields: Vec<bd.types.Field> = Vec.with_capacity(a + b + c)
+                    for i in 0..a { outer_fields.push(la.view().schema.fields[i].clone()) }
+                    for i in 0..c { outer_fields.push(right.view().schema.fields[i].clone()) }
+                    for i in 0..b { outer_fields.push(lb.view().schema.fields[i].clone()) }
+                    let outer = bd.plan.Rel {
+                        schema: bd.types.Schema { fields: outer_fields }
+                        node: .Join { left: Box.new(ac_ordered), right: Box.new(lb.view().to_owned()), kind: .Left, on: combine_and_conds(new_on1) }
+                    }
+                    // Restore [A,C,B] -> [A,B,C].
+                    let exprs: Vec<bd.plan.Expr> = Vec.with_capacity(a + b + c)
+                    for i in 0..a {
+                        exprs.push(bd.plan.Expr { kind: .Column(i), ty: rel.schema.fields[i].ty.clone() })
+                    }
+                    for i in 0..b {
+                        exprs.push(bd.plan.Expr { kind: .Column(a + c + i), ty: rel.schema.fields[a + i].ty.clone() })
+                    }
+                    for i in 0..c {
+                        exprs.push(bd.plan.Expr { kind: .Column(a + i), ty: rel.schema.fields[a + b + i].ty.clone() })
+                    }
+                    .Some(bd.plan.Rel {
+                        schema: rel.schema.clone()
+                        node: .Project { input: Box.new(outer), exprs: exprs }
+                    })
+                },
+                _ => .None
+            }
+        },
+        _ => .None
     }
 }
 
@@ -4415,6 +4596,259 @@ priv fn has_join(rel: bd.plan.Rel) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// window_self_join: whole-partition aggregate window -> GROUP BY + join back.
+// Exec's Window node preserves input row order, so the replacement joins the
+// input (probe side) against a unique-per-partition Aggregate on partition
+// keys. NULL keys are made hash-joinable with two equality keys per column:
+// `(key IS NULL)` and `CASE WHEN key IS NULL THEN <fallback> ELSE key END`
+// (hash joins never match NULL keys directly). The fallback is only compared
+// against other NULL-key rows, so its value cannot collide with real data.
+
+priv fn window_agg_eligible(wc: bd.plan.WindowCall) -> Option<bd.functions.AggKind> {
+    let nm = opt_lower(wc.name.clone())
+    let kind = if nm == "min" { bd.functions.AggKind.Min }
+        else if nm == "max" { bd.functions.AggKind.Max }
+        else if nm == "sum" { bd.functions.AggKind.Sum }
+        else if nm == "avg" { bd.functions.AggKind.Avg }
+        else if nm == "count" { bd.functions.AggKind.Count }
+        else { return .None }
+    if wc.star || wc.args.len() != 1 { return .None }
+    // Any deterministic per-row argument expression is safe here (aggregate
+    // and window evaluate the argument the same way); volatile/subquery
+    // arguments are rejected by expr_push_safe.
+    if !expr_push_safe(wc.args[0].clone()) { return .None }
+    if wc.partition_by.len() == 0 { return .None }
+    if wc.order_by.len() != 0 || wc.arg_order_by.len() != 0 { return .None }
+    if wc.filter is .Some(_) { return .None }
+    match wc.null_treatment {
+        .Some(_) => return .None,
+        .None => {}
+    }
+    for i in 0..wc.partition_by.len() {
+        if !expr_push_safe(wc.partition_by[i].clone()) { return .None }
+        // Float/Double keys may be NaN: windows group NaNs together, but hash
+        // joins skip NaN keys (like NULL), dropping rows. Keep the kernel.
+        let kty = wc.partition_by[i].ty
+        if kty is .Float || kty is .Double { return .None }
+    }
+    match wc.frame.clone() {
+        .Some(fr) => {
+            if !(fr.exclude is .NoOthers) { return .None }
+            if !(fr.start.kind is .UnboundedPreceding) || !(fr.end.kind is .UnboundedFollowing) { return .None }
+            if fr.start.offset is .Some(_) || fr.end.offset is .Some(_) { return .None }
+        },
+        .None => {}
+    }
+    .Some(kind)
+}
+
+priv fn null_fallback_literal(ty: bd.types.LogicalType, coll: u8) -> Option<bd.plan.Expr> {
+    let lit = false
+    let v: bd.types.Value = if ty is .Boolean {
+        lit = true
+        .Bool(false)
+    } else if ty.is_integer() || ty.is_unsigned() || ty.is_decimal() {
+        lit = true
+        .Int(0)
+    } else if ty.is_text() {
+        lit = true
+        .Text("".clone())
+    } else { .Null }
+    if !lit { return .None }
+    let lty: bd.types.LogicalType = match v {
+        .Bool(_) => .Boolean,
+        .Int(_) => .BigInt,
+        .Double(_) => .Double,
+        .Text(_) => .Varchar,
+        _ => .Null
+    }
+    let base = bd.plan.Expr { kind: .Literal(v), ty: lty.clone(), collation: 0u8 }
+    if lty == ty {
+        .Some(bd.plan.Expr { kind: .Literal(match base.kind.clone() { .Literal(x) => x, _ => .Null }), ty: ty.clone(), collation: coll })
+    } else {
+        .Some(bd.plan.Expr { kind: .Cast { arg: Box.new(base), ty: ty.clone(), try_: false }, ty: ty.clone(), collation: coll })
+    }
+}
+
+priv fn null_safe_key_eq(left: bd.plan.Expr, right: bd.plan.Expr) -> Option<bd.plan.Expr> {
+    let ty = left.ty.clone()
+    let coll = left.collation
+    let fb = null_fallback_literal(ty.clone(), coll)?
+    let lnull = bd.plan.Expr { kind: .IsNull { arg: Box.new(left.clone()), negated: false }, ty: .Boolean }
+    let rnull = bd.plan.Expr { kind: .IsNull { arg: Box.new(right.clone()), negated: false }, ty: .Boolean }
+    let c1 = bd.plan.Expr {
+        kind: .Binary { op: .Eq, left: Box.new(lnull.clone()), right: Box.new(rnull.clone()) }
+        ty: .Boolean
+    }
+    let lw: Vec<(bd.plan.Expr, bd.plan.Expr)> = Vec.new()
+    lw.push((lnull.clone(), fb.clone()))
+    let rw: Vec<(bd.plan.Expr, bd.plan.Expr)> = Vec.new()
+    rw.push((rnull.clone(), fb))
+    let lcase = bd.plan.Expr { kind: .Case { whens: lw, else_: .Some(Box.new(left.clone())) }, ty: ty.clone(), collation: coll }
+    let rcase = bd.plan.Expr { kind: .Case { whens: rw, else_: .Some(Box.new(right.clone())) }, ty: ty.clone(), collation: coll }
+    let c2 = bd.plan.Expr {
+        kind: .Binary { op: .Eq, left: Box.new(lcase), right: Box.new(rcase) }
+        ty: .Boolean
+    }
+    .Some(bd.plan.Expr {
+        kind: .Binary { op: .And, left: Box.new(c1), right: Box.new(c2) }
+        ty: .Boolean
+    })
+}
+
+priv fn try_window_self_join(input: bd.plan.Rel, funcs: Vec<bd.plan.WindowCall>, schema: bd.types.Schema) -> Option<bd.plan.Rel> {
+    let w = input.schema.fields.len()
+    let nf = funcs.len()
+    if nf == 0 || schema.fields.len() != w + nf { return .None }
+    let eflag: Vec<bool> = Vec.with_capacity(nf)
+    let any_e = false
+    let first_i: u64 = 0
+    for i in 0..nf {
+        let ok = match window_agg_eligible(funcs[i].clone()) {
+            .Some(_) => true,
+            .None => false
+        }
+        eflag.push(ok)
+        if ok {
+            if !any_e {
+                first_i = i
+                any_e = true
+            } else if funcs[i].partition_by.len() != funcs[first_i].partition_by.len() {
+                return .None
+            } else {
+                for k in 0..funcs[i].partition_by.len() {
+                    if !expr_same(funcs[i].partition_by[k].clone(), funcs[first_i].partition_by[k].clone()) { return .None }
+                }
+            }
+        }
+    }
+    if !any_e { return .None }
+    let parts = funcs[first_i].partition_by.clone()
+    let k = parts.len()
+    let agg_groups: Vec<bd.plan.Expr> = Vec.with_capacity(k)
+    let agg_fields: Vec<bd.types.Field> = Vec.with_capacity(k + nf)
+    for pi in 0..k {
+        agg_groups.push(parts[pi].clone())
+        match parts[pi].kind {
+            .Column(c) => if c < input.schema.fields.len() {
+                agg_fields.push(input.schema.fields[c].clone())
+            } else {
+                agg_fields.push(bd.types.Field.new("".clone(), parts[pi].ty.clone()))
+            },
+            _ => agg_fields.push(bd.types.Field.new("".clone(), parts[pi].ty.clone()))
+        }
+    }
+    let agg_aggs: Vec<bd.plan.AggCall> = Vec.with_capacity(nf)
+    let epos: Vec<i64> = Vec.with_capacity(nf)
+    let n_elig: u64 = 0
+    for i in 0..nf {
+        if eflag[i] {
+            let kind = match window_agg_eligible(funcs[i].clone()) {
+                .Some(kd) => kd,
+                .None => return .None
+            }
+            let out_f = schema.fields[w + i].clone()
+            epos.push(n_elig.to_i64())
+            n_elig += 1u64
+            agg_aggs.push(bd.plan.AggCall {
+                kind: kind
+                arg: .Some(funcs[i].args[0].clone())
+                arg2: .None
+                distinct: false
+                filter: .None
+                order_by: Vec.new()
+                ty: out_f.ty.clone()
+                name: out_f.name.clone()
+            })
+            agg_fields.push(out_f)
+        } else {
+            epos.push(-1i64)
+        }
+    }
+    let agg = bd.plan.Rel {
+        schema: bd.types.Schema { fields: agg_fields.clone() }
+        node: .Aggregate { input: Box.new(input.clone()), groups: agg_groups, aggs: agg_aggs }
+    }
+    let on_conds: Vec<bd.plan.Expr> = Vec.with_capacity(k)
+    for gi in 0..k {
+        let lkey = parts[gi].clone()
+        let rkey = bd.plan.Expr { kind: .Column(w + gi), ty: lkey.ty.clone(), collation: lkey.collation }
+        match null_safe_key_eq(lkey, rkey) {
+            .Some(c) => on_conds.push(c),
+            .None => return .None
+        }
+    }
+    let jfields: Vec<bd.types.Field> = Vec.with_capacity(w + k + n_elig)
+    for i in 0..w { jfields.push(input.schema.fields[i].clone()) }
+    for i in 0..agg_fields.len() { jfields.push(agg_fields[i].clone()) }
+    let join = bd.plan.Rel {
+        schema: bd.types.Schema { fields: jfields }
+        node: .Join {
+            left: Box.new(input.clone())
+            right: Box.new(agg)
+            kind: .Inner
+            on: combine_and_conds(on_conds)
+        }
+    }
+    // Project join output down to input ++ eligible aggregate outputs.
+    let pexprs: Vec<bd.plan.Expr> = Vec.with_capacity(w + n_elig)
+    let pfields: Vec<bd.types.Field> = Vec.with_capacity(w + n_elig)
+    for j in 0..w {
+        pexprs.push(bd.plan.Expr { kind: .Column(j), ty: input.schema.fields[j].ty.clone() })
+        pfields.push(input.schema.fields[j].clone())
+    }
+    for i in 0..nf {
+        if eflag[i] {
+            let col = w + k + epos[i].to_u64()
+            pexprs.push(bd.plan.Expr { kind: .Column(col), ty: schema.fields[w + i].ty.clone() })
+            pfields.push(schema.fields[w + i].clone())
+        }
+    }
+    let base = bd.plan.Rel {
+        schema: bd.types.Schema { fields: pfields.clone() }
+        node: .Project { input: Box.new(join), exprs: pexprs }
+    }
+    // Remaining (non-eligible) window calls stay in a Window above the join;
+    // all eligible calls were rewritten, so only reorder columns if any remain.
+    let rem: Vec<bd.plan.WindowCall> = Vec.new()
+    let rem_fields: Vec<bd.types.Field> = Vec.new()
+    let rem_pos: Vec<i64> = Vec.with_capacity(nf)
+    for i in 0..nf {
+        if !eflag[i] {
+            rem_pos.push(rem.len().to_i64())
+            rem.push(funcs[i].clone())
+            rem_fields.push(schema.fields[w + i].clone())
+        } else {
+            rem_pos.push(-1i64)
+        }
+    }
+    if rem.len() == 0 { return .Some(base) }
+    let wfields: Vec<bd.types.Field> = Vec.with_capacity(pfields.len() + rem_fields.len())
+    for i in 0..pfields.len() { wfields.push(pfields[i].clone()) }
+    for i in 0..rem_fields.len() { wfields.push(rem_fields[i].clone()) }
+    let win = bd.plan.Rel {
+        schema: bd.types.Schema { fields: wfields }
+        node: .Window { input: Box.new(base), funcs: rem }
+    }
+    let fexprs: Vec<bd.plan.Expr> = Vec.with_capacity(schema.fields.len())
+    for j in 0..w {
+        fexprs.push(bd.plan.Expr { kind: .Column(j), ty: schema.fields[j].ty.clone() })
+    }
+    for i in 0..nf {
+        let col = if eflag[i] {
+            w + epos[i].to_u64()
+        } else {
+            w + n_elig + rem_pos[i].to_u64()
+        }
+        fexprs.push(bd.plan.Expr { kind: .Column(col), ty: schema.fields[w + i].ty.clone() })
+    }
+    .Some(bd.plan.Rel {
+        schema: schema.clone()
+        node: .Project { input: Box.new(win), exprs: fexprs }
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Expression subquery optimization: optimize the rel tree inside subquery
 // expressions with stats from the enclosing catalog, preserving OuterRefs.
 
@@ -4704,6 +5138,12 @@ priv fn opt_sub_tree(rel: bd.plan.Rel, catalog: bd.types.Catalog, cfg: Optimizer
         },
         .Window { input, funcs } => {
             let ni = opt_sub_tree(input.view(), catalog, cfg, stats_on, jo_on, push_on)
+            if pass_on(cfg.clone(), "window_self_join") {
+                match try_window_self_join(ni.clone(), funcs.clone(), schema.clone()) {
+                    .Some(r) => return r,
+                    .None => {}
+                }
+            }
             let nf: Vec<bd.plan.WindowCall> = Vec.with_capacity(funcs.len())
             for i in 0..funcs.len() {
                 nf.push(opt_sub_window(funcs[i], catalog, cfg, stats_on, jo_on, push_on))

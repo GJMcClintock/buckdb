@@ -369,9 +369,275 @@ pub fn like_match_fast(text: str, pattern: str, ci: bool) -> bool {
     like_eval_pat(pat, text, ci)
 }
 
+/// Compiled unary string chain over one VARCHAR column, e.g.
+/// `upper(trim(col))`. `nops` caps depth at 2; deeper shapes use eval.
+priv struct VStrPlan {
+    col: u64
+    nops: u8
+    op0: u8
+    op1: u8
+}
+
+// 1 lower, 2 upper, 3 trim, 4 ltrim, 5 rtrim
+priv fn v_str_plan(e: bd.plan.Expr, cols: [bd.types.Column]) -> Option<VStrPlan> {
+    match e.kind {
+        .Column(ci) => {
+            if ci < cols.len() && (cols[ci].ty() is .Varchar) && (e.ty is .Varchar) {
+                .Some(VStrPlan { col: ci, nops: 0u8, op0: 0u8, op1: 0u8 })
+            } else {
+                .None
+            }
+        },
+        .Func { name, args } => {
+            if args.len() != 1u64 || !(e.ty is .Varchar) { return .None }
+            let op: u8 = if name == "lower" { 1u8 }
+                else if name == "upper" { 2u8 }
+                else if name == "trim" { 3u8 }
+                else if name == "ltrim" { 4u8 }
+                else if name == "rtrim" { 5u8 }
+                else { return .None }
+            match v_str_plan(args[0].clone(), cols) {
+                .Some(base) => {
+                    if base.nops == 0u8 {
+                        .Some(VStrPlan { col: base.col, nops: 1u8, op0: op, op1: 0u8 })
+                    } else if base.nops == 1u8 {
+                        .Some(VStrPlan { col: base.col, nops: 2u8, op0: base.op0, op1: op })
+                    } else {
+                        .None
+                    }
+                },
+                .None => .None
+            }
+        },
+        _ => .None
+    }
+}
+
+/// Apply one string op into `out`, matching eval's lower/upper (ASCII fast path,
+/// Unicode fold otherwise) and trim's default single-space character set.
+priv fn vstr_op_into(op: u8, s: str, mut out: str) {
+    out.clear()
+    if op == 1u8 || op == 2u8 {
+        let up = op == 2u8
+        let ascii = true
+        for i in 0..s.len() {
+            if s.byte(i) >= 0x80u8 { ascii = false; break }
+        }
+        if ascii {
+            for i in 0..s.len() {
+                let c = s.byte(i)
+                let d = if up {
+                    if c >= 'a' && c <= 'z' { c - 32u8 } else { c }
+                } else {
+                    if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+                }
+                out.push_byte(d)
+            }
+        } else {
+            out.push(bd.functions.unicode_fold_str(s.clone(), up))
+        }
+        return
+    }
+    // trim/ltrim/rtrim default chars = " " (0x20 cannot occur inside a UTF-8
+    // multibyte sequence, so byte trimming is exact); op 0 copies unchanged.
+    let lo: u64 = 0
+    let hi = s.len()
+    if op == 3u8 || op == 4u8 {
+        while lo < hi && s.byte(lo) == ' ' { lo += 1 }
+    }
+    if op == 3u8 || op == 5u8 {
+        while hi > lo && s.byte(hi - 1) == ' ' { hi -= 1 }
+    }
+    if hi > lo { out.push(s[lo..hi]) }
+}
+
+/// Evaluate a VStrPlan for one row into `out` using `tmp` as ping-pong scratch;
+/// false when the source row is NULL.
+priv fn vstr_row(plan: VStrPlan, cols: [bd.types.Column], row: u64, mut tmp: str, mut out: str) -> bool {
+    let col = cols[plan.col]
+    if !col.is_valid(row) { return false }
+    let s = col.texts[row]
+    if plan.nops == 0u8 {
+        vstr_op_into(0u8, s, mut out)
+        return true
+    }
+    if plan.nops == 1u8 {
+        vstr_op_into(plan.op0, s, mut out)
+        return true
+    }
+    vstr_op_into(plan.op0, s, mut tmp)
+    vstr_op_into(plan.op1, tmp, mut out)
+    true
+}
+
+priv fn v_str_mode_hit(mode: u8, text: str, needle: str) -> bool {
+    if mode == 1u8 { text.starts_with(needle) }
+    else if mode == 2u8 { text.ends_with(needle) }
+    else { text.contains(needle) }
+}
+
+/// Shape of a string plan expressible without copying: at most one ASCII case
+/// fold (lower/upper) plus trim/ltrim/rtrim default-space trimming.
+priv fn vstr_fast_shape(plan: VStrPlan) -> Option<(u8, bool, bool)> {
+    let fold: u8 = 0
+    let tl = false
+    let tr = false
+    for i in 0..plan.nops.to_u64() {
+        let op = if i == 0u64 { plan.op0 } else { plan.op1 }
+        if op == 1u8 || op == 2u8 {
+            if fold != 0u8 { return .None }
+            fold = op
+        } else if op == 3u8 {
+            tl = true
+            tr = true
+        } else if op == 4u8 {
+            tl = true
+        } else if op == 5u8 {
+            tr = true
+        } else {
+            return .None
+        }
+    }
+    .Some((fold, tl, tr))
+}
+
+/// All-ASCII needle that can match the folded text bytewise (lower(text) can
+/// never contain uppercase ASCII; upper(text) can never contain lowercase).
+priv fn vstr_needle_ok(fold: u8, needle: str) -> bool {
+    for i in 0..needle.len() {
+        let b = needle.byte(i)
+        if b >= 0x80u8 { return false }
+        if fold == 1u8 && b >= 'A' && b <= 'Z' { return false }
+        if fold == 2u8 && b >= 'a' && b <= 'z' { return false }
+    }
+    true
+}
+
+priv fn vstr_bounds(s: str, tl: bool, tr: bool) -> (u64, u64) {
+    let lo: u64 = 0
+    let hi = s.len()
+    if tl { while lo < hi && s.byte(lo) == ' ' { lo += 1 } }
+    if tr { while hi > lo && s.byte(hi - 1) == ' ' { hi -= 1 } }
+    (lo, hi)
+}
+
+priv fn vstr_fold_byte(b: u8, fold: u8) -> u8 {
+    if fold == 1u8 {
+        if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+    } else if fold == 2u8 {
+        if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+    } else {
+        b
+    }
+}
+
+priv fn v_byte_eq(a: u8, b: u8, ci: bool) -> bool {
+    if ci { v_like_byte_eq(a, b, true) } else { a == b }
+}
+
+priv fn v_mem_starts(t: str, lo: u64, hi: u64, needle: str, ci: bool) -> bool {
+    let ln = needle.len()
+    if lo + ln > hi { return false }
+    for j in 0..ln {
+        if !v_byte_eq(needle.byte(j), t.byte(lo + j), ci) { return false }
+    }
+    true
+}
+
+priv fn v_mem_ends(t: str, lo: u64, hi: u64, needle: str, ci: bool) -> bool {
+    let ln = needle.len()
+    if lo + ln > hi { return false }
+    let st = hi - ln
+    for j in 0..ln {
+        if !v_byte_eq(needle.byte(j), t.byte(st + j), ci) { return false }
+    }
+    true
+}
+
+priv fn v_mem_contains(t: str, lo: u64, hi: u64, needle: str, ci: bool) -> bool {
+    let ln = needle.len()
+    if ln == 0u64 { return true }
+    if lo + ln > hi { return false }
+    let last = hi - ln
+    let first = needle.byte(0)
+    let i = lo
+    while i <= last {
+        if v_byte_eq(first, t.byte(i), ci) {
+            let hit = true
+            let j = 1
+            while j < ln {
+                if !v_byte_eq(needle.byte(j), t.byte(i + j), ci) { hit = false; break }
+                j += 1
+            }
+            if hit { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Bytewise lexicographic compare of folded ASCII slice vs ASCII constant.
+priv fn v_mem_cmp_folded(t: str, lo: u64, hi: u64, k: str, fold: u8) -> Ordering {
+    let tn = hi - lo
+    let kn = k.len()
+    let m = if tn < kn { tn } else { kn }
+    let i: u64 = 0
+    while i < m {
+        let a = vstr_fold_byte(t.byte(lo + i), fold)
+        let b = k.byte(i)
+        if a < b { return .Less }
+        if a > b { return .Greater }
+        i += 1
+    }
+    if tn < kn { .Less } else if tn > kn { .Greater } else { .Equal }
+}
+
 /// Vector LIKE mask for a VARCHAR column and constant pattern; None when the
 /// shape is unsupported so callers fall back to generic eval.
 pub fn like_mask(cat: bd.types.Catalog, arg: bd.plan.Expr, pattern: bd.plan.Expr, negated: bool, ilike: bool, cols: [bd.types.Column], n: u64) -> Option<Vec<u8>> {
+    if !(arg.kind is .Column(_)) {
+        if arg.collation != 0u8 || pattern.collation != 0u8 { return .None }
+        let pcoll = pair_collation(cat.clone(), arg.clone(), pattern.clone())
+        if !coll_binary_name(pcoll.clone()) { return .None }
+        let plan = match v_str_plan(arg.clone(), cols) {
+            .Some(p) => p,
+            .None => return .None
+        }
+        if plan.nops == 0u8 || !(arg.ty is .Varchar) { return .None }
+        let col = cols[plan.col]
+        if col.len() < n || col.texts.len() < n { return .None }
+        let pv = match try_const(pattern.clone()) {
+            .Some(v) => v,
+            .None => return .None
+        }
+        match pv {
+            .Null => {
+                let out: Vec<u8> = Vec.new()
+                let _ = out.write_zeroed_u8(n) { mut _dst => n }
+                return .Some(out)
+            },
+            .Text(p) => {
+                let pat = like_compile(p.clone())
+                let hit: u8 = if negated { 1u8 } else { 2u8 }
+                let miss: u8 = if negated { 2u8 } else { 1u8 }
+                let out: Vec<u8> = Vec.with_capacity(n)
+                let tmp = ""
+                let buf = ""
+                for r in 0..n {
+                    if !col.is_valid(r) { out.push(0u8); continue }
+                    if !vstr_row(plan, cols, r, mut tmp, mut buf) { out.push(0u8); continue }
+                    let m = if pat.ok && (!pat.has_any || v_like_ascii_text(buf)) {
+                        like_eval_pat(pat, buf, ilike)
+                    } else {
+                        bd.functions.like_match(buf.clone(), p.clone(), ilike)
+                    }
+                    out.push(if m { hit } else { miss })
+                }
+                return .Some(out)
+            },
+            _ => return .None
+        }
+    }
     let ci: u64 = match arg.kind {
         .Column(i) => i,
         _ => return .None
@@ -438,15 +704,17 @@ pub fn like_mask(cat: bd.types.Catalog, arg: bd.plan.Expr, pattern: bd.plan.Expr
 
 /// Vector prefix/suffix/contains mask for a VARCHAR column and constant needle
 /// under binary collation; None falls back to generic eval.
-pub fn str_match_mask(name: str, arg: bd.plan.Expr, pat: bd.plan.Expr, cols: [bd.types.Column], n: u64) -> Option<Vec<u8>> {
+pub fn str_match_mask(cat: bd.types.Catalog, name: str, arg: bd.plan.Expr, pat: bd.plan.Expr, cols: [bd.types.Column], n: u64) -> Option<Vec<u8>> {
     let mode: u8 = if name == "prefix" { 1u8 } else if name == "suffix" { 2u8 } else if name == "contains" { 3u8 } else { return .None }
-    if arg.collation != 0u8 || pat.collation != 0u8 { return .None }
-    let ci: u64 = match arg.kind {
-        .Column(i) => i,
-        _ => return .None
+    if !coll_binary_code(arg.collation) || !coll_binary_code(pat.collation) { return .None }
+    let pcoll = pair_collation(cat.clone(), arg.clone(), pat.clone())
+    if !coll_binary_name(pcoll.clone()) { return .None }
+    let plan = match v_str_plan(arg.clone(), cols) {
+        .Some(p) => p,
+        .None => return .None
     }
-    if ci >= cols.len() || !(arg.ty is .Varchar) { return .None }
-    let col = cols[ci]
+    if !(arg.ty is .Varchar) { return .None }
+    let col = cols[plan.col]
     if col.len() < n || col.texts.len() < n { return .None }
     let pv = match try_const(pat.clone()) {
         .Some(v) => v,
@@ -454,29 +722,49 @@ pub fn str_match_mask(name: str, arg: bd.plan.Expr, pat: bd.plan.Expr, cols: [bd
     }
     match pv {
         .Null => {
-            let out: Vec<u8> = Vec.with_capacity(n)
-            for _ in 0..n { out.push(0u8) }
+            let out: Vec<u8> = Vec.new()
+            let _ = out.write_zeroed_u8(n) { mut _dst => n }
             .Some(out)
         },
         .Text(needle) => {
+            let has_ops = plan.nops > 0u8
+            let fast_fold: u8 = 0
+            let fast_tl = false
+            let fast_tr = false
+            let fast_ok = false
+            match vstr_fast_shape(plan) {
+                .Some(sh) => {
+                    if vstr_needle_ok(sh.0, needle) {
+                        fast_ok = true
+                        fast_fold = sh.0
+                        fast_tl = sh.1
+                        fast_tr = sh.2
+                    }
+                },
+                .None => {}
+            }
             let out: Vec<u8> = Vec.with_capacity(n)
-            if mode == 1u8 {
-                for r in 0..n {
-                    if !col.is_valid(r) { out.push(0u8) }
-                    else if col.texts[r].starts_with(needle) { out.push(2u8) }
+            let tmp = ""
+            let buf = ""
+            for r in 0..n {
+                if !col.is_valid(r) {
+                    out.push(0u8)
+                } else if has_ops {
+                    if fast_ok && v_like_ascii_text(col.texts[r]) {
+                        let t = col.texts[r]
+                        let (lo, hi) = vstr_bounds(t, fast_tl, fast_tr)
+                        let ci = fast_fold != 0u8
+                        let hit = if mode == 1u8 { v_mem_starts(t, lo, hi, needle, ci) }
+                            else if mode == 2u8 { v_mem_ends(t, lo, hi, needle, ci) }
+                            else { v_mem_contains(t, lo, hi, needle, ci) }
+                        if hit { out.push(2u8) } else { out.push(1u8) }
+                    } else if !vstr_row(plan, cols, r, mut tmp, mut buf) { out.push(0u8) }
+                    else if v_str_mode_hit(mode, buf, needle) { out.push(2u8) }
                     else { out.push(1u8) }
-                }
-            } else if mode == 2u8 {
-                for r in 0..n {
-                    if !col.is_valid(r) { out.push(0u8) }
-                    else if col.texts[r].ends_with(needle) { out.push(2u8) }
-                    else { out.push(1u8) }
-                }
-            } else {
-                for r in 0..n {
-                    if !col.is_valid(r) { out.push(0u8) }
-                    else if col.texts[r].contains(needle) { out.push(2u8) }
-                    else { out.push(1u8) }
+                } else if v_str_mode_hit(mode, col.texts[r], needle) {
+                    out.push(2u8)
+                } else {
+                    out.push(1u8)
                 }
             }
             .Some(out)
@@ -562,6 +850,42 @@ priv fn cmp_code_ord(o: Ordering, op: bd.parser.BinaryOp) -> u8 {
         _ => false
     }
     if t { 2 } else { 1 }
+}
+
+/// `f(col) op 'const'` for a unary lower/upper/trim chain, one scratch buffer
+/// per row instead of Value boxing; NULL rows produce mask 0.
+priv fn v_str_expr_cmp_mask(plan: VStrPlan, cols: [bd.types.Column], n: u64, op: bd.parser.BinaryOp, k: str) -> Vec<u8> {
+    let col = cols[plan.col]
+    let fast_fold: u8 = 0
+    let fast_tl = false
+    let fast_tr = false
+    let fast_ok = false
+    match vstr_fast_shape(plan) {
+        .Some(sh) => {
+            if vstr_needle_ok(sh.0, k) {
+                fast_ok = true
+                fast_fold = sh.0
+                fast_tl = sh.1
+                fast_tr = sh.2
+            }
+        },
+        .None => {}
+    }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let tmp = ""
+    let buf = ""
+    for r in 0..n {
+        if !col.is_valid(r) { out.push(0u8); continue }
+        let t = col.texts[r]
+        if fast_ok && v_like_ascii_text(t) {
+            let (lo, hi) = vstr_bounds(t, fast_tl, fast_tr)
+            out.push(cmp_code_ord(v_mem_cmp_folded(t, lo, hi, k, fast_fold), op))
+        } else {
+            if !vstr_row(plan, cols, r, mut tmp, mut buf) { out.push(0u8); continue }
+            out.push(cmp_code_ord(std.text.cmp(buf, k), op))
+        }
+    }
+    out
 }
 
 priv fn all_valid(c: bd.types.Column, n: u64) -> bool {
@@ -670,6 +994,27 @@ pub fn dec_const_i64(ty: bd.types.LogicalType, cv: bd.types.Value) -> Option<i64
             }
             .Some(cur)
         },
+        _ => .None
+    }
+}
+
+/// Raw HugeInt/UHugeInt cell readers for the 128-bit comparison kernels.
+priv fn v_huge_cell(c: bd.types.Column, row: u64) -> Option<bd.types.I128> {
+    if row >= c.vals.len() { return .None }
+    match c.vals[row] {
+        .HugeInt { hi, lo } => .Some(bd.types.I128.from_halves(hi, lo)),
+        .Int(x) => .Some(bd.types.I128.from_i64(x)),
+        .UInt(x) => .Some(bd.types.I128.from_halves(0, x)),
+        _ => .None
+    }
+}
+
+priv fn v_uhuge_cell(c: bd.types.Column, row: u64) -> Option<bd.types.U128> {
+    if row >= c.vals.len() { return .None }
+    match c.vals[row] {
+        .UHugeInt(u) => .Some(u),
+        .UInt(x) => .Some(bd.types.U128.from_u64(x)),
+        .Int(x) => if x < 0 { .None } else { .Some(bd.types.U128.from_u64(x.to_u64())) },
         _ => .None
     }
 }
@@ -807,6 +1152,54 @@ pub fn sel_cmp_const(col: bd.types.Column, sel: [u32], n: u64, op: bd.parser.Bin
             return .Some(out)
         }
         return .None
+    }
+    if ty is .HugeInt {
+        if col.vals.len() < n { return .None }
+        let k128: Option<bd.types.I128> = match cv.clone() {
+            .HugeInt { hi, lo } => .Some(bd.types.I128.from_halves(hi, lo)),
+            .Int(x) => .Some(bd.types.I128.from_i64(x)),
+            .UInt(x) => .Some(bd.types.I128.from_halves(0, x)),
+            _ => .None
+        }
+        match k128 {
+            .Some(k) => {
+                let out: Vec<u8> = Vec.with_capacity(m)
+                for slot in 0..m {
+                    let row = sel_row(sel, slot)
+                    if !col.is_valid(row) { out.push(0u8); continue }
+                    match v_huge_cell(col, row) {
+                        .Some(x) => out.push(cmp_code_ord(bd.types.I128.cmp(x, k), op)),
+                        .None => return .None
+                    }
+                }
+                return .Some(out)
+            },
+            .None => return .None
+        }
+    }
+    if ty is .UHugeInt {
+        if col.vals.len() < n { return .None }
+        let ku: Option<bd.types.U128> = match cv.clone() {
+            .UHugeInt(u) => .Some(u),
+            .UInt(x) => .Some(bd.types.U128.from_u64(x)),
+            .Int(x) => if x < 0 { .None } else { .Some(bd.types.U128.from_u64(x.to_u64())) },
+            _ => .None
+        }
+        match ku {
+            .Some(k) => {
+                let out: Vec<u8> = Vec.with_capacity(m)
+                for slot in 0..m {
+                    let row = sel_row(sel, slot)
+                    if !col.is_valid(row) { out.push(0u8); continue }
+                    match v_uhuge_cell(col, row) {
+                        .Some(x) => out.push(cmp_code_ord(bd.types.U128.cmp(x, k), op)),
+                        .None => return .None
+                    }
+                }
+                return .Some(out)
+            },
+            .None => return .None
+        }
     }
     if ty.is_decimal() && col.ints.len() >= n {
         if dec_const_i64(ty.clone(), cv.clone()) is .Some(k) {
@@ -1008,6 +1401,32 @@ pub fn sel_cmp_col(left: bd.types.Column, right: bd.types.Column, sel: [u32], n:
         }
         return .Some(out)
     }
+    if ty is .HugeInt {
+        if left.vals.len() < n || right.vals.len() < n { return .None }
+        let out: Vec<u8> = Vec.with_capacity(m)
+        for slot in 0..m {
+            let row = sel_row(sel, slot)
+            if !left.is_valid(row) || !right.is_valid(row) { out.push(0u8); continue }
+            match (v_huge_cell(left, row), v_huge_cell(right, row)) {
+                (.Some(a), .Some(b)) => out.push(cmp_code_ord(bd.types.I128.cmp(a, b), op)),
+                _ => return .None
+            }
+        }
+        return .Some(out)
+    }
+    if ty is .UHugeInt {
+        if left.vals.len() < n || right.vals.len() < n { return .None }
+        let out: Vec<u8> = Vec.with_capacity(m)
+        for slot in 0..m {
+            let row = sel_row(sel, slot)
+            if !left.is_valid(row) || !right.is_valid(row) { out.push(0u8); continue }
+            match (v_uhuge_cell(left, row), v_uhuge_cell(right, row)) {
+                (.Some(a), .Some(b)) => out.push(cmp_code_ord(bd.types.U128.cmp(a, b), op)),
+                _ => return .None
+            }
+        }
+        return .Some(out)
+    }
     if ty.is_float() {
         let out: Vec<u8> = Vec.with_capacity(m)
         for slot in 0..m {
@@ -1130,6 +1549,44 @@ pub fn pred_leaf_mask(cat: bd.types.Catalog, outer: [bd.types.Value], left: bd.p
         let out: Vec<u8> = Vec.with_capacity(n)
         for _ in 0..n { out.push(code) }
         return out
+    }
+    // String-function chain against a constant: lowercase/uppercase/trim in
+    // scratch buffers instead of materialising a Value per row.
+    if lv is .None && rv is .Some(cv) {
+        match v_str_plan(left.clone(), cols) {
+            .Some(plan) => {
+                if plan.nops > 0u8 && cols[plan.col].texts.len() >= n {
+                    match cv.clone() {
+                        .Null => {
+                            let out: Vec<u8> = Vec.new()
+                            let _ = out.write_zeroed_u8(n) { mut _dst => n }
+                            return out
+                        },
+                        .Text(k) => return v_str_expr_cmp_mask(plan, cols, n, op, k),
+                        _ => {}
+                    }
+                }
+            },
+            .None => {}
+        }
+    }
+    if lv is .Some(cv) && rv is .None {
+        match v_str_plan(right.clone(), cols) {
+            .Some(plan) => {
+                if plan.nops > 0u8 && cols[plan.col].texts.len() >= n {
+                    match cv.clone() {
+                        .Null => {
+                            let out: Vec<u8> = Vec.new()
+                            let _ = out.write_zeroed_u8(n) { mut _dst => n }
+                            return out
+                        },
+                        .Text(k) => return v_str_expr_cmp_mask(plan, cols, n, flip_cmp_op(op), k),
+                        _ => {}
+                    }
+                }
+            },
+            .None => {}
+        }
     }
     // Expression side over a constant: project it vectorised, then use the
     // typed column-vs-constant comparison instead of per-row eval.
@@ -2442,6 +2899,18 @@ priv fn const_col(ty: bd.types.LogicalType, v: bd.types.Value, n: u64) -> bd.typ
     out
 }
 
+/// Predicate mask (0 NULL, 1 false, 2 true) as a nullable Boolean column.
+priv fn mask_bool_col(mask: [u8]) -> bd.types.Column {
+    let out = bd.types.Column.with_capacity(.Boolean, mask.len())
+    for i in 0..mask.len() {
+        let c = mask[i]
+        if c == 0u8 { out.push_null() }
+        else if c == 2u8 { out.push_bool(true) }
+        else { out.push_bool(false) }
+    }
+    out
+}
+
 priv fn project_fallback(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Expr, cols: [bd.types.Column], sel: [u32], n: u64, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> ChunkCol needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
     let m = sel_len(n, sel)
     let out = bd.types.Column.with_capacity(e.ty.clone(), m)
@@ -2474,6 +2943,43 @@ pub fn project_vec(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Ex
         },
         .Literal(v) => return .Plain(const_col(e.ty.clone(), v.clone(), m)?),
         .Binary { op, left, right } => {
+            if is_cmp_op(op) && (e.ty is .Boolean) && coll_binary_code(e.collation)
+                && coll_binary_name(pair_collation(cat.clone(), left.view().to_owned(), right.view().to_owned())) {
+                let lc: Option<u64> = match left.view().kind { .Column(i) => .Some(i), _ => .None }
+                let rc: Option<u64> = match right.view().kind { .Column(i) => .Some(i), _ => .None }
+                if lc is .Some(li) && rc is .None && li < ch.cols.len() {
+                    match try_const(right.view()) {
+                        .Some(cv) => {
+                            let col = chunkcol_plain(ch.cols[li].clone())
+                            match sel_cmp_const(col, sel_ref, ch.n, op, cv) {
+                                .Some(mask) => return .Plain(mask_bool_col(mask.view_of())),
+                                .None => {}
+                            }
+                        },
+                        .None => {}
+                    }
+                }
+                if lc is .None && rc is .Some(ri) && ri < ch.cols.len() {
+                    match try_const(left.view()) {
+                        .Some(cv) => {
+                            let col = chunkcol_plain(ch.cols[ri].clone())
+                            match sel_cmp_const(col, sel_ref, ch.n, flip_cmp_op(op), cv) {
+                                .Some(mask) => return .Plain(mask_bool_col(mask.view_of())),
+                                .None => {}
+                            }
+                        },
+                        .None => {}
+                    }
+                }
+                if lc is .Some(li) && rc is .Some(ri) && li < ch.cols.len() && ri < ch.cols.len() {
+                    let lcol = chunkcol_plain(ch.cols[li].clone())
+                    let rcol = chunkcol_plain(ch.cols[ri].clone())
+                    match sel_cmp_col(lcol, rcol, sel_ref, ch.n, op) {
+                        .Some(mask) => return .Plain(mask_bool_col(mask.view_of())),
+                        .None => {}
+                    }
+                }
+            }
             if is_arith_op(op) && left.view().ty.is_numeric() && right.view().ty.is_numeric() && e.ty.is_numeric() {
                 let lc: Option<u64> = match left.view().kind { .Column(i) => .Some(i), _ => .None }
                 let rc: Option<u64> = match right.view().kind { .Column(i) => .Some(i), _ => .None }
@@ -2622,7 +3128,7 @@ priv fn vec_cond_mask(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan
         },
         .Func { name, args } => {
             if args.len() == 2u64 {
-                return str_match_mask(name, args[0].clone(), args[1].clone(), cols, n)
+                return str_match_mask(cat.clone(), name, args[0].clone(), args[1].clone(), cols, n)
             }
             .None
         },
@@ -2859,6 +3365,21 @@ pub fn project_vec_cols(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.pl
         },
         .Literal(v) => return .Plain(const_col(e.ty.clone(), v.clone(), n)?),
         .Func { name, args } => {
+            match v_str_plan(e.clone(), cols) {
+                .Some(plan) => {
+                    if plan.nops > 0u8 && cols[plan.col].texts.len() >= n {
+                        let out = bd.types.Column.with_capacity(.Varchar, n)
+                        let tmp = ""
+                        let buf = ""
+                        for r in 0..n {
+                            if vstr_row(plan, cols, r, mut tmp, mut buf) { out.push_text(buf.clone()) }
+                            else { out.push_null() }
+                        }
+                        return .Plain(out)
+                    }
+                },
+                .None => {}
+            }
             if (name == "substr" || name == "substring") && args.len() == 3 && e.ty is .Varchar
                 && args[0].kind is .Column(ci) && ci < cols.len() && cols[ci].ty() is .Varchar
                 && cols[ci].texts.len() >= n && try_const(args[1]) is .Some(.Int(start))
@@ -2917,6 +3438,35 @@ pub fn project_vec_cols(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.pl
             }
         },
         .Binary { op, left, right } => {
+            if is_cmp_op(op) && (e.ty is .Boolean) && coll_binary_code(e.collation)
+                && coll_binary_name(pair_collation(cat.clone(), left.view().to_owned(), right.view().to_owned())) {
+                let lc: Option<u64> = match left.view().kind { .Column(i) => .Some(i), _ => .None }
+                let rc: Option<u64> = match right.view().kind { .Column(i) => .Some(i), _ => .None }
+                if lc is .Some(li) && rc is .None && li < cols.len() {
+                    match try_const(right.view()) {
+                        .Some(cv) => match sel_cmp_const(cols[li], sel_ref, n, op, cv) {
+                            .Some(mask) => return .Plain(mask_bool_col(mask.view_of())),
+                            .None => {}
+                        },
+                        .None => {}
+                    }
+                }
+                if lc is .None && rc is .Some(ri) && ri < cols.len() {
+                    match try_const(left.view()) {
+                        .Some(cv) => match sel_cmp_const(cols[ri], sel_ref, n, flip_cmp_op(op), cv) {
+                            .Some(mask) => return .Plain(mask_bool_col(mask.view_of())),
+                            .None => {}
+                        },
+                        .None => {}
+                    }
+                }
+                if lc is .Some(li) && rc is .Some(ri) && li < cols.len() && ri < cols.len() {
+                    match sel_cmp_col(cols[li], cols[ri], sel_ref, n, op) {
+                        .Some(mask) => return .Plain(mask_bool_col(mask.view_of())),
+                        .None => {}
+                    }
+                }
+            }
             if e.ty.is_decimal() {
                 let fast = vdec_expr_try(e.clone(), cols, n)
                 if fast.0 {

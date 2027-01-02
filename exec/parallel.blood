@@ -208,6 +208,15 @@ priv fn merge_sum_add(cur: bd.types.I128, add: bd.types.I128, arg_ty: bd.types.L
     nv
 }
 
+/// I128-only merge for AVG(DECIMAL) partials: the DECIMAL(38) range check
+/// belongs to finalize, not intermediate combines (matching DuckDB).
+priv fn merge_avg_dec_add(cur: bd.types.I128, add: bd.types.I128, arg_ty: bd.types.LogicalType) -> bd.types.I128 fails { bd.types.DbError } {
+    let nv = try { bd.types.I128.add(cur, add)? } catch {
+        bd.types.DbError { .. } => fail bd.types.DbError.new(.OutOfRange, "Overflow in sum of ${arg_ty.name()}")
+    }
+    nv
+}
+
 /// Post-combine DECIMAL(38,scale) range check for a SUM state merged through
 /// AggState.combine (which only checks I128 overflow).
 priv fn merge_state_sum_check(st: bd.functions.AggState, ac: bd.plan.AggCall) fails { bd.types.DbError } {
@@ -240,6 +249,8 @@ priv fn merge_partial_group(mut rt: AggRuntime, p: AggPartials, gi: u64, g: u64,
                                 rf.dsums[ai][g] += pf.dsums[ai][gi]
                             } else if fk == 4u8 {
                                 rf.isums[ai][g] = merge_sum_add(rf.isums[ai][g], pf.isums[ai][gi], sum_tys[ai])?
+                            } else if fk == 6u8 {
+                                rf.isums[ai][g] = merge_avg_dec_add(rf.isums[ai][g], pf.isums[ai][gi], sum_tys[ai])?
                             }
                         }
                         rt.flat = .Some(rf)
@@ -276,6 +287,8 @@ priv fn merge_partial_group(mut rt: AggRuntime, p: AggPartials, gi: u64, g: u64,
                                 } else {
                                     st.hsum = bd.types.Value.HugeInt { hi: s128.high_i64(), lo: s128.low_u64() }
                                 }
+                            } else if fk == 6u8 {
+                                st.dsum128 = pf.isums[ai][gi]
                             }
                             rt.states[g * na + ai].combine(st)?
                         }
@@ -286,6 +299,155 @@ priv fn merge_partial_group(mut rt: AggRuntime, p: AggPartials, gi: u64, g: u64,
             merge_state_sum_check(rt.states[g * na + ai], rt.aggs[ai])?
         }
     }
+}
+
+/// Equality for materialised group-key Values matching append_key's
+/// canonical distinction (NULL, Bool, ints, text; other types via encoding).
+priv fn merge_value_eq(a: bd.types.Value, b: bd.types.Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Null, _) => false,
+        (_, .Null) => false,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Int(x), .Int(y)) => x == y,
+        (.UInt(x), .UInt(y)) => x == y,
+        (.Text(x), .Text(y)) => x == y,
+        _ => {
+            let sa = ""
+            let sb = ""
+            append_key(mut sa, a)
+            append_key(mut sb, b)
+            sa == sb
+        }
+    }
+}
+
+priv fn merge_key_rows_eq(a: [bd.types.Value], b: [bd.types.Value]) -> bool {
+    if a.len() != b.len() { return false }
+    for k in 0..a.len() {
+        if !merge_value_eq(a[k], b[k]) { return false }
+    }
+    true
+}
+
+/// Group count of a partial: key rows if present, else typed key columns.
+priv fn part_ng(p: AggPartials) -> u64 {
+    if p.keys.len() > 0u64 { return p.keys.len() }
+    if p.gcols.len() > 0u64 { return p.gcols[0].len() }
+    0u64
+}
+
+/// Typed single-value hash matching merge_value_hash (column cell -> Value).
+@overflow(wrap)
+priv fn merge_col_hash(c: bd.types.Column, row: u64) -> u64 {
+    if !c.is_valid(row) { return agg_hash_u64(0x6e75u64) }
+    if c.ty is .Boolean && row < c.bools.len() {
+        let b = c.bools[row]
+        return agg_hash_u64(if b { 0x6211u64 } else { 0x6210u64 })
+    }
+    if c.ty.is_unsigned() && !(c.ty is .UHugeInt) && row < c.uints.len() {
+        return agg_hash_u64(c.uints[row] ^ 0x5574u64)
+    }
+    if c.ty.is_float() && row < c.doubles.len() {
+        let x = c.doubles[row]
+        if x == 0.0 { return agg_hash_u64(0x4430u64) }
+        if x != x { return agg_hash_u64(0x4431u64) }
+        return agg_hash_u64(std.f64.to_bits(x) ^ 0x4432u64)
+    }
+    if c.ty.is_decimal() && row < c.ints.len() {
+        let (w, s): (u8, u8) = match c.ty {
+            .Decimal { width, scale } => (width, scale),
+            _ => (18u8, 3u8)
+        }
+        let dv = bd.types.Decimal128 { value: bd.types.I128.from_i64(c.ints[row]), width: w, scale: s }
+        let h: u64 = dv.value.low_u64() ^ agg_hash_u64(dv.value.high_i64().to_u64())
+        return agg_hash_u64(h ^ dv.scale.to_u64() * 0x9e3779b97f4a7c15u64 ^ 0x4d32u64)
+    }
+    if c.ty.is_text() && row < c.texts.len() {
+        return agg_hash_str(c.texts[row]) ^ 0x5432u64
+    }
+    if c.ty.uses_int_storage() && !c.ty.is_blob() && !c.ty.uses_nested_storage() && row < c.ints.len() {
+        return agg_hash_u64(c.ints[row].to_u64() ^ 0x4974u64)
+    }
+    merge_value_hash(c.get(row))
+}
+
+@overflow(wrap)
+priv fn merge_cols_hash(cols: [bd.types.Column], row: u64) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64 ^ cols.len()
+    for k in 0..cols.len() {
+        h ^= merge_col_hash(cols[k], row)
+        h *= 0x100000001b3u64
+        h ^= h >> 29
+    }
+    h
+}
+
+priv fn merge_col_eq(c1: bd.types.Column, r1: u64, c2: bd.types.Column, r2: u64) -> bool {
+    let v1 = c1.is_valid(r1)
+    let v2 = c2.is_valid(r2)
+    if !v1 || !v2 { return v1 == v2 }
+    if c1.ty() == c2.ty() {
+        if c1.ty is .Boolean && r1 < c1.bools.len() && r2 < c2.bools.len() { return c1.bools[r1] == c2.bools[r2] }
+        if c1.ty.is_unsigned() && !(c1.ty is .UHugeInt) && r1 < c1.uints.len() && r2 < c2.uints.len() { return c1.uints[r1] == c2.uints[r2] }
+        if c1.ty.is_float() && r1 < c1.doubles.len() && r2 < c2.doubles.len() {
+            let x = c1.doubles[r1]
+            let y = c2.doubles[r2]
+            if x != x && y != y { return true }
+            if x != x || y != y { return false }
+            return x == y
+        }
+        if c1.ty.is_decimal() && r1 < c1.ints.len() && r2 < c2.ints.len() { return c1.ints[r1] == c2.ints[r2] }
+        if c1.ty.is_text() && r1 < c1.texts.len() && r2 < c2.texts.len() { return c1.texts[r1] == c2.texts[r2] }
+        if c1.ty.uses_int_storage() && !c1.ty.is_blob() && !c1.ty.uses_nested_storage() && r1 < c1.ints.len() && r2 < c2.ints.len() { return c1.ints[r1] == c2.ints[r2] }
+    }
+    merge_value_eq(c1.get(r1), c2.get(r2))
+}
+
+priv fn part_key_hash(p: AggPartials, gi: u64) -> u64 {
+    if p.keys.len() > gi && p.keys[gi].len() > 0u64 { return merge_key_hash(p.keys[gi].view_of()) }
+    merge_cols_hash(p.gcols.view_of(), gi)
+}
+
+priv fn part_key_string(p: AggPartials, gi: u64) -> str {
+    let ks = ""
+    if p.keys.len() > gi && p.keys[gi].len() > 0u64 {
+        for v in p.keys[gi].view_of() { append_key(mut ks, v.clone()) }
+    } else {
+        for k in 0..p.gcols.len() {
+            append_key(mut ks, p.gcols[k].get(gi))
+        }
+    }
+    ks
+}
+
+priv fn part_key_eq_rt(p: AggPartials, gi: u64, rtg: [bd.types.Column], g: u64) -> bool {
+    if p.keys.len() > gi && p.keys[gi].len() > 0u64 {
+        let row = p.keys[gi]
+        if row.len() != rtg.len() { return false }
+        for k in 0..row.len() {
+            if !merge_value_eq(row[k], rtg[k].get(g)) { return false }
+        }
+        return true
+    }
+    if p.gcols.len() != rtg.len() { return false }
+    for k in 0..rtg.len() {
+        if !merge_col_eq(p.gcols[k], gi, rtg[k], g) { return false }
+    }
+    true
+}
+
+/// Append group `gi`'s key into `rt.gcols` and reserve an (empty) key-row slot
+/// so finalize reads typed columns instead of per-group Value vectors.
+priv fn push_part_key(mut rt: AggRuntime, p: AggPartials, gi: u64) fails { bd.types.DbError } {
+    if p.keys.len() > gi && p.keys[gi].len() > 0u64 {
+        let row = p.keys[gi]
+        for k in 0..row.len() { rt.gcols[k].push_value(row[k].clone())? }
+    } else {
+        for k in 0..p.gcols.len() { push_row_typed(mut rt.gcols[k], p.gcols[k], gi) }
+    }
+    rt.group_vals.push(Vec.new())
+    push_group_states(mut rt)
 }
 
 /// Merge partial states into one AggRuntime. `order` gives the index in
@@ -340,8 +502,9 @@ pub fn merge_partials(schema: bd.types.Schema, groups: Vec<bd.plan.Expr>, aggs: 
                     // No break: a later dense part must still set any_dense,
                     // otherwise it falls into the all-flat merge below (its
                     // keys are empty and its flat buffers are empty) and its
-                    // rows are silently dropped.
-                    if p.keys.len() > 0u64 { all_dense = false }
+                    // rows are silently dropped. A gcols-carrying part also
+                    // has empty keys, so test part_ng, not keys.len().
+                    if part_ng(p) > 0u64 { all_dense = false }
                 }
             }
         }
@@ -371,6 +534,8 @@ pub fn merge_partials(schema: bd.types.Schema, groups: Vec<bd.plan.Expr>, aggs: 
                                     merged.dsums[a][dst] += d.dsums[a][i]
                                 } else if rk == 4u8 {
                                     merged.isums[a][dst] = merge_sum_add(merged.isums[a][dst], d.isums[a][i], sum_tys[a])?
+                                } else if rk == 6u8 {
+                                    merged.isums[a][dst] = merge_avg_dec_add(merged.isums[a][dst], d.isums[a][i], sum_tys[a])?
                                 }
                             }
                         }
@@ -413,7 +578,7 @@ pub fn merge_partials(schema: bd.types.Schema, groups: Vec<bd.plan.Expr>, aggs: 
             // A dense-carrying part has empty keys/flat buffers; never let it
             // pass as flat (its rows would be dropped).
             if p.dense is .Some(_) { all_flat = false; break }
-            if p.keys.len() > 0u64 && p.flat is .None { all_flat = false; break }
+            if part_ng(p) > 0u64 && p.flat is .None { all_flat = false; break }
         }
     }
     if !all_flat && rt.flat is .Some(_) {
@@ -424,6 +589,7 @@ pub fn merge_partials(schema: bd.types.Schema, groups: Vec<bd.plan.Expr>, aggs: 
     if int_key {
         for oi in 0..order.len() {
             let p = parts[order[oi]]
+            if p.keys.len() == 0u64 && part_ng(p) > 0u64 { int_key = false; break }
             for gi in 0..p.keys.len() {
                 let gvals = p.keys[gi]
                 if gvals.len() != 1u64 || !(gvals[0] is .Int(_)) { int_key = false; break }
@@ -436,6 +602,7 @@ pub fn merge_partials(schema: bd.types.Schema, groups: Vec<bd.plan.Expr>, aggs: 
         for oi in 0..order.len() {
             if !int_key2 { break }
             let p = parts[order[oi]]
+            if p.keys.len() == 0u64 && part_ng(p) > 0u64 { int_key2 = false; break }
             for gi in 0..p.keys.len() {
                 let gvals = p.keys[gi]
                 if gvals.len() != 2u64 { int_key2 = false; break }
@@ -514,26 +681,59 @@ pub fn merge_partials(schema: bd.types.Schema, groups: Vec<bd.plan.Expr>, aggs: 
             }
         }
     } else {
-        let gmap: Map<str, u64> = Map.new()
+        // Typed open-addressed key table: hash the key row and compare Values
+        // directly instead of building an append_key string per group.
+        let hslots: Vec<u64> = Vec.with_capacity(64u64)
+        for _ in 0..64u64 { hslots.push(0u64) }
+        let hashes: Vec<u64> = Vec.with_capacity(64u64)
         for oi in 0..order.len() {
             let pi = order[oi]
             let p = parts[pi]
-            let has_fr = use_first_rows && p.first_rows.len() == p.keys.len()
-            for gi in 0..p.keys.len() {
-                let gvals = p.keys[gi]
-                let key = ""
-                for k in 0..gvals.len() { append_key(mut key, gvals[k].clone()) }
-                let g: u64 = match gmap.lookup(key.clone()) {
-                    .Some(x) => x,
-                    .None => {
+            let ngp = part_ng(p)
+            let has_fr = use_first_rows && p.first_rows.len() == ngp
+            for gi in 0..ngp {
+                let h = part_key_hash(p, gi)
+                if (rt.group_vals.len() + 1u64) * 10u64 >= hslots.len() * 7u64 {
+                    let ncap = hslots.len() * 2u64
+                    let ns: Vec<u64> = Vec.with_capacity(ncap)
+                    for _ in 0..ncap { ns.push(0u64) }
+                    let nmask = ncap - 1u64
+                    for gg in 0..hashes.len() {
+                        let j = hashes[gg] & nmask
+                        let placed = false
+                        while !placed {
+                            if ns[j] == 0u64 {
+                                ns[j] = gg + 1u64
+                                placed = true
+                            } else {
+                                j = (j + 1u64) & nmask
+                            }
+                        }
+                    }
+                    hslots = ns
+                }
+                let mask = hslots.len() - 1u64
+                let probe = h & mask
+                let found = false
+                let g: u64 = 0
+                while !found {
+                    let v = hslots[probe]
+                    if v == 0u64 {
                         let gid = rt.group_vals.len()
-                        let rowvals: Vec<bd.types.Value> = Vec.with_capacity(gvals.len())
-                        for k in 0..gvals.len() { rowvals.push(gvals[k].clone()) }
-                        rt.group_vals.push(move rowvals)
-                        push_group_states(mut rt)
-                        gmap.insert(move key, gid)
+                        push_part_key(mut rt, p, gi)?
+                        hashes.push(h)
+                        hslots[probe] = gid + 1u64
                         if use_first_rows { firsts.push(if has_fr { p.first_rows[gi] } else { now }) }
-                        gid
+                        g = gid
+                        found = true
+                    } else {
+                        let gg = v - 1u64
+                        if hashes[gg] == h && part_key_eq_rt(p, gi, rt.gcols.view_of(), gg) {
+                            g = gg
+                            found = true
+                        } else {
+                            probe = (probe + 1u64) & mask
+                        }
                     }
                 }
                 if use_first_rows && has_fr && g < firsts.len() && p.first_rows[gi] < firsts[g] {
@@ -599,7 +799,7 @@ priv fn merge_key_hash(vals: [bd.types.Value]) -> u64 {
 
 /// Scatter one partial's groups into `nparts` radix buckets in a single pass
 /// (one hash per key, O(groups) total work instead of O(nparts * groups)).
-priv fn merge_scatter_partial(p: AggPartials, nparts: u64, na: u64, flat_mode: bool) -> Vec<AggPartials> {
+priv fn merge_scatter_partial(mut p: AggPartials, nparts: u64, na: u64, flat_mode: bool) -> Vec<AggPartials> {
     let bkeys: Vec<Vec<Vec<bd.types.Value>>> = Vec.with_capacity(nparts)
     let bfrows: Vec<Vec<u64>> = Vec.with_capacity(nparts)
     let bstates: Vec<Vec<bd.functions.AggState>> = Vec.with_capacity(nparts)
@@ -609,19 +809,33 @@ priv fn merge_scatter_partial(p: AggPartials, nparts: u64, na: u64, flat_mode: b
         .None => Vec.new()
     }
     let has_flat = flat_mode && (p.flat is .Some(_))
+    let ng = part_ng(p)
+    let use_gcols = p.keys.len() == 0u64 && p.gcols.len() > 0u64 && ng > 0u64
     for _ in 0..nparts {
         bkeys.push(Vec.new())
         bfrows.push(Vec.new())
         bstates.push(Vec.new())
         if has_flat { bflats.push(FlatAgg.new(fkinds.clone())) }
     }
-    let has_frows = p.first_rows.len() == p.keys.len() && p.keys.len() > 0u64
-    let ng = p.keys.len()
+    let bkg: Vec<Vec<bd.types.Column>> = Vec.with_capacity(nparts)
+    if use_gcols {
+        for _ in 0..nparts {
+            let cols: Vec<bd.types.Column> = Vec.with_capacity(p.gcols.len())
+            for k in 0..p.gcols.len() { cols.push(bd.types.Column.new(p.gcols[k].ty())) }
+            bkg.push(move cols)
+        }
+    }
+    let has_frows = p.first_rows.len() == ng && ng > 0u64
     let buckets: Vec<u64> = Vec.with_capacity(ng)
     for gi in 0..ng {
-        let b = merge_key_hash(p.keys[gi].view_of()) % nparts
+        let b = part_key_hash(p, gi) % nparts
         buckets.push(b)
-        bkeys[b].push(p.keys[gi].clone())
+        if use_gcols {
+            for k in 0..p.gcols.len() { push_row_typed(mut bkg[b][k], p.gcols[k], gi) }
+        } else {
+            let kv = std.mem.replace(mut p.keys[gi], Vec.new())
+            bkeys[b].push(move kv)
+        }
         if has_frows { bfrows[b].push(p.first_rows[gi]) }
         if !flat_mode {
             for ai in 0..na {
@@ -636,7 +850,7 @@ priv fn merge_scatter_partial(p: AggPartials, nparts: u64, na: u64, flat_mode: b
                 for ai in 0..na {
                     if ai < pf.kinds.len() {
                         let want_d = pf.kinds[ai] == 3u8 || pf.kinds[ai] == 5u8
-                        let want_i = pf.kinds[ai] == 4u8
+                        let want_i = pf.kinds[ai] == 4u8 || pf.kinds[ai] == 6u8
                         for gi in 0..ng {
                             let b = buckets[gi]
                             bflats[b].counts[ai].push(pf.counts[ai][gi])
@@ -651,8 +865,16 @@ priv fn merge_scatter_partial(p: AggPartials, nparts: u64, na: u64, flat_mode: b
     }
     let out: Vec<AggPartials> = Vec.with_capacity(nparts)
     for b in 0..nparts {
-        let fl: Option<FlatAgg> = if has_flat { .Some(bflats[b].clone()) } else { .None }
-        out.push(AggPartials { keys: bkeys[b].clone(), states: bstates[b].clone(), gcount: p.gcount, acount: na, first_rows: bfrows[b].clone(), dense: .None, flat: fl })
+        let fl: Option<FlatAgg> = if has_flat {
+            .Some(std.mem.replace(mut bflats[b], FlatAgg.new(fkinds.clone())))
+        } else { .None }
+        let bk: Vec<Vec<bd.types.Value>> = std.mem.replace(mut bkeys[b], Vec.new())
+        let bst: Vec<bd.functions.AggState> = std.mem.replace(mut bstates[b], Vec.new())
+        let bfr: Vec<u64> = std.mem.replace(mut bfrows[b], Vec.new())
+        let kg: Vec<bd.types.Column> = if use_gcols {
+            std.mem.replace(mut bkg[b], Vec.new())
+        } else { Vec.new() }
+        out.push(AggPartials { keys: move bk, states: move bst, gcount: p.gcount, acount: na, first_rows: move bfr, dense: .None, flat: fl, gcols: move kg })
     }
     out
 }
@@ -678,21 +900,22 @@ pub fn merge_partials_partitioned(schema: bd.types.Schema, groups: Vec<bd.plan.E
         for oi in 0..order.len() {
             let p = parts[order[oi]]
             if p.dense is .Some(_) { use_partitioned = false; break }
-            if p.keys.len() == 0u64 { continue }
-            total += p.keys.len()
+            let ngp = part_ng(p)
+            if ngp == 0u64 { continue }
+            total += ngp
             match p.flat {
                 .Some(pf) => {
-                    if !flat_mode && total > p.keys.len() { use_partitioned = false; break }
+                    if !flat_mode && total > ngp { use_partitioned = false; break }
                     flat_mode = true
                     for ai in 0..aggs.len() {
-                        if ai >= pf.kinds.len() || pf.counts[ai].len() != p.keys.len() { use_partitioned = false; break }
+                        if ai >= pf.kinds.len() || pf.counts[ai].len() != ngp { use_partitioned = false; break }
                     }
                     if !use_partitioned { break }
                 },
                 .None => {
-                    if flat_mode && total > p.keys.len() { use_partitioned = false; break }
+                    if flat_mode && total > ngp { use_partitioned = false; break }
                     flat_mode = false
-                    if p.states.len() < p.keys.len() * aggs.len() { use_partitioned = false; break }
+                    if p.states.len() < ngp * aggs.len() { use_partitioned = false; break }
                 }
             }
         }
@@ -707,7 +930,8 @@ pub fn merge_partials_partitioned(schema: bd.types.Schema, groups: Vec<bd.plan.E
     let nparts: u64 = if threads * 2u64 > 32u64 { 32u64 } else { threads * 2u64 }
     let na = aggs.len()
     let scattered = std.tasks.par_map(order.view_of(), |oi| {
-        merge_scatter_partial(parts[oi].clone(), nparts, na, flat_mode)
+        let pc = parts[oi].clone()
+        merge_scatter_partial(mut pc, nparts, na, flat_mode)
     })
     let slots: Vec<u64> = Vec.with_capacity(nparts)
     for s in 0..nparts { slots.push(s) }
@@ -717,7 +941,7 @@ pub fn merge_partials_partitioned(schema: bd.types.Schema, groups: Vec<bd.plan.E
             let suborder: Vec<u64> = Vec.with_capacity(scattered.len())
             let si: u64 = 0
             for pi in 0..scattered.len() {
-                if scattered[pi][part].keys.len() > 0u64 {
+                if part_ng(scattered[pi][part]) > 0u64 {
                     suborder.push(si)
                     subparts.push(scattered[pi][part].clone())
                     si += 1u64
@@ -767,6 +991,12 @@ pub fn merge_partials_partitioned(schema: bd.types.Schema, groups: Vec<bd.plan.E
         }
         let gvals = prt.group_vals
         for gv in move gvals { fin.group_vals.push(move gv) }
+        let gcols_ok = groups.len() > 0u64 && prt.gcols.len() == groups.len() && (ng == 0u64 || prt.gcols[0].len() == ng)
+        if gcols_ok {
+            for k in 0..groups.len() {
+                for r in 0..ng { push_row_typed(mut fin.gcols[k], prt.gcols[k], r) }
+            }
+        }
         if flat_mode {
             let f_opt = std.mem.replace(mut prt.flat, .None)
             match f_opt {
@@ -780,7 +1010,7 @@ pub fn merge_partials_partitioned(schema: bd.types.Schema, groups: Vec<bd.plan.E
                                     if pf.kinds[ai] == 3u8 || pf.kinds[ai] == 5u8 {
                                         for v in pf.dsums[ai].view_of() { ff.dsums[ai].push(v) }
                                     }
-                                    if pf.kinds[ai] == 4u8 {
+                                    if pf.kinds[ai] == 4u8 || pf.kinds[ai] == 6u8 {
                                         for v in pf.isums[ai].view_of() { ff.isums[ai].push(v) }
                                     }
                                 }
@@ -2168,7 +2398,7 @@ pub fn try_parallel_agg_cols(cat: bd.types.Catalog, schema: bd.types.Schema, gro
                 agg_feed_typed_noreserve(cat.clone(), outer_v.view_of(), cols, m, mut rt_mut, mut wp, Vec.new(), 0u64, start)?
                 done += 1u64
             }
-            .Ok((done, rt_mut.partials_fast()))
+            .Ok((done, rt_mut.partials_typed()))
         } catch { e => .Err(e) }
         (r, wp.counters)
     })
@@ -2193,20 +2423,47 @@ pub fn try_parallel_agg_cols(cat: bd.types.Catalog, schema: bd.types.Schema, gro
 
 /// Overwrite distinct-agg slot `ai` in the main partials from the matching
 /// group in the dedup re-aggregate partial `cnt` (single agg, flat or
-/// states): the global dedup value goes into part 0 and every other part's
-/// slot is zeroed, so the final merge (which sums slots) yields it once.
+/// states): the global dedup value is written into the first partial that
+/// owns the group and every other partial holding the same group gets a zero
+/// slot, so the final merge (which sums slots) yields it exactly once.
 /// Group alignment is exact-key via the canonical append_key form.
-priv fn distinct_overwrite_slot(mut parts: Vec<AggPartials>, cnt: AggPartials, ai: u64, aggs: Vec<bd.plan.AggCall>) fails { bd.types.DbError } {
+priv fn distinct_overwrite_slot(mut parts: Vec<AggPartials>, mut cnt: AggPartials, ai: u64, aggs: Vec<bd.plan.AggCall>) fails { bd.types.DbError } {
     let na = aggs.len()
-    let cmap: Map<str, u64> = Map.new()
-    for ci in 0..cnt.keys.len() {
-        let ks = ""
-        for v in cnt.keys[ci].view_of() { append_key(mut ks, v.clone()) }
-        cmap.insert(move ks, ci)
+    // Dense partials carry groups only in slot arrays; materialise them to the
+    // flat keyed shape so ownership assignment sees every group.
+    if cnt.dense is .Some(_) {
+        match std.mem.replace(mut cnt.dense, .None) {
+            .Some(d) => { cnt = dense_to_flat_partials(d) },
+            .None => {}
+        }
     }
     for pi in 0..parts.len() {
+        if parts[pi].dense is .Some(_) {
+            let p = parts[pi].clone()
+            match std.mem.replace(mut p.dense, .None) {
+                .Some(d) => { parts[pi] = dense_to_flat_partials(d) },
+                .None => {}
+            }
+        }
+    }
+    let cmap: Map<str, u64> = Map.new()
+    let cnt_ng = part_ng(cnt)
+    if cnt.gcols.len() > 0u64 && cnt.keys.len() == 0u64 {
+        for ci in 0..cnt_ng {
+            cmap.insert(part_key_string(cnt, ci), ci)
+        }
+    } else {
+        for ci in 0..cnt.keys.len() {
+            let ks = ""
+            for v in cnt.keys[ci].view_of() { append_key(mut ks, v.clone()) }
+            cmap.insert(move ks, ci)
+        }
+    }
+    let owned: Map<str, u64> = Map.new()
+    for pi in 0..parts.len() {
         let p = parts[pi].clone()
-        if p.keys.len() == 0u64 { continue }
+        let ngp = part_ng(p)
+        if ngp == 0u64 { continue }
         match p.flat {
             .Some(_) => {
                 let f_opt = std.mem.replace(mut p.flat, .None)
@@ -2214,23 +2471,26 @@ priv fn distinct_overwrite_slot(mut parts: Vec<AggPartials>, cnt: AggPartials, a
                     .Some(f) => {
                         match cnt.flat {
                             .Some(cf) => {
-                                for gi in 0..p.keys.len() {
-                                    if pi == 0u64 {
-                                        let ks = ""
-                                        for v in p.keys[gi].view_of() { append_key(mut ks, v.clone()) }
-                                        let ci = match cmap.lookup(ks) {
-                                            .Some(x) => x,
-                                            .None => fail bd.types.DbError.new(.Internal, "distinct re-aggregate missing group")
-                                        }
+                                let fk = f.kinds[ai]
+                                for gi in 0..ngp {
+                                    let ks = part_key_string(p, gi)
+                                    let ci = match cmap.lookup(ks.clone()) {
+                                        .Some(x) => x,
+                                        .None => fail bd.types.DbError.new(.Internal, "distinct re-aggregate missing group")
+                                    }
+                                    let claim = match owned.lookup(ks.clone()) {
+                                        .Some(_) => false,
+                                        .None => true
+                                    }
+                                    if claim {
+                                        owned.insert(move ks, pi)
                                         f.counts[ai][gi] = cf.counts[0][ci]
-                                        let fk = f.kinds[ai]
                                         if fk == 3u8 || fk == 5u8 { f.dsums[ai][gi] = cf.dsums[0][ci] }
-                                        else if fk == 4u8 { f.isums[ai][gi] = cf.isums[0][ci] }
+                                        else if fk == 4u8 || fk == 6u8 { f.isums[ai][gi] = cf.isums[0][ci] }
                                     } else {
                                         f.counts[ai][gi] = 0u64
-                                        let fk = f.kinds[ai]
                                         if fk == 3u8 || fk == 5u8 { f.dsums[ai][gi] = 0.0 }
-                                        else if fk == 4u8 { f.isums[ai][gi] = bd.types.I128.ZERO }
+                                        else if fk == 4u8 || fk == 6u8 { f.isums[ai][gi] = bd.types.I128.ZERO }
                                     }
                                 }
                             },
@@ -2251,45 +2511,65 @@ priv fn distinct_overwrite_slot(mut parts: Vec<AggPartials>, cnt: AggPartials, a
                     .Some(cf) => {
                         let ac = aggs[ai]
                         let aty = match ac.arg { .Some(ae) => ae.ty.clone(), .None => bd.types.LogicalType.BigInt }
-                        for gi in 0..p.keys.len() {
+                        for gi in 0..ngp {
                             let idx = gi * na + ai
                             if idx < sts.len() {
-                                let st = bd.functions.AggState.new(ac.kind, aty.clone())
-                                if pi == 0u64 {
-                                    let ks = ""
+                                let ks = ""
+                                if p.keys.len() > gi && p.keys[gi].len() > 0u64 {
                                     for v in p.keys[gi].view_of() { append_key(mut ks, v.clone()) }
-                                    let ci = match cmap.lookup(ks) {
-                                        .Some(x) => x,
-                                        .None => fail bd.types.DbError.new(.Internal, "distinct re-aggregate missing group")
-                                    }
+                                } else {
+                                    for k in 0..p.gcols.len() { append_key(mut ks, p.gcols[k].get(gi)) }
+                                }
+                                let ci = match cmap.lookup(ks.clone()) {
+                                    .Some(x) => x,
+                                    .None => fail bd.types.DbError.new(.Internal, "distinct re-aggregate missing group")
+                                }
+                                let claim = match owned.lookup(ks.clone()) {
+                                    .Some(_) => false,
+                                    .None => true
+                                }
+                                if claim {
+                                    owned.insert(move ks, pi)
+                                    let st = bd.functions.AggState.new(ac.kind, aty.clone())
                                     st.count = cf.counts[0][ci]
                                     let ck = cf.kinds[0]
                                     if ck == 3u8 || ck == 5u8 {
                                         st.dsum = cf.dsums[0][ci]
-                                    } else if ck == 4u8 {
+                                    } else if ck == 4u8 || ck == 6u8 {
                                         let s128 = cf.isums[0][ci]
-                                        if aty.is_decimal() { st.dsum128 = s128 } else { st.hsum = bd.types.Value.HugeInt { hi: s128.high_i64(), lo: s128.low_u64() } }
+                                        if ck == 6u8 || aty.is_decimal() { st.dsum128 = s128 } else { st.hsum = bd.types.Value.HugeInt { hi: s128.high_i64(), lo: s128.low_u64() } }
                                     }
+                                    sts[idx] = move st
+                                } else {
+                                    sts[idx] = bd.functions.AggState.new(ac.kind, aty)
                                 }
-                                sts[idx] = move st
                             }
                         }
                     },
                     .None => {
-                        for gi in 0..p.keys.len() {
+                        let ac = aggs[ai]
+                        let aty = match ac.arg { .Some(ae) => ae.ty.clone(), .None => bd.types.LogicalType.BigInt }
+                        for gi in 0..ngp {
                             let idx = gi * na + ai
                             if idx >= sts.len() { continue }
-                            if pi == 0u64 {
-                                let ks = ""
+                            let ks = ""
+                            if p.keys.len() > gi && p.keys[gi].len() > 0u64 {
                                 for v in p.keys[gi].view_of() { append_key(mut ks, v.clone()) }
-                                let ci = match cmap.lookup(ks) {
-                                    .Some(x) => x,
-                                    .None => fail bd.types.DbError.new(.Internal, "distinct re-aggregate missing group")
-                                }
+                            } else {
+                                for k in 0..p.gcols.len() { append_key(mut ks, p.gcols[k].get(gi)) }
+                            }
+                            let ci = match cmap.lookup(ks.clone()) {
+                                .Some(x) => x,
+                                .None => fail bd.types.DbError.new(.Internal, "distinct re-aggregate missing group")
+                            }
+                            let claim = match owned.lookup(ks.clone()) {
+                                .Some(_) => false,
+                                .None => true
+                            }
+                            if claim {
+                                owned.insert(move ks, pi)
                                 if ci < cnt.states.len() { sts[idx] = cnt.states[ci].clone() }
                             } else {
-                                let ac = aggs[ai]
-                                let aty = match ac.arg { .Some(ae) => ae.ty.clone(), .None => bd.types.LogicalType.BigInt }
                                 sts[idx] = bd.functions.AggState.new(ac.kind, aty)
                             }
                         }
@@ -2350,7 +2630,7 @@ priv fn distinct_parallel_agg_cols(cat: bd.types.Catalog, schema: bd.types.Schem
                 agg_feed_typed_noreserve(cat.clone(), outer_v.view_of(), cols, m, mut rt2_mut, mut wp, Vec.new(), 0u64, start)?
                 done += 1u64
             }
-            .Ok((done, rt_mut.partials_fast(), rt2_mut.partials_fast()))
+            .Ok((done, rt_mut.partials_typed(), rt2_mut.partials_typed()))
         } catch { e => .Err(e) }
         (r, wp.counters)
     })
@@ -2393,8 +2673,8 @@ priv fn distinct_parallel_agg_cols(cat: bd.types.Catalog, schema: bd.types.Schem
         let dref: [bd.types.Column] = dcols.view_of()
         rt_c.update_columns(cat.clone(), outer_v.view_of(), dref, dn)?
     }
-    let cnt = rt_c.partials_fast()
-    distinct_overwrite_slot(mut parts, cnt, dai, aggs_main.clone())?
+    let cnt = rt_c.partials_typed()
+    distinct_overwrite_slot(mut parts, mut cnt, dai, aggs_main.clone())?
     let order: Vec<u64> = Vec.with_capacity(parts.len())
     for i in 0..parts.len() { order.push(i) }
     let rt = merge_partials_partitioned(schema, groups, aggs_main, parts, order, opts.preserve_order, threads_eff)?
@@ -2711,8 +2991,8 @@ pub fn try_parallel_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, in
                 acc.group_lookups += cc.group_lookups
                 done += 1u64
             }
-            let p2: AggPartials = if dual { rt2_mut.partials_fast() } else { AggPartials { keys: Vec.new(), states: Vec.new(), gcount: 0u64, acount: 0u64, first_rows: Vec.new() } }
-            .Ok((done, rt_mut.partials_fast(), move p2))
+            let p2: AggPartials = if dual { rt2_mut.partials_typed() } else { AggPartials { keys: Vec.new(), states: Vec.new(), gcount: 0u64, acount: 0u64, first_rows: Vec.new() } }
+            .Ok((done, rt_mut.partials_typed(), move p2))
         } catch { e => .Err(e) }
         (r, acc)
     })
@@ -2770,8 +3050,8 @@ pub fn try_parallel_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, in
                     let dref: [bd.types.Column] = dcols.view_of()
                     rt_c.update_columns(cat.clone(), outer_v.view_of(), dref, dn)?
                 }
-                let cnt = rt_c.partials_fast()
-                distinct_overwrite_slot(mut parts, cnt, di, aggs.clone())?
+                let cnt = rt_c.partials_typed()
+                distinct_overwrite_slot(mut parts, mut cnt, di, aggs.clone())?
             },
             .None => {}
         }
@@ -4340,7 +4620,7 @@ pub fn try_parallel_join_aggregate(
                 }
                 done += 1u64
             }
-            .Ok((done, rt_mut.partials_fast()))
+            .Ok((done, rt_mut.partials_typed()))
         } catch { e => .Err(e) }
         r
     })

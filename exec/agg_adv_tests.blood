@@ -1,0 +1,308 @@
+/// Adversarial aggregate/DISTINCT correctness and typed-merge regressions.
+namespace bd.exec
+
+priv fn ag_run(threads: str, sql: str) -> bd.types.Batch needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let cat = bd.types.Catalog.new()
+    let stmts = bd.plan.plan_sql(sql, cat)?
+    let s = bd.types.Settings.new()
+    s.set("threads", threads)?
+    let last = bd.types.Batch.new()
+    for i in 0..stmts.len() {
+        match execute_with(mut cat, mut s, stmts[i].clone())? {
+            .Rows(rs) => { last = rs.batch },
+            .Done => {}
+        }
+    }
+    last
+}
+
+priv fn ag_val_eq(a: bd.types.Value, b: bd.types.Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Null, _) => false,
+        (_, .Null) => false,
+        (.Int(x), .Int(y)) => x == y,
+        (.UInt(x), .UInt(y)) => x == y,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Text(x), .Text(y)) => x == y,
+        (.Double(x), .Double(y)) => x == y,
+        (.HugeInt { hi: h1, lo: l1 }, .HugeInt { hi: h2, lo: l2 }) => h1 == h2 && l1 == l2,
+        _ => match a.compare(b) { .Some(o) => o is .Equal, .None => false }
+    }
+}
+
+priv fn ag_batch_eq(a: bd.types.Batch, b: bd.types.Batch) {
+    assert a.columns.len() == b.columns.len()
+    assert a.len() == b.len()
+    for c in 0..a.columns.len() {
+        assert a.columns[c].len() == b.columns[c].len()
+        for r in 0..a.len() {
+            assert ag_val_eq(a.columns[c].get(r), b.columns[c].get(r))
+        }
+    }
+}
+
+priv fn ag_agg(kind: bd.functions.AggKind, move arg: Option<bd.plan.Expr>, ty: bd.types.LogicalType) -> bd.plan.AggCall {
+    bd.plan.AggCall { kind: kind, arg: arg, arg2: .None, distinct: false, filter: .None, order_by: [], ty: ty.clone(), name: "a" }
+}
+
+priv fn ag_key_row(vals: [i64]) -> Vec<bd.types.Value> {
+    let row: Vec<bd.types.Value> = Vec.with_capacity(vals.len())
+    for v in vals { row.push(.Int(v)) }
+    row
+}
+
+priv fn ag_part(move keys: Vec<Vec<bd.types.Value>>, counts: [u64], sums: [i64]) -> AggPartials {
+    let f = FlatAgg.new([4u8, 2u8])
+    for i in 0..keys.len() {
+        f.counts[0].push(1u64)
+        f.isums[0].push(bd.types.I128.from_i64(sums[i]))
+        f.counts[1].push(counts[i])
+    }
+    AggPartials { keys: keys, states: Vec.new(), gcount: 1u64, acount: 2u64, first_rows: Vec.new(), dense: .None, flat: .Some(f) }
+}
+
+test "agg adv distinct guards match serial (dict path, single and multiple distinct)" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let p = "tests/fixtures/p3/i_multi_rg.parquet"
+        let q1 = "SELECT s, count(DISTINCT k) AS ck, sum(v) AS sv FROM read_parquet('${p}') WHERE v > -1000000 GROUP BY s ORDER BY s NULLS LAST"
+        ag_batch_eq(ag_run("1", q1)?, ag_run("2", q1)?)
+        ag_batch_eq(ag_run("1", q1)?, ag_run("8", q1)?)
+        let q2 = "SELECT s, count(DISTINCT k) AS ck, count(DISTINCT id) AS ci, sum(v) AS sv FROM read_parquet('${p}') WHERE v > -1000000 GROUP BY s ORDER BY s NULLS LAST"
+        ag_batch_eq(ag_run("1", q2)?, ag_run("8", q2)?)
+        // repeated values across row groups must count once, not per worker
+        let b = ag_run("8", q1)?
+        let want_k: Vec<i64> = Vec.new()
+        let got = ag_run("1", q1)?
+        for r in 0..got.len() {
+            match got.columns[1].get(r) { .Int(x) => want_k.push(x), _ => assert false }
+        }
+        for r in 0..b.len() {
+            match b.columns[1].get(r) {
+                .Int(x) => assert x == want_k[r],
+                _ => assert false
+            }
+        }
+    }
+}
+
+test "agg adv mixed sum + count distinct high-cardinality exact and deterministic" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let q = "SELECT k % 50 AS g, sum(v) AS s, count(DISTINCT v % 7) AS cd FROM (SELECT i AS k, i * 3 AS v FROM range(200000) t(i)) q GROUP BY 1 ORDER BY 1"
+        let b1 = ag_run("1", q)?
+        assert b1.len() == 50
+        let b4 = ag_run("4", q)?
+        let b8 = ag_run("8", q)?
+        ag_batch_eq(b1, b4)
+        ag_batch_eq(b1, b8)
+        // determinism across repeated threaded runs
+        for _ in 0..3 { ag_batch_eq(b8, ag_run("8", q)?) }
+        let q2 = "SELECT k % 40 AS g, count(DISTINCT v % 5) AS cd, min(v) AS mn, max(v) AS mx FROM (SELECT i AS k, i * 3 AS v FROM range(200000) t(i)) q GROUP BY 1 ORDER BY 1"
+        let c1 = ag_run("1", q2)?
+        ag_batch_eq(c1, ag_run("8", q2)?)
+        ag_batch_eq(c1, ag_run("8", q2)?)
+    }
+}
+
+test "agg adv text key keeps binary collation across workers" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let q = "SELECT CASE WHEN i % 2 = 0 THEN 'A' ELSE 'a' END AS s, count(*) AS c, count(DISTINCT i % 7) AS cd FROM range(200000) t(i) GROUP BY 1 ORDER BY 1"
+        let b1 = ag_run("1", q)?
+        let b8 = ag_run("8", q)?
+        ag_batch_eq(b1, b8)
+        assert b8.len() == 2u64
+        assert b8.columns[0].get(0) is .Text("A")
+        assert b8.columns[0].get(1) is .Text("a")
+        match b8.columns[1].get(0) { .Int(x) => assert x == 100000i64, _ => assert false }
+        match b8.columns[2].get(0) { .Int(x) => assert x == 7i64, _ => assert false }
+    }
+}
+
+test "agg adv typed composite-key merge (int+text, 3 int, nulls) matches serial" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let p = "tests/fixtures/p3/i_multi_rg.parquet"
+        let q = "SELECT k, s, count(*) AS c, sum(v) AS sv FROM read_parquet('${p}') WHERE v > -1000000 GROUP BY 1, 2 ORDER BY 1 NULLS LAST, 2 NULLS LAST"
+        let b1 = ag_run("1", q)?
+        ag_batch_eq(b1, ag_run("2", q)?)
+        ag_batch_eq(b1, ag_run("8", q)?)
+        let q3 = "SELECT CASE WHEN i % 13 = 0 THEN NULL ELSE i % 5 END AS a, i % 7 AS b, i % 3 AS c, count(*), sum(i) FROM range(200000) t(i) GROUP BY 1, 2, 3 ORDER BY 1 NULLS LAST, 2, 3"
+        let g1 = ag_run("1", q3)?
+        ag_batch_eq(g1, ag_run("4", q3)?)
+        ag_batch_eq(g1, ag_run("8", q3)?)
+    }
+}
+
+test "agg adv distinct overwrite ownership across partials incl missing part0 group" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        // main partials: group 2 only in part0, groups 1+2 in part1.
+        // dedup re-aggregate cnt: group 1 -> 5, group 2 -> 7.
+        let aggs: Vec<bd.plan.AggCall> = [
+            ag_agg(.Sum, .Some(bd.plan.Expr { kind: .Column(1), ty: .BigInt }), .HugeInt),
+            ag_agg(.Count, .Some(bd.plan.Expr { kind: .Column(2), ty: .BigInt }), .BigInt)
+        ]
+        let k2: Vec<Vec<bd.types.Value>> = [ag_key_row([2i64])]
+        let k12: Vec<Vec<bd.types.Value>> = [ag_key_row([1i64]), ag_key_row([2i64])]
+        let parts: Vec<AggPartials> = Vec.with_capacity(2u64)
+        parts.push(ag_part(move k2, [99u64], [10i64]))
+        parts.push(ag_part(move k12, [88u64, 77u64], [20i64, 30i64]))
+        let ckeys: Vec<Vec<bd.types.Value>> = [ag_key_row([1i64]), ag_key_row([2i64])]
+        let cf = FlatAgg.new([2u8])
+        cf.counts[0].push(5u64)
+        cf.counts[0].push(7u64)
+        let cnt = AggPartials { keys: ckeys, states: Vec.new(), gcount: 1u64, acount: 1u64, first_rows: Vec.new(), dense: .None, flat: .Some(cf) }
+        let parts_m = parts
+        distinct_overwrite_slot(mut parts_m, mut cnt, 1u64, aggs.clone())?
+        let schema = bd.types.Schema { fields: [
+            bd.types.Field.new("g", .BigInt),
+            bd.types.Field.new("s", .HugeInt),
+            bd.types.Field.new("c", .BigInt)
+        ] }
+        let groups: Vec<bd.plan.Expr> = [bd.plan.Expr { kind: .Column(0), ty: .BigInt }]
+        let order: Vec<u64> = [0u64, 1u64]
+        let rt = merge_partials(schema, groups, aggs, parts_m, order)?
+        let (cols, n) = rt.finalize()?
+        assert n == 2u64
+        for r in 0..n {
+            let k: i64 = match cols[0].get(r) { .Int(x) => x, _ => assert false }
+            let c: i64 = match cols[2].get(r) { .Int(x) => x, _ => assert false }
+            if k == 1i64 { assert c == 5i64 } else if k == 2i64 { assert c == 7i64 } else { assert false }
+        }
+    }
+}
+
+priv fn ag_dbl(v: bd.types.Value) -> f64 {
+    match v {
+        .Double(x) => x,
+        _ => assert false
+    }
+}
+
+priv fn ag_avg_dec_want(sumv: bd.types.Value, cnt: bd.types.Value, scale: u8) -> f64 {
+    match (sumv, cnt) {
+        (.Decimal(d), .Int(c)) => bd.types.I128.to_f64(d.value) / (c.to_f64() * bd.types.pow10_f64(scale)),
+        _ => assert false
+    }
+}
+
+test "agg adv avg decimal exact grouped paths deterministic" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        // Signed int key, AVG(decimal) only (DenseKeyMap+flat). SUM/COUNT are
+        // returned alongside for an exact scaled-payload oracle.
+        let q_avg_i = "SELECT i % 37 AS k, avg(CAST(i * 1000003 + 7 AS DECIMAL(38,2))) AS a, sum(CAST(i * 1000003 + 7 AS DECIMAL(38,2))) AS s, count(*) AS c FROM range(50003) t(i) GROUP BY 1 ORDER BY 1"
+        let a1 = ag_run("1", q_avg_i)?
+        let a8 = ag_run("8", q_avg_i)?
+        ag_batch_eq(a1, a8)
+        assert a1.len() == 37u64
+        for r in 0..a1.len() {
+            assert ag_dbl(a1.columns[1].get(r)) == ag_avg_dec_want(a1.columns[2].get(r), a1.columns[3].get(r), 2u8)
+        }
+
+        // Text key (flat/hash path).
+        let q_avg_s = "SELECT CAST(i % 37 AS VARCHAR) AS k, avg(CAST(i * 1000003 + 7 AS DECIMAL(38,2))) AS a, sum(CAST(i * 1000003 + 7 AS DECIMAL(38,2))) AS s, count(*) AS c FROM range(50003) t(i) GROUP BY 1 ORDER BY 1"
+        let s1 = ag_run("1", q_avg_s)?
+        ag_batch_eq(s1, ag_run("8", q_avg_s)?)
+        assert s1.len() == 37u64
+        for r in 0..s1.len() {
+            assert ag_dbl(s1.columns[1].get(r)) == ag_avg_dec_want(s1.columns[2].get(r), s1.columns[3].get(r), 2u8)
+        }
+
+        // Signed int key with mixed aggregates (DenseAgg path).
+        let q_avg_d = "SELECT i % 37 AS k, avg(CAST(i * 1000003 + 7 AS DECIMAL(38,2))) AS a, sum(CAST(i * 1000003 + 7 AS DECIMAL(38,2))) AS s, count(*) AS c, sum(i) AS si FROM range(50003) t(i) GROUP BY 1 ORDER BY 1"
+        let d1 = ag_run("1", q_avg_d)?
+        ag_batch_eq(d1, ag_run("8", q_avg_d)?)
+        assert d1.len() == 37u64
+        for r in 0..d1.len() {
+            assert ag_dbl(d1.columns[1].get(r)) == ag_avg_dec_want(d1.columns[2].get(r), d1.columns[3].get(r), 2u8)
+        }
+
+        // Scale-10 vals-backed DECIMAL(38,10).
+        let q_avg_w = "SELECT i % 23 AS k, avg(CAST(i * 1234567891 + 3 AS DECIMAL(38,10))) AS a, sum(CAST(i * 1234567891 + 3 AS DECIMAL(38,10))) AS s, count(*) AS c FROM range(50003) t(i) GROUP BY 1 ORDER BY 1"
+        let w1 = ag_run("1", q_avg_w)?
+        ag_batch_eq(w1, ag_run("8", q_avg_w)?)
+        assert w1.len() == 23u64
+        for r in 0..w1.len() {
+            assert ag_dbl(w1.columns[1].get(r)) == ag_avg_dec_want(w1.columns[2].get(r), w1.columns[3].get(r), 10u8)
+        }
+
+        // Multi-row-group parquet parallel scan.
+        let p = "tests/fixtures/p3/i_multi_rg.parquet"
+        let q_avg_p = "SELECT s, avg(CAST(v * 1234567890123 AS DECIMAL(38,2))) AS a, sum(CAST(v * 1234567890123 AS DECIMAL(38,2))) AS ss, count(v) AS c FROM read_parquet('${p}') GROUP BY s ORDER BY s"
+        let p1 = ag_run("1", q_avg_p)?
+        ag_batch_eq(p1, ag_run("8", q_avg_p)?)
+        assert p1.len() == 6u64
+        for r in 0..p1.len() {
+            assert ag_dbl(p1.columns[1].get(r)) == ag_avg_dec_want(p1.columns[2].get(r), p1.columns[3].get(r), 2u8)
+        }
+    }
+}
+
+test "agg adv avg decimal window_self_join rewrite exact deterministic" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let q = "WITH t AS (SELECT i, i % 17 AS p, CAST(i * 9007199254741 + (i % 101) AS DECIMAL(38,2)) AS v FROM range(50003) q(i)) SELECT i, avg(v) OVER (PARTITION BY p) AS av, sum(v) OVER (PARTITION BY p) AS s, count(v) OVER (PARTITION BY p) AS c FROM t ORDER BY i"
+        let b1 = ag_run("1", q)?
+        let b8 = ag_run("8", q)?
+        ag_batch_eq(b1, b8)
+        let off = ag_run("1", "SET disabled_optimizers='window_self_join'; ${q}")?
+        ag_batch_eq(b1, off)
+        for r in 0..b1.len() {
+            assert ag_dbl(b1.columns[1].get(r)) == ag_avg_dec_want(b1.columns[2].get(r), b1.columns[3].get(r), 2u8)
+        }
+    }
+}
+
+test "agg adv avg decimal grouped join exact deterministic" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        // Even group sizes (250 groups x 200 rows) keep means away from row
+        // prices so the boundary comparison is insensitive to 1-ulp formulas.
+        let q_join = "WITH l AS (SELECT i, i % 250 AS p, CAST(i * 1000003 + 7 AS DECIMAL(18,2)) AS price FROM range(50000) q(i)), g AS (SELECT p, avg(price) AS typical FROM l GROUP BY p) SELECT sum(price) AS s FROM l JOIN g ON l.p = g.p WHERE price > typical"
+        let q_ref = "WITH l AS (SELECT i, i % 250 AS p, CAST(i * 1000003 + 7 AS DECIMAL(18,2)) AS price FROM range(50000) q(i)), g AS (SELECT p, CAST(sum(price) AS DOUBLE) / count(*) AS typical FROM l GROUP BY p) SELECT sum(price) AS s FROM l JOIN g ON l.p = g.p WHERE price > typical"
+        let j1 = ag_run("1", q_join)?
+        let j8 = ag_run("8", q_join)?
+        ag_batch_eq(j1, j8)
+        ag_batch_eq(j1, ag_run("1", q_ref)?)
+        ag_batch_eq(j1, ag_run("8", q_ref)?)
+    }
+}
+
+test "agg adv avg decimal edges nulls scale guards overflow" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let qneg = "SELECT avg(v) AS a FROM (VALUES (CAST('-1.50' AS DECIMAL(18,2))), (CAST('0.50' AS DECIMAL(18,2))), (CAST(NULL AS DECIMAL(18,2)))) t(v)"
+        let bneg = ag_run("1", qneg)?
+        assert bneg.len() == 1u64
+        assert ag_dbl(bneg.columns[0].get(0)) == -0.5
+        let qempty = "SELECT avg(CAST(x AS DECIMAL(18,2))) AS a FROM (SELECT 1 AS x WHERE false) t"
+        let be = ag_run("1", qempty)?
+        assert be.columns[0].get(0) is .Null
+        let qnull = "SELECT avg(CAST(x AS DECIMAL(18,2))) AS a FROM (SELECT CAST(NULL AS BIGINT) AS x) t"
+        let bn = ag_run("1", qnull)?
+        assert bn.columns[0].get(0) is .Null
+
+        let qw = "SELECT avg(v) AS a, sum(v) AS s, count(v) AS c FROM (VALUES (CAST('1234567890123456789012345678.1234567890' AS DECIMAL(38,10))), (CAST('-1234567890123456789012345678.1234567890' AS DECIMAL(38,10))), (CAST('1234567890123456789012345678.1234567890' AS DECIMAL(38,10))), (CAST(NULL AS DECIMAL(38,10)))) t(v)"
+        let bw = ag_run("1", qw)?
+        assert ag_dbl(bw.columns[0].get(0)) == ag_avg_dec_want(bw.columns[1].get(0), bw.columns[2].get(0), 10u8)
+
+        // DECIMAL(38) range overflow is checked at finalize.
+        let ovf = "SELECT avg(x) FROM (VALUES (CAST(50000000000000000000000000000000000000 AS DECIMAL(38,0))),(CAST(50000000000000000000000000000000000000 AS DECIMAL(38,0)))) t(x)"
+        match try ag_run("1", ovf) {
+            .Err(e) => {
+                assert e.kind is .OutOfRange
+                assert e.message == "Overflow in sum of DECIMAL(38,0)"
+            },
+            .Ok(_) => assert false
+        }
+        // I128 overflow during accumulation.
+        let ovf2 = "SELECT avg(x) FROM (VALUES (CAST(99999999999999999999999999999999999999 AS DECIMAL(38,0))),(CAST(99999999999999999999999999999999999999 AS DECIMAL(38,0)))) t(x)"
+        match try ag_run("1", ovf2) {
+            .Err(e) => {
+                assert e.kind is .OutOfRange
+                assert e.message == "Overflow in sum of DECIMAL(38,0)"
+            },
+            .Ok(_) => assert false
+        }
+        // Intermediate sum above DECIMAL(38) that cancels is valid.
+        let can = "SELECT avg(x) AS a FROM (VALUES (CAST(60000000000000000000000000000000000000 AS DECIMAL(38,0))),(CAST(60000000000000000000000000000000000000 AS DECIMAL(38,0))),(CAST(-60000000000000000000000000000000000000 AS DECIMAL(38,0)))) t(x)"
+        let bc = ag_run("1", can)?
+        assert ag_dbl(bc.columns[0].get(0)) == 2.0000000000000001e37
+        ag_batch_eq(bc, ag_run("8", can)?)
+    }
+}
