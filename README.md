@@ -19,7 +19,9 @@ toolkit. No Electron, no Node, no browser. Run `bux` and a window opens.
 
 ## Performance & Size vs DuckDB 2.0.1
 
-**4.7× smaller binary, 1.96× faster on TPC-H SF=0.1 (22/22 faster), 1.14× faster on TPC-H SF=1.0 (0.88× geomean, 16/22 faster, lower RSS on all 22/22 queries), 4.1× faster cold startup.**
+**Latest v0.2.0 measurement (2027-01-02, Linux x86-64, 8 threads, DuckDB CLI 2.0.1, medians of 3):** TPC-H SF=1.0 regular suite (22 queries) geomean **0.97×** (16/22 faster, 22/22 ok, lower peak RSS on 22/22); H2O db-benchmark 10M rows geomean **1.71×** (1/10 faster, 10/10 matching — slower than DuckDB); adversarial TPC-H SF=1.0 (132 named comparisons, 92 unique statements) **131/132 matching**, named-variant geomean **1.74×** (down from 8.68×), adversarial-headline dist geomean **1.90×** (down from 15.18×), variant slowdown geomean **6.85×** (down from 46.56×), original 22 controls **0.90×**. Full tables in [docs/benchmarks.md](docs/benchmarks.md#0-v020-snapshot-2027-01-02-linux-x86-64).
+
+**2026-12-29 macOS snapshot (historical, Blood 0.0.26):** 4.7× smaller binary, 1.96× faster on TPC-H SF=0.1 (22/22 faster), 1.14× faster on TPC-H SF=1.0 (0.88× geomean, 16/22 faster, lower RSS on all 22/22 queries), 4.1× faster cold startup.
 
 Measured CLI-vs-CLI against DuckDB `v2.0.1` on Apple Silicon (macOS arm64, 2026-12-29, Blood 0.0.26; medians of 3–5 runs; every query result verified cell-by-cell against DuckDB 2.0.1):
 
