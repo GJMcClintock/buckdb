@@ -1059,7 +1059,12 @@ pub fn sel_cmp_const(col: bd.types.Column, sel: [u32], n: u64, op: bd.parser.Bin
         return .None
     }
     if ty.is_float() {
-        if cv is .Double(k) {
+        let k: f64 = match cv {
+            .Double(x) => x,
+            .Decimal(d) => bd.types.Decimal128.to_f64(d),
+            _ => return .None
+        }
+        {
             if bulk {
                 let kn = std.f64.is_nan(k)
                 let out: Vec<u8> = Vec.new()
@@ -1121,7 +1126,6 @@ pub fn sel_cmp_const(col: bd.types.Column, sel: [u32], n: u64, op: bd.parser.Bin
             }
             return .Some(out)
         }
-        return .None
     }
     if ty.is_unsigned() && !(ty is .UHugeInt) {
         if cv is .UInt(k) {
@@ -1199,6 +1203,16 @@ pub fn sel_cmp_const(col: bd.types.Column, sel: [u32], n: u64, op: bd.parser.Bin
                 return .Some(out)
             },
             .None => return .None
+        }
+    }
+    // Mixed DECIMAL vs DOUBLE / INT bounds: DuckDB compares DECIMAL against
+    // DOUBLE by casting the decimal to DOUBLE (exact gate shared with CAST).
+    if ty.is_decimal() {
+        if cv is .Double(k) {
+            match v_cast_double_col(col, n, .Double) {
+                .Some(dc) => return sel_cmp_const(dc, sel, n, op, .Double(k)),
+                .None => return .None
+            }
         }
     }
     if ty.is_decimal() && col.ints.len() >= n {
@@ -1490,6 +1504,54 @@ pub fn sel_cmp_col(left: bd.types.Column, right: bd.types.Column, sel: [u32], n:
     .None
 }
 
+/// Typed comparison of two materialised columns. Mixed DECIMAL/DOUBLE promotes
+/// the decimal side to DOUBLE, matching DuckDB; unsupported pairs return None
+/// so callers keep the per-row eval fallback.
+priv fn v_cmp_cols(left: bd.types.Column, right: bd.types.Column, sel: [u32], n: u64, op: bd.parser.BinaryOp) -> Option<Vec<u8>> {
+    let lty = left.ty()
+    let rty = right.ty()
+    if lty == rty {
+        if lty.is_decimal() {
+            let out: Vec<u8> = Vec.with_capacity(sel_len(n, sel))
+            for slot in 0..sel_len(n, sel) {
+                let row = sel_row(sel, slot)
+                if !left.is_valid(row) || !right.is_valid(row) { out.push(0); continue }
+                match (dec_cell_i128(left, row), dec_cell_i128(right, row)) {
+                    (.Some(a), .Some(b)) => out.push(cmp_code_ord(bd.types.I128.cmp(a, b), op)),
+                    _ => return .None
+                }
+            }
+            return .Some(out)
+        }
+        return sel_cmp_col(left, right, sel, n, op)
+    }
+    if lty.is_decimal() && rty.is_float() {
+        match v_cast_double_col(left, n, rty.clone()) {
+            .Some(lc) => return sel_cmp_col(lc, right, sel, n, op),
+            .None => return .None
+        }
+    }
+    if lty.is_float() && rty.is_decimal() {
+        match v_cast_double_col(right, n, lty.clone()) {
+            .Some(rc) => return sel_cmp_col(left, rc, sel, n, op),
+            .None => return .None
+        }
+    }
+    .None
+}
+
+/// Materialise one predicate operand: a raw source column is used in place,
+/// anything else goes through the vector projection kernels.
+priv fn v_plain_operand(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Expr, cols: [bd.types.Column], n: u64, seqs: Vec<std.cell.Cell<i64>>) -> bd.types.Column needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    match e.kind {
+        .Column(ci) => {
+            if ci < cols.len() { return cols[ci].clone() }
+            fail bd.types.DbError.new(.Internal, "column index ${ci} out of range")
+        },
+        _ => chunkcol_plain(project_vec_cols(cat, outer, e, cols, n, seqs)?)
+    }
+}
+
 /// Comparison mask for a predicate leaf, using the kernels when types match
 /// and falling back to `eval` (exact same semantics/errors) otherwise.
 pub fn pred_leaf_mask(cat: bd.types.Catalog, outer: [bd.types.Value], left: bd.plan.Expr, right: bd.plan.Expr, op: bd.parser.BinaryOp, cols: [bd.types.Column], n: u64, seqs: Vec<std.cell.Cell<i64>> = Vec.new()) -> Vec<u8> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
@@ -1617,6 +1679,14 @@ pub fn pred_leaf_mask(cat: bd.types.Catalog, outer: [bd.types.Value], left: bd.p
             .Some(m) => return m,
             .None => {}
         }
+    }
+    // Expression-vs-expression (e.g. Q17 CAST(col AS DOUBLE) < 0.2 * col):
+    // materialise both sides with the vector kernels and compare the columns.
+    let g_lcol = v_plain_operand(cat.clone(), outer, left.clone(), cols, n, seqs)?
+    let g_rcol = v_plain_operand(cat.clone(), outer, right.clone(), cols, n, seqs)?
+    match v_cmp_cols(g_lcol, g_rcol, sel_ref, n, op) {
+        .Some(g_m) => return g_m,
+        .None => {}
     }
     let out: Vec<u8> = Vec.with_capacity(n)
     for r in 0..n {
@@ -2144,6 +2214,17 @@ priv fn int_arith_fast(ty: bd.types.LogicalType) -> bool {
     ty is .TinyInt || ty is .SmallInt || ty is .Integer || ty is .BigInt
 }
 
+/// Numeric operand -> f64 exactly as eval_arith's `as_f64()` does.
+priv fn v_val_f64(v: bd.types.Value) -> Option<f64> {
+    match v {
+        .Double(x) => .Some(x),
+        .Int(x) => .Some(x.to_f64()),
+        .UInt(x) => .Some(x.to_f64()),
+        .Decimal(d) => .Some(bd.types.Decimal128.to_f64(d)),
+        _ => .None
+    }
+}
+
 /// `col op constant` with eval's checked arithmetic; unsupported shapes use
 /// eval_arith per row so DbError text is identical.
 pub fn arith_const(col: bd.types.Column, sel: [u32], n: u64, op: bd.parser.BinaryOp, cv: bd.types.Value, res_ty: bd.types.LogicalType) -> bd.types.Column needs { std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
@@ -2202,7 +2283,8 @@ pub fn arith_const(col: bd.types.Column, sel: [u32], n: u64, op: bd.parser.Binar
         }
     }
     let fast_int = is_arith_op(op) && (op is .Add || op is .Sub || op is .Mul) && int_arith_fast(ty) && cv is .Int
-    let fast_float = is_arith_op(op) && (op is .Add || op is .Sub || op is .Mul) && ty.is_float() && cv is .Double
+    let kf_opt: Option<f64> = v_val_f64(cv.clone())
+    let fast_float = is_arith_op(op) && (op is .Add || op is .Sub || op is .Mul) && ty.is_float() && res_ty.is_float() && kf_opt is .Some(_)
     if fast_int {
         let k: i64 = match cv { .Int(x) => x, _ => 0 }
         let what = if op is .Add { "addition" } else if op is .Sub { "subtraction" } else { "multiplication" }
@@ -2263,7 +2345,10 @@ pub fn arith_const(col: bd.types.Column, sel: [u32], n: u64, op: bd.parser.Binar
         return out
     }
     if fast_float {
-        let k: f64 = match cv { .Double(x) => x, _ => 0.0 }
+        let k: f64 = match kf_opt {
+            .Some(x) => x,
+            .None => 0.0
+        }
         for slot in 0..m {
             let row = sel_row(sel, slot)
             if !col.is_valid(row) { out.push_null(); continue }
@@ -2278,8 +2363,11 @@ pub fn arith_const(col: bd.types.Column, sel: [u32], n: u64, op: bd.parser.Binar
         return out
     }
     // Float division mirrors eval_arith: Div by zero is inf/NaN, IntDiv is NULL.
-    if is_arith_op(op) && (op is .Div || op is .IntDiv) && ty.is_float() && cv is .Double && res_ty.is_float() {
-        let k: f64 = match cv { .Double(x) => x, _ => 0.0 }
+    if is_arith_op(op) && (op is .Div || op is .IntDiv) && ty.is_float() && kf_opt is .Some(_) && res_ty.is_float() {
+        let k: f64 = match kf_opt {
+            .Some(x) => x,
+            .None => 0.0
+        }
         for slot in 0..m {
             let row = sel_row(sel, slot)
             if !col.is_valid(row) { out.push_null(); continue }
@@ -2310,6 +2398,20 @@ pub fn arith_col_col(left: bd.types.Column, right: bd.types.Column, sel: [u32], 
     let lty = left.ty()
     let rty = right.ty()
     let is_basic = is_arith_op(op) && (op is .Add || op is .Sub || op is .Mul)
+    // FLOAT-result arithmetic with a DECIMAL/INT operand: eval computes in f64
+    // and rounds the result, so widen the non-float column and reuse fast_float.
+    if is_basic && res_ty.is_float() && ((lty.is_decimal() || int_arith_fast(lty.clone())) && rty.is_float()) {
+        match v_cast_double_col(left, n, .Double) {
+            .Some(lc) => return arith_col_col(lc, right, sel, n, op, res_ty.clone())?,
+            .None => {}
+        }
+    }
+    if is_basic && res_ty.is_float() && (lty.is_float() && (rty.is_decimal() || int_arith_fast(rty.clone()))) {
+        match v_cast_double_col(right, n, .Double) {
+            .Some(rc) => return arith_col_col(left, rc, sel, n, op, res_ty.clone())?,
+            .None => {}
+        }
+    }
     let fast_int = is_basic && int_arith_fast(lty.clone()) && int_arith_fast(rty.clone())
     let fast_float = is_basic && lty.is_float() && rty.is_float()
     if fast_int {
@@ -2979,6 +3081,12 @@ pub fn project_vec(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.plan.Ex
                         .None => {}
                     }
                 }
+                let lcol = chunkcol_plain(project_vec(cat.clone(), outer, left.view(), ch.clone(), seqs)?)
+                let rcol = chunkcol_plain(project_vec(cat.clone(), outer, right.view(), ch.clone(), seqs)?)
+                match v_cmp_cols(lcol, rcol, no_sel.view_of(), m, op) {
+                    .Some(mask) => return .Plain(mask_bool_col(mask.view_of())),
+                    .None => {}
+                }
             }
             if is_arith_op(op) && left.view().ty.is_numeric() && right.view().ty.is_numeric() && e.ty.is_numeric() {
                 let lc: Option<u64> = match left.view().kind { .Column(i) => .Some(i), _ => .None }
@@ -3465,6 +3573,12 @@ pub fn project_vec_cols(cat: bd.types.Catalog, outer: [bd.types.Value], e: bd.pl
                         .Some(mask) => return .Plain(mask_bool_col(mask.view_of())),
                         .None => {}
                     }
+                }
+                let lcol = v_plain_operand(cat.clone(), outer, left.view().to_owned(), cols, n, seqs)?
+                let rcol = v_plain_operand(cat.clone(), outer, right.view().to_owned(), cols, n, seqs)?
+                match v_cmp_cols(lcol, rcol, sel_ref, n, op) {
+                    .Some(mask) => return .Plain(mask_bool_col(mask.view_of())),
+                    .None => {}
                 }
             }
             if e.ty.is_decimal() {

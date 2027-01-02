@@ -1,0 +1,167 @@
+/// Adversarial radix-partitioned parallel aggregation regressions:
+/// disjoint group ownership, NULL/text keys, expression keys, decimal sums,
+/// multi-DISTINCT, typed MIN/MAX, preserve-order and threads 1 vs 8 equality.
+namespace bd.exec
+
+priv fn ar_run(threads: str, sql: str) -> bd.types.Batch needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let cat = bd.types.Catalog.new()
+    let stmts = bd.plan.plan_sql(sql, cat)?
+    let s = bd.types.Settings.new()
+    s.set("threads", threads)?
+    let last = bd.types.Batch.new()
+    for i in 0..stmts.len() {
+        match execute_with(mut cat, mut s, stmts[i].clone())? {
+            .Rows(rs) => { last = rs.batch },
+            .Done => {}
+        }
+    }
+    last
+}
+
+priv fn ar_val_eq(a: bd.types.Value, b: bd.types.Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Null, _) => false,
+        (_, .Null) => false,
+        (.Int(x), .Int(y)) => x == y,
+        (.UInt(x), .UInt(y)) => x == y,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Text(x), .Text(y)) => x == y,
+        (.Double(x), .Double(y)) => x == y,
+        (.HugeInt { hi: h1, lo: l1 }, .HugeInt { hi: h2, lo: l2 }) => h1 == h2 && l1 == l2,
+        _ => match a.compare(b) { .Some(o) => o is .Equal, .None => false }
+    }
+}
+
+priv fn ar_batch_eq(a: bd.types.Batch, b: bd.types.Batch) {
+    assert a.columns.len() == b.columns.len()
+    assert a.len() == b.len()
+    for c in 0..a.columns.len() {
+        assert a.columns[c].len() == b.columns[c].len()
+        for r in 0..a.len() {
+            assert ar_val_eq(a.columns[c].get(r), b.columns[c].get(r))
+        }
+    }
+}
+
+priv fn ar_col_eq(a: bd.types.Column, b: bd.types.Column) {
+    assert a.len() == b.len()
+    for r in 0..a.len() { assert ar_val_eq(a.get(r), b.get(r)) }
+}
+
+test "radix adv grouped aggregate preserves first-row order with NULL/text keys" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let p = "tests/fixtures/p3/i_multi_rg.parquet"
+        // No ORDER BY: radix must preserve the serial first-occurrence order.
+        let q1 = "SELECT k, s, count(*) AS c, sum(v) AS sv FROM read_parquet('${p}') GROUP BY 1,2"
+        let b1 = ar_run("1", q1)?
+        let b8 = ar_run("8", q1)?
+        ar_batch_eq(b1, b8)
+        // NULL/NULL group is first in the fixture's scan order.
+        assert ar_val_eq(b8.columns[0].get(0), .Null)
+        assert ar_val_eq(b8.columns[1].get(0), .Null)
+        let tot: u64 = 0u64
+        for r in 0..b8.len() {
+            match b8.columns[2].get(r) {
+                .Int(c) => { tot += c.to_u64() },
+                _ => { assert false }
+            }
+        }
+        assert tot == 8192u64
+        // Text-only key (NULL group included) and integer-only key (dense path).
+        let q2 = "SELECT s, count(*) AS c, sum(v) AS sv FROM read_parquet('${p}') GROUP BY 1"
+        ar_batch_eq(ar_run("1", q2)?, ar_run("8", q2)?)
+        let q3 = "SELECT k, count(*) AS c, sum(v) AS sv FROM read_parquet('${p}') GROUP BY 1"
+        ar_batch_eq(ar_run("1", q3)?, ar_run("8", q3)?)
+    }
+}
+
+test "radix adv expression keys, decimal sums and date MIN/MAX match serial" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let p = "tests/fixtures/p3/i_multi_rg.parquet"
+        // Expression group key + decimal expression SUM; exact decimal values.
+        let qd = "SELECT k % 3 AS m, s, sum(CAST(v AS DECIMAL(38,2)) * CAST(id AS DECIMAL(38,2))) AS d FROM read_parquet('${p}') GROUP BY 1,2 ORDER BY 1 NULLS LAST, 2 NULLS LAST"
+        let d1 = ar_run("1", qd)?
+        let d8 = ar_run("8", qd)?
+        ar_batch_eq(d1, d8)
+        // MIN/MAX over DATE (flat typed MIN/MAX kernels) and over BIGINT.
+        let qdt = "SELECT k, min(DATE '2000-01-01' + CAST(id AS INTEGER)) AS mn, max(DATE '2000-01-01' + CAST(id AS INTEGER)) AS mx, min(v) AS lo, max(v) AS hi FROM read_parquet('${p}') GROUP BY 1 ORDER BY 1 NULLS LAST"
+        ar_batch_eq(ar_run("1", qdt)?, ar_run("8", qdt)?)
+        // compute aliases so JSON metadata (if any) does not hide column values
+        let qdt2 = "SELECT k AS kk, min(DATE '2000-01-01' + CAST(id AS INTEGER)) AS mn, max(DATE '2000-01-01' + CAST(id AS INTEGER)) AS mx FROM read_parquet('${p}') GROUP BY k ORDER BY k NULLS LAST"
+        ar_batch_eq(ar_run("1", qdt2)?, ar_run("8", qdt2)?)
+    }
+}
+
+test "radix adv multiple DISTINCT aggs exact and deterministic" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let p = "tests/fixtures/p3/i_multi_rg.parquet"
+        // Two/mixed DISTINCT aggs (previously serial-only) + duplicate groups
+        // spread across partitions and NULL/text keys.
+        let q1 = "SELECT k, s, count(DISTINCT id) AS ci, count(DISTINCT v) AS cv, sum(v) AS sv, min(v) AS lo, max(v) AS hi FROM read_parquet('${p}') GROUP BY 1,2 ORDER BY 1 NULLS LAST, 2 NULLS LAST"
+        let a1 = ar_run("1", q1)?
+        let a8 = ar_run("8", q1)?
+        ar_batch_eq(a1, a8)
+        let q2 = "SELECT s, count(DISTINCT k) AS ck, count(DISTINCT v) AS cv, sum(v) AS sv FROM read_parquet('${p}') GROUP BY 1 ORDER BY 1 NULLS LAST"
+        let c1 = ar_run("1", q2)?
+        let c8 = ar_run("8", q2)?
+        ar_batch_eq(c1, c8)
+        // Determinism: repeated 8-thread runs and no-ORDER BY preserve-order runs.
+        ar_batch_eq(c8, ar_run("8", q2)?)
+        let q3 = "SELECT k, count(DISTINCT id) AS ci, count(DISTINCT v) AS cv, sum(v) AS sv FROM read_parquet('${p}') GROUP BY 1"
+        ar_batch_eq(ar_run("1", q3)?, ar_run("8", q3)?)
+        // Exact values: each group's DISTINCT id count must equal its row count
+        // since id is unique in the fixture.
+        let q4 = "SELECT k, s, count(*) AS c, count(DISTINCT id) AS ci FROM read_parquet('${p}') GROUP BY 1,2 ORDER BY 1 NULLS LAST, 2 NULLS LAST"
+        let b4 = ar_run("8", q4)?
+        for r in 0..b4.len() {
+            let c = match b4.columns[2].get(r) { .Int(x) => x, _ => { assert false } }
+            let ci = match b4.columns[3].get(r) { .Int(x) => x, _ => { assert false } }
+            assert c == ci
+        }
+    }
+}
+
+test "radix adv materialized-cols path multi DISTINCT mixed with sum/min/max" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let inb = ar_run("1", "SELECT i % 5000 AS k, CASE WHEN i % 5 = 0 THEN NULL ELSE 't' || CAST(i % 7 AS VARCHAR) END AS s, (i * 17) % 1009 AS v, i AS id FROM range(200000) t(i)")?
+        let n = inb.len()
+        assert n == 200000u64
+        let schema = bd.types.Schema { fields: [
+            bd.types.Field.new("k", .BigInt),
+            bd.types.Field.new("s", .Varchar),
+            bd.types.Field.new("c", .BigInt),
+            bd.types.Field.new("cd", .BigInt),
+            bd.types.Field.new("mn", .BigInt),
+            bd.types.Field.new("mx", .BigInt),
+            bd.types.Field.new("sv", .HugeInt)
+        ] }
+        let groups: Vec<bd.plan.Expr> = [
+            bd.plan.Expr { kind: .Column(0), ty: .BigInt },
+            bd.plan.Expr { kind: .Column(1), ty: .Varchar }
+        ]
+        let aggs: Vec<bd.plan.AggCall> = [
+            bd.plan.AggCall { kind: .CountStar, arg: .None, arg2: .None, distinct: false, filter: .None, order_by: [], ty: .BigInt, name: "c" },
+            bd.plan.AggCall { kind: .Count, arg: .Some(bd.plan.Expr { kind: .Column(2), ty: .BigInt }), arg2: .None, distinct: true, filter: .None, order_by: [], ty: .BigInt, name: "cd" },
+            bd.plan.AggCall { kind: .Min, arg: .Some(bd.plan.Expr { kind: .Column(3), ty: .BigInt }), arg2: .None, distinct: false, filter: .None, order_by: [], ty: .BigInt, name: "mn" },
+            bd.plan.AggCall { kind: .Max, arg: .Some(bd.plan.Expr { kind: .Column(3), ty: .BigInt }), arg2: .None, distinct: false, filter: .None, order_by: [], ty: .BigInt, name: "mx" },
+            bd.plan.AggCall { kind: .Sum, arg: .Some(bd.plan.Expr { kind: .Column(2), ty: .BigInt }), arg2: .None, distinct: false, filter: .None, order_by: [], ty: .HugeInt, name: "sv" }
+        ]
+        let cat = bd.types.Catalog.new()
+        let outer: Vec<bd.types.Value> = Vec.new()
+        // Serial oracle on the same materialised input.
+        let rt = AggRuntime.new(schema.clone(), groups.clone(), aggs.clone())
+        rt.update_columns(cat.clone(), outer.view_of(), inb.columns.view_of(), n)?
+        let (ocols, on) = rt.finalize()?
+        let opts = ParallelOpts { threads: 8u64, preserve_order: true }
+        match try_radix_agg_cols(cat.clone(), schema.clone(), groups.clone(), aggs.clone(), inb.columns.view_of(), n, outer.view_of(), opts, Profile.disabled(), 8u64)? {
+            .Some(pair) => {
+                let (pcols, pn) = pair
+                assert pn == on
+                assert pcols.len() == ocols.len()
+                for k in 0..pcols.len() { ar_col_eq(ocols[k], pcols[k]) }
+            },
+            .None => { assert false }
+        }
+    }
+}

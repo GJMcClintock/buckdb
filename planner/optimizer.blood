@@ -2417,6 +2417,143 @@ priv fn sub_expr_cols(e: bd.plan.Expr, base: u64) -> bd.plan.Expr {
     }
 }
 
+/// Substitute Aggregate output group columns with their group expressions so
+/// a filter over group keys can run below the Aggregate. ok=false when a
+/// column is not a group output, or its output type/collation differs from
+/// the group expression (skip rather than change typing/collation semantics).
+priv fn agg_subst_expr(e: bd.plan.Expr, groups: Vec<bd.plan.Expr>, out_schema: bd.types.Schema,
+    saw_col: bool, ok: bool) -> (bd.plan.Expr, bool, bool) {
+    let ty = e.ty.clone()
+    let coll = e.collation
+    match e.kind.clone() {
+        .Column(i) => {
+            if i >= groups.len() || i >= out_schema.fields.len() { return (e.clone(), saw_col, false) }
+            let g = groups[i].clone()
+            let f = out_schema.fields[i].clone()
+            if !expr_push_safe(g.clone()) { return (e.clone(), saw_col, false) }
+            // Conservative: no collated group key pushdown.
+            if f.ty != g.ty || f.collation.len() > 0 || g.collation != 0 { return (e.clone(), saw_col, false) }
+            (g, true, ok)
+        },
+        .Literal(_) => (e.clone(), saw_col, ok),
+        .Unary { op, arg } => {
+            let (na, s1, o1) = agg_subst_expr(arg.view().to_owned(), groups, out_schema, saw_col, ok)
+            (bd.plan.Expr { kind: .Unary { op: op, arg: Box.new(na) }, ty: ty, collation: coll }, s1, o1)
+        },
+        .Binary { op, left, right } => {
+            let (nl, s1, o1) = agg_subst_expr(left.view().to_owned(), groups.clone(), out_schema.clone(), saw_col, ok)
+            let (nr, s2, o2) = agg_subst_expr(right.view().to_owned(), groups, out_schema, s1, o1)
+            (bd.plan.Expr { kind: .Binary { op: op, left: Box.new(nl), right: Box.new(nr) }, ty: ty, collation: coll }, s2, o2)
+        },
+        .IsNull { arg, negated } => {
+            let (na, s1, o1) = agg_subst_expr(arg.view().to_owned(), groups, out_schema, saw_col, ok)
+            (bd.plan.Expr { kind: .IsNull { arg: Box.new(na), negated: negated }, ty: ty, collation: coll }, s1, o1)
+        },
+        .Cast { arg, ty: cty, try_ } => {
+            let (na, s1, o1) = agg_subst_expr(arg.view().to_owned(), groups, out_schema, saw_col, ok)
+            (bd.plan.Expr { kind: .Cast { arg: Box.new(na), ty: cty, try_: try_ }, ty: ty, collation: coll }, s1, o1)
+        },
+        .Like { arg, pattern, negated, ilike } => {
+            let (na, s1, o1) = agg_subst_expr(arg.view().to_owned(), groups.clone(), out_schema.clone(), saw_col, ok)
+            let (np, s2, o2) = agg_subst_expr(pattern.view().to_owned(), groups, out_schema, s1, o1)
+            (bd.plan.Expr { kind: .Like { arg: Box.new(na), pattern: Box.new(np), negated: negated, ilike: ilike }, ty: ty, collation: coll }, s2, o2)
+        },
+        .InList { arg, list, negated } => {
+            let (na, s0, o0) = agg_subst_expr(arg.view().to_owned(), groups.clone(), out_schema.clone(), saw_col, ok)
+            let nl: Vec<bd.plan.Expr> = Vec.with_capacity(list.len())
+            let cur_s = s0
+            let cur_o = o0
+            for i in 0..list.len() {
+                let (x, s1, o1) = agg_subst_expr(list[i].clone(), groups.clone(), out_schema.clone(), cur_s, cur_o)
+                nl.push(x)
+                cur_s = s1
+                cur_o = o1
+            }
+            (bd.plan.Expr { kind: .InList { arg: Box.new(na), list: nl, negated: negated }, ty: ty, collation: coll }, cur_s, cur_o)
+        },
+        .Case { whens, else_ } => {
+            let nw: Vec<(bd.plan.Expr, bd.plan.Expr)> = Vec.with_capacity(whens.len())
+            let cur_s = saw_col
+            let cur_o = ok
+            for i in 0..whens.len() {
+                let w = whens[i].clone()
+                let (wc, s1, o1) = agg_subst_expr(w.0, groups.clone(), out_schema.clone(), cur_s, cur_o)
+                let (wv, s2, o2) = agg_subst_expr(w.1, groups.clone(), out_schema.clone(), s1, o1)
+                nw.push((wc, wv))
+                cur_s = s2
+                cur_o = o2
+            }
+            let ne: Option<Box<bd.plan.Expr>> = match else_ {
+                .Some(x) => {
+                    let (xe, s3, o3) = agg_subst_expr(x.view().to_owned(), groups, out_schema, cur_s, cur_o)
+                    cur_s = s3
+                    cur_o = o3
+                    .Some(Box.new(xe))
+                },
+                .None => .None
+            }
+            (bd.plan.Expr { kind: .Case { whens: nw, else_: ne }, ty: ty, collation: coll }, cur_s, cur_o)
+        },
+        .Func { name, args } => {
+            let na: Vec<bd.plan.Expr> = Vec.with_capacity(args.len())
+            let cur_s = saw_col
+            let cur_o = ok
+            for i in 0..args.len() {
+                let (x, s1, o1) = agg_subst_expr(args[i].clone(), groups.clone(), out_schema.clone(), cur_s, cur_o)
+                na.push(x)
+                cur_s = s1
+                cur_o = o1
+            }
+            (bd.plan.Expr { kind: .Func { name: name, args: na }, ty: ty, collation: coll }, cur_s, cur_o)
+        },
+        _ => (e.clone(), saw_col, false)
+    }
+}
+
+/// Split `pred` over an Aggregate's output into conjuncts replaceable with a
+/// predicate over the Aggregate input (group-key only), and remaining
+/// output-level conjuncts. Returns Some((pushed, rest)) when at least one
+/// conjunct pushes. Requires at least one group column so constant filters do
+/// not bypass the zero-group empty-input row.
+priv fn agg_push_preds(pred: bd.plan.Expr, groups: Vec<bd.plan.Expr>,
+    out_schema: bd.types.Schema) -> Option<(bd.plan.Expr, Option<bd.plan.Expr>)> {
+    let conds = split_and_conds(pred, 0)
+    let pushed: Vec<bd.plan.Expr> = Vec.new()
+    let rest: Vec<bd.plan.Expr> = Vec.new()
+    for ci in 0..conds.len() {
+        let c = conds[ci].clone()
+        if expr_push_safe(c.clone()) {
+            let (sc, saw, ok) = agg_subst_expr(c.clone(), groups.clone(), out_schema.clone(), false, true)
+            if ok && saw {
+                pushed.push(sc)
+                continue
+            }
+        }
+        rest.push(c)
+    }
+    if pushed.len() == 0 { return .None }
+    match combine_and_conds(pushed) {
+        .Some(p) => .Some((p, combine_and_conds(rest))),
+        .None => .None
+    }
+}
+
+/// True when every Project output is a plain pass-through column with the same
+/// type/collation, so substituting a predicate column cannot duplicate or
+/// reorder expression evaluation.
+priv fn proj_passthrough_ok(exprs: Vec<bd.plan.Expr>, out_schema: bd.types.Schema) -> bool {
+    if exprs.len() != out_schema.fields.len() { return false }
+    for i in 0..exprs.len() {
+        let e = exprs[i].clone()
+        let f = out_schema.fields[i].clone()
+        match e.kind {
+            .Column(_) => if e.ty != f.ty || f.collation.len() > 0 || e.collation != 0 { return false },
+            _ => return false
+        }
+    }
+    true
+}
+
 priv fn combine_and_conds(preds: Vec<bd.plan.Expr>) -> Option<bd.plan.Expr> {
     if preds.len() == 0 { return .None }
     let acc = preds[0].clone()
@@ -4466,6 +4603,45 @@ priv fn opt_tree2(rel: bd.plan.Rel, env: StatsEnv, cfg: OptimizerConfig,
                                 match combine_and_conds(rest) {
                                     .Some(rp2) => return bd.plan.Rel { schema: schema, node: .Filter { input: Box.new(jrel), predicate: rp2 } },
                                     .None => return jrel
+                                }
+                            }
+                        }
+                        return bd.plan.Rel { schema: schema, node: .Filter { input: Box.new(ni.clone()), predicate: pred.clone() } }
+                    },
+                    .Aggregate { input: agg_in, groups: agg_groups, aggs: agg_aggs } => {
+                        // Every row of a group shares its key value, so a
+                        // predicate on group outputs is equivalent on the input.
+                        let gowned = agg_groups.clone()
+                        let aowned = agg_aggs.clone()
+                        let inowned = agg_in.view().to_owned()
+                        match agg_push_preds(pred.clone(), gowned.clone(), schema.clone()) {
+                            .Some(pair) => {
+                                let new_in = opt_tree2(add_filter(inowned, pair.0), env, cfg, stats_on, jo_on, push_on)
+                                let new_agg = bd.plan.Rel {
+                                    schema: schema.clone()
+                                    node: .Aggregate { input: Box.new(new_in), groups: gowned, aggs: aowned }
+                                }
+                                match pair.1 {
+                                    .Some(rp) => return bd.plan.Rel { schema: schema, node: .Filter { input: Box.new(new_agg), predicate: rp } },
+                                    .None => return new_agg
+                                }
+                            },
+                            .None => {}
+                        }
+                        return bd.plan.Rel { schema: schema, node: .Filter { input: Box.new(ni.clone()), predicate: pred.clone() } }
+                    },
+                    .Project { input: proj_in, exprs: proj_exprs } => {
+                        // Identity/permutation Project (e.g. a subquery/CTE
+                        // select list) between Filter and Aggregate.
+                        let pexprs = proj_exprs.clone()
+                        if expr_push_safe(pred.clone()) && proj_passthrough_ok(pexprs.clone(), schema.clone()) {
+                            let (np, _, ok) = agg_subst_expr(pred.clone(), pexprs.clone(), schema.clone(), false, true)
+                            if ok {
+                                let pin = proj_in.view().to_owned()
+                                let new_in = opt_tree2(add_filter(pin, np), env, cfg, stats_on, jo_on, push_on)
+                                return bd.plan.Rel {
+                                    schema: schema.clone()
+                                    node: .Project { input: Box.new(new_in), exprs: pexprs }
                                 }
                             }
                         }

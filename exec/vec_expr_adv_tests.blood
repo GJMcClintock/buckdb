@@ -1,0 +1,479 @@
+/// Adversarial vector expression tests: numeric CAST kernels, DECIMAL/DOUBLE
+/// arithmetic and comparisons, NULL 3VL through AND/OR/CASE/IN, and a
+/// many-row expression-vs-expression predicate differentially checked against
+/// per-row eval (Q17 shape).
+namespace bd.exec
+
+priv fn ve_col(i: u64, ty: bd.types.LogicalType) -> bd.plan.Expr {
+    bd.plan.Expr { kind: .Column(i), ty: ty.clone() }
+}
+
+priv fn ve_lit(move v: bd.types.Value, ty: bd.types.LogicalType) -> bd.plan.Expr {
+    bd.plan.Expr { kind: .Literal(v), ty: ty.clone() }
+}
+
+priv fn ve_cast(arg: bd.plan.Expr, ty: bd.types.LogicalType) -> bd.plan.Expr {
+    bd.plan.Expr { kind: .Cast { arg: Box.new(arg.clone()), ty: ty.clone(), try_: false }, ty: ty.clone() }
+}
+
+priv fn ve_bin(op: bd.parser.BinaryOp, l: bd.plan.Expr, r: bd.plan.Expr, ty: bd.types.LogicalType) -> bd.plan.Expr {
+    bd.plan.Expr { kind: .Binary { op: op, left: Box.new(l.clone()), right: Box.new(r.clone()) }, ty: ty.clone() }
+}
+
+priv fn ve_cmp(op: bd.parser.BinaryOp, l: bd.plan.Expr, r: bd.plan.Expr) -> bd.plan.Expr {
+    ve_bin(op, l, r, .Boolean)
+}
+
+priv fn ve_not(arg: bd.plan.Expr) -> bd.plan.Expr {
+    bd.plan.Expr { kind: .Unary { op: .Not, arg: Box.new(arg.clone()) }, ty: .Boolean }
+}
+
+priv fn ve_isnull(arg: bd.plan.Expr, negated: bool) -> bd.plan.Expr {
+    bd.plan.Expr { kind: .IsNull { arg: Box.new(arg.clone()), negated: negated }, ty: .Boolean }
+}
+
+priv fn ve_inlist(arg: bd.plan.Expr, list: Vec<bd.plan.Expr>, negated: bool) -> bd.plan.Expr {
+    bd.plan.Expr { kind: .InList { arg: Box.new(arg.clone()), list: list.clone(), negated: negated }, ty: .Boolean }
+}
+
+priv fn ve_declit(x: i64, w: u8, s: u8) -> bd.types.Value {
+    .Decimal(bd.types.Decimal128 { value: bd.types.I128.from_i64(x), width: w, scale: s })
+}
+
+priv fn ve_dec_ty(w: u8, s: u8) -> bd.types.LogicalType {
+    .Decimal { width: w, scale: s }
+}
+
+priv fn ve_dec_col(w: u8, s: u8, ints: Vec<i64>, null_at: [bool]) -> bd.types.Column {
+    let c = bd.types.Column.new(ve_dec_ty(w, s))
+    for i in 0..ints.len() {
+        if i < null_at.len() && null_at[i] { c.push_null() }
+        else { c.push_int(ints[i]) }
+    }
+    c
+}
+
+/// Per-row eval truth mask (0 NULL, 1 false, 2 true).
+priv fn ve_eval_mask(e: bd.plan.Expr, cols: [bd.types.Column], n: u64) -> Vec<u8> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let cat = bd.types.Catalog.new()
+    let outer: Vec<bd.types.Value> = Vec.new()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for r in 0..n {
+        let v = eval(cat.clone(), outer.view_of(), e.clone(), cols, r, Vec.new())?
+        out.push(match v {
+            .Bool(true) => 2u8,
+            .Bool(false) => 1u8,
+            _ => 0u8
+        })
+    }
+    out
+}
+
+priv fn ve_mask_vec(e: bd.plan.Expr, cols: [bd.types.Column], n: u64) -> Vec<u8> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let cat = bd.types.Catalog.new()
+    let outer: Vec<bd.types.Value> = Vec.new()
+    pred_mask(cat, outer.view_of(), e, cols, n, Vec.new())?
+}
+
+priv fn ve_mask_eq(got: [u8], want: [u8]) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0..got.len() {
+        if got[i] != want[i] { return false }
+    }
+    true
+}
+
+priv fn ve_val_same(a: bd.types.Value, b: bd.types.Value) -> bool {
+    if a is .Null || b is .Null { return a is .Null && b is .Null }
+    match (a.clone(), b.clone()) {
+        (.Double(x), .Double(y)) => if std.f64.is_nan(x) && std.f64.is_nan(y) { true } else { x == y },
+        _ => cmp_tri(a, b, .Eq) == 2u8
+    }
+}
+
+/// Project expression vectorised and assert every row equals per-row eval.
+priv fn ve_proj_matches_eval(e: bd.plan.Expr, cols: [bd.types.Column], n: u64) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let cat = bd.types.Catalog.new()
+    let outer: Vec<bd.types.Value> = Vec.new()
+    let got = chunkcol_plain(project_vec_cols(cat.clone(), outer.view_of(), e.clone(), cols, n, Vec.new())?)
+    if got.len() != n { return false }
+    for r in 0..n {
+        let want = eval(cat.clone(), outer.view_of(), e.clone(), cols, r, Vec.new())?
+        if !ve_val_same(want, got.get(r)) { return false }
+    }
+    true
+}
+
+priv fn ve_proj_errors(e: bd.plan.Expr, cols: [bd.types.Column], n: u64) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    let cat = bd.types.Catalog.new()
+    let outer: Vec<bd.types.Value> = Vec.new()
+    match try project_vec_cols(cat, outer.view_of(), e, cols, n, Vec.new()) {
+        .Ok(_) => false,
+        .Err(e) => e.kind is .OutOfRange || e.kind is .Conversion
+    }
+}
+
+test "adv vec expr decimal and integer casts match eval exactly" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dec_ty = ve_dec_ty(15u8, 2u8)
+        let ints: Vec<i64> = Vec.new()
+        ints.push(12345i64)        // 123.45
+        ints.push(-1i64)           // -0.01
+        ints.push(0i64)
+        ints.push(100i64)          // 1.00
+        ints.push(9_007_199_254_740_99i64) // 90071992547409.99
+        ints.push(100i64)
+        let dcol = ve_dec_col(15u8, 2u8, ints, [false, false, false, false, false, true])
+        let ecol = bd.types.Column.new(.BigInt)
+        ecol.push_int(-5i64)
+        ecol.push_int(0i64)
+        ecol.push_int(7i64)
+        ecol.push_int(42i64)
+        ecol.push_int(9_000_000_000_000i64)
+        ecol.push_int(1i64)
+        let cols: Vec<bd.types.Column> = Vec.new()
+        cols.push(dcol.clone())
+        cols.push(ecol.clone())
+        let cref: [bd.types.Column] = cols.view_of()
+
+        // DECIMAL(15,2) -> DOUBLE / FLOAT, INT -> DOUBLE/FLOAT, scale widening.
+        let exprs: Vec<bd.plan.Expr> = Vec.new()
+        exprs.push(ve_cast(ve_col(0u64, dec_ty.clone()), .Double))
+        exprs.push(ve_cast(ve_col(0u64, dec_ty.clone()), .Float))
+        exprs.push(ve_cast(ve_col(1u64, .BigInt), .Double))
+        exprs.push(ve_cast(ve_col(1u64, .BigInt), .Float))
+        exprs.push(ve_cast(ve_col(0u64, dec_ty.clone()), ve_dec_ty(18u8, 4u8)))
+        exprs.push(ve_cast(ve_col(0u64, dec_ty.clone()), ve_dec_ty(15u8, 0u8)))
+        for e in exprs {
+            assert ve_proj_matches_eval(e, cref, 6u64)?
+        }
+
+        // DuckDB 2.0.1 exact values: 123.45, 1.0, 90071992547409.99 as DOUBLE.
+        let d0 = chunkcol_plain(project_vec_cols(bd.types.Catalog.new(), Vec.new().view_of(), exprs[0].clone(), cref, 6u64, Vec.new())?)
+        match d0.get(0) { .Double(x) => assert x == 123.45, _ => assert false }
+        match d0.get(3) { .Double(x) => assert x == 1.0, _ => assert false }
+        match d0.get(4) { .Double(x) => assert x == 9007199254740.99, _ => assert false }
+        assert d0.get(5) is .Null
+    }
+}
+
+test "adv vec expr decimal arithmetic scale and overflow match eval" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let ty10_2 = ve_dec_ty(10u8, 2u8)
+        let av: Vec<i64> = Vec.new()
+        av.push(12345i64)
+        av.push(-1i64)
+        av.push(0i64)
+        av.push(100i64)
+        av.push(99i64)
+        let bv: Vec<i64> = Vec.new()
+        bv.push(100i64)
+        bv.push(2i64)
+        bv.push(0i64)
+        bv.push(-3i64)
+        bv.push(10i64)
+        let acol = ve_dec_col(10u8, 2u8, av, [false, false, false, false, true])
+        let bcol = ve_dec_col(10u8, 2u8, bv, [false, false, false, false, false])
+        let cols: Vec<bd.types.Column> = Vec.new()
+        cols.push(acol.clone())
+        cols.push(bcol.clone())
+        let cref: [bd.types.Column] = cols.view_of()
+
+        // Multiply scale 2+2 -> 4, add/sub same scale, divide -> DOUBLE.
+        let mul_e = ve_bin(.Mul, ve_col(0u64, ty10_2.clone()), ve_col(1u64, ty10_2.clone()), ve_dec_ty(20u8, 4u8))
+        assert ve_proj_matches_eval(mul_e.clone(), cref, 5u64)?
+        let mul_c = ve_bin(.Mul, ve_col(0u64, ty10_2.clone()), ve_lit(ve_declit(200i64, 10u8, 2u8), ty10_2.clone()), ve_dec_ty(20u8, 4u8))
+        assert ve_proj_matches_eval(mul_c.clone(), cref, 5u64)?
+        let add_e = ve_bin(.Add, ve_col(0u64, ty10_2.clone()), ve_col(1u64, ty10_2.clone()), ty10_2.clone())
+        assert ve_proj_matches_eval(add_e.clone(), cref, 5u64)?
+        let sub_c = ve_bin(.Sub, ve_col(0u64, ty10_2.clone()), ve_lit(ve_declit(150i64, 10u8, 2u8), ty10_2.clone()), ty10_2.clone())
+        assert ve_proj_matches_eval(sub_c.clone(), cref, 5u64)?
+        let div_e = ve_bin(.Div, ve_col(0u64, ty10_2.clone()), ve_col(1u64, ty10_2.clone()), .Double)
+        assert ve_proj_matches_eval(div_e.clone(), cref, 5u64)?
+
+        // DuckDB 2.0.1 exact sample: 123.45 * 1.00 = 123.4500, 123.45 / 1.00 = 123.45.
+        let cat = bd.types.Catalog.new()
+        let pm = chunkcol_plain(project_vec_cols(cat.clone(), Vec.new().view_of(), mul_e, cref, 5u64, Vec.new())?)
+        match pm.get(0) { .Decimal(d) => match d.value.to_i64() { .Some(v) => assert v == 1234500i64, .None => assert false }, _ => assert false }
+        let pd = chunkcol_plain(project_vec_cols(cat.clone(), Vec.new().view_of(), div_e, cref, 5u64, Vec.new())?)
+        match pd.get(0) { .Double(x) => assert x == 123.45, _ => assert false }
+
+        // Overflow on add and multiply raises the same OutOfRange error as eval.
+        let ov = bd.types.Column.new(ty10_2.clone())
+        ov.push_int(999_999_999_999_999_999i64)
+        let ocols: Vec<bd.types.Column> = Vec.new()
+        ocols.push(ov.clone())
+        ocols.push(bcol.clone())
+        let oref: [bd.types.Column] = ocols.view_of()
+        let ov_add = ve_bin(.Add, ve_col(0u64, ty10_2.clone()), ve_col(1u64, ty10_2.clone()), ty10_2.clone())
+        assert ve_proj_errors(ov_add, oref, 1u64)
+        let ov_mul = ve_bin(.Mul, ve_col(0u64, ty10_2.clone()), ve_col(1u64, ty10_2.clone()), ve_dec_ty(19u8, 4u8))
+        assert ve_proj_errors(ov_mul, oref, 1u64)
+    }
+}
+
+test "adv vec expr double comparisons NaN signed zero and null" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let col = bd.types.Column.new(.Double)
+        col.push_double(1.0)
+        col.push_double(std.f64.NAN)
+        col.push_double(-0.0)
+        col.push_double(0.0)
+        col.push_double(-2.5)
+        col.push_double(std.f64.INFINITY)
+        col.push_null()
+        let n = col.len()
+        let cols: Vec<bd.types.Column> = Vec.new()
+        cols.push(col.clone())
+        let cref: [bd.types.Column] = cols.view_of()
+        let col_e = ve_col(0u64, .Double)
+        let ops: Vec<bd.parser.BinaryOp> = Vec.new()
+        ops.push(.Eq)
+        ops.push(.NotEq)
+        ops.push(.Less)
+        ops.push(.LessEq)
+        ops.push(.Greater)
+        ops.push(.GreaterEq)
+        for op in ops.clone() {
+            // Constant 0.0 and -0.0: same mask; NaN compares greater than all.
+            let k0 = ve_lit(.Double(0.0), .Double)
+            let e0 = ve_cmp(op.clone(), col_e.clone(), k0.clone())
+            assert ve_mask_eq(ve_mask_vec(e0.clone(), cref, n)?.view_of(), ve_eval_mask(e0.clone(), cref, n)?.view_of())
+            let kn = ve_lit(.Double(-0.0), .Double)
+            let en = ve_cmp(op.clone(), col_e.clone(), kn.clone())
+            assert ve_mask_eq(ve_mask_vec(en.clone(), cref, n)?.view_of(), ve_eval_mask(en.clone(), cref, n)?.view_of())
+            // Constant NaN and reversed operand order (flip path).
+            let knan = ve_lit(.Double(std.f64.NAN), .Double)
+            let canan = ve_cmp(op.clone(), col_e.clone(), knan.clone())
+            assert ve_mask_eq(ve_mask_vec(canan.clone(), cref, n)?.view_of(), ve_eval_mask(canan.clone(), cref, n)?.view_of())
+            let rev = ve_cmp(op.clone(), k0.clone(), col_e.clone())
+            assert ve_mask_eq(ve_mask_vec(rev.clone(), cref, n)?.view_of(), ve_eval_mask(rev.clone(), cref, n)?.view_of())
+        }
+        // Explicit DuckDB ordering: 1>0 true, NaN>0 true, -0.0>0 false, 0>0 false, -2.5 false, inf true, NULL NULL.
+        let gt0 = ve_cmp(.Greater, col_e.clone(), ve_lit(.Double(0.0), .Double))
+        let m = ve_mask_vec(gt0, cref, n)?
+        assert ve_mask_eq(m.view_of(), [2u8, 2, 1, 1, 1, 2, 0])
+        // NaN = NaN true; -0.0 = 0.0 true.
+        let eqnan = ve_cmp(.Eq, ve_lit(.Double(std.f64.NAN), .Double), ve_lit(.Double(std.f64.NAN), .Double))
+        let mn = ve_mask_vec(eqnan, cref, n)?
+        assert mn[0] == 2u8
+        let eq0 = ve_cmp(.Eq, ve_lit(.Double(-0.0), .Double), ve_lit(.Double(0.0), .Double))
+        let mz = ve_mask_vec(eq0, cref, n)?
+        assert mz[0] == 2u8
+    }
+}
+
+test "adv vec expr date int decimal bounds comparisons" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dates = bd.types.Column.new(.Date)
+        dates.push_int(8766i64)   // 1994-01-01
+        dates.push_int(9374i64)   // 1995-09-01
+        dates.push_int(9404i64)   // 1995-10-01
+        dates.push_null()
+        let dates2 = bd.types.Column.new(.Date)
+        dates2.push_int(9131i64)  // 1995-01-01
+        dates2.push_int(9374i64)
+        dates2.push_int(10561i64) // 1998-12-01
+        dates2.push_int(8766i64)
+        let dec = ve_dec_col(15u8, 2u8, [100i64, 250i64, 900i64, 0i64], [false, false, false, true])
+        let cols: Vec<bd.types.Column> = Vec.new()
+        cols.push(dates.clone())
+        cols.push(dates2.clone())
+        cols.push(dec.clone())
+        let cref: [bd.types.Column] = cols.view_of()
+        let n = 4u64
+
+        // DATE vs constant (range + column-vs-column).
+        let dcol_e = ve_col(0u64, .Date)
+        let d0 = ve_lit(.Int(9374i64), .Date)
+        let d1 = ve_lit(.Int(9404i64), .Date)
+        let ge = ve_cmp(.GreaterEq, dcol_e.clone(), d0.clone())
+        assert ve_mask_eq(ve_mask_vec(ge.clone(), cref, n)?.view_of(), [1u8, 2, 2, 0])
+        assert ve_mask_eq(ve_mask_vec(ge.clone(), cref, n)?.view_of(), ve_eval_mask(ge, cref, n)?.view_of())
+        let range_e = ve_bin(.And, ve_cmp(.GreaterEq, dcol_e.clone(), d0), ve_cmp(.Less, dcol_e.clone(), d1), .Boolean)
+        assert ve_mask_eq(ve_mask_vec(range_e.clone(), cref, n)?.view_of(), [1u8, 2, 1, 0])
+        assert ve_mask_eq(ve_mask_vec(range_e.clone(), cref, n)?.view_of(), ve_eval_mask(range_e, cref, n)?.view_of())
+        let eqcc = ve_cmp(.Eq, dcol_e.clone(), ve_col(1u64, .Date))
+        assert ve_mask_eq(ve_mask_vec(eqcc.clone(), cref, n)?.view_of(), [1u8, 2, 1, 0])
+        assert ve_mask_eq(ve_mask_vec(eqcc.clone(), cref, n)?.view_of(), ve_eval_mask(eqcc, cref, n)?.view_of())
+
+        // DECIMAL column vs INT constants (incl. scale bounds) and DECIMAL col-col.
+        let dec_e = ve_col(2u64, ve_dec_ty(15u8, 2u8))
+        let d_gt1 = ve_cmp(.Greater, dec_e.clone(), ve_lit(.Int(1i64), .Decimal { width: 15u8, scale: 2u8 }))
+        assert ve_mask_eq(ve_mask_vec(d_gt1.clone(), cref, n)?.view_of(), [1u8, 2, 2, 0])
+        let d_lt1 = ve_cmp(.Less, dec_e.clone(), ve_lit(.Int(1i64), .Decimal { width: 15u8, scale: 2u8 }))
+        assert ve_mask_eq(ve_mask_vec(d_lt1.clone(), cref, n)?.view_of(), [1u8, 1, 1, 0])
+        // Out-of-i64 scaling bound constant: kernel declines/falls back, still exact.
+        let huge_k = ve_lit(.Int(9_007_199_254_740_993i64), .Decimal { width: 15u8, scale: 2u8 })
+        let d_huge = ve_cmp(.Less, dec_e.clone(), huge_k)
+        assert ve_mask_eq(ve_mask_vec(d_huge.clone(), cref, n)?.view_of(), ve_eval_mask(d_huge, cref, n)?.view_of())
+        let dcc = ve_cmp(.GreaterEq, dec_e.clone(), ve_col(2u64, ve_dec_ty(15u8, 2u8)))
+        assert ve_mask_eq(ve_mask_vec(dcc.clone(), cref, n)?.view_of(), [2u8, 2, 2, 0])
+        assert ve_mask_eq(ve_mask_vec(dcc.clone(), cref, n)?.view_of(), ve_eval_mask(dcc, cref, n)?.view_of())
+    }
+}
+
+test "adv vec expr null 3vl AND OR CASE IN" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let a = bd.types.Column.new(.Integer)
+        a.push_int(1i64)
+        a.push_int(2i64)
+        a.push_null()
+        a.push_int(1i64)
+        let b = bd.types.Column.new(.Integer)
+        b.push_int(1i64)
+        b.push_null()
+        b.push_int(3i64)
+        b.push_int(2i64)
+        let cols: Vec<bd.types.Column> = Vec.new()
+        cols.push(a.clone())
+        cols.push(b.clone())
+        let cref: [bd.types.Column] = cols.view_of()
+        let n = 4u64
+        let ae = ve_col(0u64, .Integer)
+        let be = ve_col(1u64, .Integer)
+        let c1 = ve_cmp(.Eq, ae.clone(), ve_lit(.Int(1i64), .Integer))
+        let c2 = ve_cmp(.Eq, be.clone(), ve_lit(.Int(1i64), .Integer))
+        let c3 = ve_isnull(ae.clone(), false)
+        let and_e = ve_bin(.And, c1.clone(), c2.clone(), .Boolean)
+        let or_e = ve_bin(.Or, c1.clone(), c2.clone(), .Boolean)
+        let not_e = ve_not(c2.clone())
+        for e in [and_e.clone(), or_e.clone(), not_e.clone(), ve_isnull(ae.clone(), true), ve_bin(.Or, ve_bin(.And, c1.clone(), c3.clone(), .Boolean), c2.clone(), .Boolean)] {
+            assert ve_mask_eq(ve_mask_vec(e.clone(), cref, n)?.view_of(), ve_eval_mask(e.clone(), cref, n)?.view_of())
+        }
+        assert ve_mask_eq(ve_mask_vec(and_e.clone(), cref, n)?.view_of(), [2u8, 1, 1, 1])
+        assert ve_mask_eq(ve_mask_vec(or_e.clone(), cref, n)?.view_of(), [2u8, 0, 0, 2])
+
+        // IN list with NULL element: miss is NULL when the list has NULL.
+        let items: Vec<bd.plan.Expr> = Vec.new()
+        items.push(ve_lit(.Int(1i64), .Integer))
+        items.push(ve_lit(.Null, .Integer))
+        let in_e = ve_inlist(ae.clone(), items, false)
+        assert ve_mask_eq(ve_mask_vec(in_e.clone(), cref, n)?.view_of(), [2u8, 0, 0, 2])
+        assert ve_mask_eq(ve_mask_vec(in_e.clone(), cref, n)?.view_of(), ve_eval_mask(in_e.clone(), cref, n)?.view_of())
+        let neg_items: Vec<bd.plan.Expr> = Vec.new()
+        neg_items.push(ve_lit(.Int(1i64), .Integer))
+        neg_items.push(ve_lit(.Int(3i64), .Integer))
+        let notin_e = ve_inlist(ae.clone(), neg_items, true)
+        assert ve_mask_eq(ve_mask_vec(notin_e.clone(), cref, n)?.view_of(), [1u8, 2, 0, 1])
+
+        // CASE through the vector condition/arm kernels, NULL arm and NULL cond.
+        let whens: Vec<(bd.plan.Expr, bd.plan.Expr)> = Vec.new()
+        whens.push((c1.clone(), ve_lit(.Int(10i64), .Integer)))
+        whens.push((c2.clone(), ve_lit(.Null, .Integer)))
+        let else_ = ve_lit(.Int(-1i64), .Integer)
+        let case_e = bd.plan.Expr {
+            kind: .Case { whens: whens, else_: .Some(Box.new(else_)) },
+            ty: .Integer
+        }
+        assert ve_proj_matches_eval(case_e.clone(), cref, n)?
+        let cat = bd.types.Catalog.new()
+        let pc = chunkcol_plain(project_vec_cols(cat.clone(), Vec.new().view_of(), case_e.clone(), cref, n, Vec.new())?)
+        match pc.get(0) { .Int(x) => assert x == 10i64, _ => assert false }
+        match pc.get(1) { .Int(x) => assert x == -1i64, _ => assert false }
+        match pc.get(2) { .Int(x) => assert x == -1i64, _ => assert false }
+        match pc.get(3) { .Int(x) => assert x == 10i64, _ => assert false }
+
+        // project_vec selected chunk keeps NULL 3VL for comparison projections.
+        let sel: Vec<u32> = Vec.new()
+        sel.push(2u32)
+        sel.push(1u32)
+        sel.push(3u32)
+        let ccols: Vec<ChunkCol> = Vec.new()
+        ccols.push(.Plain(a.clone()))
+        ccols.push(.Plain(b.clone()))
+        let ch = Chunk.with_sel(ccols, n, sel)
+        let pv = chunkcol_plain(project_vec(cat.clone(), Vec.new().view_of(), or_e.clone(), ch, Vec.new())?)
+        assert pv.len() == 3u64
+        assert pv.get(0) is .Null
+        assert pv.get(1) is .Null
+        match pv.get(2) { .Bool(true) => {}, _ => assert false }
+    }
+}
+
+test "adv vec expr mixed decimal double comparisons" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dec = ve_dec_col(15u8, 2u8, [123i64, 123i64, 100i64, -1i64, 0i64, 100i64], [false, false, false, false, false, true])
+        let dbl = bd.types.Column.new(.Double)
+        dbl.push_double(1.23)
+        dbl.push_double(1.24)
+        dbl.push_double(1.00)
+        dbl.push_double(0.0)
+        dbl.push_double(std.f64.NAN)
+        dbl.push_double(1.0)
+        let cols: Vec<bd.types.Column> = Vec.new()
+        cols.push(dec.clone())
+        cols.push(dbl.clone())
+        let cref: [bd.types.Column] = cols.view_of()
+        let n = 6u64
+        let dec_e = ve_col(0u64, ve_dec_ty(15u8, 2u8))
+        let dbl_e = ve_col(1u64, .Double)
+        let ops: Vec<bd.parser.BinaryOp> = Vec.new()
+        ops.push(.Eq)
+        ops.push(.NotEq)
+        ops.push(.Less)
+        ops.push(.LessEq)
+        ops.push(.Greater)
+        ops.push(.GreaterEq)
+        for op in ops.clone() {
+            // DECIMAL column vs DOUBLE constant.
+            let ec = ve_cmp(op.clone(), dec_e.clone(), ve_lit(.Double(1.23), .Double))
+            assert ve_mask_eq(ve_mask_vec(ec.clone(), cref, n)?.view_of(), ve_eval_mask(ec.clone(), cref, n)?.view_of())
+            // DOUBLE column vs DECIMAL constant (other mixed direction).
+            let rv = ve_cmp(op.clone(), dbl_e.clone(), ve_lit(ve_declit(100i64, 15u8, 2u8), ve_dec_ty(15u8, 2u8)))
+            assert ve_mask_eq(ve_mask_vec(rv.clone(), cref, n)?.view_of(), ve_eval_mask(rv.clone(), cref, n)?.view_of())
+            // DECIMAL column vs DOUBLE column.
+            let cc = ve_cmp(op.clone(), dec_e.clone(), dbl_e.clone())
+            assert ve_mask_eq(ve_mask_vec(cc.clone(), cref, n)?.view_of(), ve_eval_mask(cc.clone(), cref, n)?.view_of())
+        }
+        // Explicit: 1.23 = 1.23 true; NaN > 0 is true, 0.00 < NaN true.
+        let eq = ve_cmp(.Eq, dec_e.clone(), dbl_e.clone())
+        let m = ve_mask_vec(eq, cref, n)?
+        assert ve_mask_eq(m.view_of(), [2u8, 1, 2, 1, 1, 0])
+        let nan_gt = ve_cmp(.Less, dec_e.clone(), dbl_e.clone())
+        let mn = ve_mask_vec(nan_gt, cref, n)?
+        // 1.23<1.23 F, 1.23<1.24 T, 1.00<1.00 F, -0.01<0 T, 0<NaN T, NULL=NULL
+        assert ve_mask_eq(mn.view_of(), [1u8, 2, 1, 2, 2, 0])
+    }
+}
+
+test "adv vec expr many row predicate matches per row eval" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let n = 5000u64
+        let qty = bd.types.Column.new(ve_dec_ty(15u8, 2u8))
+        let typical = bd.types.Column.new(.Double)
+        for r in 0..n {
+            if r % 97u64 == 0u64 {
+                qty.push_null()
+            } else {
+                qty.push_int(((r % 50u64) + 1u64).to_i64() * 100i64)
+            }
+            if r % 89u64 == 0u64 {
+                typical.push_null()
+            } else if r % 131u64 == 0u64 {
+                typical.push_double(std.f64.NAN)
+            } else {
+                typical.push_double(2.0 + (r % 7u64).to_f64() * 1.5)
+            }
+        }
+        let cols: Vec<bd.types.Column> = Vec.new()
+        cols.push(qty.clone())
+        cols.push(typical.clone())
+        let cref: [bd.types.Column] = cols.view_of()
+        // Q17 shape: CAST(l_quantity AS DOUBLE) < 0.2 * typical (decimal 0.2 literal).
+        let lhs = ve_cast(ve_col(0u64, ve_dec_ty(15u8, 2u8)), .Double)
+        let rhs = ve_bin(.Mul, ve_lit(ve_declit(2i64, 2u8, 1u8), ve_dec_ty(2u8, 1u8)), ve_col(1u64, .Double), .Double)
+        let pred = ve_cmp(.Less, lhs.clone(), rhs.clone())
+        let got = ve_mask_vec(pred.clone(), cref, n)?
+        let want = ve_eval_mask(pred.clone(), cref, n)?
+        assert ve_mask_eq(got.view_of(), want.view_of())
+
+        // Boolean projection of the same expression matches eval as well.
+        assert ve_proj_matches_eval(pred.clone(), cref, n)?
+
+        // Same shape with the arithmetic side as a non-const expression
+        // (0.2 * CAST(other AS DOUBLE)) exercises both-sided projection.
+        let pred2 = ve_cmp(.Less, lhs, ve_bin(.Mul, ve_lit(ve_declit(2i64, 2u8, 1u8), ve_dec_ty(2u8, 1u8)), ve_col(0u64, ve_dec_ty(15u8, 2u8)), .Double))
+        assert ve_mask_eq(ve_mask_vec(pred2.clone(), cref, n)?.view_of(), ve_eval_mask(pred2.clone(), cref, n)?.view_of())
+    }
+}

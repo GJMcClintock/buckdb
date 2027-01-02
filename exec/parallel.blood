@@ -243,8 +243,13 @@ priv fn merge_partial_group(mut rt: AggRuntime, p: AggPartials, gi: u64, g: u64,
                 match f_opt {
                     .Some(rf) => {
                         for ai in 0..na {
-                            rf.counts[ai][g] += pf.counts[ai][gi]
                             let fk = rf.kinds[ai]
+                            if fk == 7u8 {
+                                if pf.counts[ai][gi] > 0u64 && pf.mins[ai][gi] < rf.mins[ai][g] { rf.mins[ai][g] = pf.mins[ai][gi] }
+                            } else if fk == 8u8 {
+                                if pf.counts[ai][gi] > 0u64 && pf.maxs[ai][gi] > rf.maxs[ai][g] { rf.maxs[ai][g] = pf.maxs[ai][gi] }
+                            }
+                            rf.counts[ai][g] += pf.counts[ai][gi]
                             if fk == 3u8 || fk == 5u8 {
                                 rf.dsums[ai][g] += pf.dsums[ai][gi]
                             } else if fk == 4u8 {
@@ -289,6 +294,10 @@ priv fn merge_partial_group(mut rt: AggRuntime, p: AggPartials, gi: u64, g: u64,
                                 }
                             } else if fk == 6u8 {
                                 st.dsum128 = pf.isums[ai][gi]
+                            } else if fk == 7u8 {
+                                if pf.counts[ai][gi] > 0u64 { st.best = .Int(pf.mins[ai][gi]); st.has = true }
+                            } else if fk == 8u8 {
+                                if pf.counts[ai][gi] > 0u64 { st.best = .Int(pf.maxs[ai][gi]); st.has = true }
                             }
                             rt.states[g * na + ai].combine(st)?
                         }
@@ -507,6 +516,9 @@ pub fn merge_partials(schema: bd.types.Schema, groups: Vec<bd.plan.Expr>, aggs: 
                     if part_ng(p) > 0u64 { all_dense = false }
                 }
             }
+        }
+        if any_dense && !dense_agg_kinds_ok(ref_kinds.view_of()) {
+            fail bd.types.DbError.new(.Internal, "unsupported dense aggregate kind")
         }
         if all_dense && any_dense && gmax >= gmin && (gmax - gmin).to_u64() < 262_144u64 {
             let gspan = (gmax - gmin).to_u64() + 1u64
@@ -851,11 +863,15 @@ priv fn merge_scatter_partial(mut p: AggPartials, nparts: u64, na: u64, flat_mod
                     if ai < pf.kinds.len() {
                         let want_d = pf.kinds[ai] == 3u8 || pf.kinds[ai] == 5u8
                         let want_i = pf.kinds[ai] == 4u8 || pf.kinds[ai] == 6u8
+                        let want_min = pf.kinds[ai] == 7u8
+                        let want_max = pf.kinds[ai] == 8u8
                         for gi in 0..ng {
                             let b = buckets[gi]
                             bflats[b].counts[ai].push(pf.counts[ai][gi])
                             if want_d { bflats[b].dsums[ai].push(pf.dsums[ai][gi]) }
                             if want_i { bflats[b].isums[ai].push(pf.isums[ai][gi]) }
+                            if want_min { bflats[b].mins[ai].push(pf.mins[ai][gi]) }
+                            if want_max { bflats[b].maxs[ai].push(pf.maxs[ai][gi]) }
                         }
                     }
                 }
@@ -1012,6 +1028,12 @@ pub fn merge_partials_partitioned(schema: bd.types.Schema, groups: Vec<bd.plan.E
                                     }
                                     if pf.kinds[ai] == 4u8 || pf.kinds[ai] == 6u8 {
                                         for v in pf.isums[ai].view_of() { ff.isums[ai].push(v) }
+                                    }
+                                    if pf.kinds[ai] == 7u8 {
+                                        for v in pf.mins[ai].view_of() { ff.mins[ai].push(v) }
+                                    }
+                                    if pf.kinds[ai] == 8u8 {
+                                        for v in pf.maxs[ai].view_of() { ff.maxs[ai].push(v) }
                                     }
                                 }
                             }
@@ -2333,6 +2355,94 @@ pub fn try_range_stream(cat: bd.types.Catalog, rel: bd.plan.Rel, outer: [bd.type
     try_range_filter_chain(cat.clone(), outer, rel.clone(), nodes, rs, mut prof, seqs)?
 }
 
+/// Radix-partitioned parallel aggregate over already-materialised columns
+/// (e.g. a join or window output): split rows into morsels, hash-partition
+/// each morsel by direct group-key columns, then aggregate disjoint partitions
+/// and concatenate. Handles multiple DISTINCT aggs (no dedup merge needed).
+pub fn try_radix_agg_cols(
+    cat: bd.types.Catalog,
+    schema: bd.types.Schema,
+    groups: Vec<bd.plan.Expr>,
+    aggs: Vec<bd.plan.AggCall>,
+    cols: [bd.types.Column],
+    n: u64,
+    outer: [bd.types.Value],
+    opts: ParallelOpts,
+    prof: Profile,
+    threads_eff: u64,
+) -> Option<(Vec<bd.types.Column>, u64)> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    if threads_eff <= 1u64 || prof.is_enabled() || prof.memory.is_limited() { return .None }
+    if groups.len() == 0u64 || n < RANGE_MORSEL_ROWS || cols.len() == 0u64 { return .None }
+    if !radix_keys_ok(groups.clone()) { return .None }
+    // Only direct column keys here; expression keys need a scan chain.
+    for k in 0..groups.len() {
+        match groups[k].kind {
+            .Column(ci) => if ci >= cols.len() { return .None },
+            _ => return .None
+        }
+    }
+    for a in 0..aggs.len() {
+        if aggs[a].order_by.len() > 0u64 { return .None }
+    }
+    let ncols = cols.len()
+    let need = agg_child_need(groups.clone(), aggs.clone(), ncols)
+    if need.len() != ncols { return .None }
+    let w: u64 = 0u64
+    for k in 0..ncols {
+        if need[k] { w += radix_width(cols[k].ty()) }
+    }
+    if (w + 8u64).saturating_mul(n) > RADIX_MAX_BYTES { return .None }
+    let nmors = range_morsel_count(n)
+    if nmors < 2u64 { return .None }
+    let nparts = radix_nparts(threads_eff)
+    let nworkers = if threads_eff > nmors { nmors } else { threads_eff }
+    let slots: Vec<u64> = Vec.with_capacity(nworkers)
+    for s in 0..nworkers { slots.push(s) }
+    let outer_v: Vec<bd.types.Value> = Vec.with_capacity(outer.len())
+    for i in 0..outer.len() { outer_v.push(outer[i].clone()) }
+    let need_ref: [bool] = need.view_of()
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let results = std.tasks.par_map(slots.view_of(), |_slot| {
+        let acc: Vec<RadixChunk> = Vec.new()
+        let r: Result<Vec<RadixChunk>, bd.types.DbError> = try {
+            loop {
+                let mi = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                if mi >= nmors { break }
+                let start = mi * RANGE_MORSEL_ROWS
+                let end = if n - start > RANGE_MORSEL_ROWS { start + RANGE_MORSEL_ROWS } else { n }
+                let m = end - start
+                let sl: Vec<bd.types.Column> = Vec.with_capacity(ncols)
+                for k in 0..ncols {
+                    if need[k] && cols[k].len() >= end {
+                        sl.push(cols[k].slice(start, end))
+                    } else {
+                        sl.push(bd.types.Column.new(cols[k].ty()))
+                    }
+                }
+                let chs = radix_scatter_chunk(cat.clone(), outer_v.view_of(), groups.clone(), sl.view_of(), m, ncols, need_ref, nparts, mi)?
+                for ch in move chs { acc.push(move ch) }
+            }
+            .Ok(move acc)
+        } catch { e => .Err(e) }
+        r
+    })
+    let part_chunks: Vec<Vec<RadixChunk>> = Vec.with_capacity(nparts)
+    for _ in 0..nparts { part_chunks.push(Vec.new()) }
+    for r in move results {
+        match r {
+            .Ok(chs) => {
+                for ch in move chs {
+                    let p = ch.part
+                    part_chunks[p].push(move ch)
+                }
+            },
+            .Err(e) => fail e
+        }
+    }
+    let (ocols, on) = radix_finish(cat, outer, schema, groups, aggs, opts, mut part_chunks, ncols, need_ref, nparts, threads_eff)?
+    .Some((ocols, on))
+}
+
 /// Parallel Parquet scan -> Filter/Project -> partial aggregate -> merge.
 /// Returns .None when serial fallback applies (threads=1, single row group,
 /// ordered/DISTINCT/extension aggregate, or non-Parquet chain).
@@ -2346,6 +2456,10 @@ pub fn try_parallel_agg_cols(cat: bd.types.Catalog, schema: bd.types.Schema, gro
     if groups.len() > 2u64 && n < 200_000u64 { return .None }
     // shortcut: 4 MiB/worker headroom gate; upgrade to dynamic worker-partial accounting if needed.
     let threads_eff = if prof.memory.is_limited() && prof.memory.would_exceed(opts.threads * 4_194_304u64) { 1u64 } else { opts.threads }
+    match try_radix_agg_cols(cat.clone(), schema.clone(), groups.clone(), aggs.clone(), cols, n, outer, opts, prof, threads_eff)? {
+        .Some(r) => return .Some(r),
+        .None => {}
+    }
     // Two-stage COUNT/SUM/AVG/MIN/MAX(DISTINCT) for a single combinable
     // distinct aggregate (see distinct_parallel_agg_cols): any other
     // DISTINCT shape keeps the serial fallback.
@@ -2487,10 +2601,14 @@ priv fn distinct_overwrite_slot(mut parts: Vec<AggPartials>, mut cnt: AggPartial
                                         f.counts[ai][gi] = cf.counts[0][ci]
                                         if fk == 3u8 || fk == 5u8 { f.dsums[ai][gi] = cf.dsums[0][ci] }
                                         else if fk == 4u8 || fk == 6u8 { f.isums[ai][gi] = cf.isums[0][ci] }
+                                        else if fk == 7u8 { f.mins[ai][gi] = cf.mins[0][ci] }
+                                        else if fk == 8u8 { f.maxs[ai][gi] = cf.maxs[0][ci] }
                                     } else {
                                         f.counts[ai][gi] = 0u64
                                         if fk == 3u8 || fk == 5u8 { f.dsums[ai][gi] = 0.0 }
                                         else if fk == 4u8 || fk == 6u8 { f.isums[ai][gi] = bd.types.I128.ZERO }
+                                        else if fk == 7u8 { f.mins[ai][gi] = std.i64.MAX }
+                                        else if fk == 8u8 { f.maxs[ai][gi] = std.i64.MIN }
                                     }
                                 }
                             },
@@ -2538,6 +2656,10 @@ priv fn distinct_overwrite_slot(mut parts: Vec<AggPartials>, mut cnt: AggPartial
                                     } else if ck == 4u8 || ck == 6u8 {
                                         let s128 = cf.isums[0][ci]
                                         if ck == 6u8 || aty.is_decimal() { st.dsum128 = s128 } else { st.hsum = bd.types.Value.HugeInt { hi: s128.high_i64(), lo: s128.low_u64() } }
+                                    } else if ck == 7u8 {
+                                        if cf.counts[0][ci] > 0u64 { st.best = .Int(cf.mins[0][ci]); st.has = true }
+                                    } else if ck == 8u8 {
+                                        if cf.counts[0][ci] > 0u64 { st.best = .Int(cf.maxs[0][ci]); st.has = true }
                                     }
                                     sts[idx] = move st
                                 } else {
@@ -2801,8 +2923,508 @@ pub fn try_ordered_decimal_sum_having(schema: bd.types.Schema, agg_in: bd.plan.R
     ordered_decimal_sum(src, want.view_of(), key, val, schema, batch, prof.deadline_ns, hop, hval)?
 }
 
+// ---------------------------------------------------------------------------
+// Radix-partitioned aggregate: hash-partition input rows by group-key hash so
+// each worker owns a disjoint group set and partitions concatenate without a
+// cross-worker merge (removes per-worker full partials and merge scatter).
+// shortcut: input rows are buffered in memory (one copy of the needed columns
+// per partition); fall back to the partial+merge path when memory is limited or
+// the row/width estimate exceeds RADIX_MAX_BYTES.
+priv const RADIX_MAX_BYTES: u64 = 1_500_000_000u64;
+
+struct RadixChunk {
+    key: u64
+    n: u64
+    part: u64
+    poss: Vec<u32>
+    cols: Vec<bd.types.Column>
+}
+
+struct RadixPart {
+    cols: Vec<bd.types.Column>
+    n: u64
+    rids: Vec<u64>
+}
+
+priv fn radix_keys_ok(groups: Vec<bd.plan.Expr>) -> bool {
+    for k in 0..groups.len() {
+        let g = groups[k]
+        if agg_key_kind(g.ty.clone()) == KK_NONE { return false }
+        if g.collation != 0u8 { return false }
+    }
+    true
+}
+
+priv fn radix_nparts(threads: u64) -> u64 {
+    let np = 2u64
+    let target = threads * 2u64
+    while np < target && np < 32u64 { np = np * 2u64 }
+    np
+}
+
+priv fn radix_width(t: bd.types.LogicalType) -> u64 {
+    match t {
+        .Varchar | .Blob | .Json => 64u64,
+        _ => ty_width(t)
+    }
+}
+
+priv fn radix_est_ok(in_schema: bd.types.Schema, need: [bool], rows: u64) -> bool {
+    let w = 8u64
+    for k in 0..in_schema.fields.len() {
+        if k < need.len() && need[k] { w += radix_width(in_schema.fields[k].ty.clone()) }
+    }
+    rows.saturating_mul(w) <= RADIX_MAX_BYTES
+}
+
+/// Scatter one already-filtered/projected chunk (rows in source order) into
+/// hash-partition columns for the group key set.
+priv fn radix_scatter_chunk(
+    cat: bd.types.Catalog,
+    outer: [bd.types.Value],
+    groups: Vec<bd.plan.Expr>,
+    icols: [bd.types.Column],
+    n: u64,
+    ncols: u64,
+    need: [bool],
+    nparts: u64,
+    key: u64,
+) -> Vec<RadixChunk> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let out: Vec<RadixChunk> = Vec.new()
+    if n == 0u64 || nparts < 2u64 { return out }
+    let gcount = groups.len()
+    let specs: Vec<KeySpec> = Vec.with_capacity(gcount)
+    for k in 0..gcount {
+        let g = groups[k].clone()
+        let kind = agg_key_kind(g.ty.clone())
+        let data: KeyData = match g.kind {
+            .Column(ci) => KeyData.Src(ci),
+            _ => KeyData.Expr(key_expr_col(cat.clone(), outer, g.clone(), icols, n)?)
+        }
+        specs.push(KeySpec { ty: g.ty.clone(), kind: kind, data: data })
+    }
+    let mask = nparts - 1u64
+    let sels: Vec<Vec<u32>> = Vec.with_capacity(nparts)
+    for _ in 0..nparts { sels.push(Vec.new()) }
+    let sp = specs.view_of()
+    if gcount == 1u64 && sp[0].kind == KK_INT {
+        let k0 = sp[0]
+        for row in 0..n {
+            let h = key_hash(k0, icols, 0u64, row)
+            let p = ((h >> 32u64) ^ h) & mask
+            sels[p].push(row.to_u32())
+        }
+    } else if gcount == 2u64 && sp[0].kind == KK_INT && sp[1].kind == KK_INT {
+        let k0 = sp[0]
+        let k1 = sp[1]
+        for row in 0..n {
+            let h = hash_combine(hash_combine(AGG_HASH_SEED, key_hash(k0, icols, 0u64, row)), key_hash(k1, icols, 0u64, row))
+            let p = ((h >> 32u64) ^ h) & mask
+            sels[p].push(row.to_u32())
+        }
+    } else {
+        for row in 0..n {
+            let h: u64 = AGG_HASH_SEED
+            for k in 0..gcount { h = hash_combine(h, key_hash(sp[k], icols, 0u64, row)) }
+            let p = ((h >> 32u64) ^ h) & mask
+            sels[p].push(row.to_u32())
+        }
+    }
+    let avs: Vec<bool> = Vec.with_capacity(ncols)
+    for k in 0..ncols {
+        avs.push(if k < need.len() && need[k] && k < icols.len() && icols[k].len() >= n { col_all_valid_range(icols[k], 0u64, n) } else { false })
+    }
+    for p in 0..nparts {
+        let s = sels[p]
+        let sn = s.len()
+        if sn == 0u64 { continue }
+        let sref = s.view_of()
+        let pcols: Vec<bd.types.Column> = Vec.with_capacity(ncols)
+        for k in 0..ncols {
+            let ty = if k < icols.len() { icols[k].ty() } else { bd.types.LogicalType.BigInt }
+            if k < need.len() && need[k] && k < icols.len() && icols[k].len() >= n {
+                pcols.push(radix_gather_col(icols[k], sref, avs[k]))
+            } else {
+                pcols.push(bd.types.Column.new(ty))
+            }
+        }
+        out.push(RadixChunk { key: key, n: sn, part: p, poss: s.clone(), cols: pcols })
+    }
+    out
+}
+
+/// Aggregate one disjoint partition from its sorted chunks, returning the
+/// finalized group columns plus each output group's global first-row id.
+priv fn radix_run_part(
+    cat: bd.types.Catalog,
+    outer: [bd.types.Value],
+    schema: bd.types.Schema,
+    groups: Vec<bd.plan.Expr>,
+    aggs: Vec<bd.plan.AggCall>,
+    chunks: [RadixChunk],
+    ncols: u64,
+    need: [bool],
+) -> (Vec<bd.types.Column>, u64, Vec<u64>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let nc = chunks.len()
+    if nc == 0u64 {
+        let empty: Vec<bd.types.Column> = Vec.with_capacity(schema.fields.len())
+        for f in schema.fields { empty.push(bd.types.Column.new(f.ty.clone())) }
+        return (empty, 0u64, Vec.new())
+    }
+    let total: u64 = 0
+    for c in chunks { total += c.n }
+    let cols: Vec<bd.types.Column> = Vec.with_capacity(ncols)
+    for k in 0..ncols {
+        let ty = if chunks[0].cols.len() > k { chunks[0].cols[k].ty() } else { bd.types.LogicalType.BigInt }
+        let acc = bd.types.Column.with_capacity(ty, total)
+        let use_col = k < need.len() && need[k] && chunks[0].cols.len() > k
+        if use_col {
+            for c in chunks {
+                if c.n > 0u64 { append_col_dense(mut acc, c.cols[k], 0u64, c.n)? }
+            }
+        }
+        cols.push(move acc)
+    }
+    let rids: Vec<u64> = Vec.with_capacity(total)
+    for c in chunks {
+        let base = c.key << 32u64
+        for q in 0..c.poss.len() { rids.push(base | c.poss[q].to_u64()) }
+    }
+    let rt = AggRuntime.new(schema, groups, aggs)
+    if total > 0u64 {
+        let cref: [bd.types.Column] = cols.view_of()
+        rt.update_columns(cat, outer, cref, total)?
+    }
+    let fr = rt.output_first_rows()?
+    let (ocols, on) = rt.finalize()?
+    let gfirst: Vec<u64> = Vec.with_capacity(on)
+    for g in 0..on {
+        let idx = if g < fr.len() { fr[g] } else { 0u64 }
+        if idx < rids.len() { gfirst.push(rids[idx]) } else { gfirst.push(0u64) }
+    }
+    (ocols, on, gfirst)
+}
+
+/// Gather selected rows of one column using a precomputed all-valid flag
+/// (avoids re-scanning validity per partition in radix scatter).
+priv fn radix_gather_col(src: bd.types.Column, sel: [u32], av: bool) -> bd.types.Column {
+    let cnt = sel.len()
+    let ty = src.ty()
+    let out = bd.types.Column.with_capacity(ty.clone(), cnt)
+    if cnt == 0u64 { return out }
+    let slen = src.len()
+    if av {
+        if ty is .Boolean && src.bools.len() >= slen {
+            out.begin_valid_rows(cnt)
+            for i in 0..cnt { out.push_prevalid_bool(src.bools[sel[i].to_u64()]) }
+            out.finish_prevalid_rows(cnt)
+            return out
+        }
+        if ty.is_unsigned() && !(ty is .UHugeInt) && src.uints.len() >= slen {
+            out.begin_valid_rows(cnt)
+            for i in 0..cnt { out.push_prevalid_uint(src.uints[sel[i].to_u64()]) }
+            out.finish_prevalid_rows(cnt)
+            return out
+        }
+        if ty.is_float() && src.doubles.len() >= slen {
+            out.begin_valid_rows(cnt)
+            for i in 0..cnt { out.push_prevalid_double(src.doubles[sel[i].to_u64()]) }
+            out.finish_prevalid_rows(cnt)
+            return out
+        }
+        if ty.is_decimal() {
+            if src.vals.len() == 0u64 && src.ints.len() >= slen {
+                out.begin_valid_rows(cnt)
+                for i in 0..cnt { out.push_prevalid_int(src.ints[sel[i].to_u64()]) }
+                out.finish_prevalid_rows(cnt)
+                return out
+            }
+            if src.ints.len() == 0u64 && src.vals.len() >= slen {
+                out.begin_valid_rows(cnt)
+                for i in 0..cnt { out.vals.push(src.vals[sel[i].to_u64()].clone()) }
+                out.finish_prevalid_rows(cnt)
+                return out
+            }
+        }
+        if ty.uses_int_storage() && !ty.is_decimal() && !ty.uses_nested_storage() && !ty.is_blob() && src.ints.len() >= slen {
+            out.begin_valid_rows(cnt)
+            for i in 0..cnt { out.push_prevalid_int(src.ints[sel[i].to_u64()]) }
+            out.finish_prevalid_rows(cnt)
+            return out
+        }
+        if ty.is_text() && !ty.is_blob() && !ty.uses_nested_storage() && src.texts.len() >= slen {
+            out.begin_valid_rows(cnt)
+            for i in 0..cnt { out.push_prevalid_text(src.texts[sel[i].to_u64()].clone()) }
+            out.finish_prevalid_rows(cnt)
+            return out
+        }
+    }
+    for i in 0..cnt { push_row_typed(mut out, src, sel[i].to_u64()) }
+    out
+}
+
+/// Run phase 2 over all partitions in parallel, concatenate disjoint outputs
+/// and rebuild global first-occurrence order when preserve_order is set.
+priv fn radix_finish(
+    cat: bd.types.Catalog,
+    outer: [bd.types.Value],
+    schema: bd.types.Schema,
+    groups: Vec<bd.plan.Expr>,
+    aggs: Vec<bd.plan.AggCall>,
+    opts: ParallelOpts,
+    mut part_chunks: Vec<Vec<RadixChunk>>,
+    ncols: u64,
+    need: [bool],
+    nparts: u64,
+    threads: u64,
+) -> (Vec<bd.types.Column>, u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    // Sort each partition's chunks by file order once, before workers read them.
+    for p in 0..nparts {
+        part_chunks[p].sort_by { a, b =>
+            if a.key < b.key { .Less } else if a.key > b.key { .Greater } else { .Equal }
+        }
+    }
+    let nthr = if threads == 0u64 { 1u64 } else { threads }
+    let nworkers = if nparts < nthr { nparts } else { nthr }
+    let pslots: Vec<u64> = Vec.with_capacity(nworkers)
+    for p in 0..nworkers { pslots.push(p) }
+    let results = std.tasks.par_map(pslots.view_of(), |slot| {
+        let r: Result<Vec<(u64, RadixPart)>, bd.types.DbError> = try {
+            let acc: Vec<(u64, RadixPart)> = Vec.new()
+            let p = slot
+            while p < nparts {
+                let chs: [RadixChunk] = part_chunks[p].view_of()
+                let t = radix_run_part(cat, outer, schema.clone(), groups.clone(), aggs.clone(), chs, ncols, need)?
+                acc.push((p, RadixPart { cols: t.0, n: t.1, rids: t.2 }))
+                p += nworkers
+            }
+            .Ok(move acc)
+        } catch { e => .Err(e) }
+        r
+    })
+    // Release scatter chunks before assembling outputs: they would otherwise
+    // stay live alongside the per-partition finalized columns.
+    for p in 0..nparts { let _ = std.mem.replace(mut part_chunks[p], Vec.new()) }
+    let parts_out: Vec<RadixPart> = Vec.with_capacity(nparts)
+    for _ in 0..nparts { parts_out.push(RadixPart { cols: Vec.new(), n: 0u64, rids: Vec.new() }) }
+    let out_n: u64 = 0
+    let seen: u64 = 0u64
+    for r in move results {
+        match r {
+            .Ok(ps) => {
+                for item in move ps {
+                    let (p, pp) = item
+                    if p < nparts {
+                        out_n += pp.n
+                        parts_out[p] = pp
+                        seen += 1u64
+                    }
+                }
+            },
+            .Err(e) => fail e
+        }
+    }
+    if seen != nparts { fail bd.types.DbError.new(.Internal, "radix finish missing partition") }
+    // Assemble the final columns in first-occurrence order directly from the
+    // per-partition outputs (one copy per row instead of concat-then-gather).
+    let firsts: Vec<u64> = Vec.with_capacity(out_n)
+    let srcs: Vec<u64> = Vec.with_capacity(out_n)
+    for p in 0..parts_out.len() {
+        let pp = parts_out[p]
+        for r in 0..pp.n {
+            firsts.push(pp.rids[r])
+            srcs.push((p << 32u64) | r)
+        }
+    }
+    let sel: Vec<u32> = Vec.with_capacity(out_n)
+    let ordered = false
+    if opts.preserve_order && out_n > 1u64 && firsts.len() == out_n {
+        // Bucket by source chunk (high 32 bits) then counting-sort each chunk's
+        // rows by position; no comparison sort over millions of groups.
+        let mxk: u64 = 0u64
+        for fr in firsts.view_of() {
+            let kk = fr >> 32u64
+            if kk > mxk { mxk = kk }
+        }
+        let bk: Vec<Vec<u64>> = Vec.with_capacity(mxk + 2u64)
+        for _ in 0..mxk + 2u64 { bk.push(Vec.new()) }
+        for i in 0..out_n {
+            let fr = firsts[i]
+            let kk = fr >> 32u64
+            let pp = fr & 4294967295u64
+            bk[kk].push((pp << 32u64) | i)
+        }
+        for kk in 0..bk.len() {
+            let b = bk[kk]
+            let bn = b.len()
+            if bn == 0u64 { continue }
+            let mxp: u64 = 0u64
+            for e in b.view_of() {
+                let p = e >> 32u64
+                if p > mxp { mxp = p }
+            }
+            let cmap: Vec<u32> = Vec.filled(mxp + 1u64, 0u32)
+            for e in b.view_of() {
+                let p = e >> 32u64
+                let gi = (e & 4294967295u64).to_u32()
+                cmap[p] = gi + 1u32
+            }
+            for p in 0..cmap.len() {
+                let v = cmap[p]
+                if v != 0u32 { sel.push(v - 1u32) }
+            }
+        }
+        if sel.len() == out_n { ordered = true }
+    }
+    if opts.preserve_order && out_n > 1u64 && !ordered {
+        fail bd.types.DbError.new(.Internal, "radix aggregate could not rebuild preserve_insertion_order")
+    }
+    let order: Vec<u64> = Vec.with_capacity(out_n)
+    if ordered {
+        for i in 0..out_n { order.push(srcs[sel[i].to_u64()]) }
+    } else {
+        for s in srcs.view_of() { order.push(s) }
+    }
+    let kslots: Vec<u64> = Vec.with_capacity(schema.fields.len())
+    for k in 0..schema.fields.len() { kslots.push(k) }
+    let cols_w = std.tasks.par_map(kslots.view_of(), |k| {
+        let ty = schema.fields[k].ty.clone()
+        let acc = bd.types.Column.with_capacity(ty.clone(), out_n)
+        let is_bool = ty is .Boolean
+        let is_uint = ty.is_unsigned() && !(ty is .UHugeInt)
+        let is_dbl = ty.is_float()
+        let is_dec = ty.is_decimal()
+        let is_int = ty.uses_int_storage() && !ty.is_decimal() && !ty.uses_nested_storage() && !ty.is_blob()
+        let is_txt = ty.is_text() && !ty.is_blob() && !ty.uses_nested_storage()
+        for q in 0..out_n {
+            let s = order[q]
+            let p = s >> 32u64
+            let r = s & 4294967295u64
+            let src = parts_out[p].cols[k]
+            if !src.is_valid(r) { acc.push_null(); continue }
+            if is_bool && r < src.bools.len() { acc.push_bool(src.bools[r]); continue }
+            if is_uint && r < src.uints.len() { acc.push_uint(src.uints[r]); continue }
+            if is_dbl && r < src.doubles.len() { acc.push_double(src.doubles[r]); continue }
+            if is_dec {
+                if src.ints.len() > 0u64 && r < src.ints.len() { acc.push_int(src.ints[r]); continue }
+                if src.vals.len() > 0u64 && r < src.vals.len() { acc.push_nested(src.vals[r].clone()); continue }
+            }
+            if is_int && r < src.ints.len() { acc.push_int(src.ints[r]); continue }
+            if is_txt && r < src.texts.len() { acc.push_text(src.texts[r].clone()); continue }
+            push_row_typed(mut acc, src, r)
+        }
+        acc
+    })
+    let out: Vec<bd.types.Column> = Vec.with_capacity(cols_w.len())
+    for c in move cols_w { out.push(move c) }
+    (out, out_n)
+}
+
+/// Radix-partitioned parallel aggregate over a Filter/Project/Scan parquet
+/// chain. None when the shape is unsupported (fall back to the partial+merge
+/// path): global aggregate, unsupported key type/collation, ordered agg,
+/// profiling, tight memory, small input, or too-large in-memory scatter.
+pub fn try_radix_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, input: bd.plan.Rel, groups: Vec<bd.plan.Expr>, aggs: Vec<bd.plan.AggCall>, outer: [bd.types.Value], smask: [bool], opts: ParallelOpts, mut prof: Profile) -> Option<(Vec<bd.types.Column>, u64)> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { bd.types.DbError } {
+    if opts.threads <= 1u64 || prof.is_enabled() || prof.memory.is_limited() { return .None }
+    if groups.len() == 0u64 { return .None }
+    let in_ncols = input.schema.fields.len()
+    if smask.len() != in_ncols { return .None }
+    if !radix_keys_ok(groups.clone()) { return .None }
+    for a in 0..aggs.len() {
+        if aggs[a].order_by.len() > 0u64 { return .None }
+    }
+    let (path, scols, sncols) = match chain_scan(input.clone()) {
+        .Some(x) => x,
+        .None => return .None
+    }
+    let src = bd.storage.ParquetSource.open(path.clone())?
+    let nrg = src.num_row_groups()
+    if nrg <= 2u64 { return .None }
+    let need: Vec<bool> = Vec.with_capacity(in_ncols)
+    for i in 0..in_ncols { need.push(smask[i]) }
+    let want = scan_want(sncols, scols.clone(), need.view_of())
+    if want.len() != sncols { return .None }
+    // Mirror try_parallel_aggregate's Filter->ScanFile row-group pruning.
+    let pe: Option<bd.plan.Expr> = match input.node {
+        .Filter { input: fin, predicate } => match fin.view().node {
+            .ScanFile { format, .. } => if format is .Parquet { .Some(predicate.clone()) } else { .None },
+            _ => .None
+        },
+        _ => .None
+    }
+    let rg_keep: Vec<bool> = match pe {
+        .Some(p) => prune_keep_rg(src.row_group_stats(), p.clone()),
+        .None => Vec.new()
+    }
+    let have_keep = rg_keep.len() == nrg
+    let rows_est: u64 = 0
+    for rg in 0..nrg {
+        if have_keep && !rg_keep[rg] { continue }
+        rows_est += src.num_rows_in(rg)
+    }
+    if !radix_est_ok(input.schema.clone(), need.view_of(), rows_est) { return .None }
+    let nparts = radix_nparts(opts.threads)
+    let morder: Vec<u64> = Vec.with_capacity(nrg)
+    for rg in 0..nrg {
+        if have_keep && !rg_keep[rg] { continue }
+        morder.push(rg)
+    }
+    let nrgs = morder.len()
+    if nrgs <= 2u64 { return .None }
+    morder.sort_by { a, b =>
+        let ra = src.num_rows_in(a)
+        let rb = src.num_rows_in(b)
+        if ra > rb { .Less } else if ra < rb { .Greater } else { .Equal }
+    }
+    let nworkers = if opts.threads > nrgs { nrgs } else { opts.threads }
+    let slots: Vec<u64> = Vec.with_capacity(nworkers)
+    for s in 0..nworkers { slots.push(s) }
+    let outer_v: Vec<bd.types.Value> = Vec.with_capacity(outer.len())
+    for i in 0..outer.len() { outer_v.push(outer[i].clone()) }
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let want_ref: [bool] = want.view_of()
+    let need_ref: [bool] = need.view_of()
+    let results = std.tasks.par_map(slots.view_of(), |_slot| {
+        let acc: Vec<RadixChunk> = Vec.new()
+        let r: Result<Vec<RadixChunk>, bd.types.DbError> = try {
+            let fd = src.open_fd()?
+            defer std.sys.Fs.close_quiet(move fd)
+            let mp = Profile.disabled()
+            let chain_rows: Vec<u64> = Vec.new()
+            loop {
+                let i = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                if i >= nrgs { break }
+                let rg = morder[i]
+                let (icols, n) = run_chain_rg_fd(cat.clone(), outer_v.view_of(), input.clone(), src, fd, rg, want_ref, 0u64, mut chain_rows, mut mp, Vec.new())?
+                if n > 0u64 {
+                    let chs = radix_scatter_chunk(cat.clone(), outer_v.view_of(), groups.clone(), icols.view_of(), n, in_ncols, need_ref, nparts, rg)?
+                    for ch in move chs { acc.push(move ch) }
+                }
+            }
+            .Ok(move acc)
+        } catch { e => .Err(e) }
+        r
+    })
+    let part_chunks: Vec<Vec<RadixChunk>> = Vec.with_capacity(nparts)
+    for _ in 0..nparts { part_chunks.push(Vec.new()) }
+    for r in move results {
+        match r {
+            .Ok(chs) => {
+                for ch in move chs {
+                    let p = ch.part
+                    part_chunks[p].push(move ch)
+                }
+            },
+            .Err(e) => fail e
+        }
+    }
+    let (cols, n) = radix_finish(cat, outer, schema, groups, aggs, opts, mut part_chunks, in_ncols, need_ref, nparts, opts.threads)?
+    .Some((cols, n))
+}
+
 pub fn try_parallel_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, input: bd.plan.Rel, groups: Vec<bd.plan.Expr>, aggs: Vec<bd.plan.AggCall>, outer: [bd.types.Value], smask: [bool], opts: ParallelOpts, mut prof: Profile) -> Option<(Vec<bd.types.Column>, u64)> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { bd.types.DbError } {
     if opts.threads <= 1 { return .None }
+    let radix_aggs = aggs.clone()
     // Two-stage DISTINCT support (mirrors distinct_parallel_agg_cols): at
     // most one distinct agg of kind Count/Sum/Avg/Min/Max with arg, no
     // filter/arg2/order; the main runtime feeds it non-distinctly and a
@@ -2857,6 +3479,12 @@ pub fn try_parallel_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, in
         if ordered_decimal_sum(src, want.view_of(), key, val, schema, threads_eff, prof.deadline_ns)? is .Some(pair) {
             return .Some(pair)
         }
+    }
+    // Radix runs after the ordered-decimal specialization so it keeps its
+    // sorted single-pass fast path; radix itself honours Filter pruning.
+    match try_radix_aggregate(cat.clone(), schema.clone(), input.clone(), groups.clone(), radix_aggs, outer, smask, opts, mut prof)? {
+        .Some(r) => return .Some(r),
+        .None => {}
     }
     let outer_v: Vec<bd.types.Value> = Vec.with_capacity(outer.len())
     for i in 0..outer.len() { outer_v.push(outer[i].clone()) }

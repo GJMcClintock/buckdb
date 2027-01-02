@@ -1,0 +1,396 @@
+/// Wave-2 adversarial optimizer tests: filter pushdown through Aggregate
+/// (and pass-through Project) for group-key predicates.
+namespace bd.plan
+
+priv fn w2_schema(cols: Vec<str>) -> bd.types.Schema {
+    let fields: Vec<bd.types.Field> = Vec.new()
+    for c in cols { fields.push(bd.types.Field.new(c.clone(), .BigInt)) }
+    bd.types.Schema { fields: fields }
+}
+
+priv fn w2_table(name: str, cols: Vec<str>, n: i64) -> bd.types.Table {
+    let t = bd.types.Table.new(name.clone(), w2_schema(cols.clone()))
+    for r in 0..n.to_u64() {
+        for c in 0..cols.len() {
+            t.batch.columns[c].push_int(((r + c) % 97u64).to_i64())
+        }
+    }
+    t
+}
+
+priv fn w2_mk_typed(name: str, names: Vec<str>, tys: Vec<bd.types.LogicalType>, n: i64) -> bd.types.Table {
+    let fields: Vec<bd.types.Field> = Vec.new()
+    for i in 0..names.len() {
+        fields.push(bd.types.Field.new(names[i].clone(), tys[i].clone()))
+    }
+    let t = bd.types.Table.new(name.clone(), bd.types.Schema { fields: fields })
+    for r in 0..n.to_u64() {
+        for ci in 0..tys.len() {
+            match tys[ci].clone() {
+                .Varchar => t.batch.columns[ci].push_text(if r % 5 == 0 { "forest".clone() } else { "other".clone() }),
+                _ => t.batch.columns[ci].push_int(((r + ci) % 97u64).to_i64())
+            }
+        }
+    }
+    t
+}
+
+priv fn w2_catalog() -> bd.types.Catalog {
+    let c = bd.types.Catalog.new()
+    c.add_table(w2_table("w2_t", ["g".clone(), "h".clone(), "a".clone()], 400))
+    c.add_table(w2_table("w2_lineitem", ["l_partkey".clone(), "l_suppkey".clone(), "l_shipdate".clone(), "l_quantity".clone()], 900))
+    c.add_table(w2_table("w2_part", ["p_partkey".clone(), "p_name".clone(), "p_size".clone()], 300))
+    c.add_table(w2_table("w2_partsupp", ["ps_partkey".clone(), "ps_suppkey".clone(), "ps_availqty".clone()], 600))
+    c.add_table(w2_table("w2_supplier", ["s_suppkey".clone(), "s_nationkey".clone(), "s_name".clone(), "s_address".clone()], 200))
+    c.add_table(w2_table("w2_nation", ["n_nationkey".clone(), "n_name".clone()], 25))
+    c
+}
+
+priv fn w2_q20_catalog() -> bd.types.Catalog {
+    let c = bd.types.Catalog.new()
+    c.add_table(w2_mk_typed("w2_lineitem",
+        ["l_partkey".clone(), "l_suppkey".clone(), "l_shipdate".clone(), "l_quantity".clone()],
+        [.BigInt, .BigInt, .BigInt, .BigInt], 900))
+    c.add_table(w2_mk_typed("w2_part",
+        ["p_partkey".clone(), "p_name".clone()],
+        [.BigInt, .Varchar], 300))
+    c.add_table(w2_mk_typed("w2_partsupp",
+        ["ps_partkey".clone(), "ps_suppkey".clone(), "ps_availqty".clone()],
+        [.BigInt, .BigInt, .BigInt], 600))
+    c.add_table(w2_mk_typed("w2_supplier",
+        ["s_suppkey".clone(), "s_nationkey".clone(), "s_name".clone(), "s_address".clone()],
+        [.BigInt, .BigInt, .Varchar, .Varchar], 200))
+    c.add_table(w2_mk_typed("w2_nation",
+        ["n_nationkey".clone(), "n_name".clone()],
+        [.BigInt, .Varchar], 25))
+    c
+}
+
+priv fn w2_plan(sql: str, cat: bd.types.Catalog) -> Rel needs { std.sys.Fs } fails { bd.types.DbError } {
+    let stmts = plan_sql_with(sql, cat, bd.types.Settings.new())?
+    assert stmts.len() == 1
+    match stmts[0] {
+        .Query(r) => r.clone(),
+        _ => fail bd.types.DbError.new(.Internal, "expected query")
+    }
+}
+
+priv fn w2_find_agg(rel: Rel) -> Option<Rel> {
+    match rel.node.clone() {
+        .Aggregate { .. } => .Some(rel.clone()),
+        .Filter { input, .. } => w2_find_agg(input.view().to_owned()),
+        .Project { input, .. } => w2_find_agg(input.view().to_owned()),
+        .Order { input, .. } => w2_find_agg(input.view().to_owned()),
+        .Limit { input, .. } => w2_find_agg(input.view().to_owned()),
+        .Distinct { input, .. } => w2_find_agg(input.view().to_owned()),
+        .Join { left, right, .. } => match w2_find_agg(left.view().to_owned()) {
+            .Some(a) => .Some(a),
+            .None => w2_find_agg(right.view().to_owned())
+        },
+        _ => .None
+    }
+}
+
+priv fn w2_find_window(rel: Rel) -> Option<Rel> {
+    match rel.node.clone() {
+        .Window { .. } => .Some(rel.clone()),
+        .Filter { input, .. } => w2_find_window(input.view().to_owned()),
+        .Project { input, .. } => w2_find_window(input.view().to_owned()),
+        .Order { input, .. } => w2_find_window(input.view().to_owned()),
+        .Limit { input, .. } => w2_find_window(input.view().to_owned()),
+        .Join { left, right, .. } => match w2_find_window(left.view().to_owned()) {
+            .Some(w) => .Some(w),
+            .None => w2_find_window(right.view().to_owned())
+        },
+        _ => .None
+    }
+}
+
+priv fn w2_agg_input_is_filter(agg: Rel) -> bool {
+    match agg.node.clone() {
+        .Aggregate { input, .. } => input.view().node is .Filter { .. },
+        _ => false
+    }
+}
+
+priv fn w2_agg_input_pred(agg: Rel) -> Option<bd.plan.Expr> {
+    match agg.node.clone() {
+        .Aggregate { input, .. } => match input.view().node.clone() {
+            .Filter { predicate, .. } => .Some(predicate),
+            _ => .None
+        },
+        _ => .None
+    }
+}
+
+priv fn w2_filter_over_agg(rel: Rel) -> bool {
+    match rel.node.clone() {
+        .Filter { input, .. } => match input.view().node.clone() {
+            .Aggregate { .. } => true,
+            .Filter { input: fin, .. } => match fin.view().node.clone() {
+                .Aggregate { .. } => true,
+                _ => false
+            },
+            _ => false
+        },
+        .Project { input, .. } => w2_filter_over_agg(input.view().to_owned()),
+        .Order { input, .. } => w2_filter_over_agg(input.view().to_owned()),
+        .Limit { input, .. } => w2_filter_over_agg(input.view().to_owned()),
+        .Join { left, right, .. } => w2_filter_over_agg(left.view().to_owned()) || w2_filter_over_agg(right.view().to_owned()),
+        _ => false
+    }
+}
+
+priv fn w2_filter_above_window(rel: Rel) -> bool {
+    match rel.node.clone() {
+        .Filter { input, .. } => {
+            if w2_has_window(input.view().to_owned()) { return true }
+            w2_filter_above_window(input.view().to_owned())
+        },
+        .Project { input, .. } => w2_filter_above_window(input.view().to_owned()),
+        .Order { input, .. } => w2_filter_above_window(input.view().to_owned()),
+        .Limit { input, .. } => w2_filter_above_window(input.view().to_owned()),
+        .Join { left, right, .. } => w2_filter_above_window(left.view().to_owned()) || w2_filter_above_window(right.view().to_owned()),
+        .Window { input, .. } => w2_filter_above_window(input.view().to_owned()),
+        _ => false
+    }
+}
+
+priv fn w2_has_window(rel: Rel) -> bool {
+    match rel.node.clone() {
+        .Window { .. } => true,
+        .Filter { input, .. } => w2_has_window(input.view().to_owned()),
+        .Project { input, .. } => w2_has_window(input.view().to_owned()),
+        .Aggregate { input, .. } => w2_has_window(input.view().to_owned()),
+        .Join { left, right, .. } => w2_has_window(left.view().to_owned()) || w2_has_window(right.view().to_owned()),
+        _ => false
+    }
+}
+
+priv fn w2_expr_has_col(e: bd.plan.Expr, c: u64) -> bool {
+    match e.kind.clone() {
+        .Column(i) => i == c,
+        .Unary { arg, .. } => w2_expr_has_col(arg.view().to_owned(), c),
+        .Binary { left, right, .. } => w2_expr_has_col(left.view().to_owned(), c) || w2_expr_has_col(right.view().to_owned(), c),
+        .Func { args, .. } => {
+            for a in args {
+                if w2_expr_has_col(a, c) { return true }
+            }
+            false
+        },
+        .Cast { arg, .. } => w2_expr_has_col(arg.view().to_owned(), c),
+        .IsNull { arg, .. } => w2_expr_has_col(arg.view().to_owned(), c),
+        .Like { arg, pattern, .. } => w2_expr_has_col(arg.view().to_owned(), c) || w2_expr_has_col(pattern.view().to_owned(), c),
+        .InList { arg, list, .. } => {
+            if w2_expr_has_col(arg.view().to_owned(), c) { return true }
+            for x in list {
+                if w2_expr_has_col(x, c) { return true }
+            }
+            false
+        },
+        .Case { whens, else_ } => {
+            for w in whens {
+                if w2_expr_has_col(w.0, c) || w2_expr_has_col(w.1, c) { return true }
+            }
+            match else_ {
+                .Some(x) => w2_expr_has_col(x.view().to_owned(), c),
+                .None => false
+            }
+        },
+        _ => false
+    }
+}
+
+priv fn w2_first_col(e: bd.plan.Expr) -> Option<u64> {
+    match e.kind.clone() {
+        .Column(i) => .Some(i),
+        .Unary { arg, .. } => w2_first_col(arg.view().to_owned()),
+        .Binary { left, .. } => w2_first_col(left.view().to_owned()),
+        .Func { args, .. } => if args.len() > 0 { w2_first_col(args[0].clone()) } else { .None },
+        .Cast { arg, .. } => w2_first_col(arg.view().to_owned()),
+        .IsNull { arg, .. } => w2_first_col(arg.view().to_owned()),
+        _ => .None
+    }
+}
+
+test "wave2 adv: group-key predicate pushes below Aggregate" {
+    provide { std.sys.Host } {
+        let cat = w2_catalog()
+        let p = w2_plan("SELECT g, sum(a) AS s FROM w2_t GROUP BY g HAVING g = 2", cat.clone())?
+        let agg = match w2_find_agg(p.clone()) {
+            .Some(a) => a,
+            .None => { assert false; p.clone() }
+        }
+        assert w2_agg_input_is_filter(agg.clone())
+        let pred = w2_agg_input_pred(agg.clone()).unwrap_or(bd.plan.Expr { kind: .Literal(.Bool(true)), ty: .Boolean })
+        assert w2_expr_has_col(pred, 0)
+        assert !w2_filter_over_agg(p.clone())
+    }
+}
+
+test "wave2 adv: expression group key predicate substitutes group expression" {
+    provide { std.sys.Host } {
+        let cat = w2_catalog()
+        let p = w2_plan("SELECT h % 2 AS k, sum(a) AS s FROM w2_t GROUP BY h % 2 HAVING k = 1", cat.clone())?
+        let agg = match w2_find_agg(p.clone()) {
+            .Some(a) => a,
+            .None => { assert false; p.clone() }
+        }
+        assert w2_agg_input_is_filter(agg.clone())
+        let pred = w2_agg_input_pred(agg.clone()).unwrap_or(bd.plan.Expr { kind: .Literal(.Bool(true)), ty: .Boolean })
+        // Group output k is col 0; its expression reads input col h = 1.
+        assert w2_expr_has_col(pred.clone(), 1)
+        assert !w2_expr_has_col(pred, 0)
+    }
+}
+
+test "wave2 adv: NULL-key group predicate pushes" {
+    provide { std.sys.Host } {
+        let cat = w2_catalog()
+        let p = w2_plan("SELECT g, sum(a) AS s FROM w2_t GROUP BY g HAVING g IS NULL", cat.clone())?
+        let agg = match w2_find_agg(p.clone()) {
+            .Some(a) => a,
+            .None => { assert false; p.clone() }
+        }
+        assert w2_agg_input_is_filter(agg.clone())
+        let pred = w2_agg_input_pred(agg.clone()).unwrap_or(bd.plan.Expr { kind: .Literal(.Bool(true)), ty: .Boolean })
+        match pred.kind.clone() {
+            .IsNull { arg, negated } => {
+                assert !negated
+                assert w2_expr_has_col(arg.view().to_owned(), 0)
+            },
+            _ => assert false
+        }
+    }
+}
+
+test "wave2 adv: HAVING on aggregate result is not pushed" {
+    provide { std.sys.Host } {
+        let cat = w2_catalog()
+        let p = w2_plan("SELECT g, sum(a) AS s FROM w2_t GROUP BY g HAVING sum(a) > 10", cat.clone())?
+        let agg = match w2_find_agg(p.clone()) {
+            .Some(a) => a,
+            .None => { assert false; p.clone() }
+        }
+        assert !w2_agg_input_is_filter(agg.clone())
+        assert w2_filter_over_agg(p.clone())
+        // Mixed HAVING: group-key conjunct pushes, aggregate conjunct stays.
+        let pm = w2_plan("SELECT g, sum(a) AS s FROM w2_t GROUP BY g HAVING g = 2 AND sum(a) > 10", cat.clone())?
+        let aggm = match w2_find_agg(pm.clone()) {
+            .Some(a) => a,
+            .None => { assert false; pm.clone() }
+        }
+        assert w2_agg_input_is_filter(aggm.clone())
+        assert w2_filter_over_agg(pm.clone())
+        let predm = w2_agg_input_pred(aggm).unwrap_or(bd.plan.Expr { kind: .Literal(.Bool(true)), ty: .Boolean })
+        assert w2_expr_has_col(predm, 0)
+    }
+}
+
+test "wave2 adv: volatile predicate is not pushed" {
+    provide { std.sys.Host } {
+        let cat = w2_catalog()
+        let p = w2_plan("SELECT g, sum(a) AS s FROM w2_t GROUP BY g HAVING g = CAST(random() * 100 AS BIGINT)", cat.clone())?
+        let agg = match w2_find_agg(p.clone()) {
+            .Some(a) => a,
+            .None => { assert false; p.clone() }
+        }
+        assert !w2_agg_input_is_filter(agg.clone())
+        assert w2_filter_over_agg(p.clone())
+        // Mixed: deterministic group-key conjunct still pushes.
+        let pm = w2_plan("SELECT g, sum(a) AS s FROM w2_t GROUP BY g HAVING g = 2 AND g = CAST(random() * 100 AS BIGINT)", cat.clone())?
+        let aggm = match w2_find_agg(pm.clone()) {
+            .Some(a) => a,
+            .None => { assert false; pm.clone() }
+        }
+        assert w2_agg_input_is_filter(aggm.clone())
+        assert w2_filter_over_agg(pm.clone())
+    }
+}
+
+test "wave2 adv: cast/type mismatch group key is not pushed" {
+    provide { std.sys.Host } {
+        let cat = w2_catalog()
+        let scan_schema = w2_schema(["g".clone(), "a".clone()])
+        // Aggregate claims group output is VARCHAR while group expr is BIGINT.
+        let agg_out = bd.types.Schema { fields: [
+            bd.types.Field.new("g".clone(), .Varchar),
+            bd.types.Field.new("s".clone(), .BigInt)
+        ] }
+        let scan = Rel { schema: scan_schema.clone(), node: .Scan { table: "w2_t".clone() } }
+        let agg = Rel {
+            schema: agg_out.clone()
+            node: .Aggregate {
+                input: Box.new(scan)
+                groups: [bd.plan.Expr { kind: .Column(0), ty: .BigInt }]
+                aggs: [bd.plan.AggCall {
+                    kind: .Sum
+                    arg: .Some(bd.plan.Expr { kind: .Column(1), ty: .BigInt })
+                    arg2: .None
+                    distinct: false
+                    filter: .None
+                    order_by: Vec.new()
+                    ty: .BigInt
+                    name: "s".clone()
+                }]
+            }
+        }
+        let pred = bd.plan.Expr {
+            kind: .Binary {
+                op: .Eq
+                left: Box.new(bd.plan.Expr { kind: .Column(0), ty: .Varchar })
+                right: Box.new(bd.plan.Expr { kind: .Literal(.Text("x".clone())), ty: .Varchar })
+            }
+            ty: .Boolean
+        }
+        let rel = Rel { schema: agg_out, node: .Filter { input: Box.new(agg), predicate: pred } }
+        let cfg = config_from_settings(bd.types.Settings.new())?
+        let out = optimize_config(rel, cat, cfg)
+        assert w2_filter_over_agg(out.clone())
+        let a = match w2_find_agg(out) {
+            .Some(x) => x,
+            .None => { assert false; rel }
+        }
+        assert !w2_agg_input_is_filter(a)
+    }
+}
+
+test "wave2 adv: Q20 join+semi-join subquery shape pushes ship_year into demand" {
+    provide { std.sys.Host } {
+        let cat = w2_q20_catalog()
+        let sql = "WITH demand AS (SELECT l_partkey, l_suppkey, l_shipdate / 10000 AS ship_year, sum(l_quantity) AS shipped FROM w2_lineitem GROUP BY l_partkey, l_suppkey, l_shipdate / 10000) SELECT s_name, s_address FROM w2_supplier JOIN w2_nation ON s_nationkey = n_nationkey WHERE n_name = 'CANADA' AND s_suppkey IN (SELECT ps_suppkey FROM w2_partsupp JOIN w2_part ON p_partkey = ps_partkey JOIN demand ON l_partkey = ps_partkey AND l_suppkey = ps_suppkey WHERE ship_year = 1994 AND p_name LIKE 'forest%' AND ps_availqty > 0.5 * shipped) ORDER BY s_name"
+        let p = w2_plan(sql, cat.clone())?
+        let agg = match w2_find_agg(p.clone()) {
+            .Some(a) => a,
+            .None => { assert false; p.clone() }
+        }
+        assert w2_agg_input_is_filter(agg.clone())
+        let pred = w2_agg_input_pred(agg.clone()).unwrap_or(bd.plan.Expr { kind: .Literal(.Bool(true)), ty: .Boolean })
+        let gcol: Option<u64> = match agg.node.clone() {
+            .Aggregate { groups, .. } => if groups.len() >= 3 { w2_first_col(groups[2].clone()) } else { .None },
+            _ => .None
+        }
+        match gcol {
+            .Some(c) => assert w2_expr_has_col(pred, c),
+            .None => assert false
+        }
+    }
+}
+
+test "wave2 adv: filter above Window is not pushed below Window" {
+    provide { std.sys.Host } {
+        let cat = w2_catalog()
+        let p = w2_plan("SELECT g, rn FROM (SELECT g, row_number() OVER (PARTITION BY g ORDER BY a) AS rn FROM w2_t) q WHERE g = 3", cat.clone())?
+        let w = match w2_find_window(p.clone()) {
+            .Some(x) => x,
+            .None => { assert false; p.clone() }
+        }
+        match w.node.clone() {
+            .Window { input, .. } => {
+                assert !(input.view().node is .Filter { .. })
+            },
+            _ => assert false
+        }
+        assert w2_filter_above_window(p.clone())
+    }
+}
