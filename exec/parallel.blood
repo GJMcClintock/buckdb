@@ -3767,6 +3767,9 @@ struct JoinTable {
     // whole-column table. head/next store local row + 1.
     row_off: u64 = 0
     distinct: u64 = 0
+    // Chain of NULL-key build rows (null-safe joins); local row + 1, same
+    // next/prepend ordering as value chains.
+    null_head: u32 = 0
 }
 
 @overflow(wrap)
@@ -3796,18 +3799,19 @@ priv fn join_col_all_valid(c: bd.types.Column, n: u64) -> bool {
     true
 }
 
-priv fn join_build_table(rkc: bd.types.Column, rn: u64, deadline_ns: u64) -> JoinTable needs { std.sys.Clock } fails { bd.types.DbError } {
-    join_build_table_range(rkc, 0u64, rn, deadline_ns)?
+priv fn join_build_table(rkc: bd.types.Column, rn: u64, deadline_ns: u64, null_safe: bool = false) -> JoinTable needs { std.sys.Clock } fails { bd.types.DbError } {
+    join_build_table_range(rkc, 0u64, rn, deadline_ns, null_safe)?
 }
 
 /// Build one chunk table over build rows [start, end): head/next store
 /// local row + 1 and `row_off` maps back to global build rows, so chunks
 /// built in parallel probe exactly like one whole-column table.
-priv fn join_build_table_range(rkc: bd.types.Column, start: u64, end: u64, deadline_ns: u64) -> JoinTable needs { std.sys.Clock } fails { bd.types.DbError } {
+priv fn join_build_table_range(rkc: bd.types.Column, start: u64, end: u64, deadline_ns: u64, null_safe: bool = false) -> JoinTable needs { std.sys.Clock } fails { bd.types.DbError } {
     let rn = end - start
     let min: i64 = std.i64.MAX
     let max: i64 = std.i64.MIN
     let nvalid: u64 = 0
+    let nnull: u64 = 0
     for lr in 0..rn {
         let r = start + lr
         if (lr & 4095u64) == 0u64 { exec_timeout_check(deadline_ns)? }
@@ -3816,9 +3820,12 @@ priv fn join_build_table_range(rkc: bd.types.Column, start: u64, end: u64, deadl
             nvalid += 1
             if k < min { min = k }
             if k > max { max = k }
+        } else if null_safe {
+            nnull += 1
         }
     }
-    if nvalid == 0 {
+    let total = nvalid + nnull
+    if total == 0 {
         let h: Vec<u32> = Vec.new()
         let nx: Vec<u32> = Vec.new()
         return JoinTable { head: move h, next: move nx, mask: 0u64, base: 0i64, dense: false, has_keys: false, row_off: start }
@@ -3827,7 +3834,7 @@ priv fn join_build_table_range(rkc: bd.types.Column, start: u64, end: u64, deadl
     let base: i64 = min
     let cap: u64 = 8
     let mask: u64 = 0
-    if min >= 0 && max >= min {
+    if nvalid > 0 && min >= 0 && max >= min {
         let span: u64 = (max - min).to_u64() + 1u64
         let lim: u64 = std.u64.saturating_add(std.u64.saturating_mul(nvalid, 4u64), 1024u64)
         if span <= lim && span <= 67_108_864u64 {
@@ -3836,7 +3843,7 @@ priv fn join_build_table_range(rkc: bd.types.Column, start: u64, end: u64, deadl
         }
     }
     if !dense {
-        while cap < nvalid * 2u64 { cap = cap * 2u64 }
+        while cap < total * 2u64 { cap = cap * 2u64 }
         mask = cap - 1u64
     }
     let head: Vec<u32> = Vec.with_capacity(cap)
@@ -3844,12 +3851,20 @@ priv fn join_build_table_range(rkc: bd.types.Column, start: u64, end: u64, deadl
     let next: Vec<u32> = Vec.with_capacity(rn)
     for _ in 0..rn { next.push(0u32) }
     let distinct: u64 = 0u64
+    let null_head: u32 = 0u32
     for lr in 0..rn {
         let r = start + lr
         if (lr & 4095u64) == 0u64 { exec_timeout_check(deadline_ns)? }
-        if !rkc.is_valid(r) { continue }
-        let k = rkc.ints[r]
         let rp: u32 = (lr + 1u64).to_u32()
+        if !rkc.is_valid(r) {
+            if null_safe {
+                let prev = null_head
+                null_head = rp
+                next[lr] = prev
+            }
+            continue
+        }
+        let k = rkc.ints[r]
         if dense {
             let slot: u64 = (k - base).to_u64()
             let prev = head[slot]
@@ -3875,18 +3890,18 @@ priv fn join_build_table_range(rkc: bd.types.Column, start: u64, end: u64, deadl
             }
         }
     }
-    JoinTable { head: move head, next: move next, mask: mask, base: base, dense: dense, has_keys: true, row_off: start, distinct: distinct }
+    JoinTable { head: move head, next: move next, mask: mask, base: base, dense: dense, has_keys: true, row_off: start, distinct: distinct, null_head: null_head }
 }
 
 /// Partitioned parallel build: one chunk table per morsel-sized build range,
 /// built concurrently. Chunks are contiguous and probed in order, so output
 /// row order is identical to the single-table serial build.
-priv fn join_build_tables(rkc: bd.types.Column, rn: u64, threads: u64, deadline_ns: u64) -> Vec<JoinTable> needs { std.tasks.Tasks, std.sys.Clock } fails { bd.types.DbError } {
+priv fn join_build_tables(rkc: bd.types.Column, rn: u64, threads: u64, deadline_ns: u64, null_safe: bool = false) -> Vec<JoinTable> needs { std.tasks.Tasks, std.sys.Clock } fails { bd.types.DbError } {
     // Only split into multiple chunk tables for very large builds (>= 512K rows):
     // splitting medium builds (e.g. 287K orders) forces every probe row to probe
     // all N tables, costing far more than a single-table build.
     if threads <= 1u64 || rn < 524_288u64 {
-        let t = join_build_table(rkc, rn, deadline_ns)?
+        let t = join_build_table(rkc, rn, deadline_ns, null_safe)?
         let out: Vec<JoinTable> = Vec.with_capacity(1)
         out.push(move t)
         return out
@@ -3898,7 +3913,7 @@ priv fn join_build_tables(rkc: bd.types.Column, rn: u64, threads: u64, deadline_
         let r: Result<(u64, JoinTable), bd.types.DbError> = try {
             let start = ci * RANGE_MORSEL_ROWS
             let end = if rn - start > RANGE_MORSEL_ROWS { start + RANGE_MORSEL_ROWS } else { rn }
-            let t = join_build_table_range(rkc, start, end, deadline_ns)?
+            let t = join_build_table_range(rkc, start, end, deadline_ns, null_safe)?
             .Ok((ci, move t))
         } catch { e => .Err(e) }
         r
@@ -3928,11 +3943,21 @@ priv fn join_key_mix(h: u64, v: u64, j: u64) -> u64 {
     y ^ (y >> 29)
 }
 
+@overflow(wrap)
+priv fn join_hash_bytes(b: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64 ^ b.len
+    for i in 0..b.len {
+        h = (h ^ b[i].to_u64()) * 0x100000001b3u64
+    }
+    agg_hash_u64(h)
+}
+
 /// Combined-hash key column for multi-key typed joins: bits of a strong mix
-/// of every key column (validity = all keys valid). The hash table indexes
-/// pairs by this column; probe rechecks every original key column inline,
-/// so hash collisions can never produce false matches.
-priv fn join_hash_col(cols: [bd.types.Column], idxs: [u64], n: u64, deadline_ns: u64) -> bd.types.Column needs { std.sys.Clock } fails { bd.types.DbError } {
+/// of every key column (validity = all non-null-safe keys valid; null-safe
+/// keys hash a distinct NULL tag so NULL==NULL can match). The hash table
+/// indexes pairs by this column; probe rechecks every original key column
+/// inline, so hash collisions can never produce false matches.
+priv fn join_hash_col(cols: [bd.types.Column], idxs: [u64], n: u64, deadline_ns: u64, ns: [bool] = []) -> bd.types.Column needs { std.sys.Clock } fails { bd.types.DbError } {
     let c = bd.types.Column.with_capacity(.BigInt, n)
     for r in 0..n {
         if (r & 4095u64) == 0u64 { exec_timeout_check(deadline_ns)? }
@@ -3940,8 +3965,21 @@ priv fn join_hash_col(cols: [bd.types.Column], idxs: [u64], n: u64, deadline_ns:
         let h: u64 = 0xcbf29ce484222325u64
         for j in 0..idxs.len() {
             let col = cols[idxs[j]]
+            let isns = j < ns.len() && ns[j]
             if col.is_valid(r) {
-                h = join_key_mix(h, col.ints[r].to_u64(), j)
+                let ty = col.ty()
+                let vh: u64 = if ty.is_text() {
+                    agg_hash_str(col.texts[r])
+                } else if ty.is_blob() {
+                    join_hash_bytes(col.blobs[r].view_of())
+                } else if ty.is_unsigned() && !(ty is .UHugeInt) {
+                    col.uints[r]
+                } else {
+                    col.ints[r].to_u64()
+                }
+                h = join_key_mix(h, vh, j)
+            } else if isns {
+                h = join_key_mix(h, 0x9E3779B97F4A7C15u64 ^ (j + 1u64), j)
             } else {
                 all_valid = false
                 break
@@ -3952,12 +3990,29 @@ priv fn join_hash_col(cols: [bd.types.Column], idxs: [u64], n: u64, deadline_ns:
     c
 }
 
-priv fn join_extra_keys_eq(lref: [bd.types.Column], rref: [bd.types.Column], lidxs: [u64], ridxs: [u64], li: u64, ri: u64) -> bool {
+priv fn join_extra_keys_eq(lref: [bd.types.Column], rref: [bd.types.Column], lidxs: [u64], ridxs: [u64], ek_ns: [bool], li: u64, ri: u64) -> bool {
     for j in 0..lidxs.len() {
         let lc = lref[lidxs[j]]
         let rc = rref[ridxs[j]]
-        if !lc.is_valid(li) || !rc.is_valid(ri) { return false }
-        if lc.ints[li] != rc.ints[ri] { return false }
+        let lv = lc.is_valid(li)
+        let rv = rc.is_valid(ri)
+        let ns = j < ek_ns.len() && ek_ns[j]
+        if !lv || !rv {
+            // Per-key null-safe: NULL matches NULL, NULL never matches a value.
+            if lv || rv { return false }
+            if !ns { return false }
+            continue
+        }
+        let ty = lc.ty()
+        if ty.is_text() {
+            if lc.texts[li] != rc.texts[ri] { return false }
+        } else if ty.is_blob() {
+            if lc.blobs[li] != rc.blobs[ri] { return false }
+        } else if ty.is_unsigned() && !(ty is .UHugeInt) {
+            if lc.uints[li] != rc.uints[ri] { return false }
+        } else {
+            if lc.ints[li] != rc.ints[ri] { return false }
+        }
     }
     true
 }
@@ -3993,16 +4048,17 @@ priv fn join_probe_range(lkc: bd.types.Column, rkc: bd.types.Column, tbl: JoinTa
         if (off & 4095u64) == 0u64 { exec_timeout_check(deadline_ns)? }
         let i = start + off
         let matched = false
-        if tbl.has_keys && lkc.is_valid(i) {
+        let iv = lkc.is_valid(i)
+        if tbl.has_keys && iv {
+            let h: u32 = 0u32
             let k = lkc.ints[i]
-            let h: u32 = 0
             if tbl.dense {
                 if k >= tbl.base {
                     let slot: u64 = (k - tbl.base).to_u64()
                     if slot < tbl.head.len() { h = tbl.head[slot] }
                 }
             } else {
-                let slot: u64 = join_mix_key(k) & tbl.mask
+                let slot = join_mix_key(k) & tbl.mask
                 loop {
                     let cand = tbl.head[slot]
                     if cand == 0u32 { break }
@@ -4059,7 +4115,7 @@ priv fn join_probe_range(lkc: bd.types.Column, rkc: bd.types.Column, tbl: JoinTa
 /// original key columns inline (`lek`/`rek`, empty for single-key joins on
 /// the raw key column). Pair order matches the single-table serial probe:
 /// left order, then ascending build order across chunks within duplicates.
-priv fn join_probe_range_mk(lkc: bd.types.Column, rkc: bd.types.Column, tbls: Vec<JoinTable>, lref: [bd.types.Column], rref: [bd.types.Column], ek_l: [u64], ek_r: [u64], start: u64, end: u64, kind: bd.plan.JoinKind, track_right: bool, mut rmatch: Vec<u64>, deadline_ns: u64) -> Vec<u64> needs { std.sys.Clock } fails { bd.types.DbError } {
+priv fn join_probe_range_mk(lkc: bd.types.Column, rkc: bd.types.Column, tbls: Vec<JoinTable>, lref: [bd.types.Column], rref: [bd.types.Column], ek_l: [u64], ek_r: [u64], start: u64, end: u64, kind: bd.plan.JoinKind, track_right: bool, mut rmatch: Vec<u64>, deadline_ns: u64, pk_ns: bool = false, ek_ns: [bool] = []) -> Vec<u64> needs { std.sys.Clock } fails { bd.types.DbError } {
     let pairs: Vec<u64> = Vec.with_capacity(end - start)
     let is_semi = kind is .Semi
     let is_anti = kind is .Anti
@@ -4071,32 +4127,37 @@ priv fn join_probe_range_mk(lkc: bd.types.Column, rkc: bd.types.Column, tbls: Ve
         if (off & 4095u64) == 0u64 { exec_timeout_check(deadline_ns)? }
         let i = start + off
         let matched = false
-        if lkc.is_valid(i) {
-            let k = lkc.ints[i]
+        let iv = lkc.is_valid(i)
+        if iv || pk_ns {
+            let k: i64 = if iv { lkc.ints[i] } else { 0i64 }
             for ti in 0..tbls.len() {
                 if early && matched { break }
                 let tbl = tbls[ti]
                 if !tbl.has_keys { continue }
-                let h: u32 = 0
-                if tbl.dense {
-                    if k >= tbl.base {
-                        let slot: u64 = (k - tbl.base).to_u64()
-                        if slot < tbl.head.len() { h = tbl.head[slot] }
+                let h: u32 = 0u32
+                if iv {
+                    if tbl.dense {
+                        if k >= tbl.base {
+                            let slot: u64 = (k - tbl.base).to_u64()
+                            if slot < tbl.head.len() { h = tbl.head[slot] }
+                        }
+                    } else {
+                        let slot = join_mix_key(k) & tbl.mask
+                        loop {
+                            let cand = tbl.head[slot]
+                            if cand == 0u32 { break }
+                            if rkc.ints[tbl.row_off + (cand - 1u32).to_u64()] == k { h = cand; break }
+                            slot = (slot + 1u64) & tbl.mask
+                        }
                     }
                 } else {
-                    let slot: u64 = join_mix_key(k) & tbl.mask
-                    loop {
-                        let cand = tbl.head[slot]
-                        if cand == 0u32 { break }
-                        if rkc.ints[tbl.row_off + (cand - 1u32).to_u64()] == k { h = cand; break }
-                        slot = (slot + 1u64) & tbl.mask
-                    }
+                    h = tbl.null_head
                 }
                 if h == 0u32 { continue }
                 let q0: u32 = h - 1u32
                 if tbl.next[q0.to_u64()] == 0u32 {
                     let rj = tbl.row_off + q0.to_u64()
-                    if ek_l.len() == 0u64 || join_extra_keys_eq(lref, rref, ek_l, ek_r, i, rj) {
+                    if ek_l.len() == 0u64 || join_extra_keys_eq(lref, rref, ek_l, ek_r, ek_ns, i, rj) {
                         matched = true
                         if !early {
                             pairs.push(join_pack(i.to_u32(), rj.to_u32()))
@@ -4121,7 +4182,7 @@ priv fn join_probe_range_mk(lkc: bd.types.Column, rkc: bd.types.Column, tbls: Ve
                 for ci in 0..cl {
                     let lrj = chain[cl - 1u64 - ci]
                     let rj = tbl.row_off + lrj.to_u64()
-                    if ek_l.len() > 0u64 && !join_extra_keys_eq(lref, rref, ek_l, ek_r, i, rj) { continue }
+                    if ek_l.len() > 0u64 && !join_extra_keys_eq(lref, rref, ek_l, ek_r, ek_ns, i, rj) { continue }
                     matched = true
                     if !early {
                         pairs.push(join_pack(i.to_u32(), rj.to_u32()))
@@ -4145,18 +4206,18 @@ priv fn join_probe_range_mk(lkc: bd.types.Column, rkc: bd.types.Column, tbls: Ve
     pairs
 }
 
-priv fn join_probe_serial_mk(lkc: bd.types.Column, rkc: bd.types.Column, tbls: Vec<JoinTable>, lref: [bd.types.Column], rref: [bd.types.Column], ek_l: [u64], ek_r: [u64], ln: u64, rn: u64, kind: bd.plan.JoinKind, deadline_ns: u64) -> (Vec<u64>, Vec<u64>) needs { std.sys.Clock } fails { bd.types.DbError } {
+priv fn join_probe_serial_mk(lkc: bd.types.Column, rkc: bd.types.Column, tbls: Vec<JoinTable>, lref: [bd.types.Column], rref: [bd.types.Column], ek_l: [u64], ek_r: [u64], ln: u64, rn: u64, kind: bd.plan.JoinKind, deadline_ns: u64, pk_ns: bool = false, ek_ns: [bool] = []) -> (Vec<u64>, Vec<u64>) needs { std.sys.Clock } fails { bd.types.DbError } {
     let track_right = kind is .Right || kind is .Full
     let words = bd.types.validity_words(rn)
     let rm: Vec<u64> = Vec.with_capacity(if track_right { words } else { 0 })
     if track_right {
         for _ in 0..words { rm.push(0u64) }
     }
-    let ps = join_probe_range_mk(lkc, rkc, tbls, lref, rref, ek_l, ek_r, 0, ln, kind, track_right, mut rm, deadline_ns)?
+    let ps = join_probe_range_mk(lkc, rkc, tbls, lref, rref, ek_l, ek_r, 0, ln, kind, track_right, mut rm, deadline_ns, pk_ns, ek_ns)?
     (ps, rm)
 }
 
-priv fn join_probe_parallel_mk(lkc: bd.types.Column, rkc: bd.types.Column, tbls: Vec<JoinTable>, lref: [bd.types.Column], rref: [bd.types.Column], ek_l: [u64], ek_r: [u64], ln: u64, rn: u64, kind: bd.plan.JoinKind, opts: ParallelOpts, deadline_ns: u64) -> (Vec<Vec<u64>>, Vec<u64>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+priv fn join_probe_parallel_mk(lkc: bd.types.Column, rkc: bd.types.Column, tbls: Vec<JoinTable>, lref: [bd.types.Column], rref: [bd.types.Column], ek_l: [u64], ek_r: [u64], ln: u64, rn: u64, kind: bd.plan.JoinKind, opts: ParallelOpts, deadline_ns: u64, pk_ns: bool = false, ek_ns: [bool] = []) -> (Vec<Vec<u64>>, Vec<u64>) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
     let track_right = kind is .Right || kind is .Full
     let words = bd.types.validity_words(rn)
     let nmors = range_morsel_count(ln)
@@ -4176,7 +4237,7 @@ priv fn join_probe_parallel_mk(lkc: bd.types.Column, rkc: bd.types.Column, tbls:
                 if mi >= nmors { break }
                 let start = mi * RANGE_MORSEL_ROWS
                 let end = if ln - start > RANGE_MORSEL_ROWS { start + RANGE_MORSEL_ROWS } else { ln }
-                let ps = join_probe_range_mk(lkc, rkc, tbls, lref, rref, ek_l, ek_r, start, end, kind, track_right, mut rm, deadline_ns)?
+                let ps = join_probe_range_mk(lkc, rkc, tbls, lref, rref, ek_l, ek_r, start, end, kind, track_right, mut rm, deadline_ns, pk_ns, ek_ns)?
                 out.push((mi, ps))
             }
             .Ok(out)
@@ -4482,8 +4543,8 @@ priv fn join_append_partial(mut dst: bd.types.Column, move src: bd.types.Column)
 /// shortcut: residuals still bail to the generic path (exec.blood serial
 /// residual loop); inline residual evaluation needs joined-column materialisation
 /// per candidate pair, which the generic probe already does.
-pub fn try_typed_join(schema: bd.types.Schema, lref: [bd.types.Column], ln: u64, rref: [bd.types.Column], rn: u64, kind: bd.plan.JoinKind, lkeys: [bd.plan.Expr], rkeys: [bd.plan.Expr], residual: [bd.plan.Expr], opts: ParallelOpts, mut mem: MemoryManager, deadline_ns: u64, out_mask: [bool]) -> Option<(Vec<bd.types.Column>, u64)> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
-    match try_typed_join_core(schema, lref, ln, rref, rn, kind, lkeys, rkeys, residual, opts, mut mem, deadline_ns, out_mask, false)? {
+pub fn try_typed_join(schema: bd.types.Schema, lref: [bd.types.Column], ln: u64, rref: [bd.types.Column], rn: u64, kind: bd.plan.JoinKind, lkeys: [bd.plan.Expr], rkeys: [bd.plan.Expr], residual: [bd.plan.Expr], opts: ParallelOpts, mut mem: MemoryManager, deadline_ns: u64, out_mask: [bool], lkeys_ns: [bool] = []) -> Option<(Vec<bd.types.Column>, u64)> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    match try_typed_join_core(schema, lref, ln, rref, rn, kind, lkeys, rkeys, residual, opts, mut mem, deadline_ns, out_mask, false, lkeys_ns)? {
         .Some((out, m, _)) => .Some((out, m)),
         .None => .None
     }
@@ -4492,7 +4553,7 @@ pub fn try_typed_join(schema: bd.types.Schema, lref: [bd.types.Column], ln: u64,
 /// Core typed equality join; when `skip_ident_left` is true and every left row
 /// `0..ln-1` matched 1-to-1 in order, leaves `out[0..lw]` empty and returns
 /// `left_ident = true` so the caller (`run_join`) can move `lcols` zero-copy.
-pub fn try_typed_join_core(schema: bd.types.Schema, lref: [bd.types.Column], ln: u64, rref: [bd.types.Column], rn: u64, kind: bd.plan.JoinKind, lkeys: [bd.plan.Expr], rkeys: [bd.plan.Expr], residual: [bd.plan.Expr], opts: ParallelOpts, mut mem: MemoryManager, deadline_ns: u64, out_mask: [bool], skip_ident_left: bool) -> Option<(Vec<bd.types.Column>, u64, bool)> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+pub fn try_typed_join_core(schema: bd.types.Schema, lref: [bd.types.Column], ln: u64, rref: [bd.types.Column], rn: u64, kind: bd.plan.JoinKind, lkeys: [bd.plan.Expr], rkeys: [bd.plan.Expr], residual: [bd.plan.Expr], opts: ParallelOpts, mut mem: MemoryManager, deadline_ns: u64, out_mask: [bool], skip_ident_left: bool, lkeys_ns: [bool] = []) -> Option<(Vec<bd.types.Column>, u64, bool)> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
     let is_semi = kind is .Semi || kind is .Anti
     let kind_ok = kind is .Inner || kind is .Left || kind is .Right || kind is .Full || is_semi
     if !kind_ok { return .None }
@@ -4501,8 +4562,11 @@ pub fn try_typed_join_core(schema: bd.types.Schema, lref: [bd.types.Column], ln:
     let lw = lref.len()
     let rw = rref.len()
     let nk = lkeys.len()
+    if lkeys_ns.len() != 0u64 && lkeys_ns.len() != nk { return .None }
     let lidxs: Vec<u64> = Vec.with_capacity(nk)
     let ridxs: Vec<u64> = Vec.with_capacity(nk)
+    let key_kinds: Vec<u8> = Vec.with_capacity(nk)
+    let key_ns: Vec<bool> = Vec.with_capacity(nk)
     for j in 0..nk {
         let li: u64 = match lkeys[j].kind {
             .Column(c) => c,
@@ -4518,10 +4582,19 @@ pub fn try_typed_join_core(schema: bd.types.Schema, lref: [bd.types.Column], ln:
         let lty = lref[li].ty()
         let rty = rref[ri].ty()
         if !(lty == rty) { return .None }
-        if !lty.uses_int_storage() { return .None }
-        if lref[li].ints.len() < ln || rref[ri].ints.len() < rn { return .None }
+        let kk: u8 = if lty.uses_int_storage() { 1u8 }
+            else if lty.is_unsigned() && !(lty is .UHugeInt) { 2u8 }
+            else if lty.is_text() { 3u8 }
+            else if lty.is_blob() { 4u8 }
+            else { return .None }
+        if kk == 1u8 && (lref[li].ints.len() < ln || rref[ri].ints.len() < rn) { return .None }
+        if kk == 2u8 && (lref[li].uints.len() < ln || rref[ri].uints.len() < rn) { return .None }
+        if kk == 3u8 && (lref[li].texts.len() < ln || rref[ri].texts.len() < rn) { return .None }
+        if kk == 4u8 && (lref[li].blobs.len() < ln || rref[ri].blobs.len() < rn) { return .None }
         lidxs.push(li)
         ridxs.push(ri)
+        key_kinds.push(kk)
+        key_ns.push(j < lkeys_ns.len() && lkeys_ns[j])
     }
     // Single key probes the raw column; multi-key probes a combined-hash
     // column and rechecks every key inline (see join_hash_col).
@@ -4549,15 +4622,23 @@ pub fn try_typed_join_core(schema: bd.types.Schema, lref: [bd.types.Column], ln:
     let tbls: Vec<JoinTable> = Vec.new()
     let ek_pidxs: Vec<u64> = Vec.new()
     let ek_bidxs: Vec<u64> = Vec.new()
-    if nk == 1u64 {
-        tbls = join_build_tables(build_ref[pk_bi], build_n, build_threads, deadline_ns)?
-    } else {
+    let ek_ns: Vec<bool> = Vec.new()
+    let pk_ns_val = false
+    let have_tbl = false
+    if nk == 1u64 && key_kinds[0] == 1u8 {
+        // Single signed-int key: probe the raw column with nullable chains.
+        tbls = join_build_tables(build_ref[pk_bi], build_n, build_threads, deadline_ns, key_ns[0])?
+        pk_ns_val = key_ns[0]
+        have_tbl = true
+    } else if nk > 1u64 {
         // Multi-key fast path: if any build key forms a dense, high-cardinality
         // table (e.g. s_suppkey 1..10K), index directly on it and check the
         // remaining keys inline (skips join_hash_col on the large probe side).
-        let picked_pk = false
+        // Only non-null-safe signed-int keys can drive a dense primary table;
+        // null-safe keys go through the hash-column path with NULL tags.
         if build_n > 0u64 && build_n < 524_288u64 {
             for j in 0..nk {
+                if key_kinds[j] != 1u8 || key_ns[j] { continue }
                 let t = join_build_table(build_ref[build_idxs[j]], build_n, deadline_ns)?
                 if t.dense && t.distinct * 4u64 >= build_n {
                     pk_pi = probe_idxs[j]
@@ -4567,32 +4648,34 @@ pub fn try_typed_join_core(schema: bd.types.Schema, lref: [bd.types.Column], ln:
                         if k != j {
                             ek_pidxs.push(probe_idxs[k])
                             ek_bidxs.push(build_idxs[k])
+                            ek_ns.push(key_ns[k])
                         }
                     }
-                    picked_pk = true
+                    have_tbl = true
                     break
                 }
             }
         }
-        if !picked_pk {
-            probe_hc = join_hash_col(probe_ref, probe_idxs, probe_n, deadline_ns)?
-            build_hc = join_hash_col(build_ref, build_idxs, build_n, deadline_ns)?
-            use_hash_col = true
-            tbls = join_build_tables(build_hc, build_n, build_threads, deadline_ns)?
-            for k in 0..nk {
-                ek_pidxs.push(probe_idxs[k])
-                ek_bidxs.push(build_idxs[k])
-            }
+    }
+    if !have_tbl {
+        probe_hc = join_hash_col(probe_ref, probe_idxs, probe_n, deadline_ns, key_ns.view_of())?
+        build_hc = join_hash_col(build_ref, build_idxs, build_n, deadline_ns, key_ns.view_of())?
+        use_hash_col = true
+        tbls = join_build_tables(build_hc, build_n, build_threads, deadline_ns, false)?
+        for k in 0..nk {
+            ek_pidxs.push(probe_idxs[k])
+            ek_bidxs.push(build_idxs[k])
+            ek_ns.push(key_ns[k])
         }
     }
     let pk_probe = if use_hash_col { probe_hc } else { probe_ref[pk_pi] }
     let pk_build = if use_hash_col { build_hc } else { build_ref[pk_bi] }
     if opts.threads > 1 && probe_n >= RANGE_MORSEL_ROWS {
-        let (ps, rm) = join_probe_parallel_mk(pk_probe, pk_build, tbls, probe_ref, build_ref, ek_pidxs.view_of(), ek_bidxs.view_of(), probe_n, build_n, kind, opts, deadline_ns)?
+        let (ps, rm) = join_probe_parallel_mk(pk_probe, pk_build, tbls, probe_ref, build_ref, ek_pidxs.view_of(), ek_bidxs.view_of(), probe_n, build_n, kind, opts, deadline_ns, pk_ns_val, ek_ns.view_of())?
         parts = ps
         rmatch = rm
     } else {
-        let (ps, rm) = join_probe_serial_mk(pk_probe, pk_build, tbls, probe_ref, build_ref, ek_pidxs.view_of(), ek_bidxs.view_of(), probe_n, build_n, kind, deadline_ns)?
+        let (ps, rm) = join_probe_serial_mk(pk_probe, pk_build, tbls, probe_ref, build_ref, ek_pidxs.view_of(), ek_bidxs.view_of(), probe_n, build_n, kind, deadline_ns, pk_ns_val, ek_ns.view_of())?
         parts.push(move ps)
         rmatch = rm
     }
@@ -5007,8 +5090,9 @@ pub fn try_parallel_join_aggregate(
     }
     let lw = left.schema.len()
     let rw = right.schema.len()
-    let (lkeys, rkeys, residual) = extract_equi(oe, lw)
+    let (lkeys, rkeys, residual, lkeys_ns) = extract_equi(oe, lw)
     if lkeys.len() != 1u64 || rkeys.len() != 1u64 || residual.len() != 0u64 { return .None }
+    if lkeys_ns.len() > 0u64 && lkeys_ns[0] { return .None }
     let li: u64 = match lkeys[0].kind { .Column(c) => c, _ => return .None }
     let ri: u64 = match rkeys[0].kind { .Column(c) => c, _ => return .None }
     if li >= lw || ri >= rw { return .None }

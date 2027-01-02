@@ -1,0 +1,545 @@
+/// Adversarial wave-3: null-safe equi-join key extraction and typed fast path.
+namespace bd.exec
+
+priv fn nsa_sql(threads: str, sql: str) -> bd.types.Batch needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let cat = bd.types.Catalog.new()
+    let s = bd.types.Settings.new()
+    s.set("threads", threads)?
+    let last = bd.types.Batch.new()
+    let parsed = bd.parser.parse_sql(sql)?
+    for i in 0..parsed.len() {
+        let sv = parsed.get_view(i)
+        if sv is .Some(st) {
+            let planned = bd.plan.plan_stmt_with(st, cat, s.clone())?
+            match execute_with(mut cat, mut s, planned)? {
+                .Rows(rs) => { last = rs.batch },
+                .Done => {}
+            }
+        }
+    }
+    last
+}
+
+priv fn nsa_err_msg(sql: str) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    try {
+        let _ = nsa_sql("1", sql)?
+        ""
+    } catch { bd.types.DbError { message: m, .. } => m }
+}
+
+priv fn nsa_col(i: u64, ty: bd.types.LogicalType) -> bd.plan.Expr {
+    bd.plan.Expr { kind: .Column(i), ty: ty.clone() }
+}
+
+priv fn nsa_lit(v: bd.types.Value, ty: bd.types.LogicalType) -> bd.plan.Expr {
+    bd.plan.Expr { kind: .Literal(v.clone()), ty: ty.clone() }
+}
+
+priv fn nsa_bin(op: bd.parser.BinaryOp, l: bd.plan.Expr, r: bd.plan.Expr) -> bd.plan.Expr {
+    bd.plan.Expr { kind: .Binary { op: op, left: Box.new(l.clone()), right: Box.new(r.clone()) }, ty: .Boolean }
+}
+
+priv fn nsa_isnull(e: bd.plan.Expr) -> bd.plan.Expr {
+    bd.plan.Expr { kind: .IsNull { arg: Box.new(e.clone()), negated: false }, ty: .Boolean }
+}
+
+priv fn nsa_case(k: bd.plan.Expr, fb: bd.plan.Expr) -> bd.plan.Expr {
+    nsa_case_coll(k, fb, k.collation)
+}
+
+priv fn nsa_case_coll(k: bd.plan.Expr, fb: bd.plan.Expr, coll: u8) -> bd.plan.Expr {
+    let ty = k.ty.clone()
+    let whens: Vec<(bd.plan.Expr, bd.plan.Expr)> = Vec.with_capacity(1)
+    whens.push((nsa_isnull(k.clone()), fb.clone()))
+    bd.plan.Expr { kind: .Case { whens: whens, else_: .Some(Box.new(k.clone())) }, ty: ty, collation: coll }
+}
+
+/// Exact shape emitted by planner null_safe_key_eq for one key pair.
+priv fn nsa_key_eq(l: bd.plan.Expr, r: bd.plan.Expr, fb: bd.plan.Expr) -> bd.plan.Expr {
+    nsa_key_eq_coll(l, r, fb, l.collation, r.collation)
+}
+
+priv fn nsa_key_eq_coll(l: bd.plan.Expr, r: bd.plan.Expr, fb: bd.plan.Expr, lc: u8, rc: u8) -> bd.plan.Expr {
+    let marker = nsa_bin(.Eq, nsa_isnull(l.clone()), nsa_isnull(r.clone()))
+    let eq = nsa_bin(.Eq, nsa_case_coll(l.clone(), fb.clone(), lc), nsa_case_coll(r.clone(), fb, rc))
+    nsa_bin(.And, marker, eq)
+}
+
+priv fn nsa_rows(b: bd.types.Batch) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(b.len())
+    for r in 0..b.len() {
+        let s = ""
+        for c in 0..b.columns.len() {
+            if c > 0u64 { s.push("|") }
+            s.push(bd.types.Value.format(b.columns[c].get(r), b.columns[c].ty()))
+        }
+        out.push(s)
+    }
+    out
+}
+
+/// Multiset equality over formatted rows (independent of output order).
+priv fn nsa_rows_same(a: bd.types.Batch, b: bd.types.Batch) {
+    let ra = nsa_rows(a.clone())
+    let rb = nsa_rows(b.clone())
+    assert ra.len() == rb.len()
+    let used: Vec<bool> = Vec.new()
+    for _ in 0..rb.len() { used.push(false) }
+    for i in 0..ra.len() {
+        let found = false
+        for j in 0..rb.len() {
+            if !used[j] && ra[i] == rb[j] {
+                used[j] = true
+                found = true
+                break
+            }
+        }
+        assert found
+    }
+}
+
+/// Exact ordered row sequence equality (for threads 1 vs 8 byte-identical).
+priv fn nsa_rows_exact(a: bd.types.Batch, b: bd.types.Batch) {
+    let ra = nsa_rows(a.clone())
+    let rb = nsa_rows(b.clone())
+    assert ra.len() == rb.len()
+    for i in 0..ra.len() { assert ra[i] == rb[i] }
+}
+
+priv fn nsa_rows_are(b: bd.types.Batch, want: Vec<str>) {
+    let ra = nsa_rows(b)
+    assert ra.len() == want.len()
+    for i in 0..ra.len() { assert ra[i] == want[i] }
+}
+
+priv fn nsa_l_setup() -> str {
+    "CREATE TABLE ns_l(k BIGINT, t VARCHAR, v BIGINT); INSERT INTO ns_l VALUES (1,'a',10),(1,NULL,11),(NULL,'a',12),(NULL,NULL,13),(0,'',14),(2,'b',15),(2,NULL,16),(NULL,'b',17);"
+}
+
+priv fn nsa_r_setup() -> str {
+    "CREATE TABLE ns_r(k BIGINT, t VARCHAR, w BIGINT); INSERT INTO ns_r VALUES (1,'a',100),(1,NULL,101),(NULL,'a',102),(NULL,NULL,103),(0,'',104),(0,NULL,105),(3,'x',106),(NULL,'b',107);"
+}
+
+priv fn nsa_schema(refl: [bd.types.Column], refr: [bd.types.Column], kind: bd.plan.JoinKind) -> bd.types.Schema {
+    let fields: Vec<bd.types.Field> = Vec.new()
+    for c in 0..refl.len() {
+        fields.push(bd.types.Field.new("l${c}".clone(), refl[c].ty()))
+    }
+    if !(kind is .Semi || kind is .Anti || kind is .RightSemi || kind is .RightAnti) {
+        for c in 0..refr.len() {
+            fields.push(bd.types.Field.new("r${c}".clone(), refr[c].ty()))
+        }
+    }
+    bd.types.Schema { fields: fields }
+}
+
+priv fn nsa_join_batch(lb: bd.types.Batch, rb: bd.types.Batch, kind: bd.plan.JoinKind, key_cols: [u64], ns: [bool], threads: u64) -> bd.types.Batch needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let lkeys: Vec<bd.plan.Expr> = Vec.with_capacity(key_cols.len())
+    let rkeys: Vec<bd.plan.Expr> = Vec.with_capacity(key_cols.len())
+    let flags: Vec<bool> = Vec.with_capacity(ns.len())
+    for i in 0..key_cols.len() {
+        let k = key_cols[i]
+        lkeys.push(nsa_col(k, lb.columns[k].ty()))
+        rkeys.push(nsa_col(k, rb.columns[k].ty()))
+    }
+    for i in 0..ns.len() { flags.push(ns[i]) }
+    let schema = nsa_schema(lb.columns.view_of(), rb.columns.view_of(), kind)
+    let empty: Vec<bd.plan.Expr> = Vec.new()
+    let mask: Vec<bool> = Vec.new()
+    let mem = MemoryManager.new()
+    let opts = ParallelOpts { threads: threads, preserve_order: true }
+    let lref: [bd.types.Column] = lb.columns.view_of()
+    let rref: [bd.types.Column] = rb.columns.view_of()
+    match try_typed_join(schema, lref, lb.len(), rref, rb.len(), kind, lkeys.view_of(), rkeys.view_of(), empty.view_of(), opts, mut mem, 0u64, mask.view_of(), flags.view_of())? {
+        .Some((cols, _n)) => {
+            let out = bd.types.Batch.new()
+            for c in move cols { out.push_column(move c) }
+            out
+        },
+        .None => {
+            assert false
+            bd.types.Batch.new()
+        }
+    }
+}
+
+priv fn nsa_colname(c: u64) -> str {
+    if c == 0u64 { "k".clone() } else if c == 1u64 { "t".clone() } else { "v".clone() }
+}
+
+priv fn nsa_oracle_sql(kind: bd.plan.JoinKind, key_cols: [u64], ns: [bool]) -> str {
+    let _ = ns
+    let cond = ""
+    if key_cols.len() == 1u64 {
+        let n = nsa_colname(key_cols[0])
+        cond = "(ns_l.${n} = ns_r.${n} OR (ns_l.${n} IS NULL AND ns_r.${n} IS NULL))"
+    } else {
+        let c0 = "(ns_l.k = ns_r.k OR (ns_l.k IS NULL AND ns_r.k IS NULL))"
+        let c1 = "(ns_l.t = ns_r.t OR (ns_l.t IS NULL AND ns_r.t IS NULL))"
+        cond = "(${c0} AND ${c1})"
+    }
+    let sel = if kind is .Semi {
+        "SELECT ns_l.k,ns_l.t,ns_l.v FROM ns_l SEMI JOIN ns_r ON ${cond}"
+    } else if kind is .Anti {
+        "SELECT ns_l.k,ns_l.t,ns_l.v FROM ns_l ANTI JOIN ns_r ON ${cond}"
+    } else if kind is .Left {
+        "SELECT ns_l.k,ns_l.t,ns_l.v,ns_r.k,ns_r.t,ns_r.w FROM ns_l LEFT JOIN ns_r ON ${cond}"
+    } else if kind is .Right {
+        "SELECT ns_l.k,ns_l.t,ns_l.v,ns_r.k,ns_r.t,ns_r.w FROM ns_l RIGHT JOIN ns_r ON ${cond}"
+    } else if kind is .Full {
+        "SELECT ns_l.k,ns_l.t,ns_l.v,ns_r.k,ns_r.t,ns_r.w FROM ns_l FULL JOIN ns_r ON ${cond}"
+    } else {
+        "SELECT ns_l.k,ns_l.t,ns_l.v,ns_r.k,ns_r.t,ns_r.w FROM ns_l JOIN ns_r ON ${cond}"
+    }
+    "${nsa_l_setup()} ${nsa_r_setup()} ${sel}"
+}
+
+priv fn nsa_run_generic(lb: bd.types.Batch, rb: bd.types.Batch, kind: bd.plan.JoinKind, key_col: u64, flags: [bool], force_generic: bool = false) -> bd.types.Batch needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let lkeys: Vec<bd.plan.Expr> = Vec.new()
+    let rkeys: Vec<bd.plan.Expr> = Vec.new()
+    lkeys.push(nsa_col(key_col, lb.columns[key_col].ty()))
+    rkeys.push(nsa_col(key_col, rb.columns[key_col].ty()))
+    let schema = nsa_schema(lb.columns.view_of(), rb.columns.view_of(), kind)
+    let residual: Vec<bd.plan.Expr> = Vec.new()
+    if force_generic {
+        // Tautology over a left key column forces the generic join path
+        // without changing matches, for comparing typed fast path results.
+        let kc = nsa_col(key_col, lb.columns[key_col].ty())
+        let isn = nsa_isnull(kc.clone())
+        let notn = bd.plan.Expr { kind: .Unary { op: .Not, arg: Box.new(isn.clone()) }, ty: .Boolean }
+        residual.push(nsa_bin(.Or, isn, notn))
+    }
+    let mask: Vec<bool> = Vec.new()
+    let outer: Vec<bd.types.Value> = Vec.new()
+    let seqs: Vec<std.cell.Cell<i64>> = Vec.new()
+    let prof = Profile.disabled()
+    let cat = bd.types.Catalog.new()
+    let lref: [bd.types.Column] = lb.columns.view_of()
+    let rref: [bd.types.Column] = rb.columns.view_of()
+    let opts = ParallelOpts { threads: 1u64, preserve_order: true }
+    let (cols, _n) = run_hash_join(cat, outer.view_of(), schema, lref, lb.len(), rref, rb.len(), kind, lkeys.view_of(), rkeys.view_of(), residual.view_of(), mask.view_of(), opts, mut prof, seqs, 0u64, flags)?
+    let out = bd.types.Batch.new()
+    for c in move cols { out.push_column(move c) }
+    out
+}
+
+test "nullsafe adv: extract_equi lowers planner pair and leaves unmatched shapes residual" {
+    let lw = 2u64
+    let int_l = nsa_col(0, .BigInt)
+    let int_r = nsa_col(2, .BigInt)
+    let fb_int = nsa_lit(.Int(0), .BigInt)
+    let txt_l = nsa_col(1, .Varchar)
+    let txt_r = nsa_col(3, .Varchar)
+    let fb_txt = nsa_lit(.Text("".clone()), .Varchar)
+    let p0 = nsa_key_eq(int_l.clone(), int_r.clone(), fb_int.clone())
+    let p1 = nsa_key_eq(txt_l.clone(), txt_r.clone(), fb_txt.clone())
+    let res = nsa_bin(.Greater, nsa_col(0, .BigInt), nsa_col(2, .BigInt))
+    let on = nsa_bin(.And, nsa_bin(.And, p0, p1), res)
+    let (lk, rk, residual, ns) = extract_equi(on, lw)
+    assert lk.len() == 2u64 && rk.len() == 2u64 && residual.len() == 1u64 && ns.len() == 2u64
+    assert ns[0] && ns[1]
+    match lk[0].kind {
+        .Column(c) => assert c == 0u64,
+        _ => assert false
+    }
+    match rk[0].kind {
+        .Column(c) => assert c == 0u64,
+        _ => assert false
+    }
+    match lk[1].kind {
+        .Column(c) => assert c == 1u64,
+        _ => assert false
+    }
+    match rk[1].kind {
+        .Column(c) => assert c == 1u64,
+        _ => assert false
+    }
+    // Marker with a fallback mismatch is not a valid null-safe pair: both
+    // conjuncts stay on the pre-existing plain-equality key path.
+    let marker = nsa_bin(.Eq, nsa_isnull(int_l.clone()), nsa_isnull(int_r.clone()))
+    let bad_case = nsa_bin(.Eq,
+        nsa_case(int_l.clone(), nsa_lit(.Int(1), .BigInt)),
+        nsa_case(int_r.clone(), nsa_lit(.Int(2), .BigInt)))
+    let bad_on = nsa_bin(.And, marker, bad_case)
+    let (lk2, rk2, res2, ns2) = extract_equi(bad_on, lw)
+    assert lk2.len() == 2u64 && rk2.len() == 2u64 && res2.len() == 0u64 && ns2.len() == 2u64
+    assert !ns2[0] && !ns2[1]
+    // Unpaired marker-only conjunct also stays plain (not null-safe).
+    let (lk3, rk3, res3, ns3) = extract_equi(marker, lw)
+    assert lk3.len() == 1u64 && rk3.len() == 1u64 && res3.len() == 0u64 && ns3.len() == 1u64
+    assert !ns3[0]
+}
+
+test "nullsafe adv: typed int/text/composite joins match generic OR oracle for all kinds" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let lb = nsa_sql("1", "${nsa_l_setup()} SELECT k,t,v FROM ns_l;")?
+        let rb = nsa_sql("1", "${nsa_r_setup()} SELECT k,t,w FROM ns_r;")?
+        let kinds = [
+            bd.plan.JoinKind.Inner, bd.plan.JoinKind.Left, bd.plan.JoinKind.Right,
+            bd.plan.JoinKind.Full, bd.plan.JoinKind.Semi, bd.plan.JoinKind.Anti]
+        // single int null-safe (sentinel 0 present as real data)
+        let kc1 = [0u64]
+        let ns1 = [true]
+        for ki in 0..kinds.len() {
+            let kind = kinds[ki].clone()
+            let got = nsa_join_batch(lb.clone(), rb.clone(), kind.clone(), kc1, ns1, 1u64)?
+            let want = nsa_sql("1", nsa_oracle_sql(kind.clone(), kc1, ns1))?
+            nsa_rows_same(got, want)
+        }
+        // single text null-safe (sentinel '' present as real data)
+        let kc2 = [1u64]
+        for ki in 0..kinds.len() {
+            let kind = kinds[ki].clone()
+            let got = nsa_join_batch(lb.clone(), rb.clone(), kind.clone(), kc2, ns1, 1u64)?
+            let want = nsa_sql("1", nsa_oracle_sql(kind.clone(), kc2, ns1))?
+            nsa_rows_same(got, want)
+        }
+        // composite int+text null-safe, mixed per-key null-safe flag on second key too
+        let kc3 = [0u64, 1u64]
+        let ns2 = [true, true]
+        for ki in 0..kinds.len() {
+            let kind = kinds[ki].clone()
+            let got = nsa_join_batch(lb.clone(), rb.clone(), kind.clone(), kc3, ns2, 1u64)?
+            let want = nsa_sql("1", nsa_oracle_sql(kind.clone(), kc3, ns2))?
+            nsa_rows_same(got, want)
+        }
+        // mixed flags: null-safe primary int, ordinary text equality (NULL never matches)
+        let ns_mix = [true, false]
+        let got_mix = nsa_join_batch(lb.clone(), rb.clone(), .Inner, kc3, ns_mix, 1u64)?
+        let mix_sql = "${nsa_l_setup()} ${nsa_r_setup()} SELECT l.k,l.t,l.v,r.k,r.t,r.w FROM ns_l l JOIN ns_r r ON (l.k = r.k OR (l.k IS NULL AND r.k IS NULL)) AND l.t = r.t"
+        nsa_rows_same(got_mix, nsa_sql("1", mix_sql)?)
+    }
+}
+
+test "nullsafe adv: empty sides, window rewrite SQL, and unsupported-key fallback" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let lb = nsa_sql("1", "${nsa_l_setup()} SELECT k,t,v FROM ns_l;")?
+        let rb = nsa_sql("1", "${nsa_r_setup()} SELECT k,t,w FROM ns_r;")?
+        // Empty right side.
+        let eb = nsa_sql("1", "CREATE TABLE z(k BIGINT, t VARCHAR, w BIGINT); SELECT k,t,w FROM z;")?
+        let kc = [0u64, 1u64]
+        let ns = [true, true]
+        assert nsa_join_batch(lb.clone(), eb.clone(), .Inner, kc, ns, 1u64)?.len() == 0u64
+        assert nsa_join_batch(lb.clone(), eb.clone(), .Left, kc, ns, 1u64)?.len() == lb.len()
+        assert nsa_join_batch(lb.clone(), eb.clone(), .Semi, kc, ns, 1u64)?.len() == 0u64
+        assert nsa_join_batch(lb.clone(), eb.clone(), .Anti, kc, ns, 1u64)?.len() == lb.len()
+        // Empty left side.
+        assert nsa_join_batch(eb.clone(), rb.clone(), .Inner, kc, ns, 1u64)?.len() == 0u64
+        assert nsa_join_batch(eb.clone(), rb.clone(), .Right, kc, ns, 1u64)?.len() == rb.len()
+        assert nsa_join_batch(eb.clone(), rb.clone(), .Semi, kc, ns, 1u64)?.len() == 0u64
+        // Planner window_self_join shape end-to-end: NULL partition keys group
+        // together and match only NULL partition keys.
+        let wsql = "CREATE TABLE nsw(k BIGINT, v BIGINT); INSERT INTO nsw VALUES (NULL,1),(NULL,2),(0,3),(1,4),(1,5),(1,6),(2,7); SELECT k, v, min(v) OVER (PARTITION BY k) AS m FROM nsw ORDER BY v;"
+        let w1 = nsa_sql("1", wsql)?
+        let w8 = nsa_sql("8", wsql)?
+        nsa_rows_exact(w1, w8)
+        let woracle = "CREATE TABLE nsw(k BIGINT, v BIGINT); INSERT INTO nsw VALUES (NULL,1),(NULL,2),(0,3),(1,4),(1,5),(1,6),(2,7); SELECT nsw.k, nsw.v, g.m FROM nsw JOIN (SELECT k, min(v) AS m FROM nsw GROUP BY k) g ON (nsw.k = g.k OR (nsw.k IS NULL AND g.k IS NULL)) ORDER BY nsw.v;"
+        nsa_rows_exact(w8, nsa_sql("1", woracle)?)
+        // Boolean keys are outside typed key support: typed path declines,
+        // generic null-safe hash join must still produce the right answer.
+        let b_lb = nsa_sql("1", "CREATE TABLE bb_l(k BOOLEAN, v BIGINT); INSERT INTO bb_l VALUES (true,1),(true,2),(false,3),(NULL,4),(NULL,5); SELECT k,v FROM bb_l;")?
+        let b_rb = nsa_sql("1", "CREATE TABLE bb_r(k BOOLEAN, w BIGINT); INSERT INTO bb_r VALUES (true,10),(false,20),(NULL,30),(NULL,40); SELECT k,w FROM bb_r;")?
+        let bgot = nsa_run_generic(b_lb, b_rb, .Inner, 0u64, [true])?
+        let bwant = nsa_sql("1", "CREATE TABLE bb_l(k BOOLEAN, v BIGINT); INSERT INTO bb_l VALUES (true,1),(true,2),(false,3),(NULL,4),(NULL,5); CREATE TABLE bb_r(k BOOLEAN, w BIGINT); INSERT INTO bb_r VALUES (true,10),(false,20),(NULL,30),(NULL,40); SELECT l.k,l.v,r.k,r.w FROM bb_l l JOIN bb_r r ON (l.k = r.k OR (l.k IS NULL AND r.k IS NULL));")?
+        nsa_rows_same(bgot, bwant)
+    }
+}
+
+test "nullsafe adv: parallel typed probe is byte-identical to serial for int/text keys" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let lk = bd.types.Column.new(.BigInt)
+        let lt = bd.types.Column.new(.Varchar)
+        let lv = bd.types.Column.new(.BigInt)
+        for i in 0..70000u64 {
+            if i % 11u64 == 0u64 { lk.push_null() } else { lk.push_int((i % 97u64).to_i64()) }
+            if i % 13u64 == 0u64 { lt.push_null() } else { lt.push_text("s${i % 7u64}") }
+            lv.push_int(i.to_i64())
+        }
+        let rk = bd.types.Column.new(.BigInt)
+        let rt = bd.types.Column.new(.Varchar)
+        let rw = bd.types.Column.new(.BigInt)
+        for i in 0..200u64 {
+            if i % 17u64 == 0u64 { rk.push_null() } else { rk.push_int((i % 101u64).to_i64()) }
+            if i % 19u64 == 0u64 { rt.push_null() } else { rt.push_text("s${i % 9u64}") }
+            rw.push_int((i * 3u64).to_i64())
+        }
+        let lb = bd.types.Batch.new()
+        lb.push_column(move lk)
+        lb.push_column(move lt)
+        lb.push_column(move lv)
+        let rb = bd.types.Batch.new()
+        rb.push_column(move rk)
+        rb.push_column(move rt)
+        rb.push_column(move rw)
+        let kc = [0u64, 1u64]
+        let ns = [true, true]
+        let g1 = nsa_join_batch(lb.clone(), rb.clone(), .Inner, kc, ns, 1u64)?
+        let g8 = nsa_join_batch(lb.clone(), rb.clone(), .Inner, kc, ns, 8u64)?
+        assert g1.len() > 0u64
+        nsa_rows_exact(g1.clone(), g8.clone())
+        // Single null-safe int key also exercises the raw-column probe path
+        // (and its NULL chain) across the parallel morsel threshold.
+        let kc1 = [0u64]
+        let ns1 = [true]
+        let s1 = nsa_join_batch(lb.clone(), rb.clone(), .Left, kc1, ns1, 1u64)?
+        let s8 = nsa_join_batch(lb.clone(), rb.clone(), .Left, kc1, ns1, 8u64)?
+        assert s1.len() > 0u64
+        nsa_rows_exact(s1, s8)
+    }
+}
+
+test "nullsafe adv: collated and nullable-fallback CASE keys are not lowered" {
+    let lw = 2u64
+    let nc = bd.plan.coll_code("nocase".clone())
+    let fb_txt = nsa_lit(.Text("".clone()), .Varchar)
+    let on = nsa_key_eq_coll(nsa_col(0, .Varchar), nsa_col(lw, .Varchar), fb_txt.clone(), nc, nc)
+    let (lk, rk, res, ns) = extract_equi(on, lw)
+    assert lk.len() == 2u64 && rk.len() == 2u64 && res.len() == 0u64 && ns.len() == 2u64
+    assert !ns[0] && !ns[1]
+    let on2 = nsa_key_eq_coll(nsa_col(0, .Varchar), nsa_col(lw, .Varchar), fb_txt, nc, 0u8)
+    let (_lk2, _rk2, _res2, ns2) = extract_equi(on2, lw)
+    assert ns2.len() == 2u64 && !ns2[0] && !ns2[1]
+    // THEN NULL and THEN CAST(NULL) fallbacks must stay non-null-safe.
+    let null_fb = nsa_lit(.Null, .BigInt)
+    assert !ns_fallback_nonnull(null_fb.clone())
+    let cast_null = bd.plan.Expr {
+        kind: .Cast { arg: Box.new(null_fb.clone()), ty: .BigInt, try_: false }
+        ty: .BigInt
+    }
+    assert !ns_fallback_nonnull(cast_null.clone())
+    assert !ns_fallback_nonnull(nsa_col(0, .BigInt))
+    assert ns_fallback_nonnull(nsa_lit(.Int(0), .BigInt))
+    // TRY_CAST and erroring literal casts are not statically non-null.
+    let bad_text = nsa_lit(.Text("bad".clone()), .Varchar)
+    let try_bad = bd.plan.Expr {
+        kind: .Cast { arg: Box.new(bad_text.clone()), ty: .BigInt, try_: true }
+        ty: .BigInt
+    }
+    assert !ns_fallback_nonnull(try_bad)
+    let cast_bad = bd.plan.Expr {
+        kind: .Cast { arg: Box.new(bad_text.clone()), ty: .BigInt, try_: false }
+        ty: .BigInt
+    }
+    assert !ns_fallback_nonnull(cast_bad)
+    let safe_cast = bd.plan.Expr {
+        kind: .Cast { arg: Box.new(nsa_lit(.Int(0), .BigInt)), ty: .SmallInt, try_: false }
+        ty: .SmallInt
+    }
+    assert ns_fallback_nonnull(safe_cast)
+    let on3 = nsa_key_eq(nsa_col(0, .BigInt), nsa_col(lw, .BigInt), cast_null)
+    let (lk3, rk3, res3, ns3) = extract_equi(on3, lw)
+    assert lk3.len() == 2u64 && rk3.len() == 2u64 && res3.len() == 0u64 && ns3.len() == 2u64
+    assert !ns3[0] && !ns3[1]
+}
+
+test "nullsafe adv: collation and 3VL fallback regressions match duckdb" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let setup = "CREATE TABLE l(a VARCHAR,x INT); CREATE TABLE r(a VARCHAR,y INT); INSERT INTO l VALUES ('a',1),('A',2),(NULL,3); INSERT INTO r VALUES ('a',10),('A',11),(NULL,12);"
+        let want = Vec.new()
+        want.push("a|1|a|10".clone())
+        want.push("a|1|A|11".clone())
+        want.push("A|2|a|10".clone())
+        want.push("A|2|A|11".clone())
+        want.push("NULL|3|NULL|12".clone())
+        // default_collation + planner pair shape: DuckDB 2.0.1 matches cross-case.
+        let qa = "SET default_collation='nocase'; ${setup} SELECT l.a,l.x,r.a,r.y FROM l JOIN r ON (l.a IS NULL)=(r.a IS NULL) AND CASE WHEN l.a IS NULL THEN '' ELSE l.a END = CASE WHEN r.a IS NULL THEN '' ELSE r.a END ORDER BY l.x,r.y;"
+        nsa_rows_are(nsa_sql("1", qa)?, want.clone())
+        // Explicit COLLATE on the CASE key: DuckDB 2.0.1 matches cross-case.
+        let qb = "${setup} SELECT l.a,l.x,r.a,r.y FROM l JOIN r ON (l.a IS NULL)=(r.a IS NULL) AND CASE WHEN l.a IS NULL THEN '' ELSE l.a END COLLATE nocase = CASE WHEN r.a IS NULL THEN '' ELSE r.a END ORDER BY l.x,r.y;"
+        nsa_rows_are(nsa_sql("1", qb)?, want.clone())
+        // THEN NULL must not match NULL keys (DuckDB returns only 1=1).
+        let qc = "CREATE TABLE ln(a BIGINT,x INT); CREATE TABLE rn(a BIGINT,y INT); INSERT INTO ln VALUES (NULL,1),(1,2); INSERT INTO rn VALUES (NULL,10),(1,11); SELECT l.a,l.x,r.a,r.y FROM ln l JOIN rn r ON (l.a IS NULL)=(r.a IS NULL) AND CASE WHEN l.a IS NULL THEN NULL ELSE l.a END = CASE WHEN r.a IS NULL THEN NULL ELSE r.a END ORDER BY l.x,r.y;"
+        let wc = Vec.new()
+        wc.push("1|2|1|11".clone())
+        nsa_rows_are(nsa_sql("1", qc)?, wc)
+    }
+}
+
+test "nullsafe adv: wave-3 TRY_CAST, erroring CAST, nullable fallback, collated outer join" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let setup = "CREATE TABLE ln(a BIGINT,x INT); CREATE TABLE rn(a BIGINT,y INT); INSERT INTO ln VALUES (NULL,1),(1,2); INSERT INTO rn VALUES (NULL,10),(1,11);"
+        // TRY_CAST('bad' AS BIGINT) evaluates NULL, so NULL keys must not match.
+        let q_try = "${setup} SELECT l.a,l.x,r.a,r.y FROM ln l JOIN rn r ON (l.a IS NULL)=(r.a IS NULL) AND CASE WHEN l.a IS NULL THEN TRY_CAST('bad' AS BIGINT) ELSE l.a END = CASE WHEN r.a IS NULL THEN TRY_CAST('bad' AS BIGINT) ELSE r.a END ORDER BY l.x, r.y;"
+        let w_try = Vec.new()
+        w_try.push("1|2|1|11".clone())
+        nsa_rows_are(nsa_sql("1", q_try)?, w_try)
+        // Non-TRY CAST('bad' AS BIGINT) must raise Conversion Error like DuckDB.
+        let q_cast = "${setup} SELECT l.a,l.x,r.a,r.y FROM ln l JOIN rn r ON (l.a IS NULL)=(r.a IS NULL) AND CASE WHEN l.a IS NULL THEN CAST('bad' AS BIGINT) ELSE l.a END = CASE WHEN r.a IS NULL THEN CAST('bad' AS BIGINT) ELSE r.a END ORDER BY l.x, r.y;"
+        let emsg = nsa_err_msg(q_cast)
+        assert emsg.contains("Could not convert string 'bad'")
+        // Nullable-column fallback stays generic and evaluates NULL=NULL as false.
+        let setup_nf = "CREATE TABLE ln2(a BIGINT, x INT, f BIGINT); CREATE TABLE rn2(a BIGINT, y INT); INSERT INTO ln2 VALUES (NULL,1,5),(NULL,2,NULL),(1,3,7); INSERT INTO rn2 VALUES (NULL,10),(1,11);"
+        let q_nf = "${setup_nf} SELECT l.a,l.x,r.a,r.y FROM ln2 l JOIN rn2 r ON (l.a IS NULL)=(r.a IS NULL) AND CASE WHEN l.a IS NULL THEN l.f ELSE l.a END = CASE WHEN r.a IS NULL THEN l.f ELSE r.a END ORDER BY l.x, r.y;"
+        let w_nf = Vec.new()
+        w_nf.push("NULL|1|NULL|10".clone())
+        w_nf.push("1|3|1|11".clone())
+        nsa_rows_are(nsa_sql("1", q_nf)?, w_nf)
+        // Collated null-safe keys in a LEFT JOIN with a residual predicate.
+        let q_col = "SET default_collation='nocase'; CREATE TABLE cl(a VARCHAR,x INT); CREATE TABLE cr(a VARCHAR,y INT); INSERT INTO cl VALUES ('a',1),('A',2),(NULL,3),('b',4); INSERT INTO cr VALUES ('a',10),('A',11),(NULL,12); SELECT l.a,l.x,r.a,r.y FROM cl l LEFT JOIN cr r ON (l.a IS NULL)=(r.a IS NULL) AND CASE WHEN l.a IS NULL THEN '' ELSE l.a END = CASE WHEN r.a IS NULL THEN '' ELSE r.a END AND (l.x < 3 OR r.y > 10) ORDER BY l.x,r.y;"
+        let w_col = Vec.new()
+        w_col.push("a|1|a|10".clone())
+        w_col.push("a|1|A|11".clone())
+        w_col.push("A|2|a|10".clone())
+        w_col.push("A|2|A|11".clone())
+        w_col.push("NULL|3|NULL|12".clone())
+        w_col.push("b|4|NULL|NULL".clone())
+        nsa_rows_are(nsa_sql("1", q_col)?, w_col)
+    }
+}
+
+test "nullsafe adv: blob typed joins match generic across kinds" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let ql = "CREATE TABLE bl(bk BLOB,v BIGINT); INSERT INTO bl VALUES (CAST('aa' AS BLOB),1),(CAST('aa' AS BLOB),2),(CAST('bb' AS BLOB),3),(NULL,4); SELECT bk,v FROM bl;"
+        let qr = "CREATE TABLE br(bk BLOB,w BIGINT); INSERT INTO br VALUES (CAST('aa' AS BLOB),10),(CAST('bb' AS BLOB),20),(CAST('bb' AS BLOB),30),(NULL,40); SELECT bk,w FROM br;"
+        let lb = nsa_sql("1", ql)?
+        let rb = nsa_sql("1", qr)?
+        let kinds = [
+            bd.plan.JoinKind.Inner, bd.plan.JoinKind.Left, bd.plan.JoinKind.Right,
+            bd.plan.JoinKind.Full, bd.plan.JoinKind.Semi, bd.plan.JoinKind.Anti]
+        let flags: Vec<bool> = Vec.new()
+        for pass in 0..2u64 {
+            flags.clear()
+            flags.push(pass == 1u64)
+            for ki in 0..kinds.len() {
+                let kind = kinds[ki].clone()
+                let got = nsa_join_batch(lb.clone(), rb.clone(), kind.clone(), [0u64], flags.view_of(), 1u64)?
+                let want = nsa_run_generic(lb.clone(), rb.clone(), kind.clone(), 0u64, flags.view_of(), true)?
+                nsa_rows_same(got, want)
+            }
+        }
+        // SQL end-to-end standard and exact null-safe pair shape.
+        let setup = "CREATE TABLE bl(bk BLOB,v BIGINT); INSERT INTO bl VALUES (CAST('aa' AS BLOB),1),(CAST('aa' AS BLOB),2),(CAST('bb' AS BLOB),3),(NULL,4); CREATE TABLE br(bk BLOB,w BIGINT); INSERT INTO br VALUES (CAST('aa' AS BLOB),10),(CAST('bb' AS BLOB),20),(CAST('bb' AS BLOB),30),(NULL,40);"
+        let b1 = nsa_sql("1", "${setup} SELECT count(*) FROM bl JOIN br ON bl.bk = br.bk;")?
+        let w1 = Vec.new()
+        w1.push("4".clone())
+        nsa_rows_are(b1, w1)
+        let b2 = nsa_sql("1", "${setup} SELECT count(*) FROM bl JOIN br ON (bl.bk IS NULL)=(br.bk IS NULL) AND CASE WHEN bl.bk IS NULL THEN CAST('' AS BLOB) ELSE bl.bk END = CASE WHEN br.bk IS NULL THEN CAST('' AS BLOB) ELSE br.bk END;")?
+        let w2 = Vec.new()
+        w2.push("5".clone())
+        nsa_rows_are(b2, w2)
+    }
+}
+
+test "nullsafe adv: materialized CTE profiling emits body events and disabled is a no-op" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let setup = "CREATE TABLE cte_t(k INTEGER); INSERT INTO cte_t VALUES (1),(1),(2);"
+        let qe = "${setup} EXPLAIN ANALYZE WITH a AS MATERIALIZED (SELECT k, count(*) c FROM cte_t GROUP BY k) SELECT sum(a.c) FROM a JOIN a b ON a.k = b.k;"
+        let b = nsa_sql("1", qe)?
+        assert b.len() == 1u64 && b.columns.len() == 2u64
+        let txt = match b.columns[1].get(0) {
+            .Text(t) => t,
+            _ => {
+                assert false
+                "".clone()
+            }
+        }
+        assert txt.contains("Materialized CTE")
+        assert txt.contains("Perfect Hash Group By")
+        assert txt.contains("Table Scan")
+        let qp = "${setup} WITH a AS MATERIALIZED (SELECT k, count(*) c FROM cte_t GROUP BY k) SELECT sum(a.c) FROM a JOIN a b ON a.k = b.k;"
+        let b2 = nsa_sql("1", qp)?
+        let w = Vec.new()
+        w.push("3".clone())
+        nsa_rows_are(b2, w)
+    }
+}
