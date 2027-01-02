@@ -1,0 +1,148 @@
+/// Wave 5 adversarial regressions: high-card radix aggregate routing changes
+/// (composite int keys, HugeInt SUM, conditional aggs, materialised inputs).
+namespace bd.exec
+
+priv fn w5_run(threads: str, sql: str) -> bd.types.Batch needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let cat = bd.types.Catalog.new()
+    let stmts = bd.plan.plan_sql(sql, cat)?
+    let s = bd.types.Settings.new()
+    s.set("threads", threads)?
+    let last = bd.types.Batch.new()
+    for i in 0..stmts.len() {
+        match execute_with(mut cat, mut s, stmts[i].clone())? {
+            .Rows(rs) => { last = rs.batch },
+            .Done => {}
+        }
+    }
+    last
+}
+
+priv fn w5_val_eq(a: bd.types.Value, b: bd.types.Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Null, _) => false,
+        (_, .Null) => false,
+        (.Int(x), .Int(y)) => x == y,
+        (.UInt(x), .UInt(y)) => x == y,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Text(x), .Text(y)) => x == y,
+        (.Double(x), .Double(y)) => x == y,
+        (.HugeInt { hi: h1, lo: l1 }, .HugeInt { hi: h2, lo: l2 }) => h1 == h2 && l1 == l2,
+        _ => match a.compare(b) { .Some(o) => o is .Equal, .None => false }
+    }
+}
+
+priv fn w5_batch_eq(a: bd.types.Batch, b: bd.types.Batch) {
+    assert a.columns.len() == b.columns.len()
+    assert a.len() == b.len()
+    for c in 0..a.columns.len() {
+        assert a.columns[c].len() == b.columns[c].len()
+        for r in 0..a.len() {
+            assert w5_val_eq(a.columns[c].get(r), b.columns[c].get(r))
+        }
+    }
+}
+
+test "wave5 hugeint sum flat aggregate values and nulls" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let q = "SELECT k % 3 AS grp, sum(CASE WHEN k % 5 = 0 THEN CAST(k AS HUGEINT) * CAST(1000000000000 AS HUGEINT) END) AS s FROM range(10) t(k) GROUP BY 1 ORDER BY 1"
+        let b1 = w5_run("1", q)?
+        let b8 = w5_run("8", q)?
+        w5_batch_eq(b1, b8)
+        assert b8.len() == 3u64
+        assert w5_val_eq(b8.columns[1].get(0), .HugeInt { hi: 0i64, lo: 0u64 })
+        assert w5_val_eq(b8.columns[1].get(1), .Null)
+        assert w5_val_eq(b8.columns[1].get(2), .HugeInt { hi: 0i64, lo: 5000000000000u64 })
+        // HugeInt SUM with nulls and negative values on a second key.
+        let q2 = "SELECT k % 4 AS g, sum(h) AS s FROM (SELECT i AS k, CASE WHEN i % 7 = 1 THEN NULL WHEN i % 3 = 0 THEN CAST(-9000000000000000000 AS HUGEINT) ELSE CAST(4000000000 AS HUGEINT) * CAST(i AS HUGEINT) END AS h FROM range(40) t(i)) x GROUP BY 1 ORDER BY 1"
+        w5_batch_eq(w5_run("1", q2)?, w5_run("8", q2)?)
+    }
+}
+
+test "wave5 two-stage materialized radix hugeint sum and conditional aggs" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let q = "WITH inner AS (SELECT i % 40000 AS k1, i % 2 AS k2, sum(CASE WHEN i % 3 = 0 THEN 1 ELSE 0 END) AS late FROM range(90000) t(i) GROUP BY 1,2) SELECT k1, sum(late) AS sl, sum(CASE WHEN late > 0 THEN late END) AS sn, max(CASE WHEN late > 0 THEN k2 END) AS mx, count(*) AS c, sum(CASE WHEN late > 0 THEN 1 ELSE 0 END) AS c2 FROM inner GROUP BY k1"
+        let b1 = w5_run("1", q)?
+        let b8 = w5_run("8", q)?
+        w5_batch_eq(b1, b8)
+        assert b8.len() == 40000u64
+        let tot: u64 = 0u64
+        for r in 0..b8.len() {
+            match b8.columns[1].get(r) {
+                .HugeInt { hi, lo } => { assert hi == 0i64; tot += lo },
+                .Int(x) => { tot += x.to_u64() },
+                _ => { assert false }
+            }
+        }
+        assert tot == 30000u64
+    }
+}
+
+test "wave5 decimal expression sum mixed wide tiles no double count" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let ok = std.test.with_temp_dir("buckdb_wave5_dec_tile_", { dir =>
+            let pq = std.path.join(dir, "dec_tile.parquet")
+            let mk = "COPY (SELECT CAST(i AS BIGINT) AS k, CASE WHEN i = 6144 THEN CAST('100000000000000000000.000000' AS DECIMAL(38,6)) ELSE CAST((i % 1000) AS DECIMAL(38,6)) + CAST(0.000100 AS DECIMAL(38,6)) END AS d FROM range(16384) t(i)) TO '${pq}' (FORMAT PARQUET, ROW_GROUP_SIZE 4096)"
+            let _ = w5_run("1", mk)?
+            let qp = "SELECT k, sum(d + CAST(0.000001 AS DECIMAL(38,6))) AS s FROM read_parquet('${pq}') GROUP BY k ORDER BY k"
+            let p1 = w5_run("1", qp)?
+            let p8 = w5_run("8", qp)?
+            w5_batch_eq(p1, p8)
+            assert p8.len() == 16384u64
+            match p8.columns[1].get(4096u64) {
+                .Decimal(d) => match d.value.to_i64() {
+                    .Some(x) => assert x == 96000101i64,
+                    .None => assert false
+                },
+                _ => assert false
+            }
+            let qm = "SELECT k, sum(d * CAST(2 AS DECIMAL(1,0))) AS s FROM read_parquet('${pq}') GROUP BY k ORDER BY k"
+            let m1 = w5_run("1", qm)?
+            let m8 = w5_run("8", qm)?
+            w5_batch_eq(m1, m8)
+            assert m8.len() == 16384u64
+            match m8.columns[1].get(4096u64) {
+                .Decimal(d) => match d.value.to_i64() {
+                    .Some(x) => assert x == 192000200i64,
+                    .None => assert false
+                },
+                _ => assert false
+            }
+            true
+        })?
+        assert ok
+    }
+}
+
+test "wave5 high-card 2-int composite keys decimal date conditional aggs" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let ok = std.test.with_temp_dir("buckdb_wave5_agg_", { dir =>
+            let pq = std.path.join(dir, "wave5.parquet")
+            let mk = "COPY (SELECT CAST(k % 20000 AS BIGINT) AS k1, CAST(k % 13 AS BIGINT) AS k2, CAST(k * 37 + 11 AS DECIMAL(16,2)) AS price, CAST(k % 100 AS DECIMAL(16,2)) AS disc, CASE WHEN k % 11 = 0 THEN NULL ELSE k % 20 END AS qty, DATE '2000-01-01' + CAST(k % 5000 AS INTEGER) AS d FROM range(70000) t(k)) TO '${pq}' (FORMAT PARQUET, ROW_GROUP_SIZE 20000)"
+            let _ = w5_run("1", mk)?
+            let q = "SELECT k1, k2, sum(price * (CAST(100 AS DECIMAL(38,2)) - disc)) AS rev, min(d) AS mn, max(d) AS mx, sum(qty) AS sq, max(CASE WHEN qty % 3 = 0 THEN qty END) AS mq, sum(CASE WHEN qty % 3 = 0 THEN 1 ELSE 0 END) AS cc FROM read_parquet('${pq}') GROUP BY 1,2 ORDER BY 1,2"
+            let b1 = w5_run("1", q)?
+            let b8 = w5_run("8", q)?
+            w5_batch_eq(b1, b8)
+            assert b8.len() == 70000u64
+            let exp: u64 = 0u64
+            for k in 0..70000u64 {
+                if (k % 11u64) != 0u64 && ((k % 20u64) % 3u64) == 0u64 { exp += 1u64 }
+            }
+            let got: u64 = 0u64
+            for r in 0..b8.len() {
+                match b8.columns[7].get(r) {
+                    .HugeInt { hi, lo } => { assert hi == 0i64; got += lo },
+                    .Int(x) => { got += x.to_u64() },
+                    _ => { assert false }
+                }
+            }
+            assert got == exp
+            // Without ORDER BY the multiplier must preserve serial first-row order.
+            let qn = "SELECT k1, k2, sum(qty) AS sq, max(CASE WHEN qty % 3 = 0 THEN qty END) AS mq FROM read_parquet('${pq}') GROUP BY 1,2"
+            w5_batch_eq(w5_run("1", qn)?, w5_run("8", qn)?)
+            true
+        })?
+        assert ok
+    }
+}

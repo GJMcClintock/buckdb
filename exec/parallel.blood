@@ -2391,7 +2391,11 @@ pub fn try_radix_agg_cols(
         if need[k] { w += radix_width(cols[k].ty()) }
     }
     if (w + 8u64).saturating_mul(n) > RADIX_MAX_BYTES { return .None }
-    let nmors = range_morsel_count(n)
+    // Larger scatter chunks for materialised inputs keep per-chunk aggregate
+    // setup (CASE materialisation, hash-table rebuild) amortised; scan chunks
+    // are already whole row groups.
+    let chunk_rows: u64 = if n >= 2_097_152u64 { 262_144u64 } else { RANGE_MORSEL_ROWS }
+    let nmors = (n + chunk_rows - 1u64) / chunk_rows
     if nmors < 2u64 { return .None }
     let nparts = radix_nparts(threads_eff)
     if !radix_ngroups_ok(cat.clone(), outer, groups.clone(), cols, n, nparts)? { return .None }
@@ -2408,13 +2412,13 @@ pub fn try_radix_agg_cols(
             loop {
                 let mi = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
                 if mi >= nmors { break }
-                let start = mi * RANGE_MORSEL_ROWS
-                let end = if n - start > RANGE_MORSEL_ROWS { start + RANGE_MORSEL_ROWS } else { n }
+                let start = mi * chunk_rows
+                let end = if n - start > chunk_rows { start + chunk_rows } else { n }
                 let m = end - start
                 let sl: Vec<bd.types.Column> = Vec.with_capacity(ncols)
                 for k in 0..ncols {
                     if need[k] && cols[k].len() >= end {
-                        sl.push(cols[k].slice(start, end))
+                        sl.push(radix_slice_col(cols[k], start, m))
                     } else {
                         sl.push(bd.types.Column.new(cols[k].ty()))
                     }
@@ -3105,6 +3109,64 @@ priv fn radix_scan_groups_ok(cat: bd.types.Catalog, outer: [bd.types.Value], inp
     radix_ngroups_ok(cat, outer, groups, icols.view_of(), n, nparts)?
 }
 
+/// Fast raw slice for materialised radix inputs; Column.slice boxes every
+/// value through Value. Falls back to push_row_typed when validity is mixed.
+priv fn radix_slice_col(src: bd.types.Column, start: u64, n: u64) -> bd.types.Column {
+    let ty = src.ty()
+    let out = bd.types.Column.with_capacity(ty.clone(), n)
+    if n == 0u64 { return out }
+    let end = start + n
+    if !col_all_valid_range(src, start, n) || src.len() < end {
+        for r in start..end { push_row_typed(mut out, src, r) }
+        return out
+    }
+    out.begin_valid_rows(n)
+    if ty is .Boolean && src.bools.len() >= end {
+        for r in start..end { out.push_prevalid_bool(src.bools[r]) }
+        out.finish_prevalid_rows(n)
+        return out
+    }
+    if ty.is_unsigned() && !(ty is .UHugeInt) && src.uints.len() >= end {
+        for r in start..end { out.push_prevalid_uint(src.uints[r]) }
+        out.finish_prevalid_rows(n)
+        return out
+    }
+    if ty.is_float() && src.doubles.len() >= end {
+        for r in start..end { out.push_prevalid_double(src.doubles[r]) }
+        out.finish_prevalid_rows(n)
+        return out
+    }
+    if ty.is_decimal() {
+        if src.vals.len() == 0u64 && src.ints.len() >= end {
+            for r in start..end { out.push_prevalid_int(src.ints[r]) }
+            out.finish_prevalid_rows(n)
+            return out
+        }
+        if src.vals.len() >= end {
+            for r in start..end { out.vals.push(src.vals[r].clone()) }
+            out.finish_prevalid_rows(n)
+            return out
+        }
+    }
+    if ty.uses_int_storage() && !ty.is_decimal() && !ty.uses_nested_storage() && !ty.is_blob() && src.ints.len() >= end {
+        for r in start..end { out.push_prevalid_int(src.ints[r]) }
+        out.finish_prevalid_rows(n)
+        return out
+    }
+    if ty.uses_nested_storage() && !ty.is_blob() && src.vals.len() >= end {
+        for r in start..end { out.vals.push(src.vals[r].clone()) }
+        out.finish_prevalid_rows(n)
+        return out
+    }
+    if ty.is_text() && src.texts.len() >= end {
+        for r in start..end { out.push_prevalid_text(src.texts[r].clone()) }
+        out.finish_prevalid_rows(n)
+        return out
+    }
+    for r in start..end { push_row_typed(mut out, src, r) }
+    out
+}
+
 /// Scatter one already-filtered/projected chunk (rows in source order) into
 /// hash-partition columns for the group key set.
 priv fn radix_scatter_chunk(
@@ -3135,22 +3197,86 @@ priv fn radix_scatter_chunk(
     let sels: Vec<Vec<u32>> = Vec.with_capacity(nparts)
     for _ in 0..nparts { sels.push(Vec.new()) }
     let sp = specs.view_of()
+    let done = false
     if gcount == 1u64 && sp[0].kind == KK_INT {
-        let k0 = sp[0]
-        for row in 0..n {
-            let h = key_hash(k0, icols, 0u64, row)
-            let p = ((h >> 32u64) ^ h) & mask
-            sels[p].push(row.to_u32())
+        match src_int_idx(sp[0]) {
+            .Some(ci) => if ci < icols.len() && icols[ci].ints.len() >= n {
+                let c = icols[ci]
+                let av = col_all_valid_range(c, 0u64, n)
+                for row in 0..n {
+                    let h: u64 = if av || c.is_valid(row) { agg_hash_i64(c.ints[row]) } else { AGG_NULL_KEY_HASH }
+                    let p = ((h >> 32u64) ^ h) & mask
+                    sels[p].push(row.to_u32())
+                }
+                done = true
+            },
+            .None => {}
         }
-    } else if gcount == 2u64 && sp[0].kind == KK_INT && sp[1].kind == KK_INT {
-        let k0 = sp[0]
-        let k1 = sp[1]
-        for row in 0..n {
-            let h = hash_combine(hash_combine(AGG_HASH_SEED, key_hash(k0, icols, 0u64, row)), key_hash(k1, icols, 0u64, row))
-            let p = ((h >> 32u64) ^ h) & mask
-            sels[p].push(row.to_u32())
+    }
+    if !done && gcount == 2u64 && sp[0].kind == KK_INT && sp[1].kind == KK_INT {
+        let i0 = src_int_idx(sp[0])
+        let i1 = src_int_idx(sp[1])
+        match (i0, i1) {
+            (.Some(c0i), .Some(c1i)) => if c0i < icols.len() && c1i < icols.len() && icols[c0i].ints.len() >= n && icols[c1i].ints.len() >= n {
+                let c0 = icols[c0i]
+                let c1 = icols[c1i]
+                let av0 = col_all_valid_range(c0, 0u64, n)
+                let av1 = col_all_valid_range(c1, 0u64, n)
+                for row in 0..n {
+                    let h0: u64 = if av0 || c0.is_valid(row) { agg_hash_i64(c0.ints[row]) } else { AGG_NULL_KEY_HASH }
+                    let h1: u64 = if av1 || c1.is_valid(row) { agg_hash_i64(c1.ints[row]) } else { AGG_NULL_KEY_HASH }
+                    let h = hash_combine(hash_combine(AGG_HASH_SEED, h0), h1)
+                    let p = ((h >> 32u64) ^ h) & mask
+                    sels[p].push(row.to_u32())
+                }
+                done = true
+            },
+            _ => {}
         }
-    } else {
+    }
+    if !done && gcount == 2u64 && sp[0].kind == KK_INT && sp[1].kind == KK_TEXT {
+        let i0 = src_int_idx(sp[0])
+        let i1 = src_text_idx(sp[1])
+        match (i0, i1) {
+            (.Some(c0i), .Some(c1i)) => if c0i < icols.len() && c1i < icols.len() && icols[c0i].ints.len() >= n && icols[c1i].texts.len() >= n {
+                let c0 = icols[c0i]
+                let c1 = icols[c1i]
+                let av0 = col_all_valid_range(c0, 0u64, n)
+                let av1 = col_all_valid_range(c1, 0u64, n)
+                for row in 0..n {
+                    let h0: u64 = if av0 || c0.is_valid(row) { agg_hash_i64(c0.ints[row]) } else { AGG_NULL_KEY_HASH }
+                    let h1: u64 = if av1 || c1.is_valid(row) { agg_hash_str(c1.texts[row]) } else { AGG_NULL_KEY_HASH }
+                    let h = hash_combine(hash_combine(AGG_HASH_SEED, h0), h1)
+                    let p = ((h >> 32u64) ^ h) & mask
+                    sels[p].push(row.to_u32())
+                }
+                done = true
+            },
+            _ => {}
+        }
+    }
+    if !done && gcount == 2u64 && sp[0].kind == KK_TEXT && sp[1].kind == KK_INT {
+        let i0 = src_text_idx(sp[0])
+        let i1 = src_int_idx(sp[1])
+        match (i0, i1) {
+            (.Some(c0i), .Some(c1i)) => if c0i < icols.len() && c1i < icols.len() && icols[c0i].texts.len() >= n && icols[c1i].ints.len() >= n {
+                let c0 = icols[c0i]
+                let c1 = icols[c1i]
+                let av0 = col_all_valid_range(c0, 0u64, n)
+                let av1 = col_all_valid_range(c1, 0u64, n)
+                for row in 0..n {
+                    let h0: u64 = if av0 || c0.is_valid(row) { agg_hash_str(c0.texts[row]) } else { AGG_NULL_KEY_HASH }
+                    let h1: u64 = if av1 || c1.is_valid(row) { agg_hash_i64(c1.ints[row]) } else { AGG_NULL_KEY_HASH }
+                    let h = hash_combine(hash_combine(AGG_HASH_SEED, h0), h1)
+                    let p = ((h >> 32u64) ^ h) & mask
+                    sels[p].push(row.to_u32())
+                }
+                done = true
+            },
+            _ => {}
+        }
+    }
+    if !done {
         for row in 0..n {
             let h: u64 = AGG_HASH_SEED
             for k in 0..gcount { h = hash_combine(h, key_hash(sp[k], icols, 0u64, row)) }
@@ -3199,36 +3325,36 @@ priv fn radix_run_part(
         for f in schema.fields { empty.push(bd.types.Column.new(f.ty.clone())) }
         return (empty, 0u64, Vec.new())
     }
-    let total: u64 = 0
-    for c in chunks { total += c.n }
-    let cols: Vec<bd.types.Column> = Vec.with_capacity(ncols)
-    for k in 0..ncols {
-        let ty = if chunks[0].cols.len() > k { chunks[0].cols[k].ty() } else { bd.types.LogicalType.BigInt }
-        let acc = bd.types.Column.with_capacity(ty, total)
-        let use_col = k < need.len() && need[k] && chunks[0].cols.len() > k
-        if use_col {
-            for c in chunks {
-                if c.n > 0u64 { append_col_dense(mut acc, c.cols[k], 0u64, c.n)? }
-            }
-        }
-        cols.push(move acc)
-    }
-    let rids: Vec<u64> = Vec.with_capacity(total)
-    for c in chunks {
-        let base = c.key << 32u64
-        for q in 0..c.poss.len() { rids.push(base | c.poss[q].to_u64()) }
-    }
+    // Feed chunks straight into the runtime in source order; concatenating
+    // them first copies every needed column plus an extra row-id array.
     let rt = AggRuntime.new(schema, groups, aggs)
-    if total > 0u64 {
-        let cref: [bd.types.Column] = cols.view_of()
-        rt.update_columns(cat, outer, cref, total)?
+    let nz: Vec<u64> = Vec.new()
+    let starts: Vec<u64> = Vec.new()
+    let off: u64 = 0u64
+    for ci in 0..nc {
+        let c = chunks[ci]
+        if c.n == 0u64 { continue }
+        nz.push(ci)
+        starts.push(off)
+        let cref: [bd.types.Column] = c.cols.view_of()
+        rt.update_columns(cat, outer, cref, c.n, Vec.new(), 0u64, off, 0u64)?
+        off += c.n
     }
     let fr = rt.output_first_rows()?
     let (ocols, on) = rt.finalize()?
     let gfirst: Vec<u64> = Vec.with_capacity(on)
+    let ci: u64 = 0u64
     for g in 0..on {
         let idx = if g < fr.len() { fr[g] } else { 0u64 }
-        if idx < rids.len() { gfirst.push(rids[idx]) } else { gfirst.push(0u64) }
+        while ci + 1u64 < starts.len() && idx >= starts[ci + 1u64] { ci += 1u64 }
+        if ci < nz.len() {
+            let c = chunks[nz[ci]]
+            let loc = idx - starts[ci]
+            let rid = if loc < c.poss.len() { (c.key << 32u64) | c.poss[loc].to_u64() } else { 0u64 }
+            gfirst.push(rid)
+        } else {
+            gfirst.push(0u64)
+        }
     }
     (ocols, on, gfirst)
 }
@@ -3283,6 +3409,12 @@ priv fn radix_gather_col(src: bd.types.Column, sel: [u32], av: bool) -> bd.types
         if ty.is_text() && !ty.is_blob() && !ty.uses_nested_storage() && src.texts.len() >= slen {
             out.begin_valid_rows(cnt)
             for i in 0..cnt { out.push_prevalid_text(src.texts[sel[i].to_u64()].clone()) }
+            out.finish_prevalid_rows(cnt)
+            return out
+        }
+        if ty.uses_nested_storage() && !ty.is_blob() && src.vals.len() >= slen {
+            out.begin_valid_rows(cnt)
+            for i in 0..cnt { out.vals.push(src.vals[sel[i].to_u64()].clone()) }
             out.finish_prevalid_rows(cnt)
             return out
         }
@@ -3353,64 +3485,76 @@ priv fn radix_finish(
         }
     }
     if seen != nparts { fail bd.types.DbError.new(.Internal, "radix finish missing partition") }
-    // Assemble the final columns in first-occurrence order directly from the
-    // per-partition outputs (one copy per row instead of concat-then-gather).
-    let firsts: Vec<u64> = Vec.with_capacity(out_n)
-    let srcs: Vec<u64> = Vec.with_capacity(out_n)
-    for p in 0..parts_out.len() {
-        let pp = parts_out[p]
-        for r in 0..pp.n {
-            firsts.push(pp.rids[r])
-            srcs.push((p << 32u64) | r)
-        }
-    }
-    let sel: Vec<u32> = Vec.with_capacity(out_n)
+    let mask = 4294967295u64
+    let order: Vec<u64> = Vec.with_capacity(out_n)
     let ordered = false
-    if opts.preserve_order && out_n > 1u64 && firsts.len() == out_n {
+    let srcs: Vec<u64> = Vec.with_capacity(out_n)
+    if opts.preserve_order && out_n > 1u64 {
         // Bucket by source chunk (high 32 bits) then counting-sort each chunk's
-        // rows by position; no comparison sort over millions of groups.
+        // rows by position in parallel; no comparison sort over millions of groups.
         let mxk: u64 = 0u64
-        for fr in firsts.view_of() {
-            let kk = fr >> 32u64
-            if kk > mxk { mxk = kk }
+        for p in 0..parts_out.len() {
+            let pp = parts_out[p]
+            for r in 0..pp.n {
+                let kk = pp.rids[r] >> 32u64
+                if kk > mxk { mxk = kk }
+            }
         }
         let bk: Vec<Vec<u64>> = Vec.with_capacity(mxk + 2u64)
         for _ in 0..mxk + 2u64 { bk.push(Vec.new()) }
-        for i in 0..out_n {
-            let fr = firsts[i]
-            let kk = fr >> 32u64
-            let pp = fr & 4294967295u64
-            bk[kk].push((pp << 32u64) | i)
-        }
-        for kk in 0..bk.len() {
-            let b = bk[kk]
-            let bn = b.len()
-            if bn == 0u64 { continue }
-            let mxp: u64 = 0u64
-            for e in b.view_of() {
-                let p = e >> 32u64
-                if p > mxp { mxp = p }
-            }
-            let cmap: Vec<u32> = Vec.filled(mxp + 1u64, 0u32)
-            for e in b.view_of() {
-                let p = e >> 32u64
-                let gi = (e & 4294967295u64).to_u32()
-                cmap[p] = gi + 1u32
-            }
-            for p in 0..cmap.len() {
-                let v = cmap[p]
-                if v != 0u32 { sel.push(v - 1u32) }
+        let i: u64 = 0u64
+        for p in 0..parts_out.len() {
+            let pp = parts_out[p]
+            for r in 0..pp.n {
+                let fr = pp.rids[r]
+                let kk = fr >> 32u64
+                let pos = fr & mask
+                srcs.push((p << 32u64) | r)
+                bk[kk].push((pos << 32u64) | i)
+                i += 1u64
             }
         }
-        if sel.len() == out_n { ordered = true }
+        if i == out_n && srcs.len() == out_n {
+            let bslots: Vec<u64> = Vec.with_capacity(bk.len())
+            for kk in 0..bk.len() { bslots.push(kk) }
+            let bvecs = std.tasks.par_map(bslots.view_of(), |kk| {
+                let b = bk[kk]
+                let bn = b.len()
+                let res: Vec<u64> = Vec.with_capacity(bn)
+                if bn == 0u64 { return res }
+                let mxp: u64 = 0u64
+                for e in b.view_of() {
+                    let p = e >> 32u64
+                    if p > mxp { mxp = p }
+                }
+                let cmap: Vec<u32> = Vec.filled(mxp + 1u64, 0u32)
+                for e in b.view_of() {
+                    let p = e >> 32u64
+                    cmap[p] = (e & mask).to_u32() + 1u32
+                }
+                for p in 0..cmap.len() {
+                    let v = cmap[p]
+                    if v != 0u32 { res.push(srcs[(v - 1u32).to_u64()]) }
+                }
+                res
+            })
+            for bv in move bvecs {
+                for s in bv.view_of() { order.push(s) }
+            }
+            if order.len() == out_n { ordered = true }
+        }
+    } else {
+        for p in 0..parts_out.len() {
+            let pp = parts_out[p]
+            for r in 0..pp.n {
+                srcs.push((p << 32u64) | r)
+            }
+        }
     }
     if opts.preserve_order && out_n > 1u64 && !ordered {
         fail bd.types.DbError.new(.Internal, "radix aggregate could not rebuild preserve_insertion_order")
     }
-    let order: Vec<u64> = Vec.with_capacity(out_n)
-    if ordered {
-        for i in 0..out_n { order.push(srcs[sel[i].to_u64()]) }
-    } else {
+    if !ordered {
         for s in srcs.view_of() { order.push(s) }
     }
     let kslots: Vec<u64> = Vec.with_capacity(schema.fields.len())
@@ -3424,10 +3568,71 @@ priv fn radix_finish(
         let is_dec = ty.is_decimal()
         let is_int = ty.uses_int_storage() && !ty.is_decimal() && !ty.uses_nested_storage() && !ty.is_blob()
         let is_txt = ty.is_text() && !ty.is_blob() && !ty.uses_nested_storage()
+        let mask = 4294967295u64
+        let np = parts_out.len()
+        let all_ok = true
+        let kind: u8 = if is_bool { 1u8 } else if is_uint { 2u8 } else if is_dbl { 3u8 }
+            else if is_int { 4u8 } else if is_txt { 5u8 }
+            else if ty.uses_nested_storage() && !ty.is_blob() { 6u8 } else { 0u8 }
+        if kind != 0u8 {
+            for p in 0..np {
+                let src = parts_out[p].cols[k]
+                let ppn = parts_out[p].n
+                let ok: bool = if kind == 1u8 { src.bools.len() >= ppn && col_all_valid_range(src, 0u64, ppn) }
+                    else if kind == 2u8 { src.uints.len() >= ppn && col_all_valid_range(src, 0u64, ppn) }
+                    else if kind == 3u8 { src.doubles.len() >= ppn && col_all_valid_range(src, 0u64, ppn) }
+                    else if kind == 4u8 { src.ints.len() >= ppn && col_all_valid_range(src, 0u64, ppn) }
+                    else if kind == 5u8 { src.texts.len() >= ppn && col_all_valid_range(src, 0u64, ppn) }
+                    else { src.vals.len() >= ppn && col_all_valid_range(src, 0u64, ppn) }
+                if !ok { all_ok = false; break }
+            }
+        }
+        if kind != 0u8 && all_ok {
+            acc.begin_valid_rows(out_n)
+            if kind == 4u8 {
+                for q in 0..out_n {
+                    let s = order[q]
+                    let src = parts_out[s >> 32u64].cols[k]
+                    acc.push_prevalid_int(src.ints[s & mask])
+                }
+            } else if kind == 1u8 {
+                for q in 0..out_n {
+                    let s = order[q]
+                    let src = parts_out[s >> 32u64].cols[k]
+                    acc.push_prevalid_bool(src.bools[s & mask])
+                }
+            } else if kind == 2u8 {
+                for q in 0..out_n {
+                    let s = order[q]
+                    let src = parts_out[s >> 32u64].cols[k]
+                    acc.push_prevalid_uint(src.uints[s & mask])
+                }
+            } else if kind == 3u8 {
+                for q in 0..out_n {
+                    let s = order[q]
+                    let src = parts_out[s >> 32u64].cols[k]
+                    acc.push_prevalid_double(src.doubles[s & mask])
+                }
+            } else if kind == 5u8 {
+                for q in 0..out_n {
+                    let s = order[q]
+                    let src = parts_out[s >> 32u64].cols[k]
+                    acc.push_prevalid_text(src.texts[s & mask].clone())
+                }
+            } else {
+                for q in 0..out_n {
+                    let s = order[q]
+                    let src = parts_out[s >> 32u64].cols[k]
+                    acc.vals.push(src.vals[s & mask].clone())
+                }
+            }
+            acc.finish_prevalid_rows(out_n)
+            return acc
+        }
         for q in 0..out_n {
             let s = order[q]
             let p = s >> 32u64
-            let r = s & 4294967295u64
+            let r = s & mask
             let src = parts_out[p].cols[k]
             if !src.is_valid(r) { acc.push_null(); continue }
             if is_bool && r < src.bools.len() { acc.push_bool(src.bools[r]); continue }
@@ -3998,11 +4203,12 @@ priv fn join_build_table_range(rkc: bd.types.Column, start: u64, end: u64, deadl
 /// Partitioned parallel build: one chunk table per morsel-sized build range,
 /// built concurrently. Chunks are contiguous and probed in order, so output
 /// row order is identical to the single-table serial build.
-priv fn join_build_tables(rkc: bd.types.Column, rn: u64, threads: u64, deadline_ns: u64, null_safe: bool = false) -> Vec<JoinTable> needs { std.tasks.Tasks, std.sys.Clock } fails { bd.types.DbError } {
-    // Only split into multiple chunk tables for very large builds (>= 512K rows):
-    // splitting medium builds (e.g. 287K orders) forces every probe row to probe
-    // all N tables, costing far more than a single-table build.
-    if threads <= 1u64 || rn < 524_288u64 {
+priv fn join_build_tables(rkc: bd.types.Column, rn: u64, threads: u64, deadline_ns: u64, null_safe: bool = false, probe_n: u64 = 0u64) -> Vec<JoinTable> needs { std.tasks.Tasks, std.sys.Clock } fails { bd.types.DbError } {
+    // Only split into multiple chunk tables when the probe side is small
+    // relative to the build: every probe row then has to test every chunk
+    // table, which costs far more than a single serial build when probing
+    // millions of rows (e.g. composite-key window self-joins).
+    if threads <= 1u64 || rn < 524_288u64 || (probe_n > 0u64 && std.u64.saturating_mul(probe_n, 4u64) >= rn) {
         let t = join_build_table(rkc, rn, deadline_ns, null_safe)?
         let out: Vec<JoinTable> = Vec.with_capacity(1)
         out.push(move t)
@@ -4059,22 +4265,34 @@ priv fn join_hash_bytes(b: [u8]) -> u64 {
 /// keys hash a distinct NULL tag so NULL==NULL can match). The hash table
 /// indexes pairs by this column; probe rechecks every original key column
 /// inline, so hash collisions can never produce false matches.
-priv fn join_hash_col(cols: [bd.types.Column], idxs: [u64], n: u64, deadline_ns: u64, ns: [bool] = []) -> bd.types.Column needs { std.sys.Clock } fails { bd.types.DbError } {
-    let c = bd.types.Column.with_capacity(.BigInt, n)
-    for r in 0..n {
-        if (r & 4095u64) == 0u64 { exec_timeout_check(deadline_ns)? }
+priv fn join_hash_col_range(cols: [bd.types.Column], idxs: [u64], start: u64, end: u64, deadline_ns: u64, ns: [bool] = []) -> bd.types.Column needs { std.sys.Clock } fails { bd.types.DbError } {
+    let c = bd.types.Column.with_capacity(.BigInt, end - start)
+    let nk = idxs.len()
+    let kinds: Vec<u8> = Vec.with_capacity(nk)
+    let kns: Vec<bool> = Vec.with_capacity(nk)
+    let kav: Vec<bool> = Vec.with_capacity(nk)
+    for j in 0..nk {
+        let col = cols[idxs[j]]
+        let ty = col.ty()
+        let k: u8 = if ty.is_text() { 1u8 } else if ty.is_blob() { 2u8 }
+            else if ty.is_unsigned() && !(ty is .UHugeInt) { 3u8 } else { 4u8 }
+        kinds.push(k)
+        kns.push(j < ns.len() && ns[j])
+        kav.push(col_all_valid_range(col, start, end - start))
+    }
+    for r in start..end {
+        if ((r - start) & 4095u64) == 0u64 { exec_timeout_check(deadline_ns)? }
         let all_valid = true
         let h: u64 = 0xcbf29ce484222325u64
-        for j in 0..idxs.len() {
+        for j in 0..nk {
             let col = cols[idxs[j]]
-            let isns = j < ns.len() && ns[j]
-            if col.is_valid(r) {
-                let ty = col.ty()
-                let vh: u64 = if ty.is_text() {
+            let isns = kns[j]
+            if kav[j] || col.is_valid(r) {
+                let vh: u64 = if kinds[j] == 1u8 {
                     agg_hash_str(col.texts[r])
-                } else if ty.is_blob() {
+                } else if kinds[j] == 2u8 {
                     join_hash_bytes(col.blobs[r].view_of())
-                } else if ty.is_unsigned() && !(ty is .UHugeInt) {
+                } else if kinds[j] == 3u8 {
                     col.uints[r]
                 } else {
                     col.ints[r].to_u64()
@@ -4090,6 +4308,59 @@ priv fn join_hash_col(cols: [bd.types.Column], idxs: [u64], n: u64, deadline_ns:
         if all_valid { c.push_int(h.to_i64()) } else { c.push_null() }
     }
     c
+}
+
+/// Combined-hash key column for multi-key typed joins: bits of a strong mix
+/// of every key column (validity = all non-null-safe keys valid; null-safe
+/// keys hash a distinct NULL tag so NULL==NULL can match). The hash table
+/// indexes pairs by this column; probe rechecks every original key column
+/// inline, so hash collisions can never produce false matches.
+priv fn join_hash_col(cols: [bd.types.Column], idxs: [u64], n: u64, deadline_ns: u64, ns: [bool] = [], threads: u64 = 1u64) -> bd.types.Column needs { std.tasks.Tasks, std.sys.Clock } fails { bd.types.DbError } {
+    if threads <= 2u64 || n < 131_072u64 {
+        return join_hash_col_range(cols, idxs, 0u64, n, deadline_ns, ns)?
+    }
+    let nmors = range_morsel_count(n)
+    let nworkers = if threads > nmors { nmors } else { threads }
+    let slots: Vec<u64> = Vec.with_capacity(nworkers)
+    for s in 0..nworkers { slots.push(s) }
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let results = std.tasks.par_map(slots.view_of(), |_slot| {
+        let r: Result<Vec<(u64, bd.types.Column)>, bd.types.DbError> = try {
+            let out: Vec<(u64, bd.types.Column)> = Vec.with_capacity(4)
+            loop {
+                let mi = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                if mi >= nmors { break }
+                let start = mi * RANGE_MORSEL_ROWS
+                let end = if n - start > RANGE_MORSEL_ROWS { start + RANGE_MORSEL_ROWS } else { n }
+                let c = join_hash_col_range(cols, idxs, start, end, deadline_ns, ns)?
+                out.push((mi, move c))
+            }
+            .Ok(out)
+        } catch { e => .Err(e) }
+        r
+    })
+    let parts: Vec<bd.types.Column> = Vec.with_capacity(nmors)
+    for _ in 0..nmors { parts.push(bd.types.Column.new(.BigInt)) }
+    let seen: u64 = 0u64
+    for r in move results {
+        match r {
+            .Ok(ps) => {
+                for item in move ps {
+                    parts[item.0] = item.1
+                    seen += 1u64
+                }
+            },
+            .Err(e) => fail e
+        }
+    }
+    if seen != nmors {
+        fail bd.types.DbError.new(.Internal, "parallel join hash column missing morsels")
+    }
+    let out = bd.types.Column.with_capacity(.BigInt, n)
+    for mi in 0..nmors {
+        append_col_dense(mut out, parts[mi], 0u64, parts[mi].len())?
+    }
+    out
 }
 
 priv fn join_extra_keys_eq(lref: [bd.types.Column], rref: [bd.types.Column], lidxs: [u64], ridxs: [u64], ek_ns: [bool], li: u64, ri: u64) -> bool {
@@ -4729,7 +5000,7 @@ pub fn try_typed_join_core(schema: bd.types.Schema, lref: [bd.types.Column], ln:
     let have_tbl = false
     if nk == 1u64 && key_kinds[0] == 1u8 {
         // Single signed-int key: probe the raw column with nullable chains.
-        tbls = join_build_tables(build_ref[pk_bi], build_n, build_threads, deadline_ns, key_ns[0])?
+        tbls = join_build_tables(build_ref[pk_bi], build_n, build_threads, deadline_ns, key_ns[0], probe_n)?
         pk_ns_val = key_ns[0]
         have_tbl = true
     } else if nk > 1u64 {
@@ -4760,10 +5031,10 @@ pub fn try_typed_join_core(schema: bd.types.Schema, lref: [bd.types.Column], ln:
         }
     }
     if !have_tbl {
-        probe_hc = join_hash_col(probe_ref, probe_idxs, probe_n, deadline_ns, key_ns.view_of())?
-        build_hc = join_hash_col(build_ref, build_idxs, build_n, deadline_ns, key_ns.view_of())?
+        probe_hc = join_hash_col(probe_ref, probe_idxs, probe_n, deadline_ns, key_ns.view_of(), opts.threads)?
+        build_hc = join_hash_col(build_ref, build_idxs, build_n, deadline_ns, key_ns.view_of(), opts.threads)?
         use_hash_col = true
-        tbls = join_build_tables(build_hc, build_n, build_threads, deadline_ns, false)?
+        tbls = join_build_tables(build_hc, build_n, build_threads, deadline_ns, false, probe_n)?
         for k in 0..nk {
             ek_pidxs.push(probe_idxs[k])
             ek_bidxs.push(build_idxs[k])

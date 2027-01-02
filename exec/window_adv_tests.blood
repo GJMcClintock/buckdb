@@ -13,6 +13,18 @@ priv fn wadv_run(mut cat: bd.types.Catalog, sql: str, threads: str) -> bd.types.
     }
 }
 
+priv fn wadv_run_cfg(mut cat: bd.types.Catalog, sql: str, threads: str, disable: str) -> bd.types.Batch needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let stmts = bd.plan.plan_sql(sql, cat)?
+    assert stmts.len() == 1
+    let s = bd.types.Settings.new()
+    s.set("threads", threads)?
+    if disable.len() > 0 { s.set("disabled_optimizers", disable)? }
+    match execute_with(mut cat, mut s, stmts[0].clone())? {
+        .Rows(rs) => rs.batch,
+        .Done => bd.types.Batch.new()
+    }
+}
+
 priv fn wadv_same(a: bd.types.Batch, b: bd.types.Batch) -> bool {
     if a.len() != b.len() { return false }
     if a.columns.len() != b.columns.len() { return false }
@@ -179,6 +191,91 @@ test "window adv frames exclude groups and incremental boundaries" {
             assert wadv_i(e1.columns[2].get(r)) == 0
             wadv_null(e1.columns[3].get(r))
         }
+    }
+}
+
+test "window adv bounded rows avg decimal fast path" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let _ = wadv_run(mut cat, "CREATE TABLE wrows AS SELECT i, i % 3 AS k, i AS s, CASE WHEN i = 0 THEN NULL ELSE CAST(((i % 7) + 1) AS DECIMAL(10,2)) END AS d FROM range(600) t(i)", "1")?
+        let q = "SELECT i, avg(d) OVER (PARTITION BY k ORDER BY s ROWS BETWEEN 10 PRECEDING AND 1 PRECEDING) a10, avg(d) OVER (PARTITION BY k ORDER BY s ROWS BETWEEN 1 FOLLOWING AND 3 FOLLOWING) a3, avg(d) OVER (PARTITION BY k ORDER BY s ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) ar, avg(d) OVER (PARTITION BY k ORDER BY s ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) a2 FROM wrows ORDER BY i"
+        let b1 = wadv_run(mut cat, q, "1")?
+        let b4 = wadv_run(mut cat, q, "4")?
+        assert wadv_same(b1, b4)
+        assert b1.len() == 600
+        wadv_null(b1.columns[1].get(0))
+        wadv_null(b1.columns[3].get(0))
+        wadv_null(b1.columns[4].get(0))
+        wadv_null(b1.columns[1].get(3))
+        wadv_fclose(b1.columns[3].get(3), 4.0)
+        wadv_fclose(b1.columns[4].get(3), 4.0)
+        wadv_fclose(b1.columns[1].get(4), 2.0)
+        wadv_fclose(b1.columns[3].get(4), 3.5)
+        wadv_fclose(b1.columns[4].get(4), 3.5)
+        assert wadv_fclose(b1.columns[2].get(0), 4.666666666666667)
+    }
+}
+
+test "window adv rank dense_rank singleton partitions and varchar peers" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let _ = wadv_run(mut cat, "CREATE TABLE wrank AS SELECT i, CASE WHEN i % 100 = 0 THEN -1 - (i / 100) % 3 ELSE i END AS p, CASE WHEN i % 11 = 0 THEN NULL ELSE i % 5 END AS s FROM range(2000) t(i)", "1")?
+        let q = "SELECT i, dense_rank() OVER (PARTITION BY p ORDER BY s) dr, rank() OVER (PARTITION BY p ORDER BY s) rk, dense_rank() OVER (PARTITION BY p ORDER BY CAST(s AS VARCHAR)) dv, row_number() OVER (PARTITION BY p ORDER BY i) rn FROM wrank ORDER BY i"
+        let b1 = wadv_run(mut cat, q, "1")?
+        let b4 = wadv_run(mut cat, q, "4")?
+        assert wadv_same(b1, b4)
+        assert b1.len() == 2000
+        assert wadv_i(b1.columns[1].get(1)) == 1
+        assert wadv_i(b1.columns[2].get(1)) == 1
+        assert wadv_i(b1.columns[3].get(1)) == 1
+        assert wadv_i(b1.columns[4].get(1)) == 1
+    }
+}
+
+test "window adv semi join pushdown on partition keys keeps results" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let _ = wadv_run(mut cat, "CREATE TABLE wsl AS SELECT i, CASE WHEN i % 10 = 0 THEN NULL ELSE i % 5 END AS k, CAST(i AS DECIMAL(8,2)) AS v FROM range(60) t(i)", "1")?
+        let _ = wadv_run(mut cat, "CREATE TABLE wsr AS SELECT m % 6 AS k, m AS w FROM range(12) t(m)", "1")?
+        let q = "SELECT x.i, r.w, x.s, x.dr FROM (SELECT i, k, sum(v) OVER (PARTITION BY k ORDER BY i) s, dense_rank() OVER (PARTITION BY k ORDER BY i) dr FROM wsl) x JOIN wsr r ON x.k = r.k ORDER BY x.i, r.w"
+        let on = wadv_run_cfg(mut cat, q, "4", "")?
+        let off = wadv_run_cfg(mut cat, q, "4", "window_self_join")?
+        assert wadv_same(on, off)
+        assert on.len() > 0
+    }
+}
+
+test "window adv peer functions keep sort keys under explicit ROWS frames" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cat = bd.types.Catalog.new()
+        let _ = wadv_run(mut cat, "CREATE TABLE wtest(rowid INT, k INT, id INT, x INT)", "1")?
+        let _ = wadv_run(mut cat, "INSERT INTO wtest VALUES (1,1,1,10),(2,1,1,NULL),(3,1,2,20),(4,1,3,30),(5,2,5,NULL),(6,2,5,15),(7,2,9,NULL),(8,2,9,40)", "1")?
+        let q = "SELECT rowid, percent_rank() OVER (PARTITION BY k ORDER BY id ROWS BETWEEN CURRENT ROW AND CURRENT ROW) pr, cume_dist() OVER (PARTITION BY k ORDER BY id ROWS BETWEEN CURRENT ROW AND CURRENT ROW) cd, dense_rank() OVER (PARTITION BY k ORDER BY id ROWS BETWEEN CURRENT ROW AND CURRENT ROW) dr, rank_dense() OVER (PARTITION BY k ORDER BY id ROWS BETWEEN CURRENT ROW AND CURRENT ROW) rd, fill(CAST(x AS DOUBLE)) OVER (PARTITION BY k ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) f FROM wtest ORDER BY rowid"
+        let b1 = wadv_run(mut cat, q, "1")?
+        let b4 = wadv_run(mut cat, q, "4")?
+        assert wadv_same(b1, b4)
+        assert b1.len() == 8
+        assert wadv_fclose(b1.columns[1].get(0), 0.0)
+        assert wadv_fclose(b1.columns[1].get(2), 2.0 / 3.0)
+        assert wadv_fclose(b1.columns[1].get(3), 1.0)
+        assert wadv_fclose(b1.columns[1].get(6), 2.0 / 3.0)
+        assert wadv_fclose(b1.columns[2].get(0), 0.5)
+        assert wadv_fclose(b1.columns[2].get(2), 0.75)
+        assert wadv_fclose(b1.columns[2].get(3), 1.0)
+        assert wadv_fclose(b1.columns[2].get(6), 1.0)
+        assert wadv_i(b1.columns[3].get(1)) == 1
+        assert wadv_i(b1.columns[3].get(2)) == 2
+        assert wadv_i(b1.columns[3].get(3)) == 3
+        assert wadv_i(b1.columns[4].get(5)) == 1
+        assert wadv_i(b1.columns[4].get(7)) == 2
+        assert wadv_fclose(b1.columns[5].get(0), 10.0)
+        assert wadv_fclose(b1.columns[5].get(1), 10.0)
+        assert wadv_fclose(b1.columns[5].get(2), 20.0)
+        assert wadv_fclose(b1.columns[5].get(3), 30.0)
+        assert wadv_fclose(b1.columns[5].get(4), 15.0)
+        assert wadv_fclose(b1.columns[5].get(5), 15.0)
+        assert wadv_fclose(b1.columns[5].get(6), 40.0)
+        assert wadv_fclose(b1.columns[5].get(7), 40.0)
     }
 }
 

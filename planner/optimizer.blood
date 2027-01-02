@@ -5024,6 +5024,435 @@ priv fn try_window_self_join(input: bd.plan.Rel, funcs: Vec<bd.plan.WindowCall>,
     })
 }
 
+// DISTINCT over Project(Window(whole-partition aggregate)): each partition key
+// fixes every output column, so DISTINCT of (keys, window values) is exactly
+// one row per partition from the Aggregate that window_self_join would build.
+priv fn distinct_window_build(exprs: Vec<bd.plan.Expr>, base: bd.plan.Rel, funcs: Vec<bd.plan.WindowCall>,
+    wfields: Vec<bd.types.Field>, keys: Vec<u64>, schema: bd.types.Schema) -> Option<bd.plan.Rel> {
+    let w = base.schema.fields.len()
+    let nf = funcs.len()
+    if nf == 0 || wfields.len() != w + nf { return .None }
+    if exprs.len() != schema.fields.len() || keys.len() != schema.fields.len() { return .None }
+    for i in 0..keys.len() {
+        if keys[i] != i { return .None }
+    }
+    let ok0 = match window_agg_eligible(funcs[0].clone()) {
+        .Some(_) => true,
+        .None => false
+    }
+    if !ok0 { return .None }
+    let parts = funcs[0].partition_by.clone()
+    if parts.len() == 0 { return .None }
+    for i in 1..nf {
+        match window_agg_eligible(funcs[i].clone()) {
+            .Some(_) => {},
+            .None => return .None
+        }
+        if funcs[i].partition_by.len() != parts.len() { return .None }
+        for k in 0..parts.len() {
+            if !expr_same(funcs[i].partition_by[k].clone(), parts[k].clone()) { return .None }
+        }
+    }
+    let agg_groups: Vec<bd.plan.Expr> = Vec.with_capacity(parts.len())
+    let agg_fields: Vec<bd.types.Field> = Vec.with_capacity(parts.len() + nf)
+    for pi in 0..parts.len() {
+        agg_groups.push(parts[pi].clone())
+        match parts[pi].kind.clone() {
+            .Column(c) => if c < w {
+                agg_fields.push(base.schema.fields[c].clone())
+            } else {
+                agg_fields.push(bd.types.Field.new("".clone(), parts[pi].ty.clone()))
+            },
+            _ => agg_fields.push(bd.types.Field.new("".clone(), parts[pi].ty.clone()))
+        }
+    }
+    let aggs: Vec<bd.plan.AggCall> = Vec.with_capacity(nf)
+    for i in 0..nf {
+        let kind = match window_agg_eligible(funcs[i].clone()) {
+            .Some(kd) => kd,
+            .None => return .None
+        }
+        let out_f = wfields[w + i].clone()
+        aggs.push(bd.plan.AggCall {
+            kind: kind
+            arg: .Some(funcs[i].args[0].clone())
+            arg2: .None
+            distinct: false
+            filter: .None
+            order_by: Vec.new()
+            ty: out_f.ty.clone()
+            name: out_f.name.clone()
+        })
+        agg_fields.push(out_f)
+    }
+    let agg = bd.plan.Rel {
+        schema: bd.types.Schema { fields: agg_fields }
+        node: .Aggregate { input: Box.new(base.clone()), groups: agg_groups, aggs: aggs }
+    }
+    let pexprs: Vec<bd.plan.Expr> = Vec.with_capacity(exprs.len())
+    for i in 0..exprs.len() {
+        match exprs[i].kind.clone() {
+            .Column(ci) => {
+                if ci < w {
+                    let found: i64 = -1i64
+                    for j in 0..parts.len() {
+                        if expr_same(exprs[i].clone(), parts[j].clone()) {
+                            found = j.to_i64()
+                            break
+                        }
+                    }
+                    if found < 0 { return .None }
+                    pexprs.push(bd.plan.Expr { kind: .Column(found.to_u64()), ty: schema.fields[i].ty.clone(), collation: exprs[i].collation })
+                } else if ci < w + nf {
+                    pexprs.push(bd.plan.Expr { kind: .Column(parts.len() + (ci - w)), ty: schema.fields[i].ty.clone(), collation: exprs[i].collation })
+                } else {
+                    return .None
+                }
+            },
+            .Literal(_) => pexprs.push(exprs[i].clone()),
+            _ => return .None
+        }
+    }
+    .Some(bd.plan.Rel {
+        schema: schema.clone()
+        node: .Project { input: Box.new(agg), exprs: pexprs }
+    })
+}
+
+priv fn try_distinct_window_reduce(input: bd.plan.Rel, keys: Vec<u64>, schema: bd.types.Schema) -> Option<bd.plan.Rel> {
+    match input.node.clone() {
+        .Project { input: wb, exprs } => {
+            match wb.view().node.clone() {
+                .Window { input: base, funcs } => distinct_window_build(exprs, base.view().to_owned(), funcs, wb.view().schema.fields.clone(), keys, schema),
+                _ => .None
+            }
+        },
+        _ => .None
+    }
+}
+
+// Resolve a join-left column index through Project/Filter chain to the Window
+// output schema column index; only plain column passthroughs are followed.
+priv fn wp_resolve_col(ci: u64, chain: [bd.plan.Rel]) -> Option<u64> {
+    let cur = ci
+    for i in 0..chain.len() {
+        match chain[i].node.clone() {
+            .Project { exprs, .. } => {
+                if cur >= exprs.len() { return .None }
+                match exprs[cur].kind.clone() {
+                    .Column(c) => { cur = c },
+                    _ => return .None
+                }
+            },
+            .Filter { .. } => {},
+            _ => return .None
+        }
+    }
+    .Some(cur)
+}
+
+priv fn wp_partition_col(funcs: Vec<bd.plan.WindowCall>, base_idx: u64) -> Option<bd.plan.Expr> {
+    if funcs.len() == 0 { return .None }
+    let pe: bd.plan.Expr = match (funcs[0].partition_by.len() > 0) {
+        true => {
+            let found: Option<bd.plan.Expr> = .None
+            for k in 0..funcs[0].partition_by.len() {
+                match funcs[0].partition_by[k].kind.clone() {
+                    .Column(c) => if c == base_idx { found = .Some(funcs[0].partition_by[k].clone()) },
+                    _ => {}
+                }
+            }
+            match found { .Some(x) => x, .None => return .None }
+        },
+        false => return .None
+    }
+    for fi in 0..funcs.len() {
+        let has = false
+        for k in 0..funcs[fi].partition_by.len() {
+            match funcs[fi].partition_by[k].kind.clone() {
+                .Column(c) => if c == base_idx { has = true },
+                _ => {}
+            }
+        }
+        if !has { return .None }
+    }
+    .Some(pe)
+}
+
+priv fn wp_max_scan_rows(rel: bd.plan.Rel, env: StatsEnv) -> f64 {
+    match rel.node.clone() {
+        .Project { input, .. } => wp_max_scan_rows(input.view().to_owned(), env),
+        .Filter { input, .. } => wp_max_scan_rows(input.view().to_owned(), env),
+        .Window { input, .. } => wp_max_scan_rows(input.view().to_owned(), env),
+        .Aggregate { input, .. } => wp_max_scan_rows(input.view().to_owned(), env),
+        .Distinct { input, .. } => wp_max_scan_rows(input.view().to_owned(), env),
+        .Order { input, .. } => wp_max_scan_rows(input.view().to_owned(), env),
+        .Limit { input, .. } => wp_max_scan_rows(input.view().to_owned(), env),
+        .Join { left, right, .. } => {
+            let a = wp_max_scan_rows(left.view().to_owned(), env.clone())
+            let b = wp_max_scan_rows(right.view().to_owned(), env)
+            if a > b { a } else { b }
+        },
+        .Lateral { left, right, .. } => {
+            let a = wp_max_scan_rows(left.view().to_owned(), env.clone())
+            let b = wp_max_scan_rows(right.view().to_owned(), env)
+            if a > b { a } else { b }
+        },
+        _ => estimate_rel(rel, env).rows
+    }
+}
+
+// Inner join with a Window under its left child (through Projects/Filters) on a
+// join key that is constant per Window partition: push a Semi join on that key
+// below the Window. Dropping whole non-matching partitions before a Window
+// leaves every surviving partition's window result unchanged.
+priv fn try_window_semi_push(left: bd.plan.Rel, right: bd.plan.Rel, on: Option<bd.plan.Expr>,
+    kind: bd.plan.JoinKind, schema: bd.types.Schema) -> Option<bd.plan.Rel> {
+    if !(kind is .Inner) { return .None }
+    let on_expr = match on.clone() { .Some(e) => e, .None => return .None }
+    let chain: Vec<bd.plan.Rel> = Vec.new()
+    let cur = left.clone()
+    let found = false
+    while !found && chain.len() <= 16u64 {
+        match cur.node.clone() {
+            .Project { input, .. } => {
+                chain.push(cur.clone())
+                cur = input.view().to_owned()
+            },
+            .Filter { input, .. } => {
+                chain.push(cur.clone())
+                cur = input.view().to_owned()
+            },
+            .Window { .. } => { found = true },
+            _ => return .None
+        }
+    }
+    if !found { return .None }
+    let win_input: bd.plan.Rel = match cur.node.clone() {
+        .Window { input, .. } => input.view().to_owned(),
+        _ => return .None
+    }
+    let win_funcs: Vec<bd.plan.WindowCall> = match cur.node.clone() {
+        .Window { funcs, .. } => funcs,
+        _ => return .None
+    }
+    let w = win_input.schema.fields.len()
+    let lw = left.schema.fields.len()
+    let chain_ref: [bd.plan.Rel] = chain.view_of()
+    let conds = split_and_conds(on_expr, 0)
+    let semi_conds: Vec<bd.plan.Expr> = Vec.new()
+    for ci in 0..conds.len() {
+        let c = conds[ci].clone()
+        match c.kind.clone() {
+            .Binary { op: .Eq, left: le, right: re } => {
+                let l_expr = le.view().to_owned()
+                let r_expr = re.view().to_owned()
+                let lcol: Option<u64> = match l_expr.kind.clone() { .Column(x) => if x < lw { .Some(x) } else { .None }, _ => .None }
+                let rcol: Option<u64> = match r_expr.kind.clone() { .Column(x) => if x < lw { .Some(x) } else { .None }, _ => .None }
+                let r_side_ok = match expr_side_flags(r_expr.clone(), lw) {
+                    .Some((fl, fr)) => !fl && fr,
+                    .None => false
+                }
+                let l_side_ok = match expr_side_flags(l_expr.clone(), lw) {
+                    .Some((fl, fr)) => !fl && fr,
+                    .None => false
+                }
+                let left_col: Option<u64> = if lcol is .Some(_) && r_side_ok {
+                    lcol
+                } else if rcol is .Some(_) && l_side_ok {
+                    rcol
+                } else { .None }
+                let right_expr: Option<bd.plan.Expr> = if lcol is .Some(_) && r_side_ok {
+                    .Some(r_expr.clone())
+                } else if rcol is .Some(_) && l_side_ok {
+                    .Some(l_expr.clone())
+                } else { .None }
+                if left_col is .Some(_) && right_expr is .Some(_) {
+                    let li = match left_col { .Some(x) => x, .None => 0u64 }
+                    let rex = match right_expr { .Some(x) => x, .None => c.clone() }
+                    match wp_resolve_col(li, chain_ref) {
+                        .Some(base_idx) => if base_idx < w && expr_push_safe(rex.clone()) {
+                            match wp_partition_col(win_funcs.clone(), base_idx) {
+                                .Some(pe) => if pe.ty == left.schema.fields[li].ty {
+                                    let lme = sub_expr_cols(rex.clone(), lw)
+                                    let shifted = shift_expr_cols(lme, w)
+                                    semi_conds.push(bd.plan.Expr {
+                                        kind: .Binary { op: .Eq, left: Box.new(pe), right: Box.new(shifted) }
+                                        ty: .Boolean
+                                    })
+                                },
+                                .None => {}
+                            }
+                        },
+                        .None => {}
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+    if semi_conds.len() == 0 { return .None }
+    let semi_on = match combine_and_conds(semi_conds) {
+        .Some(x) => x,
+        .None => return .None
+    }
+    let semi = bd.plan.Rel {
+        schema: win_input.schema.clone()
+        node: .Join { left: Box.new(win_input.clone()), right: Box.new(right.clone()), kind: .Semi, on: .Some(semi_on) }
+    }
+    let new_win = bd.plan.Rel {
+        schema: cur.schema.clone()
+        node: .Window { input: Box.new(semi), funcs: win_funcs }
+    }
+    let rebuilt = new_win
+    let ci = chain.len()
+    while ci > 0u64 {
+        ci -= 1u64
+        let nd = chain[ci].clone()
+        match nd.node.clone() {
+            .Project { input: _, exprs } => {
+                rebuilt = bd.plan.Rel { schema: nd.schema.clone(), node: .Project { input: Box.new(rebuilt), exprs: exprs } }
+            },
+            .Filter { input: _, predicate } => {
+                rebuilt = bd.plan.Rel { schema: nd.schema.clone(), node: .Filter { input: Box.new(rebuilt), predicate: predicate } }
+            },
+            _ => return .None
+        }
+    }
+    .Some(bd.plan.Rel {
+        schema: schema.clone()
+        node: .Join { left: Box.new(rebuilt), right: Box.new(right.clone()), kind: kind.clone(), on: on.clone() }
+    })
+}
+
+// Mirror: Window under the RIGHT side of an Inner join (join right chain has
+// Window on arrows from a table on the left). Filters window partitions by the
+// left relation's join key before running the Window.
+priv fn try_window_semi_push_right(left: bd.plan.Rel, right: bd.plan.Rel, on: Option<bd.plan.Expr>,
+    kind: bd.plan.JoinKind, schema: bd.types.Schema) -> Option<bd.plan.Rel> {
+    if !(kind is .Inner) { return .None }
+    let on_expr = match on.clone() { .Some(e) => e, .None => return .None }
+    let chain: Vec<bd.plan.Rel> = Vec.new()
+    let cur = right.clone()
+    let found = false
+    while !found && chain.len() <= 16u64 {
+        match cur.node.clone() {
+            .Project { input, .. } => {
+                chain.push(cur.clone())
+                cur = input.view().to_owned()
+            },
+            .Filter { input, .. } => {
+                chain.push(cur.clone())
+                cur = input.view().to_owned()
+            },
+            .Window { .. } => { found = true },
+            _ => return .None
+        }
+    }
+    if !found { return .None }
+    let win_input: bd.plan.Rel = match cur.node.clone() {
+        .Window { input, .. } => input.view().to_owned(),
+        _ => return .None
+    }
+    let win_funcs: Vec<bd.plan.WindowCall> = match cur.node.clone() {
+        .Window { funcs, .. } => funcs,
+        _ => return .None
+    }
+    let w = win_input.schema.fields.len()
+    let lw = left.schema.fields.len()
+    let rw = right.schema.fields.len()
+    let chain_ref: [bd.plan.Rel] = chain.view_of()
+    let conds = split_and_conds(on_expr, 0)
+    let semi_conds: Vec<bd.plan.Expr> = Vec.new()
+    for ci in 0..conds.len() {
+        let c = conds[ci].clone()
+        match c.kind.clone() {
+            .Binary { op: .Eq, left: le, right: re } => {
+                let l_expr = le.view().to_owned()
+                let r_expr = re.view().to_owned()
+                let l_rc: Option<u64> = match l_expr.kind.clone() {
+                    .Column(x) => if x >= lw && x < lw + rw { .Some(x - lw) } else { .None },
+                    _ => .None
+                }
+                let r_rc: Option<u64> = match r_expr.kind.clone() {
+                    .Column(x) => if x >= lw && x < lw + rw { .Some(x - lw) } else { .None },
+                    _ => .None
+                }
+                let r_is_left_only = match expr_side_flags(r_expr.clone(), lw) {
+                    .Some((fl, fr)) => fl && !fr,
+                    .None => false
+                }
+                let l_is_left_only = match expr_side_flags(l_expr.clone(), lw) {
+                    .Some((fl, fr)) => fl && !fr,
+                    .None => false
+                }
+                let wcol: Option<u64> = if l_rc is .Some(_) && r_is_left_only {
+                    l_rc
+                } else if r_rc is .Some(_) && l_is_left_only {
+                    r_rc
+                } else { .None }
+                let lexpr: Option<bd.plan.Expr> = if l_rc is .Some(_) && r_is_left_only {
+                    .Some(r_expr.clone())
+                } else if r_rc is .Some(_) && l_is_left_only {
+                    .Some(l_expr.clone())
+                } else { .None }
+                if wcol is .Some(_) && lexpr is .Some(_) {
+                    let li = match wcol { .Some(x) => x, .None => 0u64 }
+                    let lex = match lexpr { .Some(x) => x, .None => c.clone() }
+                    match wp_resolve_col(li, chain_ref) {
+                        .Some(base_idx) => if base_idx < w && expr_push_safe(lex.clone()) {
+                            match wp_partition_col(win_funcs.clone(), base_idx) {
+                                .Some(pe) => if pe.ty == right.schema.fields[li].ty {
+                                    let shifted = shift_expr_cols(lex.clone(), w)
+                                    semi_conds.push(bd.plan.Expr {
+                                        kind: .Binary { op: .Eq, left: Box.new(pe), right: Box.new(shifted) }
+                                        ty: .Boolean
+                                    })
+                                },
+                                .None => {}
+                            }
+                        },
+                        .None => {}
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+    if semi_conds.len() == 0 { return .None }
+    let semi_on = match combine_and_conds(semi_conds) {
+        .Some(x) => x,
+        .None => return .None
+    }
+    let semi = bd.plan.Rel {
+        schema: win_input.schema.clone()
+        node: .Join { left: Box.new(win_input.clone()), right: Box.new(left.clone()), kind: .Semi, on: .Some(semi_on) }
+    }
+    let new_win = bd.plan.Rel {
+        schema: cur.schema.clone()
+        node: .Window { input: Box.new(semi), funcs: win_funcs }
+    }
+    let rebuilt = new_win
+    let ci = chain.len()
+    while ci > 0u64 {
+        ci -= 1u64
+        let nd = chain[ci].clone()
+        match nd.node.clone() {
+            .Project { input: _, exprs } => {
+                rebuilt = bd.plan.Rel { schema: nd.schema.clone(), node: .Project { input: Box.new(rebuilt), exprs: exprs } }
+            },
+            .Filter { input: _, predicate } => {
+                rebuilt = bd.plan.Rel { schema: nd.schema.clone(), node: .Filter { input: Box.new(rebuilt), predicate: predicate } }
+            },
+            _ => return .None
+        }
+    }
+    .Some(bd.plan.Rel {
+        schema: schema.clone()
+        node: .Join { left: Box.new(left.clone()), right: Box.new(rebuilt), kind: kind.clone(), on: on.clone() }
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Expression subquery optimization: optimize the rel tree inside subquery
 // expressions with stats from the enclosing catalog, preserving OuterRefs.
@@ -5203,12 +5632,12 @@ priv fn opt_sub_window(wc: bd.plan.WindowCall, catalog: bd.types.Catalog, cfg: O
 priv fn opt_sub_rel(rel: bd.plan.Rel, catalog: bd.types.Catalog, cfg: OptimizerConfig,
     stats_on: bool, jo_on: bool, push_on: bool) -> bd.plan.Rel needs { std.sys.Fs } {
     let env: StatsEnv = if has_join(rel) { build_stats_env(rel, catalog) } else { StatsEnv.empty() }
-    let opt = opt_tree2(rel, env, cfg.clone(), stats_on, jo_on, push_on)
-    opt_sub_tree(opt, catalog, cfg, stats_on, jo_on, push_on)
+    let opt = opt_tree2(rel, env.clone(), cfg.clone(), stats_on, jo_on, push_on)
+    opt_sub_tree(opt, catalog, cfg, stats_on, jo_on, push_on, env)
 }
 
 priv fn opt_sub_tree(rel: bd.plan.Rel, catalog: bd.types.Catalog, cfg: OptimizerConfig,
-    stats_on: bool, jo_on: bool, push_on: bool) -> bd.plan.Rel needs { std.sys.Fs } {
+    stats_on: bool, jo_on: bool, push_on: bool, env: StatsEnv) -> bd.plan.Rel needs { std.sys.Fs } {
     let schema = rel.schema.clone()
     match rel.node {
         .Scan { table } => bd.plan.Rel { schema: schema, node: .Scan { table: table.clone() } },
@@ -5236,12 +5665,12 @@ priv fn opt_sub_tree(rel: bd.plan.Rel, catalog: bd.types.Catalog, cfg: Optimizer
             bd.plan.Rel { schema: schema, node: .Values { rows: nr } }
         },
         .Filter { input, predicate } => {
-            let ni = opt_sub_tree(input.view(), catalog, cfg, stats_on, jo_on, push_on)
+            let ni = opt_sub_tree(input.view(), catalog, cfg, stats_on, jo_on, push_on, env.clone())
             let np = opt_sub_expr(predicate, catalog, cfg, stats_on, jo_on, push_on)
             bd.plan.Rel { schema: schema, node: .Filter { input: Box.new(ni), predicate: np } }
         },
         .Project { input, exprs } => {
-            let ni = opt_sub_tree(input.view(), catalog, cfg, stats_on, jo_on, push_on)
+            let ni = opt_sub_tree(input.view(), catalog, cfg, stats_on, jo_on, push_on, env.clone())
             let ne: Vec<bd.plan.Expr> = Vec.with_capacity(exprs.len())
             for i in 0..exprs.len() {
                 ne.push(opt_sub_expr(exprs[i], catalog, cfg, stats_on, jo_on, push_on))
@@ -5249,7 +5678,7 @@ priv fn opt_sub_tree(rel: bd.plan.Rel, catalog: bd.types.Catalog, cfg: Optimizer
             bd.plan.Rel { schema: schema, node: .Project { input: Box.new(ni), exprs: ne } }
         },
         .Unnest { input, lists } => {
-            let ni = opt_sub_tree(input.view(), catalog, cfg, stats_on, jo_on, push_on)
+            let ni = opt_sub_tree(input.view(), catalog, cfg, stats_on, jo_on, push_on, env.clone())
             let nl: Vec<bd.plan.Expr> = Vec.with_capacity(lists.len())
             for i in 0..lists.len() {
                 nl.push(opt_sub_expr(lists[i], catalog, cfg, stats_on, jo_on, push_on))
@@ -5257,7 +5686,7 @@ priv fn opt_sub_tree(rel: bd.plan.Rel, catalog: bd.types.Catalog, cfg: Optimizer
             bd.plan.Rel { schema: schema, node: .Unnest { input: Box.new(ni), lists: nl } }
         },
         .Aggregate { input, groups, aggs } => {
-            let ni = opt_sub_tree(input.view(), catalog, cfg, stats_on, jo_on, push_on)
+            let ni = opt_sub_tree(input.view(), catalog, cfg, stats_on, jo_on, push_on, env.clone())
             let ng: Vec<bd.plan.Expr> = Vec.with_capacity(groups.len())
             for i in 0..groups.len() {
                 ng.push(opt_sub_expr(groups[i], catalog, cfg, stats_on, jo_on, push_on))
@@ -5269,17 +5698,37 @@ priv fn opt_sub_tree(rel: bd.plan.Rel, catalog: bd.types.Catalog, cfg: Optimizer
             bd.plan.Rel { schema: schema, node: .Aggregate { input: Box.new(ni), groups: ng, aggs: na } }
         },
         .Join { left, right, kind, on } => {
-            let nl = opt_sub_tree(left.view(), catalog, cfg, stats_on, jo_on, push_on)
-            let nr = opt_sub_tree(right.view(), catalog, cfg, stats_on, jo_on, push_on)
+            let nl = opt_sub_tree(left.view(), catalog, cfg, stats_on, jo_on, push_on, env.clone())
+            let nr = opt_sub_tree(right.view(), catalog, cfg, stats_on, jo_on, push_on, env.clone())
             let non: Option<bd.plan.Expr> = match on {
                 .Some(e) => .Some(opt_sub_expr(e, catalog, cfg, stats_on, jo_on, push_on)),
                 .None => .None
             }
+            if pass_on(cfg.clone(), "window_self_join") {
+                let est_l = estimate_rel(nl.clone(), env.clone()).rows
+                let est_r = estimate_rel(nr.clone(), env.clone()).rows
+                let scan_l = wp_max_scan_rows(nl.clone(), env.clone())
+                let scan_r = wp_max_scan_rows(nr.clone(), env.clone())
+                let allow_l = est_l <= 0.0 || est_r <= 0.0 || est_r <= 0.03 * scan_l
+                let allow_r = est_l <= 0.0 || est_r <= 0.0 || est_l <= 0.03 * scan_r
+                if allow_l {
+                    match try_window_semi_push(nl.clone(), nr.clone(), non.clone(), kind.clone(), schema.clone()) {
+                        .Some(r) => return r,
+                        .None => {}
+                    }
+                }
+                if allow_r {
+                    match try_window_semi_push_right(nl.clone(), nr.clone(), non.clone(), kind.clone(), schema.clone()) {
+                        .Some(r) => return r,
+                        .None => {}
+                    }
+                }
+            }
             bd.plan.Rel { schema: schema, node: .Join { left: Box.new(nl), right: Box.new(nr), kind: kind.clone(), on: non } }
         },
         .Lateral { left, right, kind, on } => {
-            let nl = opt_sub_tree(left.view(), catalog, cfg, stats_on, jo_on, push_on)
-            let nr = opt_sub_tree(right.view(), catalog, cfg, stats_on, jo_on, push_on)
+            let nl = opt_sub_tree(left.view(), catalog, cfg, stats_on, jo_on, push_on, env.clone())
+            let nr = opt_sub_tree(right.view(), catalog, cfg, stats_on, jo_on, push_on, env.clone())
             let non: Option<bd.plan.Expr> = match on {
                 .Some(e) => .Some(opt_sub_expr(e, catalog, cfg, stats_on, jo_on, push_on)),
                 .None => .None
@@ -5287,12 +5736,12 @@ priv fn opt_sub_tree(rel: bd.plan.Rel, catalog: bd.types.Catalog, cfg: Optimizer
             bd.plan.Rel { schema: schema, node: .Lateral { left: Box.new(nl), right: Box.new(nr), kind: kind.clone(), on: non } }
         },
         .Order { input, keys } => {
-            let ni = opt_sub_tree(input.view(), catalog, cfg, stats_on, jo_on, push_on)
+            let ni = opt_sub_tree(input.view(), catalog, cfg, stats_on, jo_on, push_on, env.clone())
             let nk = opt_sub_order_keys(keys, catalog, cfg, stats_on, jo_on, push_on)
             bd.plan.Rel { schema: schema, node: .Order { input: Box.new(ni), keys: nk } }
         },
         .Limit { input, limit, offset, percent, sample_round } => {
-            let ni = opt_sub_tree(input.view(), catalog, cfg, stats_on, jo_on, push_on)
+            let ni = opt_sub_tree(input.view(), catalog, cfg, stats_on, jo_on, push_on, env.clone())
             let nl: Option<bd.plan.Expr> = match limit {
                 .Some(e) => .Some(opt_sub_expr(e, catalog, cfg, stats_on, jo_on, push_on)),
                 .None => .None
@@ -5304,16 +5753,22 @@ priv fn opt_sub_tree(rel: bd.plan.Rel, catalog: bd.types.Catalog, cfg: Optimizer
             bd.plan.Rel { schema: schema, node: .Limit { input: Box.new(ni), limit: nl, offset: no, percent: percent, sample_round: sample_round } }
         },
         .Distinct { input, keys } => {
-            let ni = opt_sub_tree(input.view(), catalog, cfg, stats_on, jo_on, push_on)
+            if pass_on(cfg.clone(), "window_self_join") {
+                match try_distinct_window_reduce(input.view().to_owned(), keys.clone(), schema.clone()) {
+                    .Some(r) => return opt_sub_tree(r, catalog, cfg, stats_on, jo_on, push_on, env.clone()),
+                    .None => {}
+                }
+            }
+            let ni = opt_sub_tree(input.view(), catalog, cfg, stats_on, jo_on, push_on, env.clone())
             bd.plan.Rel { schema: schema, node: .Distinct { input: Box.new(ni), keys: keys.clone() } }
         },
         .SetOp { left, right, kind, keys } => {
-            let nl = opt_sub_tree(left.view(), catalog, cfg, stats_on, jo_on, push_on)
-            let nr = opt_sub_tree(right.view(), catalog, cfg, stats_on, jo_on, push_on)
+            let nl = opt_sub_tree(left.view(), catalog, cfg, stats_on, jo_on, push_on, env.clone())
+            let nr = opt_sub_tree(right.view(), catalog, cfg, stats_on, jo_on, push_on, env.clone())
             bd.plan.Rel { schema: schema, node: .SetOp { left: Box.new(nl), right: Box.new(nr), kind: kind.clone(), keys: keys.clone() } }
         },
         .Window { input, funcs } => {
-            let ni = opt_sub_tree(input.view(), catalog, cfg, stats_on, jo_on, push_on)
+            let ni = opt_sub_tree(input.view(), catalog, cfg, stats_on, jo_on, push_on, env.clone())
             if pass_on(cfg.clone(), "window_self_join") {
                 match try_window_self_join(ni.clone(), funcs.clone(), schema.clone()) {
                     .Some(r) => return r,
@@ -5327,12 +5782,12 @@ priv fn opt_sub_tree(rel: bd.plan.Rel, catalog: bd.types.Catalog, cfg: Optimizer
             bd.plan.Rel { schema: schema, node: .Window { input: Box.new(ni), funcs: nf } }
         },
         .RecursiveCte { name, anchor, recursive, union_all } => {
-            let na = opt_sub_tree(anchor.view(), catalog, cfg, stats_on, jo_on, push_on)
-            let nr = opt_sub_tree(recursive.view(), catalog, cfg, stats_on, jo_on, push_on)
+            let na = opt_sub_tree(anchor.view(), catalog, cfg, stats_on, jo_on, push_on, env.clone())
+            let nr = opt_sub_tree(recursive.view(), catalog, cfg, stats_on, jo_on, push_on, env.clone())
             bd.plan.Rel { schema: schema, node: .RecursiveCte { name: name.clone(), anchor: Box.new(na), recursive: Box.new(nr), union_all: union_all } }
         },
         .MaterializedCte { name, body } => {
-            let nb = opt_sub_tree(body.view(), catalog, cfg, stats_on, jo_on, push_on)
+            let nb = opt_sub_tree(body.view(), catalog, cfg, stats_on, jo_on, push_on, env.clone())
             bd.plan.Rel { schema: schema, node: .MaterializedCte { name: name.clone(), body: Box.new(nb) } }
         },
         .CteRef { name } => bd.plan.Rel { schema: schema, node: .CteRef { name: name.clone() } },
@@ -5483,7 +5938,7 @@ pub fn optimize_config(rel: bd.plan.Rel, catalog: bd.types.Catalog, cfg: Optimiz
     if stats_on || push_on || jo_on {
         let env: StatsEnv = if has_join(cur) { build_stats_env(cur, catalog) } else { StatsEnv.empty() }
         cur = opt_tree2(cur, env, cfg.clone(), stats_on, jo_on, push_on)
-        cur = opt_sub_tree(cur, catalog, cfg, stats_on, jo_on, push_on)
+        cur = opt_sub_tree(cur, catalog, cfg, stats_on, jo_on, push_on, env.clone())
         if jo_on && has_join(cur.clone()) {
             let env2 = build_stats_env(cur.clone(), catalog)
             cur = bp_flip_rel(cur, env2)
