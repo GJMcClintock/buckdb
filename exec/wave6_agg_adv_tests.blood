@@ -1,0 +1,191 @@
+/// Wave 6 adversarial regressions: parallel multi-DISTINCT radix aggregate,
+/// int distinct sets, low-cardinality partition sizing, fused decimal expr sum.
+namespace bd.exec
+
+priv fn w6_run(threads: str, sql: str) -> bd.types.Batch needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+    let cat = bd.types.Catalog.new()
+    let stmts = bd.plan.plan_sql(sql, cat)?
+    let s = bd.types.Settings.new()
+    s.set("threads", threads)?
+    let last = bd.types.Batch.new()
+    for i in 0..stmts.len() {
+        match execute_with(mut cat, mut s, stmts[i].clone())? {
+            .Rows(rs) => { last = rs.batch },
+            .Done => {}
+        }
+    }
+    last
+}
+
+priv fn w6_val_eq(a: bd.types.Value, b: bd.types.Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Null, _) => false,
+        (_, .Null) => false,
+        (.Int(x), .Int(y)) => x == y,
+        (.UInt(x), .UInt(y)) => x == y,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Text(x), .Text(y)) => x == y,
+        (.Double(x), .Double(y)) => x == y,
+        (.HugeInt { hi: h1, lo: l1 }, .HugeInt { hi: h2, lo: l2 }) => h1 == h2 && l1 == l2,
+        _ => match a.compare(b) { .Some(o) => o is .Equal, .None => false }
+    }
+}
+
+priv fn w6_batch_eq(a: bd.types.Batch, b: bd.types.Batch) {
+    assert a.columns.len() == b.columns.len()
+    assert a.len() == b.len()
+    for c in 0..a.columns.len() {
+        assert a.columns[c].len() == b.columns[c].len()
+        for r in 0..a.len() {
+            assert w6_val_eq(a.columns[c].get(r), b.columns[c].get(r))
+        }
+    }
+}
+
+priv fn w6_sum_col(b: bd.types.Batch, ci: u64) -> i64 {
+    let tot: i64 = 0i64
+    for r in 0..b.len() {
+        match b.columns[ci].get(r) {
+            .Int(x) => { tot += x },
+            .HugeInt { hi, lo } => { assert hi == 0i64; tot += lo.to_i64() },
+            .Decimal(d) => match d.value.to_i64() {
+                .Some(x) => { tot += x },
+                .None => { assert false }
+            },
+            .Null => {},
+            _ => { assert false }
+        }
+    }
+    tot
+}
+
+test "wave6 multi distinct parallel scan matches serial" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let ok = std.test.with_temp_dir("buckdb_wave6_dist_", { dir =>
+            let pq = std.path.join(dir, "wave6_dist.parquet")
+            let mk = "COPY (SELECT CAST(k AS BIGINT) AS k, CASE WHEN k % 13 = 0 THEN CAST(k % 97 AS BIGINT) ELSE NULL END AS v, CASE WHEN k % 5 = 0 THEN 'g' || CAST(k % 7 AS VARCHAR) ELSE NULL END AS t, CAST(k % 2000 AS BIGINT) AS gk FROM range(140000) t(k)) TO '${pq}' (FORMAT PARQUET, ROW_GROUP_SIZE 16000)"
+            let _ = w6_run("1", mk)?
+            let q = "SELECT gk, count(DISTINCT k) AS c1, count(DISTINCT CASE WHEN v IS NOT NULL THEN v END) AS c2, count(DISTINCT t) AS c3, count(DISTINCT CASE WHEN k % 3 = 0 THEN k END) AS c4, sum(k) AS s, count(*) AS c FROM read_parquet('${pq}') GROUP BY gk ORDER BY gk"
+            let b1 = w6_run("1", q)?
+            let b8 = w6_run("8", q)?
+            w6_batch_eq(b1, b8)
+            assert b8.len() == 2000u64
+            assert w6_sum_col(b8, 1) == 140000i64
+            assert w6_sum_col(b8, 5) == 9799930000i64
+            assert w6_sum_col(b8, 6) == 140000i64
+            // Without ORDER BY the parallel multi-distinct path preserves
+            // serial first-occurrence order and repeats deterministically.
+            let qn = "SELECT gk, count(DISTINCT k) AS c1, count(DISTINCT t) AS c2 FROM read_parquet('${pq}') GROUP BY gk"
+            let n1 = w6_run("1", qn)?
+            w6_batch_eq(n1, w6_run("8", qn)?)
+            w6_batch_eq(w6_run("8", qn)?, w6_run("8", qn)?)
+            // NULL args are not counted; empty input yields no rows.
+            let qnul = "SELECT gk, count(DISTINCT CASE WHEN k < 0 THEN k END) AS c1, count(DISTINCT CASE WHEN k < 0 THEN t END) AS c2 FROM read_parquet('${pq}') GROUP BY gk ORDER BY gk"
+            let z1 = w6_run("1", qnul)?
+            let z8 = w6_run("8", qnul)?
+            w6_batch_eq(z1, z8)
+            assert z8.len() == 2000u64
+            assert w6_sum_col(z8, 1) == 0i64 && w6_sum_col(z8, 2) == 0i64
+            let qemp = "SELECT gk, count(DISTINCT k) AS c1 FROM read_parquet('${pq}') WHERE k < 0 GROUP BY gk"
+            let e1 = w6_run("1", qemp)?
+            let e8 = w6_run("8", qemp)?
+            w6_batch_eq(e1, e8)
+            assert e8.len() == 0u64
+            // Negative distinct keys stay distinct and t1==t8.
+            let qneg = "SELECT k % 50 AS g, count(DISTINCT CASE WHEN k % 2 = 0 THEN -CAST(k AS BIGINT) END) AS c1, count(DISTINCT CASE WHEN k % 3 = 0 THEN CAST(k % 37 AS VARCHAR) END) AS c2 FROM range(130000) t(k) GROUP BY 1 ORDER BY 1"
+            w6_batch_eq(w6_run("1", qneg)?, w6_run("8", qneg)?)
+            true
+        })?
+        assert ok
+    }
+}
+
+test "wave6 low card multi distinct balance and text keys" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let ok = std.test.with_temp_dir("buckdb_wave6_low_", { dir =>
+            let pq = std.path.join(dir, "wave6_low.parquet")
+            let mk = "COPY (SELECT CAST(k % 4 AS BIGINT) AS a, CAST(k % 7 AS BIGINT) AS b, CASE WHEN k % 11 = 0 THEN NULL ELSE 's' || CAST(k % 5 AS VARCHAR) END AS s, CAST(k AS BIGINT) AS k FROM range(130000) t(k)) TO '${pq}' (FORMAT PARQUET, ROW_GROUP_SIZE 17000)"
+            let _ = w6_run("1", mk)?
+            // 28 groups: partition count shrinks from 16 to 8.
+            let q28 = "SELECT a, b, count(DISTINCT k) AS c1, count(DISTINCT k % 37) AS c2 FROM read_parquet('${pq}') GROUP BY 1,2 ORDER BY 1,2"
+            let b1 = w6_run("1", q28)?
+            let b8 = w6_run("8", q28)?
+            w6_batch_eq(b1, b8)
+            assert b8.len() == 28u64
+            assert w6_sum_col(b8, 2) == 130000i64
+            // Composite text group keys with multiple distinct aggregates.
+            let qt = "SELECT a, b, s, count(DISTINCT k) AS c1, count(DISTINCT CASE WHEN k % 3 = 0 THEN k END) AS c2, count(*) AS c FROM read_parquet('${pq}') GROUP BY 1,2,3 ORDER BY 1,2,3"
+            let t1 = w6_run("1", qt)?
+            let t8 = w6_run("8", qt)?
+            w6_batch_eq(t1, t8)
+            assert t8.len() == 168u64
+            assert w6_sum_col(t8, 3) == 130000i64
+            assert w6_sum_col(t8, 5) == 130000i64
+            // Six low-cardinality text groups stay on the serial fallback and match.
+            let qs = "SELECT s, count(DISTINCT k) AS c1, count(DISTINCT k % 37) AS c2 FROM read_parquet('${pq}') GROUP BY s ORDER BY s"
+            let s1 = w6_run("1", qs)?
+            let s8 = w6_run("8", qs)?
+            w6_batch_eq(s1, s8)
+            assert s8.len() == 6u64
+            assert w6_sum_col(s8, 1) == 130000i64
+            true
+        })?
+        assert ok
+    }
+}
+
+test "wave6 distinct arg types nulls and fused decimal expr sum" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let ok = std.test.with_temp_dir("buckdb_wave6_types_", { dir =>
+            let pq = std.path.join(dir, "wave6_types.parquet")
+            let mk = "COPY (SELECT CAST(k % 9000 AS BIGINT) AS k1, CAST(k % 3 AS BIGINT) AS k2, CAST(k % 1000 AS BIGINT) AS k0, CAST(k * 13 AS DECIMAL(16,2)) AS p, CAST(k % 100 AS DECIMAL(16,2)) AS d, CASE WHEN k % 17 = 0 THEN NULL ELSE CAST(k % 50 AS DECIMAL(16,2)) END AS dn, CASE WHEN k % 19 = 0 THEN CAST('100000000000000000000.000000' AS DECIMAL(38,6)) ELSE CAST(k AS DECIMAL(38,6)) END AS dw, CAST(k % 7 AS TINYINT) AS ti, CASE WHEN k % 5 = 0 THEN CAST(k AS DECIMAL(18,2)) ELSE NULL END AS dcase, CASE WHEN k % 6 = 0 THEN DATE '2020-01-01' + CAST(k % 4 AS INTEGER) ELSE NULL END AS dd, CASE WHEN k % 3 = 0 THEN CAST(k AS UINTEGER) ELSE NULL END AS uv, CASE WHEN k % 4 = 0 THEN (k % 2 = 0) ELSE NULL END AS bv FROM range(100000) t(k)) TO '${pq}' (FORMAT PARQUET, ROW_GROUP_SIZE 17000)"
+            let _ = w6_run("1", mk)?
+            // Fused 2-int-key decimal expression SUM matches a global sum.
+            let qf = "SELECT k1, k2, sum(p * (1 - d)) AS s FROM read_parquet('${pq}') GROUP BY 1,2 ORDER BY 1,2"
+            let f1 = w6_run("1", qf)?
+            let f8 = w6_run("8", qf)?
+            w6_batch_eq(f1, f8)
+            let gl = w6_run("1", "SELECT sum(p * (1 - d)) AS s FROM read_parquet('${pq}')")?
+            assert w6_sum_col(f8, 2) == w6_sum_col(gl, 0)
+            // NULLs and wide DECIMAL(38,6) values fall back without double counting.
+            let qn = "SELECT k1, k2, sum(p * (1 - dn)) AS s FROM read_parquet('${pq}') GROUP BY 1,2 ORDER BY 1,2"
+            let n1 = w6_run("1", qn)?
+            let n8 = w6_run("8", qn)?
+            w6_batch_eq(n1, n8)
+            let gn = w6_run("1", "SELECT sum(p * (1 - dn)) AS s FROM read_parquet('${pq}')")?
+            assert w6_sum_col(n8, 2) == w6_sum_col(gn, 0)
+            let qw = "SELECT k1, k2, sum(dw * (1 - d)) AS s FROM read_parquet('${pq}') GROUP BY 1,2 ORDER BY 1,2"
+            let w1 = w6_run("1", qw)?
+            let w8 = w6_run("8", qw)?
+            w6_batch_eq(w1, w8)
+            // Three int keys with expression keys (materialised key columns).
+            let q3 = "SELECT k1 % 400 AS a, k2, k0 % 100 AS c, sum(p * (1 - d)) AS s FROM read_parquet('${pq}') GROUP BY 1,2,3 ORDER BY 1,2,3"
+            let e1 = w6_run("1", q3)?
+            let e8 = w6_run("8", q3)?
+            w6_batch_eq(e1, e8)
+            let g3 = w6_run("1", "SELECT sum(p * (1 - d)) AS s FROM read_parquet('${pq}')")?
+            assert w6_sum_col(e8, 3) == w6_sum_col(g3, 0)
+            // Mixed chunks: first row group has a NULL key, later ones do not;
+            // the fast int-key probe must not merge valid rows into NULL groups.
+            let qmix = "SELECT CASE WHEN k1 = 0 THEN NULL ELSE k0 END AS g, sum(p) AS s FROM read_parquet('${pq}') GROUP BY 1 ORDER BY 1"
+            let m1 = w6_run("1", qmix)?
+            let m8 = w6_run("8", qmix)?
+            w6_batch_eq(m1, m8)
+            let gmix = w6_run("1", "SELECT sum(p) AS s FROM read_parquet('${pq}')")?
+            assert w6_sum_col(m8, 1) == w6_sum_col(gmix, 0)
+            // Distinct integer, text, decimal, date, uint and bool args together.
+            let qt = "SELECT k0, count(DISTINCT ti) AS c1, count(DISTINCT dcase) AS c2, count(DISTINCT dd) AS c3, count(DISTINCT CASE WHEN k1 % 2 = 0 THEN 't' || CAST(k1 % 70 AS VARCHAR) END) AS c4, count(DISTINCT uv) AS c5, count(DISTINCT bv) AS c6 FROM read_parquet('${pq}') GROUP BY k0 ORDER BY k0"
+            let t1 = w6_run("1", qt)?
+            let t8 = w6_run("8", qt)?
+            w6_batch_eq(t1, t8)
+            assert t8.len() == 1000u64
+            // Tight memory falls back to the bounded path with identical results.
+            let mem = w6_run("8", "SET memory_limit='8MB'; SELECT k1 % 4 AS a, k2 % 7 AS b, count(DISTINCT k0) AS c1, count(DISTINCT k0 % 37) AS c2 FROM read_parquet('${pq}') GROUP BY 1,2 ORDER BY 1,2")?
+            let base_a = w6_run("1", "SELECT k1 % 4 AS a, k2 % 7 AS b, count(DISTINCT k0) AS c1, count(DISTINCT k0 % 37) AS c2 FROM read_parquet('${pq}') GROUP BY 1,2 ORDER BY 1,2")?
+            w6_batch_eq(mem, base_a)
+            true
+        })?
+        assert ok
+    }
+}

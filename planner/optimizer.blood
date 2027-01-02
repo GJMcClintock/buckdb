@@ -16,6 +16,17 @@ pub struct OptimizerConfig {
     pub enable_optimizer: bool
     pub disabled_optimizers: Vec<str>
     pub approximate_join_order_threshold: u64
+    /// Second-pass flags set only by the post-window-rewrite pushdown: keep
+    /// cross-side WHERE conjuncts above joins instead of promoting them to ON
+    /// (promoted residuals re-evaluate per candidate pair and regress Q17).
+    pub no_cross_push: bool = false
+    /// Set while re-optimizing a tree after try_window_semi_push already fired,
+    /// so the outer join arm does not push the same Semi join again forever.
+    pub no_window_semi: bool = false
+    /// Re-pushdown keeps pushed leaf filters as separate Filter nodes: merging
+    /// them into an existing selective scan predicate re-evaluates the new
+    /// conjunct over all scanned rows instead of the already-filtered output.
+    pub no_filter_merge: bool = false
 }
 
 
@@ -4517,26 +4528,28 @@ priv fn opt_tree2(rel: bd.plan.Rel, env: StatsEnv, cfg: OptimizerConfig,
             if push_on {
                 match ni.node {
                     .Filter { input: inner, predicate: p2 } => {
-                        let both = bd.plan.Expr {
-                            kind: .Binary { op: .And, left: Box.new(p2.clone()), right: Box.new(pred.clone()) }
-                            ty: .Boolean
+                        if !cfg.no_filter_merge {
+                            let both = bd.plan.Expr {
+                                kind: .Binary { op: .And, left: Box.new(p2.clone()), right: Box.new(pred.clone()) }
+                                ty: .Boolean
+                            }
+                            // A merged filter over a Join must still go through
+                            // join pushdown below (e.g. decorrelated NOT IN puts
+                            // Filter(mark=false) under the WHERE filter over a
+                            // Cross; returning the merged Filter as-is strands
+                            // the equi conjunct above the cross product). Re-enter
+                            // opt_tree2 on Filter(Join) so the Join arm runs; it
+                            // terminates because that pass returns Filter(Join)
+                            // directly when nothing pushes.
+                            match inner.view().node.clone() {
+                                .Join { .. } => {
+                                    let merged = bd.plan.Rel { schema: schema.clone(), node: .Filter { input: Box.new(inner.view().to_owned()), predicate: both } }
+                                    return opt_tree2(merged, env, cfg, stats_on, jo_on, push_on)
+                                },
+                                _ => {}
+                            }
+                            return bd.plan.Rel { schema: schema, node: .Filter { input: Box.new(inner.view().to_owned()), predicate: both } }
                         }
-                        // A merged filter over a Join must still go through
-                        // join pushdown below (e.g. decorrelated NOT IN puts
-                        // Filter(mark=false) under the WHERE filter over a
-                        // Cross; returning the merged Filter as-is strands the
-                        // equi conjunct above the cross product). Re-enter
-                        // opt_tree2 on Filter(Join) so the Join arm runs; it
-                        // terminates because that pass returns Filter(Join)
-                        // directly when nothing pushes.
-                        match inner.view().node.clone() {
-                            .Join { .. } => {
-                                let merged = bd.plan.Rel { schema: schema.clone(), node: .Filter { input: Box.new(inner.view().to_owned()), predicate: both } }
-                                return opt_tree2(merged, env, cfg, stats_on, jo_on, push_on)
-                            },
-                            _ => {}
-                        }
-                        return bd.plan.Rel { schema: schema, node: .Filter { input: Box.new(inner.view().to_owned()), predicate: both } }
                     },
                     .Join { left, right, kind, on } => {
                         // Push single-side WHERE conjuncts below join keys and promote
@@ -4563,7 +4576,7 @@ priv fn opt_tree2(rel: bd.plan.Rel, env: StatsEnv, cfg: OptimizerConfig,
                                         .Some(fl) => {
                                             if fl.0 && !fl.1 && allow_l { lp.push(c) }
                                             else if !fl.0 && fl.1 && allow_r { rp.push(sub_expr_cols(c, nlw)) }
-                                            else if fl.0 && fl.1 && allow_on { jp.push(c) }
+                                            else if fl.0 && fl.1 && allow_on && !cfg.no_cross_push { jp.push(c) }
                                             else { rest.push(c) }
                                         },
                                         .None => rest.push(c)
@@ -5629,6 +5642,20 @@ priv fn opt_sub_window(wc: bd.plan.WindowCall, catalog: bd.types.Catalog, cfg: O
     }
 }
 
+priv fn rel_window_count(rel: bd.plan.Rel) -> u64 {
+    match rel.node.clone() {
+        .Window { input, .. } => 1u64 + rel_window_count(input.view()),
+        .Filter { input, .. } | .Project { input, .. } | .Unnest { input, .. }
+            | .Aggregate { input, .. } | .Order { input, .. } | .Limit { input, .. }
+            | .Distinct { input, .. } => rel_window_count(input.view()),
+        .Join { left, right, .. } | .Lateral { left, right, .. }
+            | .SetOp { left, right, .. } => rel_window_count(left.view()) + rel_window_count(right.view()),
+        .RecursiveCte { anchor, recursive, .. } => rel_window_count(anchor.view()) + rel_window_count(recursive.view()),
+        .MaterializedCte { body, .. } => rel_window_count(body.view()),
+        _ => 0u64
+    }
+}
+
 priv fn opt_sub_rel(rel: bd.plan.Rel, catalog: bd.types.Catalog, cfg: OptimizerConfig,
     stats_on: bool, jo_on: bool, push_on: bool) -> bd.plan.Rel needs { std.sys.Fs } {
     let env: StatsEnv = if has_join(rel) { build_stats_env(rel, catalog) } else { StatsEnv.empty() }
@@ -5665,9 +5692,21 @@ priv fn opt_sub_tree(rel: bd.plan.Rel, catalog: bd.types.Catalog, cfg: Optimizer
             bd.plan.Rel { schema: schema, node: .Values { rows: nr } }
         },
         .Filter { input, predicate } => {
+            let wc0 = rel_window_count(input.view())
             let ni = opt_sub_tree(input.view(), catalog, cfg, stats_on, jo_on, push_on, env.clone())
             let np = opt_sub_expr(predicate, catalog, cfg, stats_on, jo_on, push_on)
-            bd.plan.Rel { schema: schema, node: .Filter { input: Box.new(ni), predicate: np } }
+            let out = bd.plan.Rel { schema: schema, node: .Filter { input: Box.new(ni), predicate: np } }
+            // window_self_join rewrites a Window into a fresh Project(Join)
+            // after the main filter_pushdown pass ran, so filters exposed over
+            // the rewritten window could not reach the probe leaf or join ON.
+            if push_on && pass_on(cfg.clone(), "window_self_join") && wc0 > 0u64
+                && rel_window_count(out.clone()) < wc0 {
+                let cfg2 = cfg.clone()
+                cfg2.no_cross_push = true
+                cfg2.no_filter_merge = true
+                return opt_tree2(out, env, cfg2, stats_on, false, push_on)
+            }
+            out
         },
         .Project { input, exprs } => {
             let ni = opt_sub_tree(input.view(), catalog, cfg, stats_on, jo_on, push_on, env.clone())
@@ -5698,13 +5737,29 @@ priv fn opt_sub_tree(rel: bd.plan.Rel, catalog: bd.types.Catalog, cfg: Optimizer
             bd.plan.Rel { schema: schema, node: .Aggregate { input: Box.new(ni), groups: ng, aggs: na } }
         },
         .Join { left, right, kind, on } => {
+            if pass_on(cfg.clone(), "window_self_join") && !cfg.no_window_semi {
+                let est_l = estimate_rel(left.view().to_owned(), env.clone()).rows
+                let est_r = estimate_rel(right.view().to_owned(), env.clone()).rows
+                let scan_l = wp_max_scan_rows(left.view().to_owned(), env.clone())
+                let allow_l = est_l <= 0.0 || est_r <= 0.0 || est_r <= 0.03 * scan_l
+                if allow_l {
+                    match try_window_semi_push(left.view().to_owned(), right.view().to_owned(), on.clone(), kind.clone(), schema.clone()) {
+                        .Some(r) => {
+                            let cfg2 = cfg.clone()
+                            cfg2.no_window_semi = true
+                            return opt_sub_tree(r, catalog, cfg2, stats_on, jo_on, push_on, env)
+                        },
+                        .None => {}
+                    }
+                }
+            }
             let nl = opt_sub_tree(left.view(), catalog, cfg, stats_on, jo_on, push_on, env.clone())
             let nr = opt_sub_tree(right.view(), catalog, cfg, stats_on, jo_on, push_on, env.clone())
             let non: Option<bd.plan.Expr> = match on {
                 .Some(e) => .Some(opt_sub_expr(e, catalog, cfg, stats_on, jo_on, push_on)),
                 .None => .None
             }
-            if pass_on(cfg.clone(), "window_self_join") {
+            if pass_on(cfg.clone(), "window_self_join") && !cfg.no_window_semi {
                 let est_l = estimate_rel(nl.clone(), env.clone()).rows
                 let est_r = estimate_rel(nr.clone(), env.clone()).rows
                 let scan_l = wp_max_scan_rows(nl.clone(), env.clone())

@@ -2398,7 +2398,9 @@ pub fn try_radix_agg_cols(
     let nmors = (n + chunk_rows - 1u64) / chunk_rows
     if nmors < 2u64 { return .None }
     let nparts = radix_nparts(threads_eff)
-    if !radix_ngroups_ok(cat.clone(), outer, groups.clone(), cols, n, nparts)? { return .None }
+    let sample_ng = radix_ngroups_ok(cat.clone(), outer, groups.clone(), cols, n)?
+    if sample_ng < nparts { return .None }
+    let nparts = radix_nparts_for(sample_ng, nparts)
     let nworkers = if threads_eff > nmors { nmors } else { threads_eff }
     let slots: Vec<u64> = Vec.with_capacity(nworkers)
     for s in 0..nworkers { slots.push(s) }
@@ -3066,6 +3068,9 @@ priv fn radix_nparts(threads: u64) -> u64 {
 priv fn radix_width(t: bd.types.LogicalType) -> u64 {
     match t {
         .Varchar | .Blob | .Json => 64u64,
+        // Decimal width <= 18 is stored as raw i64 ints; only wider values
+        // keep Decimal128 in `vals`.
+        .Decimal { width, .. } => if width <= 18u8 { 8u64 } else { 16u64 },
         _ => ty_width(t)
     }
 }
@@ -3078,12 +3083,21 @@ priv fn radix_est_ok(in_schema: bd.types.Schema, need: [bool], rows: u64) -> boo
     rows.saturating_mul(w) <= RADIX_MAX_BYTES
 }
 
+/// Fewer partitions when the sampled group count is small keep each worker's
+/// group set balanced (a handful of groups otherwise pin a few partitions).
+priv fn radix_nparts_for(sample_ng: u64, base: u64) -> u64 {
+    let np = base
+    while np > 2u64 && np * 2u64 > sample_ng { np = np / 2u64 }
+    np
+}
+
 /// Radix only balances when the group count spreads across partitions; a few
 /// low-cardinality groups (e.g. 2 text flags) pin all rows on a handful of
-/// workers and lose to the per-morsel partial path.
-priv fn radix_ngroups_ok(cat: bd.types.Catalog, outer: [bd.types.Value], groups: Vec<bd.plan.Expr>, cols: [bd.types.Column], n: u64, nparts: u64) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+/// workers and lose to the per-morsel partial path. Returns the sampled group
+/// count so callers can size the partition count.
+priv fn radix_ngroups_ok(cat: bd.types.Catalog, outer: [bd.types.Value], groups: Vec<bd.plan.Expr>, cols: [bd.types.Column], n: u64) -> u64 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
     let k = if n > 8192u64 { 8192u64 } else { n }
-    if k == 0u64 { return false }
+    if k == 0u64 { return 0u64 }
     let fields: Vec<bd.types.Field> = Vec.with_capacity(groups.len() + 1u64)
     for g in groups { fields.push(bd.types.Field.new("g", g.ty.clone())) }
     fields.push(bd.types.Field.new("c", .BigInt))
@@ -3097,16 +3111,16 @@ priv fn radix_ngroups_ok(cat: bd.types.Catalog, outer: [bd.types.Value], groups:
     let sref: [bd.types.Column] = scols.view_of()
     rt.update_columns(cat, outer, sref, k)?
     let (_, ng) = rt.finalize()?
-    ng >= nparts
+    ng
 }
 
-priv fn radix_scan_groups_ok(cat: bd.types.Catalog, outer: [bd.types.Value], input: bd.plan.Rel, src: bd.storage.ParquetSource, rg: u64, want: [bool], groups: Vec<bd.plan.Expr>, nparts: u64) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
+priv fn radix_scan_groups_ok(cat: bd.types.Catalog, outer: [bd.types.Value], input: bd.plan.Rel, src: bd.storage.ParquetSource, rg: u64, want: [bool], groups: Vec<bd.plan.Expr>) -> u64 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } fails { bd.types.DbError } {
     let fd = src.open_fd()?
     defer std.sys.Fs.close_quiet(move fd)
     let mp = Profile.disabled()
     let ch_rows: Vec<u64> = Vec.new()
     let (icols, n) = run_chain_rg_fd(cat.clone(), outer, input, src, fd, rg, want, 0u64, mut ch_rows, mut mp)?
-    radix_ngroups_ok(cat, outer, groups, icols.view_of(), n, nparts)?
+    radix_ngroups_ok(cat, outer, groups, icols.view_of(), n)?
 }
 
 /// Fast raw slice for materialised radix inputs; Column.slice boxes every
@@ -3702,7 +3716,7 @@ pub fn try_radix_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, input
         rows_est += src.num_rows_in(rg)
     }
     if !radix_est_ok(input.schema.clone(), need.view_of(), rows_est) { return .None }
-    let nparts = radix_nparts(opts.threads)
+    let base_nparts = radix_nparts(opts.threads)
     let morder: Vec<u64> = Vec.with_capacity(nrg)
     for rg in 0..nrg {
         if have_keep && !rg_keep[rg] { continue }
@@ -3715,7 +3729,9 @@ pub fn try_radix_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, input
         let rb = src.num_rows_in(b)
         if ra > rb { .Less } else if ra < rb { .Greater } else { .Equal }
     }
-    if !radix_scan_groups_ok(cat.clone(), outer, input.clone(), src, morder[nrgs - 1u64], want.view_of(), groups.clone(), nparts)? { return .None }
+    let sample_ng = radix_scan_groups_ok(cat.clone(), outer, input.clone(), src, morder[nrgs - 1u64], want.view_of(), groups.clone())?
+    if sample_ng < base_nparts { return .None }
+    let nparts = radix_nparts_for(sample_ng, base_nparts)
     let nworkers = if opts.threads > nrgs { nrgs } else { opts.threads }
     let slots: Vec<u64> = Vec.with_capacity(nworkers)
     for s in 0..nworkers { slots.push(s) }
@@ -3773,32 +3789,39 @@ pub fn try_parallel_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, in
     let dual = false
     let dac: bd.plan.AggCall = if aggs.len() > 0u64 { aggs[0].clone() } else { bd.plan.AggCall { kind: .CountStar, arg: .None, arg2: .None, distinct: false, filter: .None, order_by: [], ty: .BigInt, name: "a" } }
     let arg_ty: bd.types.LogicalType = .BigInt
+    let ndistinct: u64 = 0u64
+    let distinct_ok = true
     for a in 0..aggs.len() {
         let ac = aggs[a]
         if ac.distinct {
-            if dai is .Some(_) { return .None }
+            ndistinct += 1u64
             let kind_ok = ac.kind is .Count || ac.kind is .Sum || ac.kind is .Avg || ac.kind is .Min || ac.kind is .Max
-            if !kind_ok || ac.filter is .Some(_) || ac.arg2 is .Some(_) || ac.order_by.len() > 0u64 { return .None }
+            if !kind_ok || ac.filter is .Some(_) || ac.arg2 is .Some(_) || ac.order_by.len() > 0u64 || ndistinct > 1u64 {
+                distinct_ok = false
+            }
             match ac.arg.clone() {
                 .Some(ae) => {
-                    dai = .Some(a)
-                    dac = ac.clone()
-                    arg_ty = ae.ty.clone()
+                    if ndistinct == 1u64 && distinct_ok {
+                        dai = .Some(a)
+                        dac = ac.clone()
+                        arg_ty = ae.ty.clone()
+                    }
                 },
-                .None => return .None
+                .None => { distinct_ok = false }
             }
         }
     }
     let aggs_main: Vec<bd.plan.AggCall> = aggs.clone()
     match dai {
         .Some(di) => {
-            dual = true
-            aggs_main[di].distinct = false
+            if distinct_ok {
+                dual = true
+                aggs_main[di].distinct = false
+            }
         },
         .None => {}
     }
-    if !aggs_parallel_ok(aggs_main.clone()) { return .None }
-    let aggs = aggs_main
+    let aggs = aggs_main.clone()
     let (path, cols, ncols) = match chain_scan(input.clone()) {
         .Some(x) => x,
         .None => return .None
@@ -3814,7 +3837,8 @@ pub fn try_parallel_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, in
     let want = scan_want(ncols, cols, smask)
     if !dual && !prof.is_enabled() && input.node is .ScanFile { .. } && groups.len() == 1 && aggs.len() == 1
         && groups[0].kind is .Column(key) && (groups[0].ty is .BigInt || groups[0].ty is .Integer)
-        && aggs[0].kind is .Sum && aggs[0].filter is .None && aggs[0].arg is .Some(arg)
+        && aggs[0].kind is .Sum && !aggs[0].distinct && aggs[0].filter is .None && aggs[0].arg2 is .None
+        && aggs[0].order_by.len() == 0u64 && aggs[0].arg is .Some(arg)
         && arg.kind is .Column(val) && arg.ty.is_decimal() {
         if ordered_decimal_sum(src, want.view_of(), key, val, schema, threads_eff, prof.deadline_ns)? is .Some(pair) {
             return .Some(pair)
@@ -3826,6 +3850,11 @@ pub fn try_parallel_aggregate(cat: bd.types.Catalog, schema: bd.types.Schema, in
         .Some(r) => return .Some(r),
         .None => {}
     }
+    // Radix handles any DISTINCT shape natively (disjoint groups per
+    // partition); the partial+merge fallback below only supports one
+    // combinable distinct agg and otherwise falls back to the serial runtime.
+    if ndistinct > 0u64 && !distinct_ok { return .None }
+    if !aggs_parallel_ok(aggs_main.clone()) { return .None }
     let outer_v: Vec<bd.types.Value> = Vec.with_capacity(outer.len())
     for i in 0..outer.len() { outer_v.push(outer[i].clone()) }
     // Per-row-group fast path mirroring run_aggregate's Filter->ScanFile route.
